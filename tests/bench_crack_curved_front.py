@@ -33,8 +33,8 @@ Checks, every solver:
 Solvers: every installed one that computes K for this model (the half-model crack: scikit-fem, CalculiX, FEniCSx,
 Kratos). The default run uses scikit-fem and CalculiX; FEniCSx and Kratos solve these graded meshes (68,000 and
 75,000 nodes) with direct sparse LU, which needed about 8 GB (FEniCSx, measured 2026-12-11) - they are left out of
-the default run for memory and run time only, their results are recorded in README. ALL=1 in the environment runs
-every solver; solver names as arguments run only those (e.g. "scikit-fem CalculiX").
+the default run for memory and run time only (README "Added 2026-12-11" has FEniCSx on a lighter mesh). ALL=1 in the
+environment runs every solver; solver names as arguments run only those (e.g. "scikit-fem CalculiX").
 """
 import math
 import os

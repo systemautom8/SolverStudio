@@ -940,9 +940,13 @@ Both: the two J rings within 0.02 %, the crack face cut to pi a c / 4 within 0.0
 ellipse (1e-8). K_I from the crack opening is 3.8-3.9 % low on the penny, as on the face-picked cracks (FR1-FR3).
 No station is left out: both fronts end on symmetry planes. Where a front meets a free surface (a surface crack) the
 station within about one element of it is known to be poor (a different corner singularity) - not benchmarked here.
-Solvers: the default run uses scikit-fem and CalculiX. FEniCSx and Kratos also compute K for this model; on these
-graded meshes their direct sparse LU needed about 8 GB (FEniCSx in WSL, measured; the run was stopped when the PC
-fell below 1 GB free). `ALL=1` runs every solver.
+Solvers: the default run uses scikit-fem and CalculiX. FEniCSx and Kratos also compute K for this model, but their
+direct sparse LU needs far more memory: FEniCSx took about 8 GB on these meshes (in WSL; stopped when the PC fell
+below 1 GB free). On a lighter mesh of the penny case (38,513 nodes, J-integral radius 1 mm, 4.2 GB) FEniCSx gives all
+6 stations -0.37 .. -0.72 % from the exact value (scikit-fem on the same mesh -0.39 .. -0.73 %). Kratos was stopped
+twice on that lighter mesh when the PC (shared with other jobs) fell below 1 GB free - not run on these cases; it
+computes the same K as the others on the face-picked crack (gui_smoke_fracture: 14.488 on all four solvers).
+`ALL=1` runs every solver.
 `tests/gui_smoke_crack_embedded.py` (the same through the real window, ellipse a = 5, c = 10 mm, scikit-fem +
 CalculiX): VERIFIED, K_I within 0.47 % of Irwin at all 12 stations; a penny grown two steps of 1 mm VERIFIED, K_I at
 7 mm 9.4565 MPa sqrt(m) against 9.4407 from the formula.
@@ -981,9 +985,14 @@ The Results panel scrolls (as the property panels do) and keeps to the pane's wi
 or a response curve it was taller than a laptop window, and the squeezed parts were cut off.
 
 ### Test record (2026-12-11, this PC)
-Before the change (the unchanged code, run from a copy): bench_fracture and bench_crack_mixed ALL PASS
-(BASELINE_REST). After it: check_mixed_exact, bench_fracture (scikit-fem + CalculiX - FEniCSx's direct solver needs
-~8 GB on FR3's larger graded mesh and the PC had 4-8 GB free), gui_smoke_fracture (all four solvers, VERIFIED, growth
-VERIFIED), bench_crack_growth_curved, bench_crack_mixed (every printed digit as before), gui_smoke_crack_full,
-bench_crack_path, and the three new tests - ALL PASS; gui_smoke and gui_smoke_crack_embedded again after the last
-layout change (GUI2_REST).
+Before the change (the unchanged code, run from a copy): bench_fracture, bench_crack_mixed, bench_crack_growth_curved,
+gui_smoke_fracture and gui_smoke_crack_full ALL PASS. After it: check_mixed_exact, bench_fracture (scikit-fem +
+CalculiX - FEniCSx's direct solver needs ~8 GB on FR3's larger graded mesh and the PC had 4-8 GB free),
+gui_smoke_fracture (all four solvers, VERIFIED, growth VERIFIED), bench_crack_growth_curved, bench_crack_mixed (every
+printed digit as before), gui_smoke_crack_full, bench_crack_path and the three new tests - ALL PASS; then gui_smoke,
+gui_smoke_crack_embedded, gui_smoke_fracture and gui_smoke_crack_full again after the last layout change - ALL PASS.
+Before / after where the numbers moved: bench_crack_growth_curved K_I at the start radius -2.14 % / -0.18 % of the
+formula, cycles 979,064 / 943,950 (direct integration 948,080: +3.27 % / -0.44 %) - the graded front mesh;
+gui_smoke_fracture cycles 90,404 / 90,408, K_I at 9 mm 19.208 / 19.207 (formula 19.069).
+gui_smoke_result_tools fails before and after in the same place: it calls the Results panel's `sec_axis`, `sec_pos`
+and `_section`, which went when the section view moved to the bar above the 3-D view - a stale test, not touched here.
