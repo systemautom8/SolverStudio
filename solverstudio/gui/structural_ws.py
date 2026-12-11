@@ -932,7 +932,36 @@ def crack_text(ws) -> str:
             f"{f0['r_out']:.3g} mm, K from J for {state}; mode I."
             "<table cellspacing='6'><tr><th>Solver</th><th>J mean (N/mm)</th><th>K_I mean (MPa&radic;m)</th>"
             "<th>K_I along the front</th><th>K_I from crack opening</th><th>inner / outer ring</th></tr>"
-            f"{rows}</table>{warn}" + _growth_text(frs))
+            f"{rows}</table>{warn}" + _embedded_text(ws, frs) + _growth_text(frs))
+
+
+def _embedded_text(ws, frs) -> str:
+    """A crack given by its size: what it is, and its K along the front against Irwin's exact solution."""
+    from ..modules.structural import fracture
+    c = ws.study.crack or {}
+    if not fracture.is_embedded(c):
+        return ""
+    C, _e1, _e2, _n, cc, aa = fracture.embedded_axes(c)
+    pen = abs(cc - aa) <= 1e-12 * cc
+    what = (f"penny-shaped crack, radius {cc:g} mm" if pen else
+            f"elliptical crack, semi-axes {cc:g} x {aa:g} mm (a/c = {aa / cc:.3g})")
+    out = (f"<br><b>Crack given by its size</b>: {what}, centre ({', '.join(f'{x:.4g}' for x in C)}) mm; "
+           f"{'the whole crack' if frs[0][1]['closed'] else 'the part of it in the model'} - K_I at "
+           f"{len(np.atleast_1d(frs[0][1]['K']))} stations along the front.")
+    f0 = frs[0][1]
+    if f0.get("K_exact") is not None:
+        diffs = []
+        for n, f in frs:
+            Kx = np.asarray(f["K_exact"], float)
+            diffs.append(f"{n} {float(np.max(np.abs(np.asarray(f['K'], float) - Kx) / Kx)) * 100:.2f} %")
+        Kx0 = np.asarray(f0["K_exact"], float)
+        out += (f" Irwin's exact solution for this crack in an infinite body at the nominal stress {f0['sigma_nom']:.4g} "
+                f"MPa (applied normal load / area of the crack plane): K_I {Kx0.min():.4g} .. {Kx0.max():.4g} "
+                f"MPa&radic;m; largest difference along the front: {', '.join(diffs)}. (A reference: the computed "
+                "values equal it only for a crack small against the part under uniform tension.)")
+    else:
+        out += " No exact curve: the loads are not plain forces / pressures giving a nominal tension across the crack."
+    return out
 
 
 def _growth_text(frs) -> str:
@@ -962,32 +991,37 @@ def _growth_text(frs) -> str:
 
 
 class CrackPanel(Panel):
-    """Fracture mechanics: a crack in a symmetry plane (crack face + ligament), J-integral and K_I."""
+    """Fracture mechanics: a crack in a symmetry plane (crack face + ligament picked, or a penny / elliptical crack
+    given by its size), J-integral and K_I; or a full-model crack that may turn."""
     wants_faces = True
 
     def __init__(self, ws):
         super().__init__("Crack (fracture mechanics)", "contact", ws)
         c = ws.study.crack or {}
-        self.sets = {"faces": list(c.get("faces", [])), "ligament": list(c.get("ligament", []))}
-        self.active = "faces"
+        self.sets = {"faces": list(c.get("faces", [])), "ligament": list(c.get("ligament", [])),
+                     "plane": list(c.get("plane", []))}
+        self.active = "plane" if c.get("model") == "embedded" else "faces"
         mg = self.group("Crack model")
         self.cmodel = QComboBox()
         self.cmodel.addItem("Half model - crack in a symmetry plane (mode I, grows straight)", "half")
         self.cmodel.addItem("Full model - the crack may turn (mixed mode, through the thickness)", "full")
-        self.cmodel.setCurrentIndex(1 if c.get("model") == "full" else 0)
+        self.cmodel.addItem("Half model - penny-shaped or elliptical crack given by its size (no crack face needed "
+                            "in the CAD)", "embedded")
+        self.cmodel.setCurrentIndex(max(self.cmodel.findData(c.get("model") or "half"), 0))
         mg.addRow(self.cmodel)
         self._full_box = self._build_full(c)
+        self._emb_box = self._build_embedded(c)
         g = self.group("Pick faces for")
         self._half_widgets = [g.parentWidget()]
         self.which = QComboBox()
         self.which.addItem("Crack face - the free crack surface", "faces")
         self.which.addItem("Ligament - unbroken material in the crack plane", "ligament")
         g.addRow(self.which)
-        self.add_faces(self.sets["faces"], "Faces of the selected set")
+        self.add_faces(self.sets[self.active], "Faces of the selected set")
         self.count = QLabel("")
         self.count.setWordWrap(True)
         self.body.addWidget(self.count)
-        self._half_widgets += [self.faces, self.count]
+        self._shared = [self.faces, self.count]           # half model and embedded crack
         f = self.group("Evaluation")
         self._eval_form = f
         self.radius = dspin(float(c.get("radius", 0) or 0), 0.0, 1e4, 4, "mm", 0.1)
@@ -1033,7 +1067,7 @@ class CrackPanel(Panel):
                          "thickness (no twisting); the crack faces do not touch (a closing tip stops the run).</span>")
         gl_full.setWordWrap(True)
         self.body.addWidget(gl_full)
-        self._half_widgets.append(gl)
+        self._shared.append(gl)
         self._full_widgets = [self._full_box, gl_full]
         lab = QLabel("<span style='color:#555'>Model the half of the part on one side of the crack plane. In that "
                      "plane the CAD needs two faces: the crack face (left free) and the ligament (give it a "
@@ -1046,11 +1080,81 @@ class CrackPanel(Panel):
         lab.setWordWrap(True)
         self.body.addWidget(lab)
         self._half_widgets.append(lab)
+        lab_e = QLabel("<span style='color:#555'>Model the part on one side of the crack plane - and, where the "
+                       "crack's centre lies on them, the other symmetry planes too (a quarter of a penny in an eighth "
+                       "of a block). Pick the model's face(s) in the crack plane and give them a Roller/Slider fixture "
+                       "(the symmetry condition): the mesher cuts them along the ellipse - inside it they become the "
+                       "free crack face, outside it the Roller holds them. A centre on an edge of those faces gives a "
+                       "half or a quarter crack, a centre inside them the whole crack. The front is drawn in red. "
+                       "Results: K_I along the front from every solver, plotted against the angle round the ellipse "
+                       "(from its major axis), with Irwin's exact solution for the same crack in an infinite body "
+                       "under the nominal stress (applied normal load / area of the crack plane) - equal to the "
+                       "computed curve only for a crack small against the part under uniform tension. Mode I only; "
+                       "no fracture toughness is built in.</span>")
+        lab_e.setWordWrap(True)
+        self.body.addWidget(lab_e)
+        self._emb_widgets = [self._emb_box, lab_e]
         self.which.currentIndexChanged.connect(self._switch)
         self.faces.changed.connect(self._count)
         self.cmodel.currentIndexChanged.connect(self._model_switch)
         self._count()
         self._model_switch()
+
+    def _build_embedded(self, c):
+        """Inputs of a penny-shaped / elliptical crack given by its size (the crack-plane faces are picked below)."""
+        e = c if c.get("model") == "embedded" else {}
+        f = self.group("Crack given by its size (in a symmetry plane)")
+        self._emb_form = f
+        self.e_shape = QComboBox()
+        self.e_shape.addItem("Penny-shaped (circular)", "penny")
+        self.e_shape.addItem("Elliptical", "ellipse")
+        self.e_shape.setCurrentIndex(1 if e.get("shape") == "ellipse" else 0)
+        f.addRow("Shape", self.e_shape)
+        self.e_center = [dspin(float(v), -1e6, 1e6, 4, "mm", 1.0) for v in (e.get("center") or [0.0, 0.0, 0.0])]
+        self.e_dir = [dspin(float(v), -1e6, 1e6, 4, "", 0.1) for v in (e.get("dir") or [1.0, 0.0, 0.0])]
+        rows = []
+        for lab_, w3 in (("Centre x, y, z (on the crack plane)", self.e_center),
+                         ("Direction of the first semi-axis", self.e_dir)):
+            row = QWidget()
+            hl = QHBoxLayout(row)
+            hl.setContentsMargins(0, 0, 0, 0)
+            for w in w3:
+                hl.addWidget(w)
+            f.addRow(lab_, row)
+            rows.append(row)
+        self._e_dir_row = rows[1]
+        self.e_c = dspin(float(e.get("c", 5.0) or 5.0), 0.0, 1e6, 4, "mm", 0.5)
+        self.e_a = dspin(float(e.get("a", 2.5) or 2.5), 0.0, 1e6, 4, "mm", 0.5)
+        f.addRow("Radius", self.e_c)
+        f.addRow("Semi-axis across it", self.e_a)
+        self.e_shape.currentIndexChanged.connect(self._shape_switch)
+        for w in self.e_center + self.e_dir + [self.e_c, self.e_a]:
+            w.valueChanged.connect(self._count)
+        self._shape_switch()
+        return f.parentWidget()
+
+    def _shape_switch(self, *_):
+        pen = self.e_shape.currentData() == "penny"
+        lab = self._emb_form.labelForField(self.e_c)
+        if lab is not None:
+            lab.setText("Radius" if pen else "Semi-axis along that direction")
+        if hasattr(self._emb_form, "setRowVisible"):
+            self._emb_form.setRowVisible(self.e_a, not pen)
+            self._emb_form.setRowVisible(self._e_dir_row, not pen)
+        else:
+            self.e_a.setVisible(not pen)
+            self._e_dir_row.setVisible(not pen)
+        if hasattr(self, "count"):
+            self._count()
+
+    def _embedded_inputs(self):
+        """The study's crack dict from the embedded-crack inputs (not yet checked against the geometry)."""
+        pen = self.e_shape.currentData() == "penny"
+        c_ = self.e_c.value()
+        return {"model": "embedded", "shape": "penny" if pen else "ellipse",
+                "plane": [int(f) for f in self.sets["plane"]], "center": [w.value() for w in self.e_center],
+                "dir": [w.value() for w in self.e_dir], "c": c_, "a": c_ if pen else self.e_a.value(),
+                "radius": self.radius.value(), "state": self.state.currentData()}
 
     def _build_full(self, c):
         """Inputs of a full-model crack (it may turn): kind, start point, direction, length, thickness axis."""
@@ -1085,17 +1189,32 @@ class CrackPanel(Panel):
         return f.parentWidget()
 
     def _model_switch(self, *_):
-        full = self.cmodel.currentData() == "full"
+        mode = self.cmodel.currentData()
+        full, emb = mode == "full", mode == "embedded"
+        # the face list holds the crack / ligament sets (half model) or the crack-plane faces (embedded crack)
+        self.sets[self.active] = list(self.faces.faces)
+        self.active = "plane" if emb else self.which.currentData()
+        self.faces.set_faces(self.sets[self.active])
+        self.main.viewer.set_selection(self.sets[self.active])
         for w in self._half_widgets:
+            w.setVisible(mode == "half")
+        for w in self._shared:
             w.setVisible(not full)
+        for w in self._emb_widgets:
+            w.setVisible(emb)
         for w in self._full_widgets:
             w.setVisible(full)
         if hasattr(self._eval_form, "setRowVisible"):
             self._eval_form.setRowVisible(self.radius, not full)
+        self._count()
 
     def _count(self, *_):
         from ..modules.structural import fracture
         self.sets[self.active] = list(self.faces.faces)
+        if self.cmodel.currentData() == "embedded":
+            self._count_embedded()
+            return
+        self.main.viewer.show_preview_line(None)
         txt = f"Crack face: {len(self.sets['faces'])} faces, ligament: {len(self.sets['ligament'])} faces"
         col = "#555"
         if self.sets["faces"] and self.sets["ligament"] and self.main.tess is not None:
@@ -1108,7 +1227,31 @@ class CrackPanel(Panel):
                 txt, col = str(e), "#c62828"
         self.count.setText(f"<span style='color:{col}'>{txt}</span>")
 
+    def _count_embedded(self):
+        """Read-out of the embedded crack's inputs (front, crack face, depth) and its front drawn in the 3-D view."""
+        from ..modules.structural import fracture
+        pts, closed = None, False
+        txt, col = (f"Crack plane: {len(self.sets['plane'])} face(s) - pick the model's face(s) in the crack plane "
+                    "(the symmetry plane the crack lies in)."), "#555"
+        if self.sets["plane"] and self.main.tess is not None:
+            try:
+                fr = fracture.embedded_front(self.main.tess, self._embedded_inputs(), area_grid=80)
+                span = 360.0 * len(fr["pts"]) / fracture.N_ELLIPSE
+                part = ("the whole crack (closed front)" if fr["closed"] else
+                        "a quarter of the crack" if abs(span - 90) < 2 else "half of the crack" if abs(span - 180) < 2
+                        else f"{span:.0f} deg of the crack's edge")
+                txt = (f"Crack plane: {len(self.sets['plane'])} face(s). In the model: {part}; front "
+                       f"{fr['length']:.4g} mm long, crack face about {fr['area']:.4g} mm², depth about "
+                       f"{fr['depth']:.3g} mm")
+                col, pts, closed = "#1e7d32", fr["pts"], fr["closed"]
+            except ValueError as e:
+                txt, col = str(e), "#c62828"
+        self.count.setText(f"<span style='color:{col}'>{txt}</span>")
+        self.main.viewer.show_preview_line(pts, closed)
+
     def _switch(self, *_):
+        if self.cmodel.currentData() != "half":
+            return
         self.sets[self.active] = list(self.faces.faces)
         self.active = self.which.currentData()
         self.faces.set_faces(self.sets[self.active])
@@ -1166,10 +1309,38 @@ class CrackPanel(Panel):
             fracture.growth_settings({"growth": gr})          # the same checks of the numbers as the half model
         st.crack = c
 
+    def _apply_embedded(self):
+        from ..modules.structural import fracture
+        self.sets["plane"] = list(self.faces.faces)
+        c = self._embedded_inputs()
+        if not c["plane"]:
+            raise ValueError("Pick the face(s) of the model in the crack plane (the symmetry plane the crack lies in).")
+        if c["c"] <= 0 or c["a"] <= 0:
+            raise ValueError("Give the crack's size: radius / semi-axes above 0 mm.")
+        c = fracture.prepare(self.main.tess, c)          # raises when the crack cannot be made there
+        fr = fracture.embedded_front(self.main.tess, c)
+        if c["radius"] and c["radius"] > 0.9 * fr["depth"]:
+            raise ValueError(f"The J-integral radius is too large for a crack about {fr['depth']:.3g} mm deep: use at "
+                             f"most {0.9 * fr['depth']:.3g} mm, or 0 for automatic.")
+        gr = self._growth_from_inputs()
+        if gr:
+            c["growth"] = gr
+            fracture.growth_settings(c)                      # raises on an inconsistent set of numbers
+            ahead = fracture.embedded_ahead(self.main.tess, c, fr)
+            rr = c["radius"] or 0.3 * fr["depth"]
+            if gr["steps"] * gr["da"] > ahead - 1.5 * rr:
+                raise ValueError(f"Crack growth: only {ahead:.4g} mm of ligament is ahead of the front and "
+                                 f"{1.5 * rr:.3g} mm of it is needed for the J-integral - grow by at most "
+                                 f"{max(ahead - 1.5 * rr, 0):.3g} mm in total.")
+        self.main.study.crack = c
+
     def apply(self):
         from ..modules.structural import fracture
         if self.cmodel.currentData() == "full":
             self._apply_full()
+            return
+        if self.cmodel.currentData() == "embedded":
+            self._apply_embedded()
             return
         self.sets[self.active] = list(self.faces.faces)
         a, b = self.sets["faces"], self.sets["ligament"]
@@ -1805,6 +1976,141 @@ class ResponsePlot(QWidget):
         p.drawText(2, h - b, f"{y0:.3g}")
         p.drawText(l, h - 6, f"{f0:.4g} Hz")
         p.drawText(w - r - 70, h - 6, f"{f1:.4g} Hz")
+        p.end()
+
+
+def _nice_ticks(lo, hi, n=6):
+    """About n round tick values between lo and hi."""
+    if not np.isfinite(lo) or not np.isfinite(hi) or hi <= lo:
+        return []
+    raw = (hi - lo) / max(n, 1)
+    mag = 10 ** math.floor(math.log10(raw))
+    step = next(m * mag for m in (1, 2, 2.5, 5, 10) if m * mag >= raw)
+    t0 = math.ceil(lo / step - 1e-9) * step
+    return [t0 + i * step for i in range(int((hi - t0) / step + 1e-9) + 1)]
+
+
+def _angle_axis(phi, closed):
+    """Station angles (rad, in the order along the front) as a continuous axis in degrees: unwrapped; an open front
+    centred on 0 .. 360 deg as closely as it goes (a quarter crack: 0 .. 90), a closed one starting in 0 .. 360."""
+    x = np.degrees(np.unwrap(np.asarray(phi, float)))
+    if closed:
+        return x - 360.0 * np.floor(x.min() / 360.0)
+    return x - 360.0 * np.round(0.5 * (x.min() + x.max()) / 360.0)
+
+
+def crack_front_curves(ws):
+    """K_I along the front of a half-model crack, for the graph: dict(curves [(solver, x, K)], exact (x, K) or None,
+    xlabel, sigma). A crack given by its size: x = the angle round the crack from its major axis (deg) and Irwin's
+    exact curve when the loads give a nominal stress; otherwise x = the position along the front (mm), no exact curve.
+    None when there is nothing to plot (no results, a full-model crack, or a front too short for stations)."""
+    from ..modules.structural import fracture
+    frs = [(r.solver.split(" ")[0], r.fracture) for r in (ws.results or []) if getattr(r, "fracture", None)
+           and not r.fracture.get("full") and len(np.atleast_1d(r.fracture.get("K", []))) >= 2]
+    if not frs:
+        return None
+    emb = fracture.is_embedded(ws.study.crack)
+    curves = []
+    for n, f in frs:
+        K = np.asarray(f["K"], float)
+        x = _angle_axis(f["phi"], f["closed"]) if emb and f.get("phi") is not None else np.asarray(f["s"], float)
+        o = np.argsort(x)
+        curves.append((n, x[o], K[o]))
+    f0, exact = frs[0][1], None
+    if emb and f0.get("sigma_nom"):
+        _C, _e1, _e2, _n, c, a = fracture.embedded_axes(ws.study.crack)
+        x0 = curves[0][1]
+        lo, hi = (x0.min(), x0.min() + 360.0) if f0["closed"] else (x0.min(), x0.max())
+        xs = np.linspace(lo, hi, 241)
+        exact = (xs, fracture.irwin_k(np.radians(xs), a, c, f0["sigma_nom"]) * fracture.MPA_SQRT_M)
+    return dict(curves=curves, exact=exact, sigma=f0.get("sigma_nom"),
+                xlabel="angle round the crack from its major axis [deg]" if emb else "position along the front [mm]")
+
+
+class CrackFrontPlot(QWidget):
+    """K_I along the crack front: one line per solver (dots at the J-integral stations), the exact solution dashed
+    when the crack has one."""
+    COLORS = ("#c62828", "#1565c0", "#2e7d32", "#6a1b9a")
+
+    def __init__(self, curves, exact=None, xlabel="position along the front [mm]"):
+        super().__init__()
+        self.curves = [(n, np.asarray(x, float), np.asarray(y, float)) for n, x, y in curves]
+        self.exact = None if exact is None else (np.asarray(exact[0], float), np.asarray(exact[1], float))
+        self.xlabel = xlabel
+        self.setMinimumHeight(200)
+
+    def save_png(self, path, w=760, h=300):
+        """The graph as a PNG of a fixed size (report). Returns True when written."""
+        twin = CrackFrontPlot(self.curves, self.exact, self.xlabel)
+        twin.resize(w, h)
+        ok = twin.grab().save(path)
+        twin.deleteLater()
+        return bool(ok)
+
+    def paintEvent(self, _):
+        from PySide6.QtGui import QPainter, QPen, QColor, QPolygonF
+        from PySide6.QtCore import QPointF
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        l, r, tp, b = 58, 12, 24, 40
+        p.fillRect(0, 0, w, h, QColor("white"))
+        xs = [x for _n, x, _y in self.curves] + ([self.exact[0]] if self.exact is not None else [])
+        ys = [y for _n, _x, y in self.curves] + ([self.exact[1]] if self.exact is not None else [])
+        X_ = np.concatenate(xs) if xs else np.array([0.0, 1.0])
+        Y_ = np.concatenate(ys) if ys else np.array([0.0, 1.0])
+        x0, x1 = float(np.nanmin(X_)), float(np.nanmax(X_))
+        y0, y1 = float(np.nanmin(Y_)), float(np.nanmax(Y_))
+        if x1 <= x0:
+            x1 = x0 + 1.0
+        pad = 0.1 * (y1 - y0) if y1 > y0 else 0.05 * max(abs(y1), 1e-30)
+        y0, y1 = y0 - pad, y1 + pad
+
+        def X(v):
+            return l + (v - x0) / (x1 - x0) * (w - l - r)
+
+        def Y(v):
+            return h - b - (v - y0) / (y1 - y0) * (h - tp - b)
+        p.setPen(QPen(QColor("#e3e7ec"), 1))
+        for t in _nice_ticks(y0, y1, 5):
+            p.drawLine(l, int(Y(t)), w - r, int(Y(t)))
+        for t in _nice_ticks(x0, x1, 8):
+            p.drawLine(int(X(t)), tp, int(X(t)), h - b)
+        p.setPen(QPen(QColor("#999"), 1))
+        p.drawRect(l, tp, w - l - r, h - tp - b)
+        p.setPen(QColor("#333"))
+        for t in _nice_ticks(y0, y1, 5):
+            p.drawText(4, int(Y(t)) + 4, f"{t:.4g}")
+        for t in _nice_ticks(x0, x1, 8):
+            lab = f"{t:.4g}"
+            p.drawText(int(X(t)) - p.fontMetrics().horizontalAdvance(lab) // 2, h - b + 14, lab)
+        p.drawText((w - p.fontMetrics().horizontalAdvance(self.xlabel)) // 2, h - 6, self.xlabel)
+        if self.exact is not None:
+            pen = QPen(QColor("#222"), 1.6, Qt.DashLine)
+            p.setPen(pen)
+            p.drawPolyline(QPolygonF([QPointF(X(a), Y(c)) for a, c in zip(*self.exact)]))
+        x = l + 4
+        for i, (name, xx, yy) in enumerate(self.curves):
+            # solvers that agree lie on top of each other: the earlier ones drawn wider, so every colour shows
+            col = QColor(self.COLORS[i % len(self.COLORS)])
+            p.setPen(QPen(col, max(3.4 - 1.0 * i, 1.2)))
+            if len(xx) >= 2:
+                p.drawPolyline(QPolygonF([QPointF(X(a), Y(c)) for a, c in zip(xx, yy)]))
+            p.setBrush(col)
+            rad = max(4.6 - 1.2 * i, 2.0)
+            for a, c in zip(xx, yy):
+                p.drawEllipse(QPointF(X(a), Y(c)), rad, rad)
+            p.setBrush(Qt.NoBrush)
+            p.drawText(x, tp - 7, name)
+            x += 12 + p.fontMetrics().horizontalAdvance(name)
+        if self.exact is not None:
+            p.setPen(QPen(QColor("#222"), 1.6, Qt.DashLine))
+            p.drawLine(x, tp - 11, x + 22, tp - 11)
+            p.setPen(QColor("#222"))
+            p.drawText(x + 26, tp - 7, "exact (Irwin, infinite body)")
+            x += 30 + p.fontMetrics().horizontalAdvance("exact (Irwin, infinite body)")
+        p.setPen(QColor("#333"))
+        p.drawText(x + 8, tp - 7, "K_I [MPa√m]")
         p.end()
 
 
@@ -2488,6 +2794,13 @@ class StructuralWorkspace(QMainWindow):
                 gsteps = (st.crack.get("growth") or {}).get("steps", 0)
                 label = (f"Crack (full model, {st.crack.get('kind')} crack {st.crack.get('length', 0):g} mm"
                          + (f", {gsteps} growth steps" if gsteps else "") + ")")
+            elif st.crack.get("model") == "embedded":
+                c_ = st.crack
+                gsteps = (c_.get("growth") or {}).get("steps", 0)
+                pen = abs(float(c_.get("a", 0)) - float(c_.get("c", 0))) <= 1e-12 * max(float(c_.get("c", 0)), 1e-30)
+                label = ("Crack (" + (f"penny-shaped, radius {float(c_['c']):g} mm" if pen else
+                                      f"elliptical, semi-axes {float(c_['c']):g} x {float(c_['a']):g} mm")
+                         + (f", {gsteps} growth steps" if gsteps else "") + ")")
             else:
                 label = (f"Crack ({len(st.crack.get('faces', []))} crack + "
                          f"{len(st.crack.get('ligament', []))} ligament faces)")
@@ -2803,6 +3116,15 @@ class StructuralWorkspace(QMainWindow):
                 n = np.cross(t.nodes[tri[:, 1]] - t.nodes[tri[:, 0]], t.nodes[tri[:, 2]] - t.nodes[tri[:, 0]])
                 n /= np.linalg.norm(n, axis=1)[:, None]
                 self.viewer.add_pressure_glyph(c, n)
+        ck = self.study.crack or {}
+        if self.study.type == "static" and ck.get("model") == "embedded" and "normal" in ck:
+            # a crack given by its size exists only in the mesh: its front is drawn on the crack plane
+            from ..modules.structural import fracture
+            try:
+                fr = fracture.embedded_front(t, ck, area=False)
+                self.viewer.add_line_glyph(fr["pts"], closed=fr["closed"])
+            except ValueError:
+                pass
         self.viewer.render()
 
     # ------------------------------------------------------------------ run
@@ -3037,7 +3359,14 @@ class StructuralWorkspace(QMainWindow):
                                               f"refined to {cf['h_tip']:.3g} mm at the tips.")
                     elif st.type == "static" and st.crack:
                         from ..modules.structural import fracture
-                        ref = fracture.refinement(self.tess, st.crack)
+                        if fracture.is_embedded(st.crack):
+                            # a crack given by its size: the mesher cuts the crack plane along the ellipse
+                            ref = fracture.embedded_refinement(self.tess, st.crack)
+                            geo_m = dict(geo_m, crack_cut=fracture.imprint(st.crack))
+                            self.bridge.line.emit("Crack: the crack plane is cut along the crack's edge (inside: free "
+                                                  "crack face, outside: the ligament).")
+                        else:
+                            ref = fracture.refinement(self.tess, st.crack)
                         geo_m = dict(geo_m, refine=list(geo_m.get("refine") or []) + ref)
                         self.bridge.line.emit(f"Crack: mesh refined along the front to {ref[0]['size']:.3g} mm "
                                               f"(J-integral radius {ref[0]['radius'] / 1.5:.3g} mm).")
@@ -3119,11 +3448,17 @@ class StructuralWorkspace(QMainWindow):
                         # crack growth: every solver advances the crack itself (new mesh and solve per step)
                         self.bridge.line.emit("Crack growth: re-meshing and solving at every crack length...")
                         for n, r in zip(names, res):
+                            wd_g = os.path.join(self.workdir, "growth", n.replace(" ", "_"))
+                            if fracture.is_embedded(st.crack):
+                                # the front of the mesh above is the start front (a curved one: step 0 is solved
+                                # again on the front's own refinement)
+                                r.growth = fracture.grow_embedded(st, geo_run, m, wd_g, n, size,
+                                                                  log=self.bridge.line.emit)
+                                continue
                             first = fracture.evaluate(m, r.disp, st)
                             first["nodes"] = len(m.nodes)
-                            r.growth = fracture.grow(st, geo_run, self.tess, os.path.join(self.workdir, "growth",
-                                                                                          n.replace(" ", "_")),
-                                                     n, size, first=first, log=self.bridge.line.emit)
+                            r.growth = fracture.grow(st, geo_run, self.tess, wd_g, n, size, first=first,
+                                                     log=self.bridge.line.emit)
                 self.bridge.done.emit((m, res), "")
             except Exception as e:  # noqa: BLE001
                 self.bridge.done.emit(None, f"{e}\n\n{traceback.format_exc()[-1500:]}")
@@ -3252,7 +3587,22 @@ class StructResultsPanel(QWidget):
         super().__init__()
         self.ws = ws
         st = ws.study
-        lay = QVBoxLayout(self)
+        # the content scrolls (as the property panels do): with a crack's text, its K_I graph or a response curve it is
+        # taller than a laptop window, and squeezed widgets were cut off (seen 2026-12-11 on the crack results)
+        from PySide6.QtWidgets import QScrollArea, QFrame, QSizePolicy
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        inner = QWidget()
+        # as wide as the pane, never wider: the texts wrap to it as before (a scroll area otherwise widens its content
+        # to the content's own minimum width and cuts it off on the right)
+        inner.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._scroll.setWidget(inner)
+        outer.addWidget(self._scroll)
+        lay = QVBoxLayout(inner)
         status, names, rows, worst = ws.verdict
         tol = solvers.tol_text(st.type)
         txt = {"verified": f"VERIFIED by {len(names)} independent solvers (largest difference {worst * 100:.2g} %, "
@@ -3311,6 +3661,7 @@ class StructResultsPanel(QWidget):
             self.crack_lab.setStyleSheet("color:#1d2733;background:#eef3f8;padding:6px;border-radius:4px;")
             lay.addWidget(self.crack_lab)
         tbl = QTableWidget(len(rows), len(names) + 2)
+        tbl.setMinimumHeight(min(60 + 30 * len(rows), 220))       # not squeezed to nothing inside the scroll area
         tbl.setHorizontalHeaderLabels(["Result"] + [n.split(" ")[0] for n in names] + ["Difference"])
         for i, (k, vals, spread) in enumerate(rows):
             tbl.setItem(i, 0, QTableWidgetItem(k))
@@ -3442,6 +3793,18 @@ class StructResultsPanel(QWidget):
             self.harm_lab = QLabel(harmonic_text(ws))
             self.harm_lab.setWordWrap(True)
             f.addRow(self.harm_lab)
+        self.kplot = None
+        if st.type == "static" and st.crack and st.crack.get("model") != "full":
+            cv = crack_front_curves(ws)
+            if cv is not None:
+                # K along the curved / straight front, every solver, with the exact solution when the crack has one
+                self.kplot = CrackFrontPlot(cv["curves"], cv["exact"], cv["xlabel"])
+                lab_k = QLabel("K_I along the crack front, every solver (dots: the J-integral stations)"
+                               + (f"; dashed: Irwin's exact solution for this crack in an infinite body at the nominal "
+                                  f"stress {cv['sigma']:.4g} MPa" if cv["exact"] is not None else "") + ":")
+                lab_k.setWordWrap(True)
+                f.addRow(lab_k)
+                f.addRow(self.kplot)
         if st.type in ("thermal", "electric", "acoustic", "acoustic_harm", "em_cavity"):
             self.scale.setVisible(False)
             f.labelForField(self.scale).setVisible(False)

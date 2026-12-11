@@ -288,7 +288,9 @@ def export_report(panel, path):
         panel.field.setCurrentIndex(cur)
         panel.redraw()
     for wdg, cap in ((getattr(panel, "resp", None), "Response curve at the response point (amplitude, every solver)"),
-                     (getattr(panel, "psd_plot", None), "Random vibration: response PSD at the response point")):
+                     (getattr(panel, "psd_plot", None), "Random vibration: response PSD at the response point"),
+                     (getattr(panel, "kplot", None), "K_I along the crack front, every solver (dots: J-integral "
+                                                     "stations; dashed: exact solution, where the crack has one)")):
         if wdg is not None:                      # the 2-D graphs of the results panel (harmonic response)
             p = os.path.join(img_dir, f"graph_{len(shots) + 1}.png")
             if wdg.save_png(p):

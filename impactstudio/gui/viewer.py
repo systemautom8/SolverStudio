@@ -196,6 +196,29 @@ class Viewer(QtInteractor):
         g = cloud.glyph(geom=arrow, orient="v", scale=False)
         self._add_glyph(g, color=LOAD_COLOR)
 
+    def show_preview_line(self, pts, closed=False, color="#c62828", width=4.0):
+        """One polyline that replaces the previous one (a panel's live drawing of what its inputs make); no points:
+        removed."""
+        if pts is None or len(pts) < 2:
+            self.remove_actor("preview_line", render=False)
+            self.render()
+            return
+        P = np.asarray(pts, float)
+        if closed:
+            P = np.vstack([P, P[:1]])
+        self.add_mesh(pv.lines_from_points(P), color=color, line_width=width, render_lines_as_tubes=True,
+                      pickable=False, reset_camera=False, name="preview_line")
+        self.render()
+
+    def add_line_glyph(self, pts, color="#c62828", width=4.0, closed=False):
+        """A polyline drawn over the model (e.g. the front of a crack given by its size)."""
+        P = np.asarray(pts, float)
+        if len(P) < 2:
+            return
+        if closed:
+            P = np.vstack([P, P[:1]])
+        self._add_glyph(pv.lines_from_points(P), color=color, line_width=width, render_lines_as_tubes=True)
+
     def add_gravity_glyph(self, points, g):
         """The direction of gravity: one arrow beside the model (not on it), labelled g."""
         P = np.asarray(points, float)

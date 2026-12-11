@@ -667,3 +667,75 @@ What the two solvers in the app actually implement (checked in their source):
 * Disclosure: one Wikipedia raw-text fetch was first made by mistake with a custom descriptive User-Agent string. It was
   not blocked and nothing was bypassed. I deleted that copy and re-fetched with the default client; only the second
   copy is used here.
+
+---------------------------------------------------------------------------------------------------------------------
+
+## B15 implementation (2026-12-10/11): numbers added while building the curved-front cracks
+
+The benchmark references themselves are section 4 above (penny: Wikipedia and Saouma 4.21; Irwin's ellipse: NASA
+TM-83200 eqs. 1 and 10, Saouma 4.17-4.23; for a/c = 0.5: E(k) = 1.2110560, K/(sigma sqrt(pi a)) = 0.583876 at phi = 0
+and 0.825726 at 90 deg). `tests/bench_crack_curved_front.py` first checks that the code reproduces those quoted numbers.
+The quotes below were added for this item.
+
+### B15.1 How much a finite block moves K of an embedded crack (Newman & Raju, NASA TM-83200)
+
+Used only to state the size of the finite-block effect in the benchmark (it is not the pass/fail reference). Same
+public-domain report as section 4.2, https://ntrs.nasa.gov/api/citations/19810023035/downloads/19810023035.pdf ,
+read from the rendered page images (printed pp. 5, 8-10 and 37 = PDF pp. 7, 10-12 and 39), because the scan's text
+layer is garbled:
+> "The empirical stress-intensity factor equation for an embedded elliptical crack in a finite plate, Figure 2a,
+> subjected to tension was obtained by fitting to the finite-element results presented herein (Table 1). To account
+> for limiting behavior as a/c approaches zero or infinity, the results of Irwin [1] were also used. The equation is
+> K_I = S sqrt(pi a/Q) F_e(a/c, a/t, c/b, phi) (3) for 0 <= a/c <= infinity, c/b < 0.5, and -pi <= phi <= pi provided
+> that a/t satisfies: a/t < 1.25 (a/c + 0.6) for 0 <= a/c <= 0.2; a/t < 1 for 0.2 <= a/c <= infinity (4)" (printed p. 8)
+> "The function F_e accounts for the influence of crack shape (a/c), crack size (a/t), finite width (c/b), and angular
+> location (phi), and was chosen as F_e = [M1 + M2 (a/t)^2 + M3 (a/t)^4] g f_phi f_w (5) The term in brackets gives
+> the boundary-correction factors at phi = pi/2 (where g = f_phi = 1). The function f_phi was taken from the exact
+> solution for an embedded elliptical crack in an infinite solid [1] and f_w is a finite-width correction factor. The
+> function g is a fine-tuning curve-fitting function. For a/c <= 1: M1 = 1 (6) M2 = 0.05 / (0.11 + (a/c)^(3/2)) (7)
+> M3 = 0.29 / (0.23 + (a/c)^(3/2)) (8) g = 1 - [(a/t)^4 / (1 + 4 (a/c))] cos phi (9)" (printed p. 9)
+> "The finite-width correction, f_w, from Reference 6 was f_w = [sec((pi c / 2b) sqrt(a/t))]^(1/2) (11) for c/b < 0.5.
+> (Note that for the embedded crack, t is defined as one-half of the full plate thickness.)" (printed p. 10)
+> Symbols: "b width or half-width of cracked plate (see Fig. 2)", "t thickness or half-thickness of plate (see
+> Fig. 2)", "S remote uniform tensile stress", "phi parametric angle of the ellipse" (printed p. 5). Fig. 2(a)
+> "Embedded crack": a plate 2b wide and 2t thick with a crack 2c long and 2a deep (printed p. 37).
+
+**My calc** - F_e / f_phi for the benchmark blocks (the eighth model's half-sizes: b along c, t along a):
+
+| block (full size) | crack | a/c | a/t | c/b | bracket (5) | g at phi 0 | f_w | F_e / f_phi |
+|---|---|---|---|---|---|---|---|---|
+| 80 x 80 x 80 mm | penny a = 4 mm | 1 | 0.1 | 0.1 | 1.000474 | 0.999980 | 1.000617 | 1.00107 (phi 0) / 1.00109 (90 deg): +0.11 % |
+| 160 x 80 x 80 mm | ellipse a = 4, c = 8 mm | 0.5 | 0.1 | 0.1 | 1.001128 | 0.999967 | 1.000617 | 1.00171 / 1.00175: +0.17 % |
+| 48 x 48 x 48 mm (bench_fracture FR3) | penny a = 4 mm | 1 | 0.167 | 0.167 | 1.001433 | 0.999846 | 1.002865 | 1.00415 / 1.00430: +0.42 % |
+
+So in these blocks the infinite-body solution is the reference to within 0.2 % - far inside the 3 % tolerance. (The
+fit is for a plate long in the load direction; the blocks here are as long as they are wide, which the factors do
+not cover - they only show that the remaining finite-size effect is a fraction of a percent.)
+
+### B15.2 Penny-shaped crack under shear: K_II and K_III along the front (for the inclined penny crack)
+
+Tada's handbook is paywalled; no public lecture notes with the formula were found (searched: Wikipedia - only the
+tension case; Saouma's notes - only tension and Irwin's ellipse; Bower's solidmechanics.org - blocked by a bot check,
+dropped; Paulino's author copy of Walters et al. 2006 - 404). The public source used is an NIH author manuscript in
+PubMed Central: Lekesiz, Katsube, Rokhlin & Seghi, "The stress intensity factors for a periodic array of interacting
+coplanar penny-shaped cracks", Int. J. Solids Struct. 50(1) (2013) 186-200, doi 10.1016/j.ijsolstr.2012.09.018,
+https://pmc.ncbi.nlm.nih.gov/articles/PMC4862619/ (equations read from the page's MathML):
+> "The mode II and III SIFs for a non-interacting crack subjected to traction t 0 in the x direction ( s 0 = 0) are
+> given by K_II^0(phi) = 4 t^0 sqrt(a) / (sqrt(2) pi (2 - upsilon)) cos(phi), K_III^0(phi) = -4 t^0 sqrt(a) (1 - upsilon)
+> / (sqrt(2) pi (2 - upsilon)) sin(phi). (27)"
+> "where the normalization factor K_I^0 = p^0 sqrt(2a) / pi is the SIF for a crack loaded by a uniform normal pressure
+> p 0"
+> Figure 6 / 8 captions: "... as a function of the crack density parameter a/b and angle around the crack edge phi";
+> "As a/b approaches zero, the normalized mode II SIF behaves like an isolated crack (see Eq. (27) 1 )".
+(upsilon = Poisson's ratio; phi is measured round the crack edge from the x axis, the direction of the shear traction.)
+
+The paper's SIFs are in units where a uniform pressure gives p sqrt(2a) / pi; the usual K (Wikipedia, section 4.1)
+gives 2 p sqrt(a / pi) - a factor sqrt(2 pi) larger. The ratios do not depend on that (**my calc**):
+K_II / K_I^0 = 2 cos(phi) / (2 - nu), K_III / K_I^0 = -2 (1 - nu) sin(phi) / (2 - nu) at t = p, so in the usual units
+    K_II(phi)  = 4 t sqrt(a / pi) cos(phi) / (2 - nu),   K_III(phi) = -4 (1 - nu) t sqrt(a / pi) sin(phi) / (2 - nu)
+(the familiar Kassir-Sih form). Remote uniaxial tension s at angle beta to the crack normal is resolved on the crack
+plane into a normal p = s cos^2(beta) and a shear t = s sin(beta) cos(beta) along the plane's steepest-slope line -
+the same resolution as Wikipedia's "slanted crack in a biaxial stress field" with alpha = 0 (section 4.1's page:
+"K_I = sigma sqrt(pi a) (cos^2 beta + alpha sin^2 beta)", "K_II = sigma sqrt(pi a) (1 - alpha) sin beta cos beta").
+**My calc** at beta = 45 deg, s = 100 MPa, a = 10 mm, nu = 0.3: K_I = s sqrt(a/pi) = 5.6419 MPa sqrt(m) all round;
+|K_II| = 2 s sqrt(a/pi) / 1.7 cos(phi), largest 6.6375; |K_III| = 1.4 s sqrt(a/pi) / 1.7 sin(phi), largest 4.6463.

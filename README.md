@@ -969,3 +969,114 @@ compared with the exact answer for the nuclear data it loads (sources and deriva
 ### Source on GitHub
 The program's source (no Python environment, no test outputs) is in a private GitHub repository; the work still to
 do is listed with its acceptance tests in `docs/plan_closeout_2026-12-10.md`.
+
+## Added 2026-12-11: cracks with curved fronts (close-out item B15)
+
+### Static > Crack > "Half model - penny-shaped or elliptical crack given by its size"
+A third crack model next to the face-picked half model and the full model: no crack face is needed in the CAD. Pick
+the model's face(s) in the crack plane (a symmetry plane - give them a Roller), then the shape (penny or ellipse),
+the centre on that plane, the radius or the two semi-axes and the direction of the first. The panel reads back what
+the inputs make (a quarter / half / the whole crack, front length, crack face area, depth) and draws the front in red
+while you type; a centre off the plane, a crack beside or larger than the face, faces not in one plane, too large a
+J-integral radius or growth beyond the ligament are refused with the reason. At meshing the plane is cut along the
+exact ellipse (`core/mesher.py` crack_cut kind "ellipse": two arcs of the ellipse swept through the part): inside it
+the faces become the free crack face, outside it the Roller holds them; from there on it is the half-model
+J-integral of `structural/fracture.py` (also crack growth, the mesh convergence check and Run All).
+Results: K_I at stations along the front from every solver; a graph of K_I against the angle round the crack (from
+its major axis), one line per solver, with Irwin's exact solution for the same crack in an infinite body at the
+nominal stress (applied normal load / area of the crack plane) - an exact reference only for a crack small against
+the part under uniform tension, which the text says; the largest difference from it per solver; the graph is in the
+report. The verdict also compares the smallest K_I along the front (the major-axis end of an ellipse). Every
+half-model crack now shows the K_I graph (against the position along the front when there is no exact curve).
+
+### J-integral along curved fronts: two changes, both measured
+* The direction of the virtual crack extension is now the front's normal at every front node, interpolated between
+  them (it was constant per front segment, so it jumped at every node), and at the ends of an open front it lies in
+  the surface the front ends on (a symmetry plane or a free face). The stations at the ends of a quarter front, on
+  the symmetry planes, are now as good as the ones inside: on the same solution of the ellipse the old field put the
+  end station 1.55 % away from its neighbour, the new one 0.22 % (`bench_fracture` FR3 had left the end stations
+  out).
+* The mesh along the front is graded: after the fine ball (size r / 6 within 1.5 r of the front, r = the J-integral
+  radius) a second ball of size r / 2 within 4 r (`fracture.refine_balls`). Without it the element size jumped from
+  r / 6 to the part's element size within 3 r, and K_I along the whole front came out 1.2 % low on the penny and up
+  to 2.8 % low on the ellipse (path independence was fine - the two rings agreed within 0.04 % - the near-front field
+  itself was too stiff); with it 0.3 % and 0.45 %. About 30 % more nodes. This applies to every half-model crack and
+  to crack growth.
+* `tests/bench_fracture.py` after both changes (scikit-fem + CalculiX; before them in brackets): FR1 14.4876 (14.4872),
+  FR2 22.6684 (22.6671), FR3 7.1514 / 7.1511 (7.1255) MPa sqrt(m) = +0.21 % against the infinite body, which the
+  48 mm block's +0.42 % finite-size effect (Newman-Raju, research file) explains - so 0.2 % below the finite-body value
+  instead of 0.6 % - and K_I along FR3's front within 0.08 % (0.37 %); FR4 (exact tip field) J 4.09504 (4.09497).
+
+### Benchmark `tests/bench_crack_curved_front.py` (exact solutions, research file section 4 and "B15 implementation")
+An eighth of a block, crack centred at the corner and given by its size, 100 MPa tension, plane strain. Exact:
+penny K_I = (2 / pi) s sqrt(pi a); ellipse K_I(phi) = s sqrt(pi a) / E(k) [(a/c)^2 cos^2 phi + sin^2 phi]^(1/4)
+(Irwin; for a/c = 0.5, E(k) = 1.2110560, 0.583876 and 0.825726 x s sqrt(pi a) at the axis ends - reproduced to six
+digits first). The blocks are 10 x the semi-axes; Newman & Raju's finite-plate factors (NASA TM-83200, quoted in the
+research file) put the finite-block effect at +0.11 % (penny) and +0.17 % (ellipse). Tolerance 3 % at every station,
+the end stations on the symmetry planes included.
+
+| Case (eighth model, 100 MPa) | Mesh | Stations | K_I against the exact solution, every station | Solvers agree | Verdict |
+|---|---|---|---|---|---|
+| CF1 penny a = 4 mm, block 80 mm | 67,922 nodes | 10, phi 0-90 deg | scikit-fem -0.28 .. -0.37 %, CalculiX -0.28 .. -0.36 %; uniform along the front within 0.09 % | 0.005 % | VERIFIED (0.007 %) |
+| CF2 ellipse a = 4, c = 8 mm (a/c 0.5), block 160 x 80 x 80 mm | 75,251 nodes | 12, phi 0-90 deg | scikit-fem +0.02 .. -0.45 %, CalculiX +0.02 .. -0.44 %; major-axis end 6.5465 / 6.5467 (exact 6.5452), minor-axis end 9.2442 / 9.2443 (exact 9.2564) MPa sqrt(m) | 0.006 % | VERIFIED (0.006 %) |
+
+Both: the two J rings within 0.02 %, the crack face cut to pi a c / 4 within 0.02 %, every front node on the exact
+ellipse (1e-8). K_I from the crack opening is 3.8-3.9 % low on the penny, as on the face-picked cracks (FR1-FR3).
+No station is left out: both fronts end on symmetry planes. Where a front meets a free surface (a surface crack) the
+station within about one element of it is known to be poor (a different corner singularity) - not benchmarked here.
+Solvers: the default run uses scikit-fem and CalculiX. FEniCSx and Kratos also compute K for this model, but their
+direct sparse LU needs far more memory: FEniCSx took about 8 GB on these meshes (in WSL; stopped when the PC fell
+below 1 GB free). On a lighter mesh of the penny case (38,513 nodes, J-integral radius 1 mm, 4.2 GB) FEniCSx gives all
+6 stations -0.37 .. -0.72 % from the exact value (scikit-fem on the same mesh -0.39 .. -0.73 %). Kratos was stopped
+twice on that lighter mesh when the PC (shared with other jobs) fell below 1 GB free - not run on these cases; it
+computes the same K as the others on the face-picked crack (gui_smoke_fracture: 14.488 on all four solvers).
+`ALL=1` runs every solver.
+`tests/gui_smoke_crack_embedded.py` (the same through the real window, ellipse a = 5, c = 10 mm, scikit-fem +
+CalculiX): VERIFIED, K_I within 0.47 % of Irwin at all 12 stations; a penny grown two steps of 1 mm VERIFIED, K_I at
+7 mm 9.4565 MPa sqrt(m) against 9.4407 from the formula.
+
+### Mixed mode along a curved front (full-model crack, module and benchmark - not in the panel yet)
+`core/mesher.py` crack_surface now also takes flat elliptical disks (`"disks"`: centre, normal, major axis, radii):
+the crack is embedded in the part with both faces free (Gmsh Crack plugin); `mixed.disk_front` reads the curved front
+from the mesh (a loop, or an open arc where a symmetry plane cuts the crack); `mixed.front_geometry` takes one advance
+direction per point and closed fronts; `mixed.interaction` / `correlation` give values at stations round a loop.
+Found: on a curved front the interaction integral with the plane-strain auxiliary fields of a straight front is path
+dependent - on the penny below (radius 10 mm) it falls in proportion to the ring's mean radius: K_II 6 % low on a
+ring of mean radius 1 mm, 12 % at 1.75, 19 % at 2.5, 25 % at 3.25 mm (K_III and K_I about half and a quarter of that;
+the existing straight-front cases are not affected). `mixed.interaction_curved` evaluates two rings and takes them
+linearly to zero size (first-order Richardson), which removes that term.
+`tests/bench_crack_mixed_curved.py`: inclined penny crack, a = 10 mm, normal at 45 deg to 100 MPa tension, half model
+(the plane through the load axis and the crack normal is a symmetry plane), against the exact infinite-body solution
+K_I = 2 p sqrt(a/pi), K_II = 4 t sqrt(a/pi) cos(theta) / (2 - nu), K_III = 4 (1 - nu) t sqrt(a/pi) sin(theta) / (2 - nu)
+(p, t the normal and shear stress on the crack plane; sources and the units of the public source in the research
+file, B15.2):
+
+| Solver (44,984 nodes) | K_I | K_II | K_III | crack-face jump (independent) |
+|---|---|---|---|---|
+| scikit-fem | 1.79 % | 2.12 % | 0.61 % | 6.42 % |
+| CalculiX | 1.85 % | 2.13 % | 0.61 % | 6.37 % |
+
+(largest difference over the 7 compared stations, theta = 45..135 deg, in % of s sqrt(a/pi) = 5.642 MPa sqrt(m);
+e.g. theta 90 deg: K_III 4.6525 / 4.6523 against 4.6463; theta 45 deg: K_II 4.7771 / 4.7777 against 4.6934.) K_II
+changes sign through 90 deg and K_III keeps one sign, as cos / sin; the two solvers agree within 0.06 %. The plain
+single-ring values (printed by the test) are 1-12 % low - which is why the two-ring extrapolation is used.
+Limits: the comparison leaves out the stations whose integration domain reaches the symmetry plane (the auxiliary
+fields do not have its symmetry); the extrapolation is first order (accuracy about 2 % here); no growth of such cracks
+and no panel input for them yet (the Crack panel's full model is the through-thickness crack that may turn).
+
+### Also changed
+The Results panel scrolls (as the property panels do) and keeps to the pane's width: with a crack's text, its graph
+or a response curve it was taller than a laptop window, and the squeezed parts were cut off.
+
+### Test record (2026-12-11, this PC)
+Before the change (the unchanged code, run from a copy): bench_fracture, bench_crack_mixed, bench_crack_growth_curved,
+gui_smoke_fracture and gui_smoke_crack_full ALL PASS. After it: check_mixed_exact, bench_fracture (scikit-fem +
+CalculiX - FEniCSx's direct solver needs ~8 GB on FR3's larger graded mesh and the PC had 4-8 GB free),
+gui_smoke_fracture (all four solvers, VERIFIED, growth VERIFIED), bench_crack_growth_curved, bench_crack_mixed (every
+printed digit as before), gui_smoke_crack_full, bench_crack_path and the three new tests - ALL PASS; then gui_smoke,
+gui_smoke_crack_embedded, gui_smoke_fracture and gui_smoke_crack_full again after the last layout change - ALL PASS.
+Before / after where the numbers moved: bench_crack_growth_curved K_I at the start radius -2.14 % / -0.18 % of the
+formula, cycles 979,064 / 943,950 (direct integration 948,080: +3.27 % / -0.44 %) - the graded front mesh;
+gui_smoke_fracture cycles 90,404 / 90,408, K_I at 9 mm 19.208 / 19.207 (formula 19.069).
+gui_smoke_result_tools fails before and after in the same place: it calls the Results panel's `sec_axis`, `sec_pos`
+and `_section`, which went when the section view moved to the bar above the 3-D view - a stale test, not touched here.

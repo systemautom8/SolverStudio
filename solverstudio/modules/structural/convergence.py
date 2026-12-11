@@ -101,6 +101,10 @@ def check(study, geometry, workdir, base_size, solver=None, levels=3, ratio=1.5,
         from . import laminate
         tess = mesher.run_mesher(geo, "tess", 1.0, 0.3, os.path.join(workdir, "geometry"))
         geo = laminate.geometry_with_layup(geo, st.ortho, tess.nodes)
+    if st.type == "static" and (st.crack or {}).get("model") == "embedded":
+        # an embedded crack given by its size exists only through the mesher's cut: every mesh gets it
+        from . import fracture
+        geo = dict(geo, crack_cut=fracture.imprint(st.crack))
     sizes = [base_size / ratio ** i for i in range(max(int(levels), 3))]
     outs, cells, nodes = [], [], []
     t0 = time.time()

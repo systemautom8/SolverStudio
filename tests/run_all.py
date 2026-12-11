@@ -236,6 +236,13 @@ CASES = [
      "inverse-square law cell by cell on both tracers", "tests/bench_illum_ies.py", [], ROOT, 3600),
     ("Illumination on curved targets: black sphere (triangle solid angles), integrating sphere Phi/(1-rho), dome under "
      "a parallel beam (projected area) on both tracers", "tests/bench_illum_curved.py", [], ROOT, 3600),
+    ("Cracks with curved fronts (B15): penny-shaped and elliptical crack given by its size - K_I at every station along "
+     "the front vs the exact solutions (Irwin) on every solver, study VERIFIED", "tests/bench_crack_curved_front.py", [],
+     ROOT, 7200),
+    ("GUI: crack given by its size (penny / elliptical) - panel, refusals, front drawn, run VERIFIED vs Irwin, K_I "
+     "graph along the front, report, growth", "tests/gui_smoke_crack_embedded.py", [], ROOT, 7200),
+    ("Mixed mode along a curved front (B15): inclined penny crack in full, K_I / K_II / K_III round the front vs the "
+     "exact solution (two solvers)", "tests/bench_crack_mixed_curved.py", [], ROOT, 3600),
 ]
 BAD = re.compile(r"\bFAIL\b|NOT VERIFIED|Traceback|SOME FAIL|RUN FAILED|TIMEOUT")
 KEEP = re.compile(r"PASS|FAIL|VERIFIED|verdict|agree|exact|theory|Cd |dp/dz|status|OK\b|summary|ERROR|Error")
