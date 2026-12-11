@@ -1,18 +1,24 @@
-"""FEniCSx: axisymmetric magnetostatics, A_phi(r, z), P2 Lagrange - runs INSIDE WSL with python3.
-    python3 fenicsx_axi.py job.json out.json     (cwd contains mesh.npz, metres)
+"""FEniCSx: axisymmetric magnetostatics, A_phi(r, z), P2 Lagrange - runs INSIDE WSL with python3 (PETSc) or with the
+Python of the Windows solver pack (SciPy linear algebra: structural/fenicsx_la.py; forms compiled by the pack's GCC).
+    python fenicsx_axi.py job.json out.json     (cwd contains mesh.npz, metres)
 Weak form (independent of GetDP's 1-form formulation):
     int nu [ dA/dz dv/dz + (1/r) d(rA)/dr (1/r) d(rv)/dr ] 2 pi r dr dz = int J v 2 pi r dr dz,   A = 0 on the axis
     and on the outer boundary.  B_z = (1/r) d(rA)/dr,  B_r = -dA/dz;  energy W = int B.B nu / 2 * 2 pi r dr dz.
 """
 import json
+import os
 import sys
 
-import numpy as np
-from mpi4py import MPI
-import basix.ufl
-import ufl
-from dolfinx import fem, mesh as dmesh, geometry
-from dolfinx.fem.petsc import LinearProblem
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "structural"))
+if sys.platform == "win32":
+    import ss_jit                                         # noqa: E402 - structural/ss_jit.py: forms built by GCC
+    ss_jit.install()
+import numpy as np  # noqa: E402
+from mpi4py import MPI  # noqa: E402
+import basix.ufl  # noqa: E402
+import ufl  # noqa: E402
+from dolfinx import fem, mesh as dmesh, geometry  # noqa: E402
+from fenicsx_la import LinearProblem  # noqa: E402 - PETSc's in WSL, SciPy's stand-in on Windows
 
 job = json.load(open(sys.argv[1]))
 z = np.load("mesh.npz")

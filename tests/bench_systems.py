@@ -5,10 +5,13 @@ P1 pendulum L 1 m at 10, 60, 150 deg: exact period 4 sqrt(L/g) K(sin^2(th/2)) (0
 C1 CH4/air phi 1, 300 K, 1 atm: Tad 2225.5 K (GRI 3.0, 0.1 %), S_L 0.38 m/s (literature 0.36-0.38, 10 %)
 B1 LG M50 at C/20 to 2.5 V: delivered capacity within 3 % of the 5.0 Ah nominal (+ DFN vs SPMe agree 3 %)
 X1 min-mass cantilever: closed form b = bmin, h = max(stress, deflection) -> area 447.214 mm^2 (0.1 %)
-M1-M3 coil in air (GetDP + FEniCSx): exact on-axis field of a thick solenoid (1 %); iron core: solvers agree
-G1-G2 gamma slab (OpenMC + Geant4): uncollided fraction = exp(-mu t), NIST mu/rho Fe 5.995e-2, water 7.072e-2 (3 %)
-A1 dipole (NEC-2 + Meep): resonance agrees 3 %, at L/lambda 0.44-0.49 (openEMS is run and its resonance is checked
-   against the same reference, but it is reference-only and not counted in the verdict; see domains.ant_openems)
+M1-M3 coil in air (FEniCSx + scikit-fem on any PC, GetDP too with WSL): exact on-axis field of a thick solenoid
+   (1 %); iron core: solvers agree
+G1-G2 gamma slab (Geant4 + SolverStudio MC without WSL, or OpenMC with WSL): uncollided fraction = exp(-mu t), NIST
+   mu/rho Fe 5.995e-2, water 7.072e-2 (3 %)
+A1 dipole (NEC-2 + the own wire method of moments on any PC, Meep too with WSL): resonance agrees 3 %, at L/lambda
+   0.44-0.49 (openEMS is run and its resonance is checked against the same reference, but it is reference-only and
+   not counted in the verdict; see domains.ant_openems)
 """
 import os
 import sys

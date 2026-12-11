@@ -173,8 +173,18 @@ def _inner_mutual(zo, zn, d, k):
     return P, Q0, Q1
 
 
-def solve(wires, radius, f, feeds, segments=None, kernel="reduced"):
+def _tri_integral(zc, dz, a, b):
+    """Integral over [a, b] of the triangle function of half-width dz centred at zc (height 1)."""
+    def F(z):
+        u = np.clip((np.asarray(z, float) - zc) / dz, -1.0, 1.0)
+        return dz * np.where(u < 0, 0.5 * (u + 1) ** 2, 0.5 + u - 0.5 * u * u)
+    return F(b) - F(a)
+
+
+def solve(wires, radius, f, feeds, segments=None, kernel="reduced", gap=0.0):
     """wires: [(x, y, half_length)] (m); radius (m); f (Hz); feeds: {wire index: voltage at its centre}.
+    gap (m): 0 = a delta-gap source at the centre node (tested by its triangle); > 0 = the voltage spread as a uniform
+    field V / gap over |z| < gap / 2 (each test triangle takes its share) - the feed of a fat wire.
     Returns (node currents per wire, ends included (zero), node positions per wire)."""
     k = 2 * math.pi * f / C0
     w = 2 * math.pi * f
@@ -196,7 +206,9 @@ def solve(wires, radius, f, feeds, segments=None, kernel="reduced"):
         a1i = np.repeat(zn_i[1:], len(_XG8))
         t_fall = (a1i - zo_f) / dz_i                     # test function on its segment: falling part (node so)
         t_rise = (zo_f - a0i) / dz_i                     # rising part (node so + 1)
-        if feeds.get(i):
+        if feeds.get(i) and gap > 0:
+            V[off[i]:off[i + 1]] = feeds[i] / gap * _tri_integral(zn_i[1:n_i], dz_i, -gap / 2, gap / 2)
+        elif feeds.get(i):
             V[off[i] + n_i // 2 - 1] = feeds[i]          # node n_i/2 is z = 0 (interior node index n_i/2 - 1)
         # test node p (interior node 1..n_i-1 of wire i): rising part on segment p-1, falling part on segment p;
         # derivative +1/dz on p-1, -1/dz on p. Each observation point (on segment so) feeds two test nodes.
@@ -252,19 +264,20 @@ def pattern(wires, cur, nodes, f, theta, phi):
     return np.abs(E) ** 2
 
 
-def antenna(elements, radius, f0, driven, freqs=None, segments=None, kernel="reduced"):
+def antenna(elements, radius, f0, driven, freqs=None, segments=None, kernel="reduced", gap=0.0):
     """A Yagi-Uda (or a single dipole): elements [(x m, length m)] along x, wires along z, fed at the centre of
-    elements[driven] with 1 V. Returns dict like nec_antenna.py's: f, R, X over freqs; at f0 the gain pattern of the
-    horizontal plane (dBi, phi 0..360, forward = +x), forward / backward gain, R_f0, X_f0 and the energy balance."""
+    elements[driven] with 1 V (gap: see solve). Returns dict like nec_antenna.py's: f, R, X over freqs; at f0 the gain
+    pattern of the horizontal plane (dBi, phi 0..360, forward = +x), forward / backward gain, R_f0, X_f0 and the
+    energy balance."""
     wires = [(float(x), 0.0, float(L) / 2) for x, L in elements]
     freqs = list(freqs) if freqs is not None else [f0]
     R, X = [], []
     for f in freqs:
-        cur, nodes = solve(wires, radius, f, {driven: 1.0}, segments, kernel)
+        cur, nodes = solve(wires, radius, f, {driven: 1.0}, segments, kernel, gap)
         Zin, _ = input_impedance(cur, nodes, driven)
         R.append(float(Zin.real))
         X.append(float(Zin.imag))
-    cur, nodes = solve(wires, radius, f0, {driven: 1.0}, segments, kernel)
+    cur, nodes = solve(wires, radius, f0, {driven: 1.0}, segments, kernel, gap)
     Zin, I0 = input_impedance(cur, nodes, driven)
     k = 2 * math.pi * f0 / C0
     th = np.radians(np.arange(0.0, 180.01, 1.0))
@@ -295,3 +308,13 @@ def seg_of(wires, radius, segments=None):
         n = int(segments or min(200, max(20, int(round(2 * h / (SEG_PER_RADIUS * radius))))))
         out.append(n + n % 2)
     return out
+
+
+if __name__ == "__main__":
+    # child-process entry (systems/domains.py _child_json): keyword arguments of antenna() as JSON on stdin, the result
+    # dict as one JSON line on stdout - keeps the long dense solves from holding the GUI's interpreter lock
+    import json
+    import sys
+    kw = json.loads(sys.stdin.read())
+    kw["elements"] = [tuple(e) for e in kw["elements"]]
+    print(json.dumps(antenna(**kw)), flush=True)

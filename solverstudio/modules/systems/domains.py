@@ -338,6 +338,53 @@ def _wsl_job(python, script_rel, job, tag, timeout=6 * 3600):
     return json.load(open(op))
 
 
+def _solver_job(component, wsl_python, script_rel, job, tag, timeout=6 * 3600):
+    """Run a self-contained solver script (python <script> job.json out.json) with the Python of the Windows solver
+    pack when the pack has `component` (core/native.py), else inside WSL with `wsl_python`."""
+    from ...core import native
+    if native.has(component):
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))      # .../solverstudio/modules
+        return native.run_job(os.path.join(here, script_rel), job, tag, timeout=timeout)
+    return _wsl_job(wsl_python, script_rel, job, tag, timeout)
+
+
+def wsl_solvers():
+    """The WSL solver distro is there (Meep, GetDP and the other Linux-only codes live in it) - False on a PC without
+    WSL or with SOLVERSTUDIO_NO_WSL=1."""
+    try:
+        from ...core import wsl
+        return wsl.distro_for("ccx") is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _child_json(module, payload, what):
+    """Run one of the app's own solvers in a child process of this Python: python -m <module> with the payload as JSON
+    on stdin, the result as the last JSON line on stdout. A long NumPy / scikit-fem run in the GUI's own process holds
+    the interpreter lock and freezes the window (tests/gui_smoke_param.py P4a allows 2 s), as ROSS did (rotor.py)."""
+    import json
+    import subprocess
+    import sys
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    r = subprocess.run([sys.executable, "-m", module], input=json.dumps(payload), capture_output=True, text=True,
+                       cwd=root, creationflags=flags)
+    line = next((ln for ln in r.stdout.splitlines()[::-1] if ln.startswith("{")), None)
+    if r.returncode != 0 or line is None:
+        tail = (r.stderr or r.stdout).strip().splitlines()[-3:]
+        raise RuntimeError(f"{what} failed: " + " | ".join(tail))
+    return json.loads(line)
+
+
+NEC_WSL_PY = "~/miniconda3/envs/em/bin/python"
+OEMS_WSL_PY = "~/miniconda3/envs/oems/bin/python"
+
+
+def nec_job(job, tag="nec"):
+    """NEC-2 (PyNEC): the Windows solver pack's PyNEC 2.4.1, else the 'em' environment in WSL."""
+    return _solver_job("pynec", NEC_WSL_PY, os.path.join("antenna", "nec_antenna.py"), job, tag)
+
+
 # ======================================================================= antennas
 C_LIGHT = 299792458.0
 ETA0 = 376.730313668                    # impedance of free space (ohm), CODATA mu0 c
@@ -417,17 +464,14 @@ def _ant_result(name, d, kind="dipole"):
 def ant_nec(p):
     kind = _ant_kind(p)
     return _ant_result("NEC-2 (method of moments)" + (", a source on every side" if kind == "loop" else ""),
-                       _wsl_job("~/miniconda3/envs/em/bin/python", os.path.join("antenna", "nec_antenna.py"),
-                                _ant_job(p), "nec"), kind)
+                       nec_job(_ant_job(p)), kind)
 
 
 def ant_nec_gap(p):
     """Loops only: NEC-2 with one feed gap - a real loop's current is not uniform (shown, not counted)."""
     if _ant_kind(p) != "loop":
         return None
-    return _ant_result("NEC-2, one feed gap", _wsl_job("~/miniconda3/envs/em/bin/python",
-                                                        os.path.join("antenna", "nec_antenna.py"),
-                                                        dict(_ant_job(p), feed="gap"), "nec"), "loop")
+    return _ant_result("NEC-2, one feed gap", nec_job(dict(_ant_job(p), feed="gap")), "loop")
 
 
 ant_nec_gap.advisory = ("shown for reference: a real loop fed at one gap does not carry the same current all round, so "
@@ -443,6 +487,10 @@ def ant_meep(p):
         # axisymmetric, but its radiation resistance is ~1e-4 of its reactance, so the induced-EMF reading at the
         # ring is ill-conditioned (tried 2026-12-10: 100x off) - the loop is checked against the exact formula.
         return None
+    if not wsl_solvers():
+        # Meep has no Windows build (conda-forge pymeep: Linux / macOS only); without WSL the dipole and monopole are
+        # cross-checked by NEC-2 and the app's own wire method of moments (ant_mom)
+        return None
     return _ant_result("Meep (FDTD, cylindrical)", _wsl_job("python3", os.path.join("antenna", script), _ant_job(p),
                                                             "meep"), kind)
 
@@ -453,20 +501,38 @@ def ant_openems(p):
         # thin-wire dipole resonated 3.5 % low against NEC-2), which turns the directors into reflectors - so the
         # Yagi's second solver is the app's own wire method of moments (ant_mom)
         return None
-    return _ant_result("openEMS (FDTD, Cartesian)", _wsl_job("~/miniconda3/envs/oems/bin/python",
-                                                             os.path.join("antenna", "openems_dipole.py"), _ant_job(p),
-                                                             "oems"), "dipole")
+    return _ant_result("openEMS (FDTD, Cartesian)", _solver_job("openems", OEMS_WSL_PY,
+                                                                os.path.join("antenna", "openems_dipole.py"),
+                                                                _ant_job(p), "oems"), "dipole")
 
 
 def ant_mom(p):
-    """The Yagi-Uda on the app's own wire method of moments (modules/antenna/hallen.py: Galerkin, triangle currents,
-    solid-wire kernel) - independent of NEC-2's formulation; runs in this process (no WSL)."""
-    if _ant_kind(p) != "yagi":
+    """The app's own wire method of moments (modules/antenna/hallen.py: Galerkin, triangle currents) - independent of
+    NEC-2's formulation; runs on any PC (Windows, no WSL), in a child process of this Python. The Yagi-Uda; the dipole;
+    the monopole as half the dipole of twice its height (image theory over the infinite perfect ground NEC-2's monopole
+    stands on too: Nikolova Lecture 9 Eq. 9.66, Z_monopole = Z_dipole / 2). The loop has its exact answer instead."""
+    kind = _ant_kind(p)
+    if kind not in ("yagi", "dipole", "monopole"):
         return None
-    from ..antenna import hallen as H
-    els, drv, a, f0, _d = yagi_elements(p)
-    d = H.antenna(els, a, f0, drv, freqs=[f0 * (0.9 + 0.02 * i) for i in range(11)])
-    return _ant_result("Wire method of moments (own)", d, "yagi")
+    mod = "solverstudio.modules.antenna.hallen"
+    if kind == "yagi":
+        els, drv, a, f0, _d = yagi_elements(p)
+        d = _child_json(mod, {"elements": [list(e) for e in els], "radius": a, "f0": f0, "driven": drv,
+                              "freqs": [f0 * (0.9 + 0.02 * i) for i in range(11)]}, "the wire method of moments")
+        return _ant_result("Wire method of moments (own)", d, "yagi")
+    j = _ant_job(p)
+    L = j["length"] if kind == "dipole" else 2.0 * j["height"]
+    freqs = np.linspace(j["f_start"], j["f_end"], int(j["n_freq"]))
+    # a single (often fat) wire: the exact thin-wire kernel (current on the cylinder's surface) and a feed gap one wire
+    # diameter wide (a uniform field over it) - a zero-width gap on a fat wire adds a gap capacitance that shifts the
+    # resonance up (default dipole, radius 10 mm: 278.6 MHz with a zero gap, 276.4 MHz with a 20 mm gap; NEC-2
+    # 272.6 with its 23.8 mm source segment, Meep 272.6 - measured 2026-12-11)
+    d = _child_json(mod, {"elements": [[0.0, L]], "radius": j["radius"], "f0": float(freqs[len(freqs) // 2]),
+                          "driven": 0, "freqs": freqs.tolist(), "kernel": "exact", "gap": 2.0 * j["radius"]},
+                    "the wire method of moments")
+    if kind == "monopole":
+        d = dict(d, R=[r / 2.0 for r in d["R"]], X=[x / 2.0 for x in d["X"]])
+    return _ant_result("Wire method of moments (own)", d, kind)
 
 
 def loop_rrad_exact(f, b):
@@ -502,8 +568,9 @@ def ant_exact(p):
 
 # ======================================================================= radiation shielding
 # A gamma-ray or neutron pencil beam through a slab of one to three layers, or an isotropic 1 MeV gamma point source
-# in an (effectively infinite) medium; OpenMC and Geant4. Every constant below is quoted with its URL in
-# docs/research_closeout_em_radiation.md (Topic 2 and "B9 implementation").
+# in an (effectively infinite) medium; OpenMC (WSL) and Geant4, or on Windows without WSL Geant4 and SolverStudio's own
+# photon Monte Carlo (gamma rays; neutrons: Geant4 + the exact uncollided answer). Every constant below is quoted with
+# its URL in docs/research_closeout_em_radiation.md (Topic 2 and "B9 implementation") and docs/research_no_wsl_radiation.md.
 RAD_MATERIALS = {      # name: (elements by atom fraction, density g/cm3, Geant4 NIST material - None: built from atoms)
     "iron": ({"Fe": 1.0}, 7.874, "G4_Fe"),
     "lead": ({"Pb": 1.0}, 11.35, "G4_Pb"),
@@ -583,17 +650,49 @@ def rad_layers(p):
     return out
 
 
+def rad_endf_native():
+    """cross_sections.xml of the ENDF/B-VIII.0 data the Windows solver pack carries (radiation/endf_subset.py makes
+    it from OpenMC's official HDF5 library), or None - then the WSL library is used."""
+    try:
+        from ..radiation import endf_data
+        return endf_data.default_library()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _rad_script(name):
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "radiation", name)
+
+
 def rad_xs(particle, energy_mev, materials):
-    """Total attenuation (1/cm) of each material at the energy from the data the codes load (radiation/xs_lib.py
-    in WSL; cached): neutron {material: {"endf": Sigma_t of ENDF/B-VIII.0 (OpenMC), "g4ndl": Sigma_t of G4NDL
-    (Geant4 HP)}}, photon {material: {"endf": mu, "endf_nc": mu without coherent scattering}} (ENDF/B-VIII.0)."""
+    """Total attenuation (1/cm) of each material at the energy from the data the codes load (cached):
+    neutron {material: {"endf": Sigma_t of ENDF/B-VIII.0 (OpenMC's data), "g4ndl": Sigma_t of G4NDL (Geant4 HP)}},
+    photon {material: {"endf": mu, "endf_nc": mu without coherent scattering}} (ENDF/B-VIII.0).
+    Windows solver pack: photons read here (radiation/endf_data.py), neutrons by radiation/xs_native.py with the pack's
+    Python (G4NDL through its Geant4); without the pack: radiation/xs_lib.py in WSL (OpenMC's Python API). Both read
+    the same files and agree to the last digit (tests/bench_radiation_own_mc.py X1)."""
     mats = tuple(sorted(set(materials)))
     key = (particle, round(float(energy_mev), 9), mats)
     if key not in _XS_CACHE:
         job = {"particle": particle, "energy_mev": float(energy_mev), "cross_sections": ENDF,
                "materials": {m: {"elements": RAD_MATERIALS[m][0], "density": RAD_MATERIALS[m][1],
                                  "g4": RAD_MATERIALS[m][2]} for m in mats}}
-        _XS_CACHE[key] = _wsl_job(RAD_PY, os.path.join("radiation", "xs_lib.py"), job, "xs", timeout=1800)["materials"]
+        lib = rad_endf_native()
+        from ...core import native
+        if lib and particle == "photon":
+            from ..radiation import endf_data
+            L = endf_data.Library(lib)
+            res = {}
+            for m in mats:
+                mu, mu_nc, parts, rows = L.photon_mu(RAD_MATERIALS[m][0], RAD_MATERIALS[m][1], float(energy_mev) * 1e6)
+                res[m] = {"endf": mu, "endf_nc": mu_nc, "parts": parts, "elements": rows}
+            _XS_CACHE[key] = res
+        elif lib and native.has("geant4"):
+            job["cross_sections"] = lib
+            _XS_CACHE[key] = native.run_job(_rad_script("xs_native.py"), job, "xs", timeout=1800)["materials"]
+        else:
+            _XS_CACHE[key] = _wsl_job(RAD_PY, os.path.join("radiation", "xs_lib.py"), job, "xs",
+                                      timeout=1800)["materials"]
     return _XS_CACHE[key]
 
 
@@ -705,7 +804,27 @@ def _rad_point_result(name, d, job):
     return out
 
 
+OWN_MC_NAME = "SolverStudio MC (own photon Monte Carlo, ENDF/B-VIII.0)"
+
+
+def rad_own_available():
+    """The own photon Monte Carlo can run: its data (the Windows solver pack's ENDF/B-VIII.0 photon files) is there."""
+    return rad_endf_native() is not None
+
+
+def rad_openmc_available():
+    """OpenMC exists for Linux only: it runs when the WSL solver distro is there (not with SOLVERSTUDIO_NO_WSL=1)."""
+    return wsl_solvers()
+
+
 def rad_openmc(p):
+    """OpenMC (WSL). With the Windows solver pack the photon studies are run by the own Monte Carlo (rad_own) instead
+    - the Windows-native code is used whenever it is installed - so OpenMC then runs the neutron studies only; it is
+    left out (None) where it cannot run."""
+    if rad_kind(p) == "photon" and rad_own_available():
+        return None
+    if not rad_openmc_available():
+        return None
     if rad_is_point(p):
         job = _rad_point_job(p)
         return _rad_point_result("OpenMC 0.15 (ENDF/B-VIII.0)",
@@ -714,13 +833,64 @@ def rad_openmc(p):
                        _wsl_job(RAD_PY, os.path.join("radiation", "openmc_slab.py"), _rad_job(p), "openmc"), p)
 
 
+def _own_job(job, tag="own_mc", timeout=6 * 3600):
+    """Run radiation/own_mc.py in a child process of this program's Python (numba holds the interpreter while it
+    runs): job.json -> out.json in a fresh folder under ~/.solverstudio_runs."""
+    import json
+    import subprocess
+    import sys
+    import uuid
+    wd = os.path.join(os.path.expanduser("~"), ".solverstudio_runs", f"{tag}_{uuid.uuid4().hex[:8]}")
+    os.makedirs(wd, exist_ok=True)
+    jp, op = os.path.join(wd, "job.json"), os.path.join(wd, "out.json")
+    with open(jp, "w", encoding="utf-8") as fh:
+        json.dump(job, fh)
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    r = subprocess.run([sys.executable, "-m", "solverstudio.modules.radiation.own_mc", jp, op], cwd=root,
+                       capture_output=True, text=True, errors="replace", timeout=timeout, creationflags=flags,
+                       stdin=subprocess.DEVNULL)
+    with open(os.path.join(wd, "run.log"), "w", encoding="utf-8", errors="replace") as fh:
+        fh.write((r.stdout or "") + (r.stderr or ""))
+    if r.returncode != 0 or not os.path.exists(op):
+        tail = "".join(((r.stdout or "") + (r.stderr or "")).splitlines(True)[-12:])
+        raise RuntimeError(f"own_mc.py failed (rc {r.returncode}): {tail[-900:]}")
+    with open(op, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def rad_own(p):
+    """SolverStudio's own photon Monte Carlo (radiation/own_mc.py, ENDF/B-VIII.0 photon data of the Windows solver
+    pack): the second code next to Geant4 for gamma rays on a PC without WSL. Photons only (None for neutrons)."""
+    if rad_kind(p) != "photon" or not rad_own_available():
+        return None
+    lib = rad_endf_native()
+    if rad_is_point(p):
+        job = dict(_rad_point_job(p), cross_sections_native=lib)
+        return _rad_point_result(OWN_MC_NAME, _own_job(job), job)
+    return _rad_result(OWN_MC_NAME, _own_job(dict(_rad_job(p), cross_sections_native=lib)), p)
+
+
 def rad_geant4(p):
+    """Geant4 (geant4_pybind): the Windows solver pack's when it has it, else the 'rad' environment in WSL."""
     if rad_is_point(p):
         job = _rad_point_job(p)
         return _rad_point_result("Geant4 (Livermore EM)",
-                                 _wsl_job(RAD_PY, os.path.join("radiation", "geant4_point.py"), job, "geant4"), job)
+                                 _solver_job("geant4", RAD_PY, os.path.join("radiation", "geant4_point.py"), job,
+                                             "geant4"), job)
     name = "Geant4 (HP neutrons, G4NDL 4.7.1)" if rad_kind(p) == "neutron" else "Geant4 (Livermore EM)"
-    return _rad_result(name, _wsl_job(RAD_PY, os.path.join("radiation", "geant4_slab.py"), _rad_job(p), "geant4"), p)
+    return _rad_result(name, _solver_job("geant4", RAD_PY, os.path.join("radiation", "geant4_slab.py"), _rad_job(p),
+                                         "geant4"), p)
+
+
+def rad_without_wsl_note(p):
+    """What the study cannot cross-check on this PC, in plain words ('' when nothing is missing): neutrons need OpenMC,
+    which exists for Linux only (WSL)."""
+    if rad_kind(p) == "neutron" and not rad_openmc_available():
+        return ("Neutrons: OpenMC, the second neutron code, runs only under WSL (it exists for Linux only) and WSL is "
+                "not available here - Geant4 runs alone. Its uncollided transmission is checked against the exact "
+                "answer; the neutrons leaving the slab, their path and the fluence behind it are not cross-checked.")
+    return ""
 
 
 def rad_exact(p):
@@ -839,14 +1009,26 @@ def _rf_result(name, d, p):
 
 
 def rf_meep(p):
+    if not wsl_solvers():
+        return None             # Meep has no Windows build: without WSL openEMS and the own 1-D FDTD (rf_fdtd) run
     return _rf_result("Meep (FDTD, 1-D)", _wsl_job("python3", os.path.join("antenna", "meep_wall.py"), _rf_job(p),
                                                    "meep_wall"), p)
 
 
 def rf_openems(p):
-    return _rf_result("openEMS (FDTD, TEM cell)", _wsl_job("~/miniconda3/envs/oems/bin/python",
-                                                           os.path.join("antenna", "openems_wall.py"), _rf_job(p),
-                                                           "oems_wall"), p)
+    return _rf_result("openEMS (FDTD, TEM cell)", _solver_job("openems", OEMS_WSL_PY,
+                                                              os.path.join("antenna", "openems_wall.py"), _rf_job(p),
+                                                              "oems_wall"), p)
+
+
+def rf_fdtd(p):
+    """The app's own 1-D FDTD (modules/antenna/fdtd1d.py, Yee scheme with the conductivity averaged in time): runs in
+    this process on any PC - with openEMS the Windows-native pair; Meep joins when WSL has it."""
+    j = _rf_job(p)
+    d = _child_json("solverstudio.modules.antenna.fdtd1d",
+                    {"f_start": j["f_start"], "f_end": j["f_end"], "thickness": j["thickness"], "eps_r": j["eps_r"],
+                     "sigma": j["sigma"], "n_freq": j["n_freq"], "f0": j["f0"]}, "the own 1-D FDTD")
+    return _rf_result("Own FDTD (1-D, Yee)", d, p)
 
 
 def rf_exact(p):
@@ -889,17 +1071,24 @@ def _mag_dir(p):
     return wd
 
 
-def _mag_run(p, script, out_name):
+def _mag_run(p, script, out_name, component=None):
+    """Run a magnetics script in the mesh folder: with the Windows solver pack's Python when the pack has
+    `component`, else with python3 in WSL."""
     import json
-    from ...core import wsl
+    from ...core import native, wsl
     wd = _mag_dir(p)
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    distro = wsl.distro_for("ccx") or "Ubuntu"
     op = os.path.join(wd, out_name)
     if os.path.exists(op):
         os.remove(op)
-    r = wsl.run(distro, f"cd '{wsl.path(wd)}' && python3 '{wsl.path(os.path.join(here, 'magnetics', script))}' "
-                        f"job.json {out_name} > {out_name}.log 2>&1", timeout=3600)
+    if component and native.has(component):
+        r = native.run_python(os.path.join(here, "magnetics", script), ["job.json", out_name], cwd=wd, timeout=3600)
+        with open(op + ".log", "w", encoding="utf-8", errors="replace") as fh:
+            fh.write((r.stdout or "") + (r.stderr or ""))
+    else:
+        distro = wsl.distro_for("ccx") or "Ubuntu"
+        r = wsl.run(distro, f"cd '{wsl.path(wd)}' && python3 '{wsl.path(os.path.join(here, 'magnetics', script))}' "
+                            f"job.json {out_name} > {out_name}.log 2>&1", timeout=3600)
     if r.returncode != 0 or not os.path.exists(op):
         lp = op + ".log"
         tail = "".join(open(lp, errors="replace").readlines()[-10:]) if os.path.exists(lp) else ""
@@ -908,13 +1097,27 @@ def _mag_run(p, script, out_name):
 
 
 def mag_getdp(p):
+    if not wsl_solvers():
+        # GetDP's Windows binaries are published only on getdp.info, which refused connections when the Windows solver
+        # pack was built (2026-12-11) - without WSL the coil is solved by FEniCSx and scikit-fem (mag_skfem)
+        return None
     d = _mag_run(p, "getdp_axi.py", "getdp.json")
     return {"name": "GetDP 3.5 (1-form, 1st order)", "B0": d["B0"] * 1000, "Bz": d["Bz"] * 1000, "W": d["W"]}
 
 
 def mag_fenicsx(p):
-    d = _mag_run(p, "fenicsx_axi.py", "fenicsx.json")
+    d = _mag_run(p, "fenicsx_axi.py", "fenicsx.json", component="fenicsx")
     return {"name": "FEniCSx (A_phi, P2)", "B0": d["B0"] * 1000, "Bz": d["Bz"] * 1000, "W": d["W"]}
+
+
+def mag_skfem(p):
+    """scikit-fem in this process (modules/magnetics/skfem_axi.py): the same axisymmetric A_phi problem on the same
+    mesh, written for scikit-fem on its own - with FEniCSx the Windows-native pair; GetDP joins when WSL has it."""
+    wd = _mag_dir(p)
+    d = _child_json("solverstudio.modules.magnetics.skfem_axi", {"job": _mag_job(p),
+                                                                 "mesh_path": os.path.join(wd, "mesh.npz")},
+                    "scikit-fem (magnetics)")
+    return {"name": "scikit-fem (A_phi, P2)", "B0": d["B0"] * 1000, "Bz": d["Bz"] * 1000, "W": d["W"]}
 
 
 def mag_exact(p):
@@ -1006,7 +1209,7 @@ DOMAINS = {
         "title": "Radio through a wall: a plane wave straight onto a uniform wall",
         "params": [("freq_GHz", "Frequency", 2.4, "GHz"), ("thickness_cm", "Wall thickness", 20.0, "cm")],
         "choices": {"material": list(RF_MATERIALS)},
-        "solvers": [rf_meep, rf_openems], "exact": rf_exact,
+        "solvers": [rf_meep, rf_openems, rf_fdtd], "exact": rf_exact,
         # compared: the power fractions (linear); the loss in dB is shown, not scored (its relative difference
         # blows up as a thin wall's loss goes to 0 dB)
         "outputs": {"T": ("Power that gets through", "%", 0.02),
@@ -1026,7 +1229,8 @@ DOMAINS = {
         "choices": {"material": list(RAD_MATERIALS), "ptype": ["gamma", "neutron"], "source": ["beam", "point"],
                     "n_layers": [1, 2, 3], "material2": list(RAD_MATERIALS), "material3": list(RAD_MATERIALS)},
         "choice_defaults": {"material2": "lead", "material3": "water"},
-        "solvers": [rad_openmc, rad_geant4], "exact": rad_exact, "outputs_for": rad_outputs,
+        # OpenMC (WSL) or, with the Windows solver pack, the own photon Monte Carlo for gamma rays; Geant4 always
+        "solvers": [rad_openmc, rad_own, rad_geant4], "exact": rad_exact, "outputs_for": rad_outputs,
         # the gamma beam's outputs (rad_outputs gives the neutron beam's and the point source's)
         "outputs": {"uncollided": ("Uncollided transmission (per source photon)", "", 0.02),
                     "total": ("Photons leaving the back face > 10 keV (per source photon)", "", 0.03),
@@ -1041,7 +1245,7 @@ DOMAINS = {
                    ("core_r_mm", "Core radius (0 = air core)", 0.0, "mm"), ("core_h_mm", "Core length", 0.0, "mm"),
                    ("mu_r", "Core relative permeability (linear)", 1000.0, ""),
                    ("z_probe_mm", "Second probe: distance along the axis", 30.0, "mm")],
-        "solvers": [mag_getdp, mag_fenicsx], "exact": mag_exact,
+        "solvers": [mag_getdp, mag_fenicsx, mag_skfem], "exact": mag_exact,
         "outputs": {"B0": ("Flux density at the centre", "mT", 0.01),
                     "Bz": ("Flux density on the axis at the probe", "mT", 0.02),
                     "W": ("Stored magnetic energy", "J", 0.02)},
