@@ -918,6 +918,10 @@ half-model crack now shows the K_I graph (against the position along the front w
   to 2.8 % low on the ellipse (path independence was fine - the two rings agreed within 0.04 % - the near-front field
   itself was too stiff); with it 0.3 % and 0.45 %. About 30 % more nodes. This applies to every half-model crack and
   to crack growth.
+* `tests/bench_fracture.py` after both changes (scikit-fem + CalculiX; before them in brackets): FR1 14.4876 (14.4872),
+  FR2 22.6684 (22.6671), FR3 7.1514 / 7.1511 (7.1255) MPa sqrt(m) = +0.21 % against the infinite body, which the
+  48 mm block's +0.42 % finite-size effect (Newman-Raju, research file) explains - so 0.2 % below the finite-body value
+  instead of 0.6 % - and K_I along FR3's front within 0.08 % (0.37 %); FR4 (exact tip field) J 4.09504 (4.09497).
 
 ### Benchmark `tests/bench_crack_curved_front.py` (exact solutions, research file section 4 and "B15 implementation")
 An eighth of a block, crack centred at the corner and given by its size, 100 MPa tension, plane strain. Exact:
@@ -971,3 +975,15 @@ single-ring values (printed by the test) are 1-12 % low - which is why the two-r
 Limits: the comparison leaves out the stations whose integration domain reaches the symmetry plane (the auxiliary
 fields do not have its symmetry); the extrapolation is first order (accuracy about 2 % here); no growth of such cracks
 and no panel input for them yet (the Crack panel's full model is the through-thickness crack that may turn).
+
+### Also changed
+The Results panel scrolls (as the property panels do) and keeps to the pane's width: with a crack's text, its graph
+or a response curve it was taller than a laptop window, and the squeezed parts were cut off.
+
+### Test record (2026-12-11, this PC)
+Before the change (the unchanged code, run from a copy): bench_fracture and bench_crack_mixed ALL PASS
+(BASELINE_REST). After it: check_mixed_exact, bench_fracture (scikit-fem + CalculiX - FEniCSx's direct solver needs
+~8 GB on FR3's larger graded mesh and the PC had 4-8 GB free), gui_smoke_fracture (all four solvers, VERIFIED, growth
+VERIFIED), bench_crack_growth_curved, bench_crack_mixed (every printed digit as before), gui_smoke_crack_full,
+bench_crack_path, and the three new tests - ALL PASS; gui_smoke and gui_smoke_crack_embedded again after the last
+layout change (GUI2_REST).

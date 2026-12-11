@@ -31,7 +31,7 @@ symmetry plane (study.crack["model"] = "embedded", see "embedded crack by size" 
 plane along the ellipse. Its exact K_I in an infinite body (Irwin) is reported next to the computed one.
 
 Limits: mode I only (the crack plane must be a symmetry plane of geometry AND loading), isotropic linear elastic,
-small strain, no crack-face pressure, no thermal strains, no crack growth. Tetrahedra.
+small strain, no crack-face pressure, no thermal strains (crack growth: see below). Tetrahedra.
 """
 from __future__ import annotations
 

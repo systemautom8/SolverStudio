@@ -3566,7 +3566,7 @@ class StructResultsPanel(QWidget):
         st = ws.study
         # the content scrolls (as the property panels do): with a crack's text, its K_I graph or a response curve it is
         # taller than a laptop window, and squeezed widgets were cut off (seen 2026-12-11 on the crack results)
-        from PySide6.QtWidgets import QScrollArea, QFrame
+        from PySide6.QtWidgets import QScrollArea, QFrame, QSizePolicy
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         self._scroll = QScrollArea()
@@ -3574,6 +3574,9 @@ class StructResultsPanel(QWidget):
         self._scroll.setFrameShape(QFrame.NoFrame)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         inner = QWidget()
+        # as wide as the pane, never wider: the texts wrap to it as before (a scroll area otherwise widens its content
+        # to the content's own minimum width and cuts it off on the right)
+        inner.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self._scroll.setWidget(inner)
         outer.addWidget(self._scroll)
         lay = QVBoxLayout(inner)
