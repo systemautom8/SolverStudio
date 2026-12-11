@@ -191,6 +191,19 @@ class NewStudyDialog(QDialog):
             self._pick(hit[0])
 
 
+def _warm_imports():
+    """Import the study windows (and with them VTK, pyvista, matplotlib) in the background while the user is still
+    choosing a study. The first study used to freeze the window for 2-7 s while they loaded (found by
+    tests/gui_abuse_all.py: 2.3 s on 'create', cProfile: 7.2 s of imports on a cold start)."""
+    import importlib
+    for m in ("solverstudio.gui.structural_ws", "solverstudio.gui.param_ws", "solverstudio.gui.param_domains",
+              "solverstudio.gui.dem_ws", "solverstudio.gui.illum_ws", "flowstudio.gui.main", "impactstudio.gui.main"):
+        try:
+            importlib.import_module(m)
+        except Exception:  # noqa: BLE001 - the study's own import reports the problem when it is opened
+            pass
+
+
 class Banner(QWidget):
     """Wraps a workspace with a status line about cross-checking."""
 
@@ -217,6 +230,7 @@ class MainWindow(QMainWindow):
         self.tabs.setTabPosition(QTabWidget.South)
         self.tabs.setTabsClosable(True)
         self.tabs.tabCloseRequested.connect(self.close_tab)
+        self.tabs.currentChanged.connect(lambda _i: crash.refresh_studies())
         self.setCentralWidget(self.tabs)
         m = self.menuBar().addMenu("&File")
         a = QAction(icon("study"), "New Study...", self)
@@ -270,6 +284,9 @@ class MainWindow(QMainWindow):
                        "results are cross-checked by independent solvers where more than one is installed.")))
         self._welcome()
         self.statusBar().showMessage("Ready - File > New Study")
+        import threading
+        self._warm = threading.Thread(target=_warm_imports, name="warm-up imports", daemon=True)
+        self._warm.start()
         self._pack_thread = None
         if os.environ.get("SOLVERSTUDIO_BUNDLE") and not os.environ.get("SOLVERSTUDIO_NO_PACK_PROMPT"):
             QTimer.singleShot(2500, self._pack_check)
@@ -398,6 +415,7 @@ class MainWindow(QMainWindow):
     def _add(self, widget, title, ic):
         i = self.tabs.addTab(widget, icon(ic), title)
         self.tabs.setCurrentIndex(i)
+        crash.refresh_studies()                   # an error report from a worker thread names the open studies
         sig = getattr(getattr(widget, "inner", widget), "title_changed", None)
         if sig is not None:                       # Rename in the study tree renames the tab
             sig.connect(lambda t, w=widget: self.tabs.setTabText(self.tabs.indexOf(w), t)
@@ -583,7 +601,8 @@ class MainWindow(QMainWindow):
         if kind == "flow":
             if ws.tess is None:
                 return ["the geometry is still loading"]
-            if not ws._check_openfoam(quiet=True, refresh=True):
+            from flowstudio import foam as _foam      # the remembered install: a fresh scan of every WSL distro
+            if not _foam.find_install():               # took seconds in the window's thread (no pop-up either way)
                 return ["OpenFOAM was not found in WSL"]
             return list(ws._preflight())
         if kind == "impact":

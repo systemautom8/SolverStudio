@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 
 CONFIG = os.path.join(os.path.expanduser("~"), ".solverstudio.json")
 NOWIN = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
@@ -85,6 +86,39 @@ def distro_for(prog, refresh=False):
 
 def has(prog):
     return distro_for(prog) is not None
+
+
+_PROBED = {}                                    # answers of remembered() for this session
+_probe_lock = threading.Lock()
+
+
+def remembered(key, probe):
+    """A slow yes/no check of an installed program (one or more WSL commands, seconds each), asked once: a 'yes' is
+    remembered across sessions in the config file (as distro_for does), a 'no' for this session only (the program
+    may be installed meanwhile). The window used to ask such questions again on every new study (gui_abuse_all:
+    3-4 s pauses). A second caller waits for the first one's answer instead of asking again."""
+    if disabled():
+        return False
+    pinned = bool(only())
+    k = f"probe:{key}"
+    if (_MEM if pinned else _cfg()).get(k) is True:
+        return True
+    with _probe_lock:
+        if key in _PROBED:
+            return _PROBED[key]
+        try:
+            ok = bool(probe())
+        except Exception:  # noqa: BLE001 - a check that fails says 'no'
+            ok = False
+        _PROBED[key] = ok
+        if ok:
+            if pinned:
+                _MEM[k] = True
+            else:
+                c = _cfg()
+                c[k] = True
+                _save(c)
+    return ok
 
 
 def path(win_path):

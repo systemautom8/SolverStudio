@@ -899,6 +899,7 @@ class MainWindow(QMainWindow):
                                                  st.mesh.min_size_ratio * st.mesh.size_mm,
                                                  getattr(st.mesh, "circle", 12), 0.2)
         rc = _runctl()
+        prev_status = self.run_status
         run = self._run = rc.Run(f"{st.name}: meshing", "impact") if rc is not None else None
         self.run_status = "running"
         if run is not None:
@@ -913,7 +914,7 @@ class MainWindow(QMainWindow):
             dlg.accept()
             if run is not None and run.stopped:      # the mesh came in just after Stop
                 return fail("Stopped by the user")
-            self._end_run(None)
+            self._end_run(prev_status)                # a mesh alone does not change the results' state
             self.mesh = md
             self.frames = None
             self.dirty = True
@@ -1111,8 +1112,7 @@ class MainWindow(QMainWindow):
 
     def _end_run(self, status):
         run, self._run = self._run, None
-        if status is not None:
-            self.run_status = status
+        self.run_status = status
         if run is not None:
             run.end()
         self._rebuild_tree()
@@ -1290,7 +1290,8 @@ class MainWindow(QMainWindow):
 
         def work():
             try:
-                r = explicit.run(study, mesh, log=log)
+                # its own stop test each step: Stop ends the check at once (it never starts a process)
+                r = explicit.run(study, mesh, log=log, stop=(lambda: run.stopped) if run is not None else None)
                 tr, ir = crosscheck.radioss_history(wd)
                 w = crosscheck.common_window(r["t"], tr)
                 a = crosscheck.metrics_explicit(r, w)
@@ -1303,7 +1304,10 @@ class MainWindow(QMainWindow):
                                                    "elements, the check solver does not")
                 bridge.done.emit((status, rows, info))
             except Exception as e:  # noqa: BLE001
-                bridge.done.emit(("failed", [], f"{type(e).__name__}: {e}"))
+                if run is not None and run.stopped:
+                    bridge.done.emit(("stopped", [], "the cross-check was stopped"))
+                else:
+                    bridge.done.emit(("failed", [], f"{type(e).__name__}: {e}"))
             except BaseException as e:          # SolverStudio's run control: the run was stopped
                 if type(e).__name__ != "Stopped":
                     raise

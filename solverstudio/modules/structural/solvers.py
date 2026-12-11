@@ -47,7 +47,10 @@ def _wsl_py(mod):
         try:
             from ...core import wsl
             d = wsl.distro_for("ccx")
-            _wsl_cache[key] = bool(d) and wsl.run(d, f"python3 -c 'import {mod}'", timeout=120).returncode == 0
+            # remembered across sessions: the check starts WSL's Python and imports the package (seconds), and it is
+            # asked when a study's tree is drawn in the window
+            _wsl_cache[key] = bool(d) and wsl.remembered(
+                f"{d}:{key}", lambda: wsl.run(d, f"python3 -c 'import {mod}'", timeout=120).returncode == 0)
         except Exception:  # noqa: BLE001
             _wsl_cache[key] = False
     return _wsl_cache[key]

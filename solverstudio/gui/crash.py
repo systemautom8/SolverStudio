@@ -90,7 +90,10 @@ def _version():
 
 
 def _studies():
-    """(current study line, [every open study]) from the main window's tabs."""
+    """(current study line, [every open study]) from the main window's tabs - read in the window's thread only; a
+    report written from a worker thread uses the list as it was last seen there (refresh_studies)."""
+    if threading.current_thread() is not threading.main_thread():
+        return _state.get("studies", ("", []))
     w = _state["window"]
     cur, every = "", []
     try:
@@ -106,7 +109,13 @@ def _studies():
                 cur = line
     except Exception:  # noqa: BLE001
         pass
+    _state["studies"] = (cur, every)
     return cur, every
+
+
+def refresh_studies():
+    """Remember the open studies (the window calls this when a tab is added, closed or shown)."""
+    _studies()
 
 
 def _prune(d):
