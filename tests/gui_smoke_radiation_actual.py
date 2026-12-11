@@ -1,10 +1,11 @@
 """GUI smoke: radiation actual views (request 2026-12-10: "Radiation tracks and flux map (OpenMC + Geant4)"; an
 actual view only draws state the solver computed, with a cross-check and a benchmark).
 
-1 MeV photons on a 5 cm iron slab (the study's defaults), 100,000 photons, OpenMC and Geant4.
+1 MeV photons on a 5 cm iron slab (the study's defaults), 100,000 photons, two codes: Geant4 and OpenMC (WSL) - or,
+with the Windows solver pack (always with SOLVERSTUDIO_NO_WSL=1), Geant4 and SolverStudio's own photon Monte Carlo.
   R1 run VERIFIED on both codes; the table compares the mean path in the slab and the fluence just behind it
-  R2 'Photon tracks - actual': 60-frame slow motion of the solver's own histories; few pieces at the start, the full
-     tracks at the end, photons in flight in between; caption says who computed it and what is not drawn
+  R2 'Photon tracks - actual': 60-frame slow motion of the first code's own histories; few pieces at the start, the
+     full tracks at the end, photons in flight in between; caption says who computed it and what is not drawn
   R3 'Photon fluence map - computed': the map is drawn; Geant4 agrees cell by cell (caption: median difference
      below 1 sigma); benchmark: on the beam between the source and the slab both codes give the exact fluence of the
      unscattered beam, 1 / cell cross-section (+ a little backscatter), within 1 %
@@ -90,9 +91,16 @@ def main():
         os._exit(1)
     rows = [rp.tbl.item(i, 0).text() for i in range(rp.tbl.rowCount())]
     res = [r for r in ws.out.get("res", []) if "error" not in r]
-    check("R1 run VERIFIED on OpenMC and Geant4; path in the slab and fluence behind it compared",
+    first = res[0]["name"].split(" (")[0] if res else "?"      # OpenMC (WSL) or SolverStudio MC (Windows solver pack)
+    from solverstudio.modules.systems import domains as D
+    banner = rp.ban.text()
+    # the banner says which pair ran: without WSL, SolverStudio's own photon Monte Carlo and Geant4
+    pair_ok = ("without WSL" in banner and first == "SolverStudio MC") if D.rad_own_available() else first == "OpenMC"
+    check("R1 run VERIFIED on two codes (Geant4 and OpenMC or SolverStudio MC); path in the slab and fluence behind it "
+          "compared; the banner names the pair",
           st == "verified" and len(res) == 2 and any("path inside the slab" in x for x in rows)
-          and any("just behind the slab" in x for x in rows),
+          and any("just behind the slab" in x for x in rows) and any(r["name"].startswith("Geant4") for r in res)
+          and pair_ok,
           f"{st}; {[r['name'] for r in res]}; path {[round(r.get('path_cm', 0), 4) for r in res]}, behind "
           f"{[round(r.get('behind', 0), 3) for r in res]}, {time.time() - t0:.0f} s")
     labels = [rp.view.itemText(i) for i in range(rp.view.count())]
@@ -123,7 +131,7 @@ def main():
         pump(0.3)
         p_end = n_pieces()
         w.grab().save(os.path.join(OUT, "r2_tracks_end.png"))
-        good2 = (v.frames == 60 and p_start < p_mid < p_end and h_mid > 0 and "Computed by OpenMC" in cap
+        good2 = (v.frames == 60 and p_start < p_mid < p_end and h_mid > 0 and f"Computed by {first}" in cap
                  and "Not drawn" in cap and rp.caption.isVisible())
         txt2 = (f"{v.frames} frames; pieces {p_start} -> {p_mid} -> {p_end}, photons in flight {h_start} / {h_mid}; "
                 f"'{rp.frame_lab.text()[:60]}'; caption '{cap[:90]}'")
@@ -185,7 +193,7 @@ def main():
     good6, txt6 = gltf_ok(gp)
     check("R6 the 3-D view exports as glTF", good6, txt6)
     check("no crashes", not crashes, str(crashes)[:300])
-    print("ALL PASS" if ok else "SOME FAIL")
+    print("ALL PASS" if ok else "SOME FAIL", flush=True)          # os._exit below does not flush
     os._exit(0 if ok else 1)
 
 

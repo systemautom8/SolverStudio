@@ -1,5 +1,6 @@
 """Geant4 (geant4_pybind): an isotropic point source of mono-energetic photons at the centre of a large sphere of one
-material (an infinite medium for the distances reported) - runs INSIDE WSL, 'rad' conda env.
+material (an infinite medium for the distances reported) - runs with the Windows solver pack's Python (core/native.py
+sets the data-set paths) or INSIDE WSL, 'rad' conda env.
     python geant4_point.py job.json out.json
 Livermore low-energy EM physics with fluorescence (also below the production cut, as OpenMC makes it); electrons are
 stopped where they are born (local deposition, no bremsstrahlung) and positrons annihilate there (two 0.511 MeV
