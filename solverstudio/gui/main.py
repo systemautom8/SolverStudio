@@ -229,6 +229,11 @@ class MainWindow(QMainWindow):
                      "and lists the outcome of each")
         a.triggered.connect(lambda: self.run_all())
         s.addAction(a)
+        a = QAction(icon("run"), "Run All Studies, Two at a Time", self)
+        a.setToolTip("Runs every open study, two side by side: faster on a PC with spare cores and memory (each study "
+                     "still uses several solvers). Same results as one after another.")
+        a.triggered.connect(lambda: self.run_all(parallel=2))
+        s.addAction(a)
         self._queue = None
         self.queue_rows = []                      # outcome of the last Run All: (study, status, detail, seconds)
         t = self.menuBar().addMenu("&Tools")
@@ -479,11 +484,12 @@ class MainWindow(QMainWindow):
         return ws
 
     # ------------------------------------------------------------------ run all (job queue)
-    def run_all(self, show_summary=True):
-        """Run every open study, one after another (each study already uses several solvers and all processor
-        cores, so they are not run at the same time): structural types, Flow, Impact, Granular (DEM) and Free surface
-        (SPH), and the parametric studies (magnetics, optics, combustion, rotor, battery, mechanism, optimisation,
-        antenna, radiation). A study that is not ready is listed, not run."""
+    def run_all(self, show_summary=True, parallel=1):
+        """Run every open study: structural types, Flow, Impact, Granular (DEM), Free surface (SPH), illumination and
+        the parametric studies (magnetics, optics, combustion, rotor, battery, mechanism, optimisation, antenna,
+        radiation). parallel = how many run side by side (1 = one after another, as before; each study already uses
+        several solvers and processor cores). A study that is not ready is listed, not run; the summary lists the
+        studies in tab order whatever order they finished in."""
         if self._queue is not None:
             QMessageBox.information(self, APP, "Run All is already in progress.")
             return
@@ -501,7 +507,7 @@ class MainWindow(QMainWindow):
         if not jobs:
             QMessageBox.information(self, APP, "No study that Run All can run is open.")
             return
-        self._queue = dict(jobs=jobs, k=0, rows=[], show=show_summary)
+        self._queue = dict(jobs=jobs, nxt=0, running=0, rows={}, show=show_summary, par=max(1, int(parallel)))
         self.queue_rows = []
         self._queue_next()
 
@@ -607,85 +613,104 @@ class MainWindow(QMainWindow):
             ws.bridge.done.disconnect(done)
             raise
 
-    def _queue_next(self):
+    def _queue_status(self):
         q = self._queue
-        while q["k"] < len(q["jobs"]):
-            ws = q["jobs"][q["k"]]
-            kind = self._queue_kind(ws)
-            if kind != "struct":
-                name = ws._queue_name
-                try:
-                    issues = self._queue_issues_other(ws, kind)
-                except Exception as e:  # noqa: BLE001
-                    issues = [f"could not be checked: {e}"]
-                if issues:
-                    q["rows"].append((name, "not run", "; ".join(issues), 0.0))
-                    q["k"] += 1
-                    continue
-                idx = next((i for i in range(self.tabs.count())
-                            if getattr(self.tabs.widget(i), "inner", self.tabs.widget(i)) is ws), -1)
-                if idx >= 0:
-                    self.tabs.setCurrentIndex(idx)
-                self.statusBar().showMessage(f"Run All: study {q['k'] + 1} of {len(q['jobs'])} - {name}")
-                t0 = time.time()
+        done = len(q["rows"])
+        self.statusBar().showMessage(f"Run All: {done} of {len(q['jobs'])} done" +
+                                     (f", {q['running']} running" if q["running"] else ""))
 
-                def finish(status, detail, name=name, t0=t0):
-                    qq = self._queue
-                    if qq is None:
-                        return
-                    qq["rows"].append((name, self.WORDS.get(status, status), detail, time.time() - t0))
-                    qq["k"] += 1
-                    self._queue_next()
-                try:
-                    self._queue_start_other(ws, kind, finish)
-                except Exception as e:  # noqa: BLE001
-                    q["rows"].append((name, "failed", str(e), 0.0))
-                    q["k"] += 1
-                    continue
-                return
-            name = ws.study.name
+    def _queue_finished(self, i, row):
+        """Job i has ended with this summary row: start the next one (or finish the queue)."""
+        q = self._queue
+        if q is None:
+            return
+        q["rows"][i] = row
+        q["running"] -= 1
+        self._queue_next()
+
+    def _queue_next(self):
+        """Start jobs until `par` are running (or none is left); when nothing runs and nothing is left, finish."""
+        q = self._queue
+        while q["running"] < q["par"] and q["nxt"] < len(q["jobs"]):
+            i = q["nxt"]
+            q["nxt"] += 1
+            ws = q["jobs"][i]
+            if self._queue_start(i, ws):
+                q["running"] += 1
+        if q["running"] == 0 and q["nxt"] >= len(q["jobs"]):
+            self._queue_done()
+        else:
+            self._queue_status()
+
+    def _queue_show(self, ws):
+        """One at a time: bring the running study's tab to the front (side by side the user's view is kept)."""
+        if self._queue["par"] > 1:
+            return
+        idx = next((j for j in range(self.tabs.count())
+                    if getattr(self.tabs.widget(j), "inner", self.tabs.widget(j)) is ws), -1)
+        if idx >= 0:
+            self.tabs.setCurrentIndex(idx)
+
+    def _queue_start(self, i, ws):
+        """Start job i; True if it is running (its end calls _queue_finished), False if it was recorded right away."""
+        q = self._queue
+        kind = self._queue_kind(ws)
+        if kind != "struct":
+            name = ws._queue_name
             try:
-                if ws.tess is None:
-                    issues = ["the geometry is still loading"]
-                else:
-                    issues, _names = ws.preflight()
+                issues = self._queue_issues_other(ws, kind)
             except Exception as e:  # noqa: BLE001
                 issues = [f"could not be checked: {e}"]
             if issues:
-                q["rows"].append((name, "not run", "; ".join(issues), 0.0))
-                q["k"] += 1
-                continue
-            idx = next((i for i in range(self.tabs.count())
-                        if getattr(self.tabs.widget(i), "inner", self.tabs.widget(i)) is ws), -1)
-            if idx >= 0:
-                self.tabs.setCurrentIndex(idx)
-            self.statusBar().showMessage(f"Run All: study {q['k'] + 1} of {len(q['jobs'])} - {name}")
+                q["rows"][i] = (name, "not run", "; ".join(issues), 0.0)
+                return False
+            self._queue_show(ws)
             t0 = time.time()
 
-            def done(payload, err, ws=ws, t0=t0):
-                try:
-                    ws.bridge.done.disconnect(done)
-                except (RuntimeError, TypeError):
-                    pass
-                # the workspace's own handler (verdict, results) is connected first; record after it has run
-                QTimer.singleShot(0, lambda: self._queue_record(ws, payload is not None, err, time.time() - t0))
-            ws.bridge.done.connect(done)
-            ws._quiet = True                      # a failed run is listed in the summary, not shown as a pop-up
+            def finish(status, detail, i=i, name=name, t0=t0):
+                self._queue_finished(i, (name, self.WORDS.get(status, status), detail, time.time() - t0))
             try:
-                ws.run()
+                self._queue_start_other(ws, kind, finish)
             except Exception as e:  # noqa: BLE001
-                ws._quiet = False
-                try:
-                    ws.bridge.done.disconnect(done)
-                except (RuntimeError, TypeError):
-                    pass
-                q["rows"].append((name, "failed", str(e), 0.0))
-                q["k"] += 1
-                continue
-            return
-        self._queue_done()
+                q["rows"][i] = (name, "failed", str(e), 0.0)
+                return False
+            return True
+        name = ws.study.name
+        try:
+            if ws.tess is None:
+                issues = ["the geometry is still loading"]
+            else:
+                issues, _names = ws.preflight()
+        except Exception as e:  # noqa: BLE001
+            issues = [f"could not be checked: {e}"]
+        if issues:
+            q["rows"][i] = (name, "not run", "; ".join(issues), 0.0)
+            return False
+        self._queue_show(ws)
+        t0 = time.time()
 
-    def _queue_record(self, ws, ok, err, seconds):
+        def done(payload, err, ws=ws, t0=t0, i=i):
+            try:
+                ws.bridge.done.disconnect(done)
+            except (RuntimeError, TypeError):
+                pass
+            # the workspace's own handler (verdict, results) is connected first; record after it has run
+            QTimer.singleShot(0, lambda: self._queue_record(i, ws, payload is not None, err, time.time() - t0))
+        ws.bridge.done.connect(done)
+        ws._quiet = True                      # a failed run is listed in the summary, not shown as a pop-up
+        try:
+            ws.run()
+        except Exception as e:  # noqa: BLE001
+            ws._quiet = False
+            try:
+                ws.bridge.done.disconnect(done)
+            except (RuntimeError, TypeError):
+                pass
+            q["rows"][i] = (name, "failed", str(e), 0.0)
+            return False
+        return True
+
+    def _queue_record(self, i, ws, ok, err, seconds):
         q = self._queue
         if q is None:
             return
@@ -693,7 +718,7 @@ class MainWindow(QMainWindow):
         name = ws.study.name
         if not ok:
             first = (err or "").strip().splitlines()[0] if (err or "").strip() else "unknown error"
-            q["rows"].append((name, "failed", first, seconds))
+            row = (name, "failed", first, seconds)
         else:
             status, names, _rows, worst = ws.verdict
             word = {"verified": "VERIFIED", "disagree": "UNVERIFIED - solvers disagree",
@@ -703,12 +728,12 @@ class MainWindow(QMainWindow):
             if ad:
                 detail += f"; adaptive mesh: {ad['history'][-1]['error'] * 100:.2f} % estimated error" + \
                           ("" if ad["status"] == "reached" else " (target not reached)")
-            q["rows"].append((name, word, detail, seconds))
-        q["k"] += 1
-        self._queue_next()
+            row = (name, word, detail, seconds)
+        self._queue_finished(i, row)
 
     def _queue_done(self):
         q, self._queue = self._queue, None
+        q["rows"] = [q["rows"][i] for i in sorted(q["rows"])]      # tab order, whatever order they finished in
         self.queue_rows = list(q["rows"])
         n_ok = sum(1 for r in q["rows"] if r[1] == "VERIFIED")
         self.statusBar().showMessage(f"Run All finished: {n_ok} of {len(q['rows'])} verified")

@@ -20,6 +20,9 @@ be applied"; formulas and constants: docs/research_illumination.md).
   L9 the SolverStudio tracer is deterministic (same answer on 1 and on all threads) and conserves energy
      (absorbed + escaped = source, when no Russian roulette is involved)
   L10 every case: the two solvers' cross-check verdict is VERIFIED
+
+--mitsuba=cpu (default) runs Mitsuba in CPU worker processes; --mitsuba=gpu runs it on the NVIDIA graphics card
+(variant cuda_ad_rgb, close-out B20) - the same cases against the same exact answers.
 """
 import math
 import os
@@ -37,6 +40,8 @@ import illum_shapes as sh  # noqa: E402
 N_OURS = 4_000_000
 N_MI = 4_000_000
 NBK7 = 1.5168
+DEVICE = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--mitsuba=")), "cpu")
+SECONDS = {"mitsuba": 0.0}
 
 
 def study(**kw):
@@ -52,7 +57,9 @@ def solve(model, st, n_ours=N_OURS, n_mi=N_MI):
     N, Tr, F, FB, B, names = model.arrays()
     sc = S.build(N, Tr, F, FB, B, st, names)
     a = T.run(sc, n_ours, seed=1, record_paths=0)
-    b = MI.run(sc, n_mi, seed=1)
+    b = MI.run(sc, n_mi, seed=1, device=DEVICE)
+    SECONDS["mitsuba"] += b.seconds
+    print(f"   Mitsuba on the {b.device}: {b.nphot:,} light paths in {b.seconds:.1f} s", flush=True)
     return sc, a, b
 
 
@@ -120,9 +127,12 @@ def fresnel(n1, n2, ci):
 
 
 def main():
-    from solverstudio.modules.optics import illum_model as M
+    from solverstudio.modules.optics import illum_model as M, illum_mitsuba as MI
     ok = True
     t00 = time.time()
+    if DEVICE == "gpu" and not MI.gpu_available():
+        print(f"SKIPPED: no usable NVIDIA graphics card ({MI._GPU['why']}) - the processor path is the default run")
+        return True
     LS, SS, LE, TG = M.LightSource, M.SurfaceSet, M.Lens, M.Target
 
     # ---- L1
@@ -317,7 +327,7 @@ def main():
             np.allclose(r_all.maps[0], r_one.maps[0], rtol=1e-12, atol=1e-15))
     print(f"L9 deterministic: same answer twice and on 1 vs {nt} threads  {'PASS' if same else 'FAIL'}", flush=True)
     ok &= same
-    print(f"({time.time() - t00:.0f} s)")
+    print(f"({time.time() - t00:.0f} s; Mitsuba ({DEVICE}) {SECONDS['mitsuba']:.1f} s of it)")
     print("ALL PASS" if ok else "SOME FAIL")
     return ok
 

@@ -683,7 +683,8 @@ class IllumWorkspace(QMainWindow):
         dlg.resize(720, 360)
         v = QVBoxLayout(dlg)
         v.addWidget(QLabel(f"{sc.lumens_total:g} lm from {len(sc.sources)} source(s), {len(sc.tris):,} triangles; "
-                           f"{st.rays:,} rays (SolverStudio) + {n_mi:,} (Mitsuba)"))
+                           f"{st.rays:,} rays (SolverStudio) + the Mitsuba check ({st.rays:,} on an NVIDIA graphics "
+                           f"card, {n_mi:,} on the processor)"))
         bar = QProgressBar()
         bar.setRange(0, 0)
         v.addWidget(bar)
@@ -697,8 +698,13 @@ class IllumWorkspace(QMainWindow):
             try:
                 res = [TR.run(sc, int(st.rays), seed=int(st.seed), record_paths=400, log=self.bridge.line.emit)]
                 if MI.available():
-                    self.bridge.line.emit("Mitsuba light tracer (independent check)...")
-                    res.append(MI.run(sc, n_mi, seed=int(st.seed), workdir=self.workdir, log=self.bridge.line.emit))
+                    gpu = MI.gpu_available()          # a child process, once per session (never Mitsuba in here)
+                    self.bridge.line.emit("Mitsuba light tracer (independent check)" +
+                                          (f" on the graphics card ({MI.gpu_name()})..." if gpu else
+                                           " on the processor..."))
+                    # on the card the check is cheap: as many rays as SolverStudio's own (a tighter cross-check)
+                    res.append(MI.run(sc, int(st.rays) if gpu else n_mi, seed=int(st.seed), workdir=self.workdir,
+                                      log=self.bridge.line.emit, device="gpu" if gpu else "cpu"))
                 self.bridge.done.emit((sc, res), "")
             except Exception as ex:  # noqa: BLE001
                 self.bridge.done.emit(None, f"{ex}\n{traceback.format_exc()[-1500:]}")

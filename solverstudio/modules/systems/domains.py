@@ -412,7 +412,7 @@ def _rad_job(p):
     return {"energy_mev": p["energy_MeV"], "thickness_cm": p["thickness_cm"], "half_width_cm": 100.0,
             "material": p["material"], "elements": el, "density": rho, "g4_material": g4,
             "particles": int(p["particles"]), "cut_kev": 10.0, "seed": 1, "threads": 8, "cross_sections": ENDF,
-            "workdir": "~/ss_runs/openmc_slab"}
+            "workdir": "~/ss_runs/openmc_slab"}         # openmc_slab.py appends its process id: runs never share it
 
 
 def _rad_result(name, d, p=None):

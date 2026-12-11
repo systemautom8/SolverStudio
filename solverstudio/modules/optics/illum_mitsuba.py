@@ -30,7 +30,9 @@ from . import illum_trace as tr
 
 RHO_BLACK = 1e-3
 _LOCK = threading.Lock()
-_STATE = {"ready": False, "meters": {}, "next": 1}
+_STATE = {"variant": None, "meters": {}, "next": 1}
+GPU_VARIANT = "cuda_ad_rgb"
+_GPU = {"checked": False, "ok": False, "why": ""}
 
 
 def available():
@@ -52,17 +54,87 @@ def version():
         return ""
 
 
-def _mi():
+def _mi(variant="scalar_rgb"):
     import mitsuba as mi
-    if _STATE["ready"]:
+    if _STATE["variant"] == variant:
         return mi
-    mi.set_variant("scalar_rgb")
+    if _STATE["variant"] is not None:
+        raise RuntimeError("one Mitsuba variant per worker process")
+    mi.set_variant(variant)
     mi.set_log_level(mi.LogLevel.Error)
     try:
         mi.Thread.thread().logger().clear_appenders()     # no progress bar on the console; errors still raise
     except Exception:  # noqa: BLE001
         pass
+    if variant.startswith("scalar"):
+        _register_scalar_meter(mi)
+    else:
+        _register_jit_meter(mi)
+    _STATE["variant"] = variant
+    return mi
 
+
+def _register_jit_meter(mi):
+    """The same orthographic meter for the GPU (JIT) variants: written with Dr.Jit array operations only (no
+    Python branching), so Mitsuba traces it into its GPU kernel; the target raster is a GPU array."""
+    import drjit as dr
+
+    class OrthoMeterJIT(mi.Sensor):
+        def __init__(self, props):
+            mi.Sensor.__init__(self, props)
+            m = _STATE["meters"][int(props["key"])]
+            o, n = np.asarray(m["o"], float), np.asarray(m["n"], float)
+            Lu, Lv = float(m["Lu"]), float(m["Lv"])
+            mask = m["mask"]
+            self.mh, self.mw = (int(x) for x in mask.shape)
+            self.o = mi.ScalarPoint3f(*(float(x) for x in o))
+            self.n = mi.ScalarVector3f(*(float(x) for x in n))
+            self.eu = mi.ScalarVector3f(*(float(x) * self.mw / Lu for x in m["eu"]))
+            self.ev = mi.ScalarVector3f(*(float(x) * self.mh / Lv for x in m["ev"]))
+            self.eps = float(m["eps"])
+            self.su, self.sv = int(m["nu"]) / self.mw, int(m["nv"]) / self.mh
+            self.w = 1.0 / (Lu * Lv)
+            self.mask = mi.Float(np.ascontiguousarray(mask, dtype=np.float32).ravel())
+
+        def sample_direction(self, it, sample, active=True):
+            d = it.p - mi.Point3f(self.o)
+            h = dr.dot(d, mi.Vector3f(self.n))
+            u = dr.dot(d, mi.Vector3f(self.eu))
+            v = dr.dot(d, mi.Vector3f(self.ev))
+            ok = active & (dr.abs(h) < self.eps) & (u >= 0) & (u < self.mw) & (v >= 0) & (v < self.mh)
+            iu = mi.UInt32(dr.clip(u, 0, self.mw - 1))
+            iv = mi.UInt32(dr.clip(v, 0, self.mh - 1))
+            ok &= dr.gather(mi.Float, self.mask, iv * self.mw + iu, ok) > 0.5
+            k = self.eps - h
+            ds = dr.zeros(mi.DirectionSample3f, dr.width(h))
+            ds.p = it.p + mi.Vector3f(self.n) * k
+            ds.d = mi.Vector3f(self.n)
+            ds.dist = k
+            ds.n = mi.Normal3f(-mi.Vector3f(self.n))
+            ds.uv = mi.Point2f(u * self.su, v * self.sv)
+            ds.pdf = dr.select(ok, 1.0, 0.0)
+            ds.delta = mi.Bool(True)
+            return ds, mi.Color3f(dr.select(ok, self.w, 0.0))
+
+        def pdf_direction(self, it, ds, active=True):
+            return mi.Float(0.0)
+
+        def eval(self, si, active=True):
+            return mi.Color3f(0.0)
+
+        def sample_ray(self, time_, sample1, sample2, sample3, active=True):
+            return mi.Ray3f(mi.Point3f(0.0), mi.Vector3f(0.0, 0.0, 1.0), time_), mi.Color3f(0.0)
+
+        def bbox(self):
+            return mi.ScalarBoundingBox3f()
+
+        def to_string(self):
+            return "SolverStudioOrthoMeterJIT"
+
+    mi.register_sensor("ss_orthometer", lambda props: OrthoMeterJIT(props))
+
+
+def _register_scalar_meter(mi):
     class OrthoMeter(mi.Sensor):
         def __init__(self, props):
             mi.Sensor.__init__(self, props)
@@ -126,8 +198,6 @@ def _mi():
             return "SolverStudioOrthoMeter"
 
     mi.register_sensor("ss_orthometer", lambda props: OrthoMeter(props))
-    _STATE["ready"] = True
-    return mi
 
 
 def _write_ply(path, V, F):
@@ -229,13 +299,15 @@ def _load(mi, sp, tmp):
             _STATE["meters"].pop(mk, None)
 
 
-def render_tasks(sp, tasks, workdir=None):
-    """tasks: [(target k, batch b, spp, seed)] -> {(k, b): lm per cell (nv, nu)}. One Mitsuba thread."""
+def render_tasks(sp, tasks, workdir=None, variant="scalar_rgb"):
+    """tasks: [(target k, batch b, spp, seed)] -> {(k, b): lm per cell (nv, nu)}. CPU (scalar_rgb): one Mitsuba
+    thread. GPU (cuda_ad_rgb): the meter is compiled into the card's kernel, every light path of a batch at once."""
     with _LOCK:
-        mi = _mi()
+        mi = _mi(variant)
         import drjit as dr
         threads = dr.thread_count()
-        dr.set_thread_count(1)        # the sensor is Python: more threads only fight over the GIL (4x slower)
+        if variant.startswith("scalar"):
+            dr.set_thread_count(1)    # the sensor is Python: more threads only fight over the GIL (4x slower)
         tmp = tempfile.mkdtemp(prefix="ss_mitsuba_", dir=workdir if workdir and os.path.isdir(workdir) else None)
         out = {}
         try:
@@ -266,15 +338,57 @@ class MitsubaResult:
         self.seconds = 0.0
         self.nphot = 0
         self.processes = 1
+        self.device = "CPU"
 
 
 def default_processes(ntasks):
     return max(1, min(8, (os.cpu_count() or 2) // 2, ntasks))
 
 
-def run(scene, nphot=1_000_000, seed=1, batches=16, workdir=None, log=None, processes=None):
+def _flags():
+    return subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
+
+def _root():
+    return os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+
+def gpu_available(refresh=False):
+    """Can Mitsuba run on this PC's graphics card (variant cuda_ad_rgb: an NVIDIA card and its driver; no CUDA
+    toolkit needed)? Checked once per session, in a child process that runs a real kernel on the card - Mitsuba is
+    never loaded into the calling process. SOLVERSTUDIO_NO_GPU=1 switches the card off (CPU workers only)."""
+    if _GPU["checked"] and not refresh:
+        return _GPU["ok"]
+    _GPU["checked"] = True
+    if os.environ.get("SOLVERSTUDIO_NO_GPU", "").strip() not in ("", "0"):
+        _GPU.update(ok=False, why="switched off (SOLVERSTUDIO_NO_GPU)")
+        return False
+    if not available():
+        _GPU.update(ok=False, why="Mitsuba is not installed")
+        return False
+    try:
+        p = subprocess.run([sys.executable, "-m", "solverstudio.modules.optics.illum_mitsuba", "--gpu-check"],
+                           cwd=_root(), capture_output=True, timeout=300, creationflags=_flags())
+        out = (p.stdout or b"").decode("utf-8", "replace").strip().splitlines()
+        ok = p.returncode == 0 and bool(out) and out[-1].startswith("GPU OK")
+        why = out[-1][len("GPU OK"):].strip(" :") if ok else \
+            ((p.stderr or b"").decode("utf-8", "replace").strip().splitlines() or ["no NVIDIA card"])[-1]
+    except Exception as e:  # noqa: BLE001
+        ok, why = False, str(e)
+    _GPU.update(ok=ok, why=why)
+    return ok
+
+
+def gpu_name():
+    """The card's name after gpu_available() (empty if none)."""
+    return _GPU["why"] if _GPU["ok"] else ""
+
+
+def run(scene, nphot=1_000_000, seed=1, batches=16, workdir=None, log=None, processes=None, device="auto"):
     """Illuminance maps of every target of an illum_scene.Scene with Mitsuba's light tracer, in worker processes
-    (never in the calling process - see available())."""
+    (never in the calling process - see available()). device: 'auto' = the graphics card when there is a usable
+    one, otherwise CPU worker processes; 'gpu' / 'cpu' force one (the expected answer is the same - only the
+    random numbers differ)."""
     t0 = time.time()
     sp = spec_of(scene)
     tasks = []
@@ -285,8 +399,15 @@ def run(scene, nphot=1_000_000, seed=1, batches=16, workdir=None, log=None, proc
         for b in range(batches):
             tasks.append((k, b, spp, int(seed) * 7919 + 104729 * k + b))
         res.nphot += spp * npix * batches
-    nproc = max(1, processes or default_processes(len(tasks)))
-    imgs = _run_children(sp, tasks, nproc, workdir)
+    gpu = device == "gpu" or (device == "auto" and gpu_available())
+    if gpu:
+        gpu_available()                       # (cached) - for the card's name in the log
+        nproc = 1
+        imgs = _run_children(sp, tasks, 1, workdir, variant=GPU_VARIANT)
+        res.device = f"GPU ({gpu_name() or 'NVIDIA'})"
+    else:
+        nproc = max(1, processes or default_processes(len(tasks)))
+        imgs = _run_children(sp, tasks, nproc, workdir)
     for k, tg in enumerate(scene.targets):
         R = np.array([imgs[(k, b)] for b in range(batches)])
         res.maps.append(R.mean(axis=0))
@@ -297,27 +418,25 @@ def run(scene, nphot=1_000_000, seed=1, batches=16, workdir=None, log=None, proc
     res.processes = nproc
     res.seconds = time.time() - t0
     if log:
-        log(f"  Mitsuba {version()} light tracer: {res.nphot:,} light paths in {res.seconds:.1f} s "
-            f"({nproc} process{'es' if nproc > 1 else ''})")
+        where = f"on the {res.device}" if gpu else f"{nproc} CPU process{'es' if nproc > 1 else ''}"
+        log(f"  Mitsuba {version()} light tracer: {res.nphot:,} light paths in {res.seconds:.1f} s ({where})")
     return res
 
 
-def _run_children(sp, tasks, nproc, workdir):
+def _run_children(sp, tasks, nproc, workdir, variant="scalar_rgb"):
     tmp = tempfile.mkdtemp(prefix="ss_mitsuba_jobs_", dir=workdir if workdir and os.path.isdir(workdir) else None)
     try:
         spec = os.path.join(tmp, "spec.npz")
         np.savez(spec, **sp)
         chunks = [tasks[i::nproc] for i in range(nproc)]
-        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
         procs = []
         for i, ch in enumerate(chunks):
             tj, out = os.path.join(tmp, f"tasks{i}.json"), os.path.join(tmp, f"out{i}.npz")
             with open(tj, "w", encoding="utf-8") as fh:
                 json.dump([list(map(int, t)) for t in ch], fh)
             procs.append((subprocess.Popen([sys.executable, "-m", "solverstudio.modules.optics.illum_mitsuba", spec,
-                                            tj, out], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                           creationflags=flags), out))
+                                            tj, out, variant], cwd=_root(), stdout=subprocess.PIPE,
+                                           stderr=subprocess.PIPE, creationflags=_flags()), out))
         imgs = {}
         errs = []
         for p, out in procs:
@@ -344,14 +463,36 @@ def _run_children(sp, tasks, nproc, workdir):
             pass
 
 
-def _child(spec_path, tasks_path, out_path):
+def _child(spec_path, tasks_path, out_path, variant="scalar_rgb"):
     with np.load(spec_path) as z:
         sp = {k: z[k] for k in z.files}
     with open(tasks_path, encoding="utf-8") as fh:
         tasks = [tuple(t) for t in json.load(fh)]
-    imgs = render_tasks(sp, tasks, os.path.dirname(spec_path))
+    imgs = render_tasks(sp, tasks, os.path.dirname(spec_path), variant)
     np.savez(out_path, **{f"img_{k}_{b}": v for (k, b), v in imgs.items()})
 
 
+def _gpu_check():
+    """Child: set the GPU variant and run a real kernel on the card; prints 'GPU OK: <card name>'."""
+    import mitsuba as mi
+    mi.set_variant(GPU_VARIANT)
+    import drjit as dr
+    x = dr.arange(mi.Float, 1024)
+    s = float(np.array(dr.sum(x * 2.0)).ravel()[0])
+    if abs(s - 1023 * 1024) > 1e-3 * 1023 * 1024:
+        raise SystemExit(f"GPU kernel gave {s}")
+    name = ""
+    try:
+        q = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True,
+                           timeout=30, creationflags=_flags())
+        name = (q.stdout or b"").decode("utf-8", "replace").strip().splitlines()[0]
+    except Exception:  # noqa: BLE001
+        pass
+    print(f"GPU OK: {name or 'NVIDIA'}", flush=True)
+
+
 if __name__ == "__main__":
-    _child(sys.argv[1], sys.argv[2], sys.argv[3])
+    if sys.argv[1:2] == ["--gpu-check"]:
+        _gpu_check()
+    else:
+        _child(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else "scalar_rgb")

@@ -203,6 +203,10 @@ CASES = [
     ("Rotor with bearings and speed: whirl frequencies (forward / backward) and critical speeds on own FE and ROSS "
      "vs the exact massless-shaft solution (Jeffcott, overhung disk, rigid and flexible bearings)",
      "tests/bench_rotor_bearings.py", [], ROOT, 1800),
+    ("GUI: Run All Studies, Two at a Time - side by side for real, same outcomes and tab order as one after another",
+     "tests/gui_smoke_run_all_parallel.py", [], ROOT, 3600),
+    ("Illumination with Mitsuba on the NVIDIA graphics card: the same eight exact cases as on the processor",
+     "tests/bench_illumination.py", ["--mitsuba=gpu"], ROOT, 1800),
 ]
 BAD = re.compile(r"\bFAIL\b|NOT VERIFIED|Traceback|SOME FAIL|RUN FAILED|TIMEOUT")
 KEEP = re.compile(r"PASS|FAIL|VERIFIED|verdict|agree|exact|theory|Cd |dp/dz|status|OK\b|summary|ERROR|Error")
@@ -243,10 +247,13 @@ def main():
         bad = [l for l in lines if BAD.search(l) and "known open item" not in l]
         ok = rc == 0 and not bad
         verdict = "PASS" if ok else f"FAIL (exit {rc})"
+        skipped = next((l.strip() for l in lines if l.startswith("SKIPPED:")), None)
+        if ok and skipped:            # the case could not run on this PC (e.g. no graphics card) - shown as such
+            verdict = skipped[:160]
         print(f"        {verdict}  {dt:.0f} s", flush=True)
         for l in bad[:5]:
             print("        !", l[:200], flush=True)
-        rep.append(f"| {i} | {name} | {'PASS' if ok else '**' + verdict + '**'} | {dt:.0f} s |")
+        rep.append(f"| {i} | {name} | {verdict if ok else '**' + verdict + '**'} | {dt:.0f} s |")
         keep = [l for l in lines if KEEP.search(l)][-25:]
         if not ok:
             keep = keep + ["--- last lines ---"] + lines[-25:]
@@ -266,8 +273,8 @@ def main():
     if os.path.exists(store_path):
         store = json.load(open(store_path))
     rows = sorted(store.items(), key=lambda kv: kv[1]["i"])
-    rep = rep[:4] + [f"| {v['i']} | {k} | {'PASS' if v['ok'] else '**' + v['verdict'] + '**'} | {v['dt']:.0f} s "
-                     f"({v['when']}) |" for k, v in rows]
+    rep = rep[:4] + [f"| {v['i']} | {k} | {v['verdict'] if v['ok'] else '**' + v['verdict'] + '**'} | "
+                     f"{v['dt']:.0f} s ({v['when']}) |" for k, v in rows]
     missing = [c[0] for c in CASES if c[0] not in store]
     summary_run = summary
     summary = [(k, v["ok"], v["dt"]) for k, v in rows]

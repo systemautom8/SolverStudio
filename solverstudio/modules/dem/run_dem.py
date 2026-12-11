@@ -123,7 +123,21 @@ np.savez("yade_out.npz", t=np.array(T), p=np.array(P), v=np.array(V))
 """
 
 
-def run(engine, study: DemStudy, workdir):
+PARALLEL_FROM = 5000        # particles; below this one core is fastest (measured 2026-12-10, see dem_threads)
+
+
+def dem_threads(n_particles, cores=None):
+    """Cores for one DEM run: 1 for small studies (start-up and communication cost more than they save), up to 4
+    for large ones - each engine already runs alongside the other, and Run All may run two studies at once.
+    Measured 2026-12-10 (docs/plan_closeout_2026-12-10.md, B20)."""
+    if n_particles < PARALLEL_FROM:
+        return 1
+    cores = cores or (os.cpu_count() or 2)
+    return int(max(1, min(4, cores // 4)))
+
+
+def run(engine, study: DemStudy, workdir, threads=None):
+    """threads: cores for this engine (LIGGGHTS: MPI processes, Yade: OpenMP threads); None = dem_threads()."""
     t0 = time.time()
     d = os.path.join(workdir, engine)
     os.makedirs(d, exist_ok=True)
@@ -141,6 +155,7 @@ def run(engine, study: DemStudy, workdir):
     gd = np.asarray(study.gravity, float) / (g or 1)
     E = study.contact_E()
     distro = wsl.distro_for("liggghts")
+    nt = int(threads) if threads else dem_threads(len(pos))
     if engine == "LIGGGHTS":
         for f in glob.glob(os.path.join(d, "dump*.txt")):
             os.remove(f)
@@ -154,13 +169,16 @@ def run(engine, study: DemStudy, workdir):
             fh.write(LIGGGHTS.format(skin=rad.max(), E=E, nu=study.poisson, e=study.restitution, mu=study.friction,
                                      ew=study.e_wall(), muw=study.mu_wall(),
                                      dt=dt, g=g, gx=gd[0], gy=gd[1], gz=gd[2], every=every, steps=frames * every))
-        cmd = f"cd '{wsl.path(d)}' && OMP_NUM_THREADS=1 liggghts -in in.dem > log.txt 2>&1; echo rc=$?"
+        # several cores = MPI processes on a split box (WSL runs as root: OpenMPI must be told that is fine)
+        mpi = "" if nt == 1 else (f"OMPI_ALLOW_RUN_AS_ROOT=1 OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1 "
+                                  f"mpirun -np {nt} --oversubscribe ")
+        cmd = f"cd '{wsl.path(d)}' && OMP_NUM_THREADS=1 {mpi}liggghts -in in.dem > log.txt 2>&1; echo rc=$?"
     else:
         with open(os.path.join(d, "run.py"), "w") as fh:
             fh.write(YADE.format(E=E, nu=study.poisson, rho=study.density, mu=study.friction, e=study.restitution,
                                  ew=study.e_wall(), muw=study.mu_wall(),
                                  dt=dt, g=g, gx=gd[0], gy=gd[1], gz=gd[2], every=every, frames=frames))
-        cmd = f"cd '{wsl.path(d)}' && yade -n -j 1 -x run.py > log.txt 2>&1; echo rc=$?"
+        cmd = f"cd '{wsl.path(d)}' && yade -n -j {nt} -x run.py > log.txt 2>&1; echo rc=$?"
     r = wsl.run(distro, cmd)
     if "rc=0" not in r.stdout:
         raise RuntimeError(f"{engine} failed:\n" + open(os.path.join(d, "log.txt"), errors="replace").read()[-2000:])
@@ -185,4 +203,5 @@ def run(engine, study: DemStudy, workdir):
         z = np.load(os.path.join(d, "yade_out.npz"))
         res = DemResult("Yade 2026.1", z["t"], z["p"], z["v"], rad)
     res.seconds = time.time() - t0
+    res.threads = nt
     return res
