@@ -855,6 +855,10 @@ class MainWindow(QMainWindow):
                 ev.ignore()
                 return
             self.stop_all(quiet=True)
+            from ..core import runctl
+            self.statusBar().showMessage("Stopping the runs...")
+            QApplication.processEvents()
+            runctl.wait_all_stopped(20.0)         # their processes are ended before the program goes
         if self._autosave_timer is not None:
             self._autosave_timer.stop()
         if self.recovery is not None:             # a clean exit: nothing to offer back next time

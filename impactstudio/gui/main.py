@@ -1332,9 +1332,39 @@ class MainWindow(QMainWindow):
         self._rebuild_tree()
 
     # ================================================================== results
+    def _scanned(self, then):
+        """The frames' value ranges and peaks are read once in a worker thread (every frame file: seconds), then
+        `then` runs in the window's thread; True when they are read already (go on now)."""
+        fr = self.frames
+        if fr is None or getattr(fr, "_stats", None) is not None or not hasattr(fr, "scan"):
+            return True
+        pending = getattr(self, "_scan_then", None)
+        if pending is not None:                         # being read: run `then` as well when it is done
+            pending.append(then)
+            return False
+        self._scan_then = [then]
+        self.statusBar().showMessage("Reading the results...")
+        w = Worker(fr.scan)
+
+        def ok(_st):
+            todo, self._scan_then = self._scan_then, None
+            if _alive(self) and self.frames is fr:
+                self.statusBar().showMessage("")
+                for f in todo:
+                    f()
+
+        def fail(msg):
+            self._scan_then = None
+            if _alive(self):
+                QMessageBox.warning(self, APP, f"Could not read the results:\n\n{_plain(msg)}")
+        self._start(w, ok, fail)
+        return False
+
     def show_results(self, plot=None):
         if self.frames is None or not len(self.frames):
             QMessageBox.information(self, APP, "No results yet - run the study first.")
+            return
+        if not self._scanned(lambda: self.show_results(plot)):
             return
         self.close_panel(False)
         if self.results_panel is None:
@@ -1419,6 +1449,8 @@ class MainWindow(QMainWindow):
     def make_report(self):
         if self.frames is None:
             QMessageBox.information(self, APP, "No results yet - run the study first.")
+            return
+        if not self._scanned(self.make_report):
             return
         st = self.study
         wd = self.workdir()

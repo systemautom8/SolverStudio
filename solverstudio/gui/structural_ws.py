@@ -3504,9 +3504,13 @@ class StructuralWorkspace(QMainWindow):
 
     # ------------------------------------------------------------------ run state (Stop, Run All, closing the tab)
     def is_running(self):
-        return self._guard is not None and self._guard.running
+        conv = getattr(self, "_conv_guard", None)       # a mesh convergence check is a run of its own
+        return (self._guard is not None and self._guard.running) or (conv is not None and conv.running)
 
     def stop_run(self, reason="Stopped by the user"):
+        conv = getattr(self, "_conv_guard", None)
+        if conv is not None and conv.running:
+            conv.stop(reason)
         if self._guard is not None:
             self._guard.stop(reason)
 
@@ -4458,8 +4462,8 @@ class StructResultsPanel(QWidget):
             return ws.convergence
         from PySide6.QtWidgets import QProgressDialog
         # a run of its own (three meshes and solves): Stop ends its solver processes, the watchdog watches it
-        g = RunGuard(self, f"{ws.study.name}: mesh convergence check", "convergence")
-        self._conv_guard = g                        # keep alive
+        g = RunGuard(ws, f"{ws.study.name}: mesh convergence check", "convergence")
+        ws._conv_guard = g                          # keep alive; closing the tab or Stop All stops it too
         dlg = QProgressDialog("Meshing and solving on three meshes...", "Stop", 0, 0, self)
         dlg.setWindowTitle("Mesh convergence check")
         dlg.setWindowModality(Qt.WindowModal)

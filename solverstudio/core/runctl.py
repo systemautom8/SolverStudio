@@ -58,6 +58,7 @@ class Stopped(BaseException):
 
 _local = threading.local()
 _active = set()                     # runs not yet ended (the watchdog's list)
+_stopping = set()                   # runs whose processes are being ended (the program waits for them at exit)
 _active_lock = threading.Lock()
 on_start = []                       # callables(run) called when a run is created (the GUI's autosave before a run)
 
@@ -225,6 +226,8 @@ class Run:
         self._event.set()
         t = threading.Thread(target=self._end_processes, name=f"stop-{self.tag}", daemon=True)
         self._stopper = t
+        with _active_lock:
+            _stopping.add(self)
         t.start()
         if wait:
             t.join(90)
@@ -240,6 +243,9 @@ class Run:
             kill_wsl_tag(d, self.tag)
         self._kill_windows()                 # anything a cancel started meanwhile
         _forget(self.tag)
+        with _active_lock:
+            _stopping.discard(self)
+            _active.discard(self)            # nothing left for the watchdog (also when no window ends it: tab closed)
 
     def wait_stopped(self, timeout=90):
         """Wait until the processes of a stopped run have been ended (tests)."""
@@ -257,6 +263,20 @@ class Run:
             _active.discard(self)
         if not self._event.is_set():
             _forget(self.tag)
+
+
+def wait_all_stopped(timeout=20.0):
+    """Wait (at most `timeout` s in all) until every stopped run's processes have been ended - the program calls this
+    before it exits, so a solver is not left running behind it."""
+    t_end = time.time() + timeout
+    with _active_lock:
+        runs = list(_stopping)
+    for r in runs:
+        t = getattr(r, "_stopper", None)
+        if t is not None:
+            t.join(max(0.0, t_end - time.time()))
+    with _active_lock:
+        return not _stopping
 
 
 def _alive(p):

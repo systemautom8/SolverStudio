@@ -53,9 +53,13 @@ STRUCT = {"static": "static", "frequency": "frequency", "dynamic": "dynamic", "h
 EXTRA = ["thermal_stress", "prestress_frequency"]          # the coupled chains of the New Study dialog
 
 
+T_START = time.time()
+
+
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     no_run = "--no-run" in sys.argv
+    profile_slow = "--profile-slow" in sys.argv
     limit = next((float(a.split("=", 1)[1]) for a in sys.argv if a.startswith("--limit=")), 420.0)
     QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
     app = QApplication(sys.argv)
@@ -209,10 +213,35 @@ def main():
     hb.timeout.connect(tick)
     hb.start()
 
+    def stall_watch():
+        """During a pause (no heartbeat for 1.5 s): every thread's stack into steps.log, once per pause - what the
+        window's thread is doing, and what holds it up."""
+        import faulthandler as _fh
+        dumped = None
+        while True:
+            time.sleep(0.25)
+            last = beat["last"]
+            if time.perf_counter() - last > 1.5 and dumped != last:
+                dumped = last
+                try:
+                    trace.write(f"--- the window has not answered for 1.5 s during {state.get('step', '?')}; every "
+                                f"thread:\n")
+                    trace.flush()
+                    _fh.dump_traceback(file=trace, all_threads=True)
+                    trace.write("---\n")
+                    trace.flush()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    from PySide6.QtCore import QEvent
+
     def pump(seconds=0.0, until=None, limit_s=600.0):
         t0 = time.time()
         while True:
             app.processEvents()
+            # what the program's running event loop does: objects given to deleteLater() (a closed tab, a closed
+            # panel) are deleted - processEvents() alone keeps them, and the test then grew to GBs and slowed down
+            app.sendPostedEvents(None, QEvent.DeferredDelete)
             if until is not None and until():
                 return True
             if time.time() - t0 >= (limit_s if until is not None else seconds):
@@ -229,6 +258,7 @@ def main():
     import faulthandler
     trace = open(os.path.join(OUT, "steps.log"), "w", encoding="utf-8")
     faulthandler.enable(trace)                       # a native crash leaves the Python stack in steps.log
+    threading.Thread(target=stall_watch, name="stall watch", daemon=True).start()
 
     def step(label, fn, keep=()):
         state["step"] = label
@@ -236,6 +266,12 @@ def main():
         trace.write(f"{time.strftime('%H:%M:%S')} {label}\n")   # the last line names the step that was running
         trace.flush()
         faulthandler.dump_traceback_later(240, repeat=False, file=trace)   # a step stuck for 4 min: every stack
+        prof = None
+        if profile_slow:                                # --profile-slow: where a slow step spent its time
+            import cProfile
+            prof = cProfile.Profile()
+            prof.enable()
+        t0 = time.perf_counter()
         try:
             fn()
         except Exception:  # noqa: BLE001 - an exception out of an action = a crash the user would see
@@ -245,6 +281,16 @@ def main():
         pump(0.05)
         close_stray(keep)
         pump(0.02)
+        if prof is not None:
+            prof.disable()
+            if time.perf_counter() - t0 > 1.5:
+                import io
+                import pstats
+                s = io.StringIO()
+                pstats.Stats(prof, stream=s).sort_stats("cumulative").print_stats(16)
+                trace.write(f"--- profile of the slow step {label} ({time.perf_counter() - t0:.2f} s):\n"
+                            + s.getvalue() + "\n")
+                trace.flush()
         faulthandler.cancel_dump_traceback_later()
 
     # ------------------------------------------------------------------ helpers over any study window
@@ -380,7 +426,7 @@ def main():
                     press_cancel(win, p)
             step(f"[{tag}] ready: {name} (Cancel)", cancel)
 
-    def abuse_tree(tag, win, modes=("last", "text"), menus=True):
+    def abuse_tree(tag, win, modes=("last", "text"), menus=True, ok=True):
         for path in tree_paths(win):
             for mode in modes:
                 def dbl(path=path, mode=mode):
@@ -394,8 +440,9 @@ def main():
                     if p is not None and results_panel(win) is not p:
                         set_faces(p, win, mode)
                         fill(p, mode)
-                        press_ok(p)
-                        app.processEvents()
+                        if ok:               # while a run goes: Cancel only (the run may end meanwhile, and an
+                            press_ok(p)      # OK would then rightly clear its new results)
+                            app.processEvents()
                         if panel_of(win) is p:
                             press_cancel(win, p)
                 step(f"[{tag}] tree {path} double-click ({mode})", dbl)
@@ -674,7 +721,7 @@ def main():
             if pump(until=lambda: running(win) or has_results(win), limit_s=60) and running(win):
                 reached.append("running")
                 trigger_all(tag, win, "running", include_run=True)
-                abuse_tree(tag, win, modes=("last",), menus=False)
+                abuse_tree(tag, win, modes=("last",), menus=False, ok=False)
                 t0 = time.time()
                 pump(until=lambda: not running(win), limit_s=limit)
                 if running(win):
@@ -736,6 +783,20 @@ def main():
     step("end: a new study still opens", lambda: end.update(ws=w._new_param("corrosion")))
     answers = alive["t"] and end.get("ws") is not None and w.isVisible()
     hb.stop()
+    # the rename abuse gave Flow / Drop-test studies a nonsense name, and those windows keep their results in a folder
+    # named after the study: remove the folders this test made that way (nothing else is touched)
+    junk = "".join(c if c.isalnum() or c in "-_" else "_" for c in NONSENSE)
+    docs = os.path.join(os.path.expanduser("~"), "Documents")
+    for root in ("FlowStudio Projects", "ImpactStudio Projects", "SolverStudio Projects"):
+        for dirpath, dirnames, _files in os.walk(os.path.join(docs, root)):
+            if dirpath.count(os.sep) - os.path.join(docs, root).count(os.sep) > 3:
+                dirnames[:] = []
+                continue
+            for dn in list(dirnames):
+                p = os.path.join(dirpath, dn)
+                if dn.startswith(junk[:12]) and os.path.getmtime(p) >= T_START - 5:
+                    shutil.rmtree(p, ignore_errors=True)
+                    dirnames.remove(dn)
     unexpected = [f for f in glob.glob(os.path.join(os.environ["SOLVERSTUDIO_REPORTS"], "report_*.txt"))
                   if "unexpected error" in open(f, encoding="utf-8", errors="replace").readline()]
     print()

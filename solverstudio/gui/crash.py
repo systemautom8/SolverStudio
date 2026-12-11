@@ -23,7 +23,8 @@ APP = "SolverStudio"
 MAX_REPORTS = 200                       # the oldest reports are deleted beyond this (small text files)
 _ring = collections.deque(maxlen=400)   # the program's last log lines (status, run log, Qt messages, user actions)
 _state = {"window": None, "busy": False, "shown": {}, "action": ("", 0.0), "notifier": None, "n": 0,
-          "installed": False, "in_handler": False}
+          "installed": False}
+_tls = threading.local()                # per thread: an error inside the handler itself is not handled again
 
 
 def base_dir():
@@ -223,9 +224,9 @@ def _box(msg):
 
 def handle(exc_type, exc, tb, where=None, thread_name=None):
     """An unexpected error: report, autosave, plain message. Never raises."""
-    if _state["in_handler"]:
+    if getattr(_tls, "busy", False):
         return ""
-    _state["in_handler"] = True
+    _tls.busy = True
     try:
         try:
             from ..core.runctl import Stopped
@@ -256,7 +257,7 @@ def handle(exc_type, exc, tb, where=None, thread_name=None):
     except Exception:  # noqa: BLE001
         return ""
     finally:
-        _state["in_handler"] = False
+        _tls.busy = False
 
 
 def report_exception(where, exc=None):

@@ -6,6 +6,7 @@ import csv
 import glob
 import os
 import re
+import threading
 
 import numpy as np
 
@@ -118,6 +119,8 @@ class Frames:
         self._cache = {}
         self.times = [self._read_time(f) for f in self.files]
         self._ranges = {}
+        self._stats = None                  # scan(): per plot, per frame (min, max, index of the max, source)
+        self._lock = threading.RLock()      # the results may be scanned in a worker thread (gui: results reading)
 
     def __len__(self):
         return len(self.files)
@@ -132,6 +135,10 @@ class Frames:
         return 0.0
 
     def mesh(self, i):
+        with self._lock:
+            return self._mesh(i)
+
+    def _mesh(self, i):
         import pyvista as pv
         if i not in self._cache:
             g = pv.read(self.files[i])
@@ -188,8 +195,11 @@ class Frames:
         return self._broken[i]
 
     def values(self, i, plot):
+        return self._values_of(self.mesh(i), plot)
+
+    @staticmethod
+    def _values_of(g, plot):
         label, unit, src, field, kind, scale = PLOTS[plot]
-        g = self.mesh(i)
         data = g.cell_data if src == "cell" else g.point_data
         if field not in data:
             return None, src
@@ -200,28 +210,45 @@ class Frames:
             a = a[:, kind]
         return a * scale, src
 
+    def scan(self):
+        """One pass over every frame: for every plot, per frame, its smallest and largest value and where the largest
+        is - all that range() and peak() need. They used to read every frame again for each plot and each call (the
+        frame cache holds 7): opening the results of a drop test read ~120 frame files in the window's thread and froze
+        it for 13.6 s, its report 16.7 s (tests/gui_abuse_all.py). The values are the same."""
+        with self._lock:
+            if self._stats is None:
+                st = {k: [] for k in PLOTS}
+                for i in range(len(self)):
+                    g = self._mesh(i)
+                    for k in PLOTS:
+                        v, src = self._values_of(g, k)
+                        if v is None or not len(v):
+                            st[k].append(None)
+                            continue
+                        kmax = int(np.argmax(v))
+                        st[k].append((float(np.min(v)), float(v[kmax]), kmax, src))
+                self._stats = st
+            return self._stats
+
     def range(self, plot):
         if plot not in self._ranges:
             lo, hi = np.inf, -np.inf
-            for i in range(len(self)):
-                v, _ = self.values(i, plot)
-                if v is not None and len(v):
-                    lo, hi = min(lo, float(np.min(v))), max(hi, float(np.max(v)))
+            for s in self.scan()[plot]:
+                if s is not None:
+                    lo, hi = min(lo, s[0]), max(hi, s[1])
             self._ranges[plot] = (lo, hi) if lo <= hi else (0.0, 1.0)
         return self._ranges[plot]
 
     def peak(self, plot):
-        """(max value, frame index, xyz location) across all frames."""
-        best = (-np.inf, 0, None)
-        for i in range(len(self)):
-            v, src = self.values(i, plot)
-            if v is None or not len(v):
-                continue
-            k = int(np.argmax(v))
-            if v[k] > best[0]:
-                g = self.mesh(i)
-                loc = g.cell_centers().points[k] if src == "cell" else g.points[k]
-                best = (float(v[k]), i, loc)
+        """(max value, frame index, xyz location) across all frames (the first frame that has it)."""
+        best, at = (-np.inf, 0, None), None
+        for i, s in enumerate(self.scan()[plot]):
+            if s is not None and s[1] > best[0]:
+                best, at = (s[1], i, None), s
+        if at is not None:
+            g = self.mesh(best[1])
+            k = at[2]
+            best = (best[0], best[1], g.cell_centers().points[k] if at[3] == "cell" else g.points[k])
         return best
 
 

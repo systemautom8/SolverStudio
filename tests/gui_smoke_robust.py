@@ -58,6 +58,10 @@ def main():
     w = gm.MainWindow()
     w.resize(1500, 900)
     w.show()
+    t0 = time.time()
+    while w._warm.is_alive() and time.time() - t0 < 180:     # the study windows load in the background at start
+        app.processEvents()
+        time.sleep(0.02)
     crash.install(w, app)
     app_hook = sys.excepthook
 
@@ -93,10 +97,13 @@ def main():
         ok &= bool(good)
         print(f"{'PASS' if good else 'FAIL'}  {name}" + (f"  ({text})" if text else ""), flush=True)
 
+    from PySide6.QtCore import QEvent
+
     def pump(seconds=0.3, until=None, limit=600):
         t0 = time.time()
         while time.time() - t0 < limit:
             app.processEvents()
+            app.sendPostedEvents(None, QEvent.DeferredDelete)    # as the program's event loop does (deleteLater)
             if until is not None and until():
                 return True
             if until is None and time.time() - t0 >= seconds:
