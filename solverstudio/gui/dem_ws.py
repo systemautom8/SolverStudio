@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import threading
-import traceback
 
 import numpy as np
 from PySide6.QtCore import Qt, Signal, QObject, QSize, QTimer
@@ -20,8 +19,10 @@ from PySide6.QtWidgets import (
 from impactstudio.gui.icons import icon
 from impactstudio.gui.panels import Panel, dspin
 from impactstudio.gui.viewer import Viewer
-from ..core import mesher, wsl
+from ..core import mesher, wsl, runctl
 from ..modules.dem import model as dm, run_dem
+from . import crash
+from .runguard import RunGuard, stop_button
 
 ENGINES = ("LIGGGHTS", "Yade")
 
@@ -190,6 +191,9 @@ class DemWorkspace(QMainWindow):
         self.verdict = None
         self.panel = None
         self.results_panel = None
+        self._guard = None                       # the run going on (RunGuard), None when idle
+        self._dlg = None
+        self.run_status = None                   # None (not run) | running | done | failed | stopped
         self.bridge = _Bridge()
         self.bridge.tess.connect(self._tess_done)
         self.bridge.done.connect(self._run_done)
@@ -245,7 +249,9 @@ class DemWorkspace(QMainWindow):
         it = QTreeWidgetItem(root, [f"Engines: {', '.join(engines_available()) or 'none installed'}"])
         it.setIcon(0, icon("settings"))
         lab = {"verified": " - VERIFIED", "disagree": " - UNVERIFIED (engines disagree)",
-               "single": " - single engine"}.get(self.verdict[0], "") if self.verdict else " (not run)"
+               "single": " - single engine"}.get(self.verdict[0], "") if self.verdict else \
+            {"running": " (running...)", "stopped": " - stopped", "failed": " - run failed"}.get(self.run_status,
+                                                                                                " (not run)")
         it = QTreeWidgetItem(root, ["Results" + lab])
         it.setIcon(0, icon("results"))
         it.setData(0, Qt.UserRole, "results")
@@ -261,7 +267,11 @@ class DemWorkspace(QMainWindow):
             self.show_results()
 
     def show_panel(self, p):
-        if self.tess is None:
+        if self.tess is None or self.is_running():
+            if self.is_running() and not getattr(self, "_quiet", False):
+                QMessageBox.information(self, "SolverStudio", "The study is running - stop the run (or wait for it "
+                                                              "to finish) before changing it.")
+            p.deleteLater()
             return
         self.close_results()
         self.close_panel()
@@ -284,6 +294,7 @@ class DemWorkspace(QMainWindow):
         self.close_panel()
         if ok:
             self.results, self.verdict = [], None
+            self.run_status = None
         self._tree()
         self.redraw()
 
@@ -300,7 +311,7 @@ class DemWorkspace(QMainWindow):
 
     def _tess_done(self, t, err):
         if t is None:
-            QMessageBox.warning(self, "SolverStudio", f"Could not load the geometry:\n{err}")
+            QMessageBox.warning(self, "SolverStudio", f"Could not load the geometry:\n{crash.plain(err)}")
             return
         self.tess = t
         self.redraw(reset=True)
@@ -319,12 +330,17 @@ class DemWorkspace(QMainWindow):
     def run(self):
         if self.tess is None:
             return
+        if self.is_running():
+            if not getattr(self, "_quiet", False):
+                QMessageBox.information(self, "SolverStudio", "The study is already running.")
+            return
         engines = engines_available()
         if not engines:
             QMessageBox.warning(self, "SolverStudio", "Neither LIGGGHTS nor Yade is installed in WSL.")
             return
         self.close_panel()
         self.close_results()
+        self.results, self.verdict = [], None
         dlg = QDialog(self)
         dlg.setWindowTitle(f"Running {self.study.name}")
         dlg.resize(720, 380)
@@ -333,38 +349,61 @@ class DemWorkspace(QMainWindow):
         bar = QProgressBar()
         bar.setRange(0, 0)
         v.addWidget(bar)
-        log = QPlainTextEdit()
-        log.setReadOnly(True)
-        v.addWidget(log, 1)
-        self.bridge.line.connect(log.appendPlainText)
+        log_view = QPlainTextEdit()
+        log_view.setReadOnly(True)
+        v.addWidget(log_view, 1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        stop_button(row, lambda: self._guard)
+        v.addLayout(row)
         self._dlg = dlg
+        g = self._guard = RunGuard(self, self.study.name, "dem")
+        g.line.connect(log_view.appendPlainText)
+        g.ended.connect(self._guard_ended)
+        self.run_status = "running"
+        self._tree()
+        import copy
+        study, tess, wd = copy.deepcopy(self.study), self.tess, self.workdir
 
-        def work():
-            try:
-                run_dem.write_inputs(self.study, self.tess, self.workdir)
-                self.bridge.line.emit(f"Time step {self.study.timestep():.3g} s (20 % of the Rayleigh time)")
-                res = []
-                for e in engines:
-                    self.bridge.line.emit(f"Running {e}...")
-                    r = run_dem.run(e, self.study, self.workdir)
-                    self.bridge.line.emit(f"  {e}: {r.seconds:.0f} s on {r.threads} core{'s' if r.threads > 1 else ''}, "
-                                          f"{int(r.retained()[-1])} particles remain")
-                    res.append(r)
-                self.bridge.done.emit(res, "")
-            except Exception as ex:  # noqa: BLE001
-                self.bridge.done.emit(None, f"{ex}\n{traceback.format_exc()[-1200:]}")
-        threading.Thread(target=work, daemon=True).start()
+        def work(log):
+            run_dem.write_inputs(study, tess, wd)
+            log(f"Time step {study.timestep():.3g} s (20 % of the Rayleigh time)")
+            res = []
+            for e in engines:
+                log(f"Running {e}...")
+                with runctl.stage(e):
+                    r = run_dem.run(e, study, wd)
+                log(f"  {e}: {r.seconds:.0f} s on {r.threads} core{'s' if r.threads > 1 else ''}, "
+                    f"{int(r.retained()[-1])} particles remain")
+                res.append(r)
+            return res
+        g.start(work)
         dlg.show()
 
+    # ------------------------------------------------------------------ run state (Stop, Run All, closing the tab)
+    def is_running(self):
+        return self._guard is not None and self._guard.running
+
+    def stop_run(self, reason="Stopped by the user"):
+        if self._guard is not None:
+            self._guard.stop(reason)
+
+    def _guard_ended(self, payload, status, msg):
+        self._guard = None
+        self.run_status = status
+        self.bridge.done.emit(payload if status == "done" else None, msg or "unknown error")
+
     def _run_done(self, res, err):
-        try:
-            self.bridge.line.disconnect()
-        except (RuntimeError, TypeError):
-            pass
-        self._dlg.close()
+        if self._dlg is not None:
+            self._dlg.close()
+            self._dlg = None
         if res is None:
-            if not getattr(self, "_quiet", False):     # Run All lists the failure instead
-                QMessageBox.warning(self, "SolverStudio", f"Run failed:\n{err}")
+            if self.run_status == "stopped":
+                self.statusBar().showMessage(f"{self.study.name}: stopped - {crash.plain(err)}", 15000)
+            else:
+                self.run_status = "failed"
+                crash.run_failed(self, self.study.name, err, quiet=getattr(self, "_quiet", False))
+            self._tree()
             return
         self.results = res
         self.verdict = verdict(self.study, res)

@@ -52,9 +52,11 @@ def distros():
 
 
 def run(distro, script, timeout=None):
-    """Run a bash script string (no shell expansion by wsl.exe itself)."""
-    return subprocess.run(["wsl.exe", "-d", distro, "--exec", "bash", "-c", script], capture_output=True,
-                          text=True, timeout=timeout, creationflags=NOWIN, errors="replace")
+    """Run a bash script string (no shell expansion by wsl.exe itself). Inside a study run the job's Linux processes
+    carry the run's tag, so Stop (and the hang watchdog) end exactly them (core/runctl.py)."""
+    from . import runctl
+    return runctl.run(["wsl.exe", "-d", distro, "--exec", "bash", "-c", script], capture_output=True,
+                      text=True, timeout=timeout, creationflags=NOWIN, errors="replace")
 
 
 def distro_for(prog, refresh=False):

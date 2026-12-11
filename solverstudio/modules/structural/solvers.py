@@ -136,6 +136,12 @@ def available_for(study):
 
 
 def run(name, study, mesh, workdir, log=None):
+    from ...core import runctl
+    with runctl.stage(name):                  # the hang watchdog's limit is this solver's
+        return _run(name, study, mesh, workdir, log)
+
+
+def _run(name, study, mesh, workdir, log=None):
     mod = ADAPTERS[name][0]
     if study.type == "fatigue":
         import copy

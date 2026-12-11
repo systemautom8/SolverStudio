@@ -50,6 +50,15 @@ def wsl_path(win_path: str) -> str:
     return f"/mnt/{drive[0].lower()}" + rest.replace("\\", "/")
 
 
+def _runctl():
+    """SolverStudio's run control (core/runctl.py), or None when FlowStudio runs on its own."""
+    try:
+        from solverstudio.core import runctl
+        return runctl
+    except ImportError:
+        return None
+
+
 def _wsl(distro, cmd, timeout=60):
     return subprocess.run(["wsl.exe", "-d", distro, "--exec", "bash", "-c", cmd], capture_output=True,
                           text=True, timeout=timeout, creationflags=NOWIN)
@@ -236,7 +245,7 @@ step solve {mpi if par else ''} foamRun {'-parallel' if par else ''}
 rm -rf processor*
 cat > esi_run <<'EOF'
 #!/bin/bash
-exec env -i HOME="$HOME" PATH="/usr/bin:/bin" ESI="{self.esi}" bash -c 'export CONDA_PREFIX="$ESI"; export PATH="$ESI/bin:$PATH"; source "$ESI/etc/conda/activate.d/openfoam_activate.sh"; exec "$@"' _ "$@"
+exec env -i HOME="$HOME" PATH="/usr/bin:/bin" ESI="{self.esi}" SOLVERSTUDIO_JOB="$SOLVERSTUDIO_JOB" bash -c 'export CONDA_PREFIX="$ESI"; export PATH="$ESI/bin:$PATH"; source "$ESI/etc/conda/activate.d/openfoam_activate.sh"; exec "$@"' _ "$@"
 EOF
 cat > esi_par <<'EOF'
 #!/bin/bash
@@ -284,6 +293,10 @@ echo "##DONE"
 """
 
     def start(self):
+        rc = _runctl()
+        if rc is not None:                  # the caller's run (if any) stays active in the job's thread
+            self.thread = rc.thread(self._run)
+            return
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
@@ -299,16 +312,33 @@ echo "##DONE"
             pass
         p = self._proc
         if p and p.poll() is None:
-            p.kill()
+            rc = _runctl()
+            if rc is not None:
+                rc._kill_tree(p)            # wsl.exe and its helper processes (by PID)
+            else:
+                p.kill()
 
     def _run(self):
         try:
             path = os.path.join(self.workdir, "run.sh")
+            try:                            # a process id left by an earlier run must never be what cancel() ends
+                os.remove(os.path.join(self.workdir, "run.pid"))
+            except OSError:
+                pass
             with open(path, "w", encoding="ascii", newline="\n") as fh:
                 fh.write(self.script())
             cmd = ["wsl.exe", "-d", self.install["distro"], "--exec", "setsid", "--wait", "bash", wsl_path(path)]
-            self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                          errors="replace", creationflags=NOWIN, stdin=subprocess.DEVNULL)
+            rc_ = _runctl()
+            if rc_ is not None:             # inside a run: tagged, recorded, refused once the run is stopped
+                run = rc_.current()
+                if run is not None:
+                    run.cancels.append(self.cancel)     # Stop also ends the job's process group in WSL
+                    run.stage = "OpenFOAM"              # the hang watchdog's limit
+                self._proc = rc_.popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                       errors="replace", creationflags=NOWIN, stdin=subprocess.DEVNULL)
+            else:
+                self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                              errors="replace", creationflags=NOWIN, stdin=subprocess.DEVNULL)
             step, done, failed, last_err = "copy", False, None, []
             weights = {"copy": 0.01, "features": 0.02, "background": 0.03, "decompose": 0.05, "snappy": 0.10,
                        "check": 0.25, "meshjoin": 0.26, "decompose2": 0.265, "init": 0.27, "solve": 0.28,
@@ -316,8 +346,11 @@ echo "##DONE"
             res = {}
             goals, fp = {}, None
             it = 0
+            rc_ = _runctl()
             for line in self._proc.stdout:
                 line = line.rstrip()
+                if rc_ is not None:
+                    rc_.touch()             # a sign of life for the hang watchdog
                 self.on_line(line)
                 m = _STEP.match(line)
                 if m:
@@ -387,6 +420,10 @@ echo "##DONE"
                          else f"Mesh created ({self.cells or '?'} cells)")
         except Exception as e:  # noqa: BLE001
             self.on_done(False, f"{type(e).__name__}: {e}")
+        except BaseException as e:          # SolverStudio's run control: the run was stopped
+            if type(e).__name__ != "Stopped":
+                raise
+            self.on_done(False, "Stopped by user")
 
 
 _LABEL = {"copy": "Copying the case into WSL", "features": "Extracting feature edges",

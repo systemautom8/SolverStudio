@@ -17,6 +17,15 @@ CANDIDATES = [
 ]
 
 
+def _runctl():
+    """SolverStudio's run control (core/runctl.py), or None when ImpactStudio runs on its own."""
+    try:
+        from solverstudio.core import runctl
+        return runctl
+    except ImportError:
+        return None
+
+
 def load_config() -> dict:
     try:
         with open(CONFIG, encoding="utf-8") as fh:
@@ -103,6 +112,14 @@ class Job:
         self.thread = None
 
     def start(self):
+        rc = _runctl()
+        if rc is not None:                  # the caller's run (if any) stays active in the job's thread
+            run = rc.current()
+            if run is not None:
+                run.cancels.append(self.cancel)
+                run.stage = "OpenRadioss"   # the hang watchdog's limit
+            self.thread = rc.thread(self._run)
+            return
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
@@ -110,7 +127,11 @@ class Job:
         self._cancel = True
         p = self._proc
         if p and p.poll() is None:
-            p.kill()
+            rc = _runctl()
+            if rc is not None:
+                rc._kill_tree(p)            # the solver and anything it started (by PID)
+            else:
+                p.kill()
 
     # ------------------------------------------------------------------
     def _exe(self, name):
@@ -119,12 +140,15 @@ class Job:
     def _stream(self, cmd, phase):
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
         env = environment(self.root, self.threads)
-        self._proc = subprocess.Popen(cmd, cwd=self.workdir, env=env, stdout=subprocess.PIPE,
-                                      stderr=subprocess.STDOUT, text=True, errors="replace",
-                                      creationflags=flags, stdin=subprocess.DEVNULL)
+        rc_ = _runctl()
+        self._proc = (rc_.popen if rc_ is not None else subprocess.Popen)(
+            cmd, cwd=self.workdir, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            errors="replace", creationflags=flags, stdin=subprocess.DEVNULL)
         errors = []
         for line in self._proc.stdout:
             line = line.rstrip()
+            if rc_ is not None:
+                rc_.touch()                 # a sign of life for the hang watchdog
             self.on_line(line)
             if line.strip().startswith("ERROR ID"):
                 errors.append(line.strip())
@@ -177,6 +201,10 @@ class Job:
             self.on_done(True, f"{n} result frames. {status}")
         except Exception as e:  # report, never crash the GUI thread
             self.on_done(False, f"{type(e).__name__}: {e}")
+        except BaseException as e:          # SolverStudio's run control: the run was stopped
+            if type(e).__name__ != "Stopped":
+                raise
+            self.on_done(False, "Stopped by user")
 
 
 def starter_ok(out_path, workdir, job) -> bool:
@@ -216,6 +244,8 @@ def engine_status(out_path: str) -> str:
 
 
 def convert_results(root, workdir, job, threads=1) -> int:
+    rc_ = _runctl()
+    _sub = rc_.run if rc_ is not None else subprocess.run        # inside a run: Stop ends the converters too
     env = environment(root, threads)
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     anims = sorted(f for f in glob.glob(os.path.join(workdir, f"{job}A[0-9][0-9][0-9]"))
@@ -224,13 +254,13 @@ def convert_results(root, workdir, job, threads=1) -> int:
     for a in anims:
         vtk = a + ".vtk"
         with open(vtk, "w") as fh:
-            subprocess.run([os.path.join(root, "exec", "anim_to_vtk_win64.exe"), os.path.basename(a)],
-                           cwd=workdir, env=env, stdout=fh, stderr=subprocess.DEVNULL, creationflags=flags)
+            _sub([os.path.join(root, "exec", "anim_to_vtk_win64.exe"), os.path.basename(a)],
+                 cwd=workdir, env=env, stdout=fh, stderr=subprocess.DEVNULL, creationflags=flags)
         if os.path.getsize(vtk) > 0:
             n += 1
     th = os.path.join(workdir, f"{job}T01")
     if os.path.exists(th):
-        subprocess.run([os.path.join(root, "exec", "th_to_csv_win64.exe"), os.path.basename(th)],
-                       cwd=workdir, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       creationflags=flags)
+        _sub([os.path.join(root, "exec", "th_to_csv_win64.exe"), os.path.basename(th)],
+             cwd=workdir, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+             creationflags=flags)
     return n

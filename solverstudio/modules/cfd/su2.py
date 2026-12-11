@@ -95,8 +95,10 @@ def make_mesh(study, plan, workdir, h_surf=None, log=None, also_msh=False):
     json.dump(job, open(jp, "w"))
     if os.path.exists(job["out"]):
         os.remove(job["out"])
-    p = subprocess.run([sys.executable, "-m", "solverstudio.modules.cfd.su2_mesh", jp], capture_output=True, text=True,
-                       cwd=root, creationflags=NOWIN)
+    from ...core import runctl              # inside a run: Stop ends the mesher too
+    with runctl.stage("meshing"):
+        p = runctl.run([sys.executable, "-m", "solverstudio.modules.cfd.su2_mesh", jp], capture_output=True,
+                       text=True, cwd=root, creationflags=NOWIN)
     if log:
         log(p.stdout[-2000:])
     if p.returncode != 0 or not os.path.exists(job["out"]):
@@ -377,14 +379,17 @@ def run(workdir, threads=8, on_line=None, _retry=False):
         raise RuntimeError("SU2 not found (expected in %USERPROFILE%\\SU2\\v8.6.0\\bin)")
     t0 = time.time()
     env = dict(os.environ, OMP_NUM_THREADS=str(threads))
-    with open(os.path.join(workdir, "su2.log"), "w") as log:
-        p = subprocess.Popen([exe, "-t", str(threads), "su2.cfg"], cwd=workdir, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, text=True, env=env, creationflags=NOWIN, errors="replace")
+    from ...core import runctl              # inside a run: Stop ends SU2, its lines are signs of life
+    with open(os.path.join(workdir, "su2.log"), "w") as log, runctl.stage("SU2"):
+        p = runctl.popen([exe, "-t", str(threads), "su2.cfg"], cwd=workdir, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True, env=env, creationflags=NOWIN, errors="replace")
         for line in p.stdout:
             log.write(line)
+            runctl.touch()
             if on_line:
                 on_line(line.rstrip())
         rc = p.wait()
+        runctl.checkpoint()                 # a stopped run ends here, not with "SU2 failed"
     if rc != 0:
         tail = open(os.path.join(workdir, "su2.log"), errors="replace").read()[-2500:]
         cfg_path = os.path.join(workdir, "su2.cfg")

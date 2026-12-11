@@ -6,7 +6,6 @@ from __future__ import annotations
 import csv
 import os
 import threading
-import traceback
 
 import numpy as np
 from PySide6.QtCore import Qt, Signal, QObject, QSize
@@ -21,10 +20,12 @@ from PySide6.QtWidgets import (QCheckBox,
 from impactstudio.gui.icons import icon
 from impactstudio.gui.panels import Panel, dspin
 from impactstudio.gui.viewer import Viewer
-from ..core import mesher
+from ..core import mesher, runctl
 from ..modules.optics import illum_model as M, illum_scene as S, illum_trace as TR, illum_mitsuba as MI
 from ..modules.optics import illum_example as EX
 from ..modules.optics import illum_ies as IES, illum_spectra as SP
+from . import crash
+from .runguard import RunGuard, stop_button
 
 CURVATURE = 180          # elements per full circle on curved faces (2 degrees): lens and reflector shapes
 MIN_RATIO = 0.002        # smallest facet = 0.2 % of the picking size, so small lenses get their own facets
@@ -500,6 +501,8 @@ class IllumWorkspace(QMainWindow):
         self.results_panel = None
         self._quiet = False
         self._dlg = None
+        self._guard = None                       # the run going on (RunGuard), None when idle
+        self.run_status = None                   # None (not run) | running | done | failed | stopped
         self.bridge = _Bridge()
         self.bridge.tess.connect(self._tess_done)
         self.bridge.done.connect(self._run_done)
@@ -561,7 +564,7 @@ class IllumWorkspace(QMainWindow):
     def _tess_done(self, t, err):
         if t is None:
             if not self._quiet:
-                QMessageBox.warning(self, "SolverStudio", f"Could not load the geometry:\n{err}")
+                QMessageBox.warning(self, "SolverStudio", f"Could not load the geometry:\n{crash.plain(err)}")
             return
         self.tess = t
         st = self.study
@@ -609,7 +612,9 @@ class IllumWorkspace(QMainWindow):
         it.setIcon(0, icon("settings"))
         lab = {"verified": " - VERIFIED", "disagree": " - UNVERIFIED (solvers disagree)",
                "noisy": " - UNVERIFIED (too few rays to check)",
-               "single": " - single solver"}.get(self.verdict[0], "") if self.verdict else " (not run)"
+               "single": " - single solver"}.get(self.verdict[0], "") if self.verdict else \
+            {"running": " (running...)", "stopped": " - stopped", "failed": " - run failed"}.get(self.run_status,
+                                                                                                " (not run)")
         it = QTreeWidgetItem(root, ["Results" + lab])
         it.setIcon(0, icon("results"))
         it.setData(0, Qt.UserRole, ("results", 0))
@@ -667,6 +672,8 @@ class IllumWorkspace(QMainWindow):
         m.exec(self.tree.viewport().mapToGlobal(pos))
 
     def delete(self, kind, i):
+        if self.is_running():
+            return
         lst = self._items(kind)
         if lst is not None and 0 <= i < len(lst):
             lst.pop(i)
@@ -677,7 +684,10 @@ class IllumWorkspace(QMainWindow):
 
     # ------------------------------------------------------------------ panels
     def show_panel(self, p):
-        if self.tess is None or p is None:
+        if self.tess is None or p is None or self.is_running():
+            if self.is_running() and not self._quiet:
+                QMessageBox.information(self, "SolverStudio", "The study is running - stop the run (or wait for it "
+                                                              "to finish) before changing it.")
             if p is not None:
                 p.deleteLater()
             return
@@ -708,6 +718,7 @@ class IllumWorkspace(QMainWindow):
         self.close_panel()
         if ok:
             self.results, self.verdict, self.outcome = [], None, None
+            self.run_status = None
         self._tree()
         self.redraw()
 
@@ -801,6 +812,10 @@ class IllumWorkspace(QMainWindow):
             if not self._quiet:
                 QMessageBox.information(self, "SolverStudio", "The geometry is still loading.")
             return
+        if self.is_running():
+            if not self._quiet:
+                QMessageBox.information(self, "SolverStudio", "The study is already running.")
+            return
         self.close_panel()
         self.close_results()
         try:
@@ -822,43 +837,67 @@ class IllumWorkspace(QMainWindow):
         bar = QProgressBar()
         bar.setRange(0, 0)
         v.addWidget(bar)
-        log = QPlainTextEdit()
-        log.setReadOnly(True)
-        v.addWidget(log, 1)
-        self.bridge.line.connect(log.appendPlainText)
+        log_view = QPlainTextEdit()
+        log_view.setReadOnly(True)
+        v.addWidget(log_view, 1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        stop_button(row, lambda: self._guard)
+        v.addLayout(row)
         self._dlg = dlg
+        self.results, self.verdict = [], None
+        g = self._guard = RunGuard(self, st.name, "illum")
+        g.line.connect(log_view.appendPlainText)
+        g.ended.connect(self._guard_ended)
+        self.run_status = "running"
+        self._tree()
+        wd = self.workdir
+        rays, seed, pol = int(st.rays), int(st.seed), bool(getattr(st, "polarized", False))
 
-        def work():
-            try:
-                pol = bool(getattr(st, "polarized", False))
-                res = [TR.run(sc, int(st.rays), seed=int(st.seed), record_paths=400, log=self.bridge.line.emit,
-                              polarized=pol)]
-                if MI.available():
-                    gpu = MI.gpu_available()          # a child process, once per session (never Mitsuba in here)
-                    self.bridge.line.emit("Mitsuba light tracer (independent check)" +
-                                          (f" on the graphics card ({MI.gpu_name()})..." if gpu else
-                                           " on the processor..."))
-                    # on the card the check is cheap: as many rays as SolverStudio's own (a tighter cross-check)
-                    res.append(MI.run(sc, int(st.rays) if gpu else n_mi, seed=int(st.seed), workdir=self.workdir,
-                                      log=self.bridge.line.emit, device="gpu" if gpu else "cpu", polarized=pol))
-                self.bridge.done.emit((sc, res), "")
-            except Exception as ex:  # noqa: BLE001
-                self.bridge.done.emit(None, f"{ex}\n{traceback.format_exc()[-1500:]}")
-        threading.Thread(target=work, daemon=True).start()
+        def work(log):
+            with runctl.stage("SolverStudio light tracer"):
+                res = [TR.run(sc, rays, seed=seed, record_paths=400, log=log, polarized=pol)]
+            if MI.available():
+                gpu = MI.gpu_available()          # a child process, once per session (never Mitsuba in here)
+                log("Mitsuba light tracer (independent check)" +
+                    (f" on the graphics card ({MI.gpu_name()})..." if gpu else " on the processor..."))
+                # on the card the check is cheap: as many rays as SolverStudio's own (a tighter cross-check)
+                with runctl.stage("Mitsuba"):
+                    res.append(MI.run(sc, rays if gpu else n_mi, seed=seed, workdir=wd, log=log,
+                                      device="gpu" if gpu else "cpu", polarized=pol))
+            return (sc, res)
+        g.start(work)
         dlg.show()
 
+    # ------------------------------------------------------------------ run state (Stop, Run All, closing the tab)
+    def is_running(self):
+        return self._guard is not None and self._guard.running
+
+    def stop_run(self, reason="Stopped by the user"):
+        if self._guard is not None:
+            self._guard.stop(reason)
+
+    def _guard_ended(self, payload, status, msg):
+        self._guard = None
+        self.run_status = status
+        self.bridge.done.emit(payload if status == "done" else None, msg or "unknown error")
+
     def _run_done(self, payload, err):
-        try:
-            self.bridge.line.disconnect()
-        except (RuntimeError, TypeError):
-            pass
         if self._dlg is not None:
             self._dlg.close()
             self._dlg = None
         if payload is None:
-            self.outcome = ("failed", (err or "unknown error").strip().splitlines()[0])
-            if not self._quiet and self.tess is not None and err and "Traceback" in err:
-                QMessageBox.warning(self, "SolverStudio", f"Run failed:\n{err}")
+            reason = crash.plain(err or "unknown error")
+            if self.run_status == "stopped":
+                self.outcome = ("stopped", reason.splitlines()[0])
+                self.statusBar().showMessage(f"{self.study.name}: stopped - {reason}", 15000)
+            elif self.run_status in ("running", "failed"):
+                self.run_status = "failed"
+                self.outcome = ("failed", reason.splitlines()[0])
+                crash.run_failed(self, self.study.name, err, quiet=self._quiet)
+            else:                                 # refused before it started (the message was shown by run())
+                self.outcome = ("failed", reason.splitlines()[0])
+            self._tree()
             return
         self.scene, self.results = payload
         self.verdict = M.verdict(self.scene, self.results)

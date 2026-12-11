@@ -27,19 +27,56 @@ from .results_ui import ResultsPanel, GraphDialog
 APP = "ImpactStudio"
 
 
+def _runctl():
+    """SolverStudio's run control (Stop ends only the run's own processes; the hang watchdog), or None when
+    ImpactStudio runs on its own."""
+    try:
+        from solverstudio.core import runctl
+        return runctl
+    except ImportError:
+        return None
+
+
+def _plain(text):
+    """An error message without Python traceback lines (SolverStudio's crash.plain when it is there)."""
+    try:
+        from solverstudio.gui import crash
+        return crash.plain(text)
+    except ImportError:
+        return str(text)
+
+
+def _alive(*objs):
+    """False once a window or dialog has been deleted (its tab was closed while the run was still reporting)."""
+    try:
+        from shiboken6 import isValid
+        return all(o is not None and isValid(o) for o in objs)
+    except ImportError:
+        return True
+
+
 class Worker(QThread):
     ok = Signal(object)
     fail = Signal(str)
 
-    def __init__(self, fn, *a):
+    def __init__(self, fn, *a, run=None):
         super().__init__()
-        self.fn, self.a = fn, a
+        self.fn, self.a, self.run_ = fn, a, run
 
     def run(self):
+        rc = _runctl()
         try:
-            self.ok.emit(self.fn(*self.a))
+            if rc is not None and self.run_ is not None:
+                with rc.active(self.run_):      # its processes belong to the run: Stop ends them
+                    self.ok.emit(self.fn(*self.a))
+            else:
+                self.ok.emit(self.fn(*self.a))
         except Exception as e:  # noqa: BLE001 - surfaced to the user
             self.fail.emit(f"{e}")
+        except BaseException as e:              # SolverStudio's run control: the run was stopped
+            if type(e).__name__ != "Stopped":
+                raise
+            self.fail.emit("Stopped by the user")
 
 
 class JobBridge(QObject):
@@ -141,6 +178,8 @@ class MainWindow(QMainWindow):
         self.dirty = False
         self._workers = []
         self._job = None
+        self._run = None                   # the run going on (runctl.Run): meshing, the solver, the cross-check
+        self.run_status = None             # None | running | done | failed | stopped
         self._probe = None
 
         self.viewer = Viewer(self)
@@ -362,7 +401,18 @@ class MainWindow(QMainWindow):
     def workdir(self):
         return self.study.work_dir(self.project_path)
 
+    def _busy(self):
+        """True (and says so, unless Run All is going) while the study runs: it is not changed under a run."""
+        if self.is_running():
+            if getattr(self, "_queue_cb", None) is None:
+                QMessageBox.information(self, APP, "The study is running - stop the run (or wait for it to finish) "
+                                                   "before changing it.")
+            return True
+        return False
+
     def _need_study(self):
+        if self._busy():
+            return False
         if self.study is None:
             QMessageBox.information(self, APP, "Create a study first (New Study).")
             return False
@@ -476,6 +526,10 @@ class MainWindow(QMainWindow):
             it = QTreeWidgetItem(r, ["Graphs"])
             it.setIcon(0, icon("graph"))
             it.setData(0, Qt.UserRole, ("graphs",))
+        elif getattr(self, "run_status", None) in ("running", "stopped", "failed"):
+            r = QTreeWidgetItem(root, ["Results" + {"running": " (running...)", "stopped": " - stopped",
+                                                    "failed": " - run failed"}[self.run_status]])
+            r.setIcon(0, icon("results"))
         t.expandAll()
         self._update_actions()
 
@@ -566,10 +620,14 @@ class MainWindow(QMainWindow):
             m.exec(self.tree.viewport().mapToGlobal(pos))
 
     def _delete(self, kind, i):
+        if self._busy():
+            return
         (self.study.fixtures if kind == "fixture" else self.study.loads).pop(i)
         self._mark()
 
     def _toggle_body(self, b):
+        if self._busy():
+            return
         b.include = not b.include
         self._mark()
 
@@ -581,6 +639,8 @@ class MainWindow(QMainWindow):
             self._mark(results_stale=False)
 
     def _change_type(self):
+        if self._busy():
+            return
         from PySide6.QtWidgets import QInputDialog
         keys = list(model.STUDY_TYPES)
         lab, ok = QInputDialog.getItem(self, "Study type", "Type", [model.STUDY_TYPES[k] for k in keys],
@@ -690,7 +750,7 @@ class MainWindow(QMainWindow):
 
     # ================================================================== study lifecycle
     def new_study(self):
-        if not self._maybe_save():
+        if self._busy() or not self._maybe_save():
             return
         dlg = panels.NewStudyDialog(self)
         if not dlg.exec():
@@ -705,7 +765,7 @@ class MainWindow(QMainWindow):
         self.load_geometry(new=True)
 
     def load_example(self, kind):
-        if not self._maybe_save():
+        if self._busy() or not self._maybe_save():
             return
         exdir = os.path.join(os.path.expanduser("~"), "Documents", "ImpactStudio Projects", "Examples")
         os.makedirs(exdir, exist_ok=True)
@@ -781,6 +841,8 @@ class MainWindow(QMainWindow):
 
         def ok(md):
             QApplication.restoreOverrideCursor()
+            if not _alive(self) or self.study is not st:   # the tab was closed / another study opened meanwhile
+                return
             self.tess = md
             if new or not st.bodies:
                 mat = materials.get(materials.DEFAULT).to_dict()
@@ -804,7 +866,9 @@ class MainWindow(QMainWindow):
 
         def fail(msg):
             QApplication.restoreOverrideCursor()
-            QMessageBox.critical(self, APP, f"Could not load the geometry:\n\n{msg}")
+            if not _alive(self) or self.study is not st:
+                return
+            QMessageBox.critical(self, APP, f"Could not load the geometry:\n\n{_plain(msg)}")
             self.statusBar().showMessage("Geometry failed to load")
 
         self._start(w, ok, fail)
@@ -829,16 +893,27 @@ class MainWindow(QMainWindow):
             return
         wd = self.workdir()
         dlg = RunDialog(self, "Meshing")
-        dlg.stop.setEnabled(False)
         dlg.set_progress(0.0, "Meshing with Gmsh...")
         dlg.bar.setRange(0, 0)
         mr, curv = panels.MeshControls.gmsh_args(getattr(st.mesh, "mesher", "blended"), st.mesh.size_mm,
                                                  st.mesh.min_size_ratio * st.mesh.size_mm,
                                                  getattr(st.mesh, "circle", 12), 0.2)
-        w = Worker(mesher.run_mesher, model.asdict(st.geometry), "mesh", st.mesh.size_mm, mr, wd, None, curv)
+        rc = _runctl()
+        run = self._run = rc.Run(f"{st.name}: meshing", "impact") if rc is not None else None
+        self.run_status = "running"
+        if run is not None:
+            dlg.stop.clicked.connect(lambda: run.stop("Stopped by the user"))
+        else:
+            dlg.stop.setEnabled(False)
+        w = Worker(mesher.run_mesher, model.asdict(st.geometry), "mesh", st.mesh.size_mm, mr, wd, None, curv, run=run)
 
         def ok(md):
+            if not _alive(self, dlg):                 # the tab was closed meanwhile
+                return
             dlg.accept()
+            if run is not None and run.stopped:      # the mesh came in just after Stop
+                return fail("Stopped by the user")
+            self._end_run(None)
             self.mesh = md
             self.frames = None
             self.dirty = True
@@ -850,10 +925,20 @@ class MainWindow(QMainWindow):
                 then()
 
         def fail(msg):
+            if not _alive(self, dlg):
+                return
             dlg.accept()
+            stopped = run is not None and run.stopped
+            self._end_run("stopped" if stopped else "failed")
             cb = getattr(self, "_queue_cb", None)
+            msg = _plain(msg)
             if cb:                                     # Run All: listed in the summary, no pop-up
-                return cb("error", "meshing failed: " + str(msg).strip().splitlines()[-1])
+                return cb("stopped" if stopped else "error",
+                          ("meshing stopped" if stopped else "meshing failed: ") +
+                          ("" if stopped else msg.strip().splitlines()[-1]))
+            if stopped:
+                self.statusBar().showMessage("Meshing stopped", 15000)
+                return
             QMessageBox.critical(self, APP, f"Meshing failed:\n\n{msg}\n\nTry a larger or smaller element size, "
                                  "or check that the CAD is a closed solid.")
 
@@ -1013,6 +1098,41 @@ class MainWindow(QMainWindow):
                          f"Smallest element near ({p[0]:.2f}, {p[1]:.2f}, {p[2]:.2f}) mm.")
         return "\n".join(lines), est
 
+    # ------------------------------------------------------------------ run state (Stop, Run All, closing the tab)
+    def is_running(self):
+        return self._run is not None or self._job is not None
+
+    def stop_run(self, reason="Stopped by the user"):
+        """Stop the meshing, the solver or the cross-check that follows it: only their own processes."""
+        if self._run is not None:
+            self._run.stop(reason)
+        elif self._job is not None:
+            self._job[0].cancel()
+
+    def _end_run(self, status):
+        run, self._run = self._run, None
+        if status is not None:
+            self.run_status = status
+        if run is not None:
+            run.end()
+        self._rebuild_tree()
+
+    def _watch_hang(self, run, on_hung):
+        """Poll the hang watchdog's verdict for this run (it stops the processes; the window says why)."""
+        from PySide6.QtCore import QTimer
+        t = QTimer(self)
+        t.setInterval(1000)
+
+        def poll():
+            if run.state == "hung":
+                t.stop()
+                on_hung()
+            elif run.state != "running" or self._run is not run:
+                t.stop()
+        t.timeout.connect(poll)
+        t.start()
+        self._hang_timer = t
+
     def run_study(self):
         if not self._need_study():
             return
@@ -1063,14 +1183,34 @@ class MainWindow(QMainWindow):
         bridge.line.connect(dlg.log.appendPlainText)
         bridge.progress.connect(dlg.set_progress)
         bridge.remaining.connect(dlg.set_remaining)
+        rc = _runctl()
+        run = self._run = rc.Run(self.study.name, "impact") if rc is not None else None
+        self.run_status = "running"
+        self._rebuild_tree()
+        once = {}
 
         def finished(ok, msg):
+            if once or not _alive(self, dlg):          # once; never into a closed tab
+                return
+            once["done"] = True
+            if run is not None and run.state == "hung":
+                ok, msg = False, run.reason
+            stopped = (not ok) and run is not None and run.state == "stopped"
+            msg = _plain(msg)
             dlg.stop.setEnabled(False)
             dlg.close_btn.setEnabled(True)
             dlg.bar.setValue(1000 if ok else dlg.bar.value())
-            dlg.msg.setText(("Solver completed. " if ok else "Solver did not complete. ") + msg.splitlines()[0])
+            dlg.msg.setText(("Solver completed. " if ok else "Stopped. " if stopped else "Solver did not complete. ")
+                            + msg.splitlines()[0])
             self.log(msg)
             self._job = None
+            if not ok:
+                self._end_run("stopped" if stopped else "failed")
+            if stopped:
+                dlg.reject()
+                if queue_cb:
+                    queue_cb("stopped", msg.splitlines()[0])
+                return
             if ok:
                 dlg.accept()
                 self._load_results()
@@ -1088,17 +1228,29 @@ class MainWindow(QMainWindow):
                          on_line=bridge.line.emit, on_progress=bridge.progress.emit, on_done=bridge.done.emit,
                          on_remaining=bridge.remaining.emit)
         self._job = (job, bridge)
-        dlg.stop.clicked.connect(job.cancel)
+        dlg.stop.clicked.connect(self.stop_run)
         self.log(f"Run started in {wd}  (end time {t_end:.4g} ms, {self.mesh.summary()})")
-        job.start()
+        if run is not None:
+            with rc.active(run):                       # the solver's processes belong to the run
+                job.start()
+            self._watch_hang(run, lambda: (bridge.done.emit(False, run.reason) if self._job is not None else
+                                           self._set_cross(("failed", [], run.reason))))
+        else:
+            job.start()
         dlg.show()
 
     # ------------------------------------------------------------- second solver (SolverStudio rule 1)
     def _set_cross(self, cross):
+        if not _alive(self):                           # the tab was closed meanwhile
+            return
+        if cross[0] != "running" and self._run is None and self.cross is not None and self.cross[0] != "running":
+            return            # a late report (the check's thread ending after the watchdog had already stopped it)
         self.cross = cross
         if self.results_panel is not None and hasattr(self.results_panel, "set_cross"):
             self.results_panel.set_cross(cross)
         self.log("Cross-check: " + cross[0] + (" - " + cross[2] if cross[2] else ""))
+        if cross[0] != "running" and self._run is not None:
+            self._end_run("done")                      # the OpenRadioss result stands whatever the check says
         cb = getattr(self, "_queue_cb", None)
         if cb and cross[0] != "running":
             cb(cross[0], str(cross[2] or ""))
@@ -1132,9 +1284,13 @@ class MainWindow(QMainWindow):
             bridge.done.connect(self._set_cross)
             bridge.line.connect(self.log)
 
+        rc = _runctl()
+        run = self._run
+        log = rc.logger(bridge.line.emit, run) if rc is not None and run is not None else bridge.line.emit
+
         def work():
             try:
-                r = explicit.run(study, mesh, log=bridge.line.emit)
+                r = explicit.run(study, mesh, log=log)
                 tr, ir = crosscheck.radioss_history(wd)
                 w = crosscheck.common_window(r["t"], tr)
                 a = crosscheck.metrics_explicit(r, w)
@@ -1148,7 +1304,14 @@ class MainWindow(QMainWindow):
                 bridge.done.emit((status, rows, info))
             except Exception as e:  # noqa: BLE001
                 bridge.done.emit(("failed", [], f"{type(e).__name__}: {e}"))
-        threading.Thread(target=work, daemon=True).start()
+            except BaseException as e:          # SolverStudio's run control: the run was stopped
+                if type(e).__name__ != "Stopped":
+                    raise
+                bridge.done.emit(("stopped", [], "the cross-check was stopped"))
+        if rc is not None and run is not None:
+            rc.thread(work, run, name="impact cross-check")
+        else:
+            threading.Thread(target=work, daemon=True).start()
 
     def _load_results(self, quiet=False):
         wd = self.workdir()
@@ -1402,7 +1565,7 @@ Check that hourglass energy stays a small fraction of internal energy.</p></body
         return True
 
     def open_project(self, path=None):
-        if not self._maybe_save():
+        if self._busy() or not self._maybe_save():
             return
         if not path:
             d = self.settings.value("last_dir", os.path.join(os.path.expanduser("~"), "Documents"))
@@ -1437,11 +1600,11 @@ Check that hourglass energy stays a small fraction of internal energy.</p></body
                 self.recent_menu.addAction(r, lambda rr=r: self.open_project(rr))
 
     def closeEvent(self, e):
-        if self._job is not None:
+        if self.is_running():
             if QMessageBox.question(self, APP, "A run is in progress. Stop it and exit?") != QMessageBox.Yes:
                 e.ignore()
                 return
-            self._job[0].cancel()
+            self.stop_run()
         if not self._maybe_save():
             e.ignore()
             return

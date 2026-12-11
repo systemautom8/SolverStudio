@@ -1,6 +1,7 @@
 """FlowStudio main window (SOLIDWORKS Flow Simulation-style workflow)."""
 from __future__ import annotations
 
+import contextlib
 import html
 import os
 import sys
@@ -24,6 +25,34 @@ from .results_ui import ResultsPanel
 from .viewer import Viewer
 
 APP = "FlowStudio"
+
+
+def _runctl():
+    """SolverStudio's run control (Stop ends only the run's own processes; the hang watchdog), or None when
+    FlowStudio runs on its own."""
+    try:
+        from solverstudio.core import runctl
+        return runctl
+    except ImportError:
+        return None
+
+
+def _plain(text):
+    """An error message without Python traceback lines (SolverStudio's crash.plain when it is there)."""
+    try:
+        from solverstudio.gui import crash
+        return crash.plain(text)
+    except ImportError:
+        return str(text)
+
+
+def _alive(*objs):
+    """False once a window or dialog has been deleted (its tab was closed while the run was still reporting)."""
+    try:
+        from shiboken6 import isValid
+        return all(o is not None and isValid(o) for o in objs)
+    except ImportError:
+        return True
 
 
 class Bridge(QObject):
@@ -162,6 +191,8 @@ class MainWindow(QMainWindow):
         self.panel = None
         self.results_panel = None
         self._job = None
+        self._run = None                    # the run going on (runctl.Run), from Run until the SU2 check has ended
+        self.run_status = None              # None | running | done | failed | stopped
         self.bridge = Bridge()
         self.bridge.tess.connect(self._tess_done)
 
@@ -351,7 +382,9 @@ class MainWindow(QMainWindow):
         it = QTreeWidgetItem(root, [f"Calculation Control: up to {st.solve.max_iterations} iterations"])
         it.setIcon(0, icon("settings"))
         it.setData(0, Qt.UserRole, ("solve", None))
-        r = QTreeWidgetItem(root, ["Results" + ("" if self.res else " (not run yet)")])
+        r = QTreeWidgetItem(root, ["Results" + (" (running...)" if self.is_running() and not self.res else "" if self.res
+                                              else {"stopped": " - stopped", "failed": " - run failed"}.get(
+                                                  self.run_status, " (not run yet)"))])
         r.setIcon(0, icon("results"))
         r.setData(0, Qt.UserRole, ("results", None))
         self.tree.expandAll()
@@ -376,6 +409,8 @@ class MainWindow(QMainWindow):
         m.exec(self.tree.viewport().mapToGlobal(pos))
 
     def _delete_bc(self, i):
+        if self._busy():
+            return
         self.study.boundaries.pop(i)
         self._mark()
 
@@ -387,7 +422,18 @@ class MainWindow(QMainWindow):
                             f" - {self.study.name if self.study else ''}")
 
     # ================================================================== study / geometry
+    def _busy(self):
+        """True (and says so, unless Run All is going) while the study runs: it is not changed under a run."""
+        if self.is_running():
+            if getattr(self, "_queue_cb", None) is None:
+                QMessageBox.information(self, APP, "The study is running - stop the run (or wait for it to finish) "
+                                                   "before changing it.")
+            return True
+        return False
+
     def _need_study(self):
+        if self._busy():
+            return False
         if self.study is None:
             QMessageBox.information(self, APP, "Create a study first (New Study).")
             return False
@@ -397,7 +443,7 @@ class MainWindow(QMainWindow):
         return True
 
     def new_study(self):
-        if not self._maybe_save():
+        if self._busy() or not self._maybe_save():
             return
         d = NewStudyDialog(self)
         if d.exec() != QDialog.Accepted:
@@ -429,7 +475,7 @@ class MainWindow(QMainWindow):
 
     def _tess_done(self, t, err):
         if t is None:
-            QMessageBox.warning(self, APP, f"Could not load the geometry:\n\n{err}")
+            QMessageBox.warning(self, APP, f"Could not load the geometry:\n\n{_plain(err)}")
             self.statusBar().showMessage("Geometry failed")
             return
         self.tess = t
@@ -539,7 +585,7 @@ class MainWindow(QMainWindow):
             self.show_panel(SolvePanel(self))
 
     def edit_fluid(self):
-        if self.study is None:
+        if self.study is None or self._busy():
             return
         if FluidDialog(self, self.study).exec() == QDialog.Accepted:
             self._mark()
@@ -571,6 +617,10 @@ class MainWindow(QMainWindow):
     def run_study(self):
         if not self._need_study():
             return
+        if self.is_running():
+            if getattr(self, "_queue_cb", None) is None:
+                QMessageBox.information(self, APP, "The study is already running.")
+            return
         inst = self._check_openfoam(quiet=False)
         if not inst:
             return
@@ -595,11 +645,28 @@ class MainWindow(QMainWindow):
         holder = {}
 
         def finished(ok, msg):
+            if holder.get("finished") or not _alive(self, dlg):   # once; never into a closed tab
+                return
+            holder["finished"] = True
             dlg.stop.setEnabled(False)
             dlg.close_btn.setEnabled(True)
             dlg.clock.stop()
             self._job = None
+            run = self._run
+            if run is not None and run.state == "hung":
+                ok, msg = False, run.reason
+            stopped = (not ok) and run is not None and run.state == "stopped"
+            msg = _plain(msg)
             self.log(msg)
+            if not ok:
+                self._end_run("stopped" if stopped else "failed")
+            if stopped:
+                dlg.msg.setText("Stopped. " + msg.splitlines()[0])
+                cb = getattr(self, "_queue_cb", None)
+                dlg.reject()
+                if cb:
+                    cb("stopped", msg.splitlines()[0])
+                return
             if ok:
                 dlg.bar.setValue(1000)
                 dlg.msg.setText("Solver finished. " + msg)
@@ -619,12 +686,17 @@ class MainWindow(QMainWindow):
                 else:
                     QMessageBox.warning(dlg, APP, msg)
         br.done.connect(finished)
+        rc = _runctl()
+        run = self._run = rc.Run(st.name, "flow") if rc is not None else None
+        self.run_status = "running"
+        self._rebuild_tree()
 
         def work():
             try:
                 br.progress.emit(0.0, "Preparing geometry and case...")
-                surf, pl, n = pipeline.prepare(st, wd, inst, tess=self.tess,
-                                               log=lambda s: None)
+                with (rc.stage("meshing") if rc is not None else contextlib.nullcontext()):
+                    surf, pl, n = pipeline.prepare(st, wd, inst, tess=self.tess,
+                                                   log=lambda s: None)
                 holder["plan"] = pl
                 holder["surf"] = surf
                 br.line.emit(f"Plan: cell {pl['cell_mm']:.3g} mm, about {pl['est_cells']:,.0f} cells, "
@@ -636,15 +708,60 @@ class MainWindow(QMainWindow):
                 job._run()
             except Exception as e:  # noqa: BLE001
                 br.done.emit(False, f"{type(e).__name__}: {e}")
+            except BaseException as e:          # SolverStudio's run control: the run was stopped
+                if type(e).__name__ != "Stopped":
+                    raise
+                br.done.emit(False, "Stopped by user")
 
         def stop():
+            if run is not None:
+                run.stop("Stopped by the user")    # ends only this run's processes (the job's cancel is one)
             j = holder.get("job")
             if j:
                 j.cancel()
         dlg.stop.clicked.connect(stop)
         self._run_bridge = br
-        threading.Thread(target=work, daemon=True).start()
+        self._run_dlg = dlg
+        if rc is not None:
+            rc.thread(work, run)
+            self._watch_hang(run, lambda: br.done.emit(False, run.reason))
+        else:
+            threading.Thread(target=work, daemon=True).start()
         dlg.show()
+
+    # ------------------------------------------------------------------ run state (Stop, Run All, closing the tab)
+    def is_running(self):
+        return self._run is not None or self._job is not None
+
+    def stop_run(self, reason="Stopped by the user"):
+        """Stop the run, or the SU2 check that follows it: only their own processes."""
+        run = self._run
+        if run is not None:
+            run.stop(reason)
+        if self._job is not None:
+            self._job.cancel()
+
+    def _watch_hang(self, run, on_hung):
+        """Poll the hang watchdog's verdict for this run (it stops the processes; the window says why)."""
+        t = QTimer(self)
+        t.setInterval(1000)
+
+        def poll():
+            if run.state == "hung":
+                t.stop()
+                on_hung()
+            elif run.state != "running" or self._run is not run:
+                t.stop()
+        t.timeout.connect(poll)
+        t.start()
+        self._hang_timer = t
+
+    def _end_run(self, status):
+        run, self._run = self._run, None
+        self.run_status = status
+        if run is not None:
+            run.end()
+        self._rebuild_tree()
 
     # ------------------------------------------------------------------ second solver (SU2)
     def _start_crosscheck(self, surf):
@@ -652,6 +769,7 @@ class MainWindow(QMainWindow):
         try:
             from solverstudio.modules.cfd import su2, crosscheck
         except ImportError:
+            self._end_run("done")
             return
         st, plan = self.study, self.plan
         ok, why = crosscheck.supported(st)
@@ -659,6 +777,7 @@ class MainWindow(QMainWindow):
             ok, why = False, "SU2 is not installed"
         if not ok:
             self.cross = ("unsupported", [], 0.0, why)
+            self._end_run("done")
             self._cross_ready()
             return
         wd = os.path.join(self.workdir(), "su2")
@@ -666,13 +785,25 @@ class MainWindow(QMainWindow):
         self._cross_ready()
         br = Bridge()
         self._cross_bridge = br
+        run = self._run                     # the same run: Stop (Study menu, closing the tab) ends SU2 too
 
         def done(okk, msg):
+            if not _alive(self):                # the tab was closed meanwhile
+                return
             if okk:
-                status, rows, worst = crosscheck.compare(st, self.res, wd, plan)
-                self.cross = (status, rows, worst, msg)
+                try:
+                    status, rows, worst = crosscheck.compare(st, self.res, wd, plan)
+                    self.cross = (status, rows, worst, msg)
+                except Exception as e:  # noqa: BLE001 - the flow result stands; the comparison is reported
+                    self.cross = ("failed", [], 0.0, f"SU2 comparison failed: {e}")
+            elif run is not None and run.state == "hung":
+                self.cross = ("failed", [], 0.0, f"SU2 cross-check: {run.reason}")
+            elif run is not None and run.state == "stopped":
+                self.cross = ("stopped", [], 0.0, "SU2 cross-check stopped")
             else:
-                self.cross = ("failed", [], 0.0, msg)
+                self.cross = ("failed", [], 0.0, _plain(msg))
+            if self._run is run:
+                self._end_run("done")
             self._cross_ready()
         br.done.connect(done)
 
@@ -690,7 +821,15 @@ class MainWindow(QMainWindow):
                 br.done.emit(True, f"SU2 finished in {t:.0f} s")
             except Exception as e:  # noqa: BLE001
                 br.done.emit(False, f"SU2 cross-check failed: {e}")
-        threading.Thread(target=work, daemon=True).start()
+            except BaseException as e:          # SolverStudio's run control: the run was stopped
+                if type(e).__name__ != "Stopped":
+                    raise
+                br.done.emit(False, "SU2 cross-check stopped")
+        rc = _runctl()
+        if rc is not None and run is not None:
+            rc.thread(work, run)
+        else:
+            threading.Thread(target=work, daemon=True).start()
 
     def _cross_ready(self):
         if self.results_panel is not None and hasattr(self.results_panel, "set_cross"):
@@ -913,7 +1052,7 @@ td,th{{border:1px solid #ccd;padding:4px 8px}}th{{background:#eef1f5}}.warn{{col
         return self.save_project()
 
     def open_project(self, path=None):
-        if not self._maybe_save():
+        if self._busy() or not self._maybe_save():
             return
         if not path:
             path, _ = QFileDialog.getOpenFileName(self, "Open study", os.path.join(os.path.expanduser("~"), "Documents",
@@ -933,7 +1072,7 @@ td,th{{border:1px solid #ccd;padding:4px 8px}}th{{background:#eef1f5}}.warn{{col
         self.setWindowTitle(f"{APP} - {os.path.basename(path)} - {st.name}")
 
     def load_example(self, kind):
-        if not self._maybe_save():
+        if self._busy() or not self._maybe_save():
             return
         st = model.Study()
         if kind in ("pipe", "blood"):
@@ -1000,11 +1139,11 @@ td,th{{border:1px solid #ccd;padding:4px 8px}}th{{background:#eef1f5}}.warn{{col
         self.load_geometry(then=setup)
 
     def closeEvent(self, e):
-        if self._job is not None:
+        if self.is_running():
             if QMessageBox.question(self, APP, "A run is in progress. Stop it and exit?") != QMessageBox.Yes:
                 e.ignore()
                 return
-            self._job.cancel()
+            self.stop_run()
         if not self._maybe_save():
             e.ignore()
             return
