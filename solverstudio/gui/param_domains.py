@@ -729,7 +729,8 @@ class OptimiseSpec(SystemsSpec):
     def __init__(self):
         rng = dict(lo=0.001, hi=1e6, dec=3)
         super().__init__({"F_N": dict(lo=0.001, hi=1e9, dec=3), "L_mm": dict(lo=1, hi=1e6, dec=2),
-                          "E_GPa": dict(lo=0.001, hi=2000, dec=2), "S_MPa": dict(lo=0.001, hi=1e5, dec=3),
+                          # E: three decimals, or the field rounds its minimum 0.001 to 0 (check divided by it)
+                          "E_GPa": dict(lo=0.001, hi=2000, dec=3), "S_MPa": dict(lo=0.001, hi=1e5, dec=3),
                           "dmax_mm": dict(lo=1e-4, hi=1e5, dec=4), "bmin": rng, "bmax": rng, "hmin": rng, "hmax": rng})
         self.groups = [
             Group("load", "Load", "load", ["F_N", "L_mm"],
@@ -749,9 +750,9 @@ class OptimiseSpec(SystemsSpec):
             out.append("Width: the minimum must be below the maximum.")
         if p["hmin"] >= p["hmax"]:
             out.append("Height: the minimum must be below the maximum.")
-        if not out:
-            F, L, E, S = p["F_N"], p["L_mm"], p["E_GPa"] * 1000, p["S_MPa"]
-            b, h = p["bmax"], p["hmax"]
+        F, L, E, S = p["F_N"], p["L_mm"], p["E_GPa"] * 1000, p["S_MPa"]
+        b, h = p["bmax"], p["hmax"]
+        if not out and min(E, b, h) > 0:                   # (out-of-range values are reported by validate)
             if 6 * F * L / (b * h * h) > S or 4 * F * L ** 3 / (E * b * h ** 3) > p["dmax_mm"]:
                 out.append("Even the largest section breaks a constraint - there is no feasible design. Allow a "
                            "larger section or relax a limit.")

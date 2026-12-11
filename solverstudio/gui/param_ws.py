@@ -58,6 +58,13 @@ class ParamPanel(Panel):
         super().__init__(group.label, group.icon, ws)
         self.ws, self.g = ws, group
         self.w = {}
+        # made before the widgets: a custom widget (the lens table) previews while it is being built, and the preview
+        # reads the custom widget, the form and the message line
+        self.custom = None
+        self._form = None
+        self.msg = QLabel("")
+        self.msg.setWordWrap(True)
+        self.msg.setStyleSheet("color:#c62828;")
         if group.params:
             f = self.group(group.box or group.label)
             for k in group.params:
@@ -91,9 +98,6 @@ class ParamPanel(Panel):
             n.setWordWrap(True)
             n.setStyleSheet("color:#555;")
             self.body.addWidget(n)
-        self.msg = QLabel("")
-        self.msg.setWordWrap(True)
-        self.msg.setStyleSheet("color:#c62828;")
         self.body.addWidget(self.msg)
         self._form = f if group.params else None
         self._show_applicable()
