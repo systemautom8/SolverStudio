@@ -1,5 +1,5 @@
 """GUI smoke: two-way fluid-structure coupling through the real workspace (Flow Pressure panel > Two-way coupling).
-The elastic tube of bench_fsi (needs its tube.flow project: run tests/bench_fsi.py first; the suite does).
+The elastic tube of bench_fsi (its tube.flow project; written here when bench_fsi.py has not run yet).
 Checks: the panel's two-way group (missing project file refused, values stored), the pre-run check, the run (coupling
 iterations, then every structural solver under the converged wall pressure), the coupling banner in Results with
 its iteration table and the "not cross-checked" statement for the flow, the verdict, the pressure-drop ratio."""
@@ -46,9 +46,8 @@ def main():
         return cond()
 
     proj = os.path.join(bf.OUT, "tube.flow")
-    if not os.path.isfile(proj):
-        print("tube.flow is missing - run tests/bench_fsi.py first")
-        os._exit(1)
+    if not os.path.isfile(proj):                      # bench_fsi.py has not run in this copy yet: write the project
+        proj = bf.flow_project()
     ri, ro = bf.R0, bf.R0 + bf.T
     dp_rigid = 32 * bf.MU * bf.U * (bf.L * 1e-3) / (2 * bf.R0 * 1e-3) ** 2
     lame = (1 + bf.NU) * ((1 - 2 * bf.NU) * ri ** 2 + ro ** 2) / (ro ** 2 - ri ** 2)

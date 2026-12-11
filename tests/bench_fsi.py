@@ -40,6 +40,24 @@ NU = 0.4
 X0 = 0.08                                    # a x dp_rigid
 
 
+def flow_project():
+    """The tube's Flow study saved as a project file (the coupling reads it): written here, and by
+    gui_smoke_fsi.py when it runs before this benchmark (a split test pass runs them in different copies)."""
+    os.makedirs(OUT, exist_ok=True)
+    fst = fmodel.Study(name="tube flow", type="internal")
+    fst.geometry = fmodel.Geometry(kind="cylinder", dims={"r": R0, "h": L})
+    fst.fluid = fluids.Fluid("test oil", RHO, MU).to_dict()
+    fst.mesh.level = 4
+    fst.solve.max_iterations = 2000
+    fst.solve.convergence = 1e-5
+    tess = pipeline.tessellate(fst, os.path.join(OUT, "flow_tess"))
+    fst.boundaries = [fmodel.Boundary("inlet_velocity", [tess.find_face([0, 0, 0])], U, "Inlet"),
+                      fmodel.Boundary("outlet_pressure", [tess.find_face([0, 0, L])], 0.0, "Outlet")]
+    proj = os.path.join(OUT, "tube.flow")
+    fst.save(proj)
+    return proj
+
+
 def main(which=None):
     ok = True
 
@@ -60,17 +78,7 @@ def main(which=None):
           f"pressure drop {ratio_ref:.4f}, wall moves out {R0 * x:.4f} mm at the inlet")
 
     # ---- the Flow study (saved as a project file, as the coupling reads it)
-    fst = fmodel.Study(name="tube flow", type="internal")
-    fst.geometry = fmodel.Geometry(kind="cylinder", dims={"r": R0, "h": L})
-    fst.fluid = fluids.Fluid("test oil", RHO, MU).to_dict()
-    fst.mesh.level = 4
-    fst.solve.max_iterations = 2000
-    fst.solve.convergence = 1e-5
-    tess = pipeline.tessellate(fst, os.path.join(OUT, "flow_tess"))
-    fst.boundaries = [fmodel.Boundary("inlet_velocity", [tess.find_face([0, 0, 0])], U, "Inlet"),
-                      fmodel.Boundary("outlet_pressure", [tess.find_face([0, 0, L])], 0.0, "Outlet")]
-    proj = os.path.join(OUT, "tube.flow")
-    fst.save(proj)
+    proj = flow_project()
 
     # ---- the structure: the tube wall
     geo = {"kind": "tube", "path": "", "dims": {"ro": ro, "ri": ri, "h": L}, "scale_to_mm": 1.0}
