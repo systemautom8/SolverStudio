@@ -259,15 +259,27 @@ if BACKEND == "SciPy":
             M = self.B.A[free][:, free].tocsc() if self.B is not None else sps.identity(len(free), format="csc")
             k = max(1, min(self.nev, len(free) - 2))
             sigma = self._st.shift if self._st.shift is not None else self.target
+            # ARPACK's tol is the relative accuracy of the Ritz values: 1e-10 gives eigenvalues to ~10 digits (SLEPc's
+            # 1e-12 is a residual norm); a tighter value only makes clustered spectra (the gradient null space of the
+            # Maxwell cavity) crawl. Pairs that converged are kept when ARPACK stops at its iteration limit.
+            tol = max(self.tol, 1e-10)
+            ncv = min(len(free) - 1, max(2 * k + 1, 40))
+            try:
+                if self.ptype == "GNHEP":
+                    lu = _factor(K)
+                    Kinv = spla.LinearOperator(K.shape, matvec=lu.solve, dtype=float)
+                    mu, v = spla.eigsh(M, k=k, M=K, Minv=Kinv, which="LA", tol=tol, ncv=ncv, maxiter=self.maxit * 5)
+                else:
+                    vals, v = spla.eigsh(K, k=k, M=M, sigma=sigma, which="LM", tol=tol, ncv=ncv,
+                                         maxiter=self.maxit * 5)
+            except spla.ArpackNoConvergence as ex:
+                if self.ptype == "GNHEP":
+                    mu, v = ex.eigenvalues, ex.eigenvectors
+                else:
+                    vals, v = ex.eigenvalues, ex.eigenvectors
             if self.ptype == "GNHEP":
-                lu = _factor(K)
-                Kinv = spla.LinearOperator(K.shape, matvec=lu.solve, dtype=float)
-                mu, v = spla.eigsh(M, k=k, M=K, Minv=Kinv, which="LA", tol=self.tol * 1e-2, maxiter=self.maxit * 50)
                 keep = mu > 0
                 vals, v = 1.0 / mu[keep], v[:, keep]
-            else:
-                vals, v = spla.eigsh(K, k=k, M=M, sigma=sigma, which="LM", tol=self.tol * 1e-2,
-                                     maxiter=self.maxit * 50)
             o = np.argsort(vals)
             self.vals = vals[o]
             full = np.zeros((n, len(o)))

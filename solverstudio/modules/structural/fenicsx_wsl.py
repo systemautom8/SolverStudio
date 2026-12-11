@@ -119,26 +119,34 @@ def main(job_path, mesh_path, out_path):
         B = assemble_matrix(fem.form(st["eps_r"] * ufl.inner(Et, Ev) * ufl.dx), bcs=[bc], diag=0.0)
         B.assemble()
         nev = int(st["n_modes"])
-        e = SLEPc.EPS().create(MPI.COMM_SELF)
-        e.setOperators(A, B)
-        e.setProblemType(SLEPc.EPS.ProblemType.GHEP)
-        e.setDimensions(nev + 10)
-        e.setTarget(sig)
-        e.setWhichEigenpairs(SLEPc.EPS.Which.TARGET_MAGNITUDE)
-        sti = e.getST()
-        sti.setType("sinvert")
-        sti.setShift(sig)
-        sti.getKSP().setType("preonly")
-        sti.getKSP().getPC().setType("lu")
-        e.setTolerances(1e-12, 2000)
-        e.solve()
-        vals, vecs = [], []
-        vr, vi = A.createVecs()
-        for i in range(e.getConverged()):
-            lam_ = e.getEigenpair(i, vr, vi).real
-            if lam_ > 0.05 * sig and lam_ < 1e20:
-                vals.append(lam_)
-                vecs.append(vr.array.copy())
+        # the gradient fields are a huge null space (lambda = 0) as close to the shift as the first modes: ask for
+        # more pairs until enough physical ones (lambda > 0.05 sig) are among them (SLEPc: the first pass suffices;
+        # ARPACK through SciPy returns more copies of the null space)
+        extra = 10
+        while True:
+            e = SLEPc.EPS().create(MPI.COMM_SELF)
+            e.setOperators(A, B)
+            e.setProblemType(SLEPc.EPS.ProblemType.GHEP)
+            e.setDimensions(nev + extra)
+            e.setTarget(sig)
+            e.setWhichEigenpairs(SLEPc.EPS.Which.TARGET_MAGNITUDE)
+            sti = e.getST()
+            sti.setType("sinvert")
+            sti.setShift(sig)
+            sti.getKSP().setType("preonly")
+            sti.getKSP().getPC().setType("lu")
+            e.setTolerances(1e-12, 2000)
+            e.solve()
+            vals, vecs = [], []
+            vr, vi = A.createVecs()
+            for i in range(e.getConverged()):
+                lam_ = e.getEigenpair(i, vr, vi).real
+                if lam_ > 0.05 * sig and lam_ < 1e20:
+                    vals.append(lam_)
+                    vecs.append(vr.array.copy())
+            if len(vals) >= nev or extra >= 270:
+                break
+            extra *= 3
         o = np.argsort(vals)[:nev]
         out["freqs"] = C0 * np.sqrt(np.array(vals)[o]) / (2 * np.pi * np.sqrt(st["eps_r"] * st["mu_r"]))
         out["solver"] = "FEniCSx N1curl-2"

@@ -797,14 +797,15 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ solver pack (Linux solvers through WSL)
     def _pack_check(self):
-        """All-in-one program on a PC without the Linux solvers: say so once per start, and offer the pack."""
+        """All-in-one program on a PC without the solvers that are not built in: say so once per start, and offer the
+        Linux solver pack - unless the Windows solver pack is there (it covers every study type without WSL)."""
         class Probe(QThread):
             found = Signal(bool)
 
             def run(self):
                 try:
-                    from ..core import wsl
-                    self.found.emit(bool(wsl.has("ccx")))
+                    from ..core import native, wsl
+                    self.found.emit(native.has("calculix") or bool(wsl.has("ccx")))
                 except Exception:  # noqa: BLE001
                     self.found.emit(True)                      # never nag because the check itself failed
         self._pack_probe = Probe(self)
@@ -835,10 +836,18 @@ class MainWindow(QMainWindow):
                 sp.remove(name)
         pack = pack or sp.find_pack()
         if not quiet and not ok:
+            from ..core import native
+            have = native.root()
             m = QMessageBox(QMessageBox.Information, APP,
-                            "Flow, Granular, Free surface, Nonlinear and the extra cross-checks use Linux solvers. "
-                            "They run through a Windows feature (WSL) that is not switched on yet on this PC.",
-                            parent=self)
+                            ("The Windows solver pack is installed, so every study type runs without WSL. The Linux "
+                             "solver pack only adds the codes that have no Windows build (Meep, GetDP, OpenMC, "
+                             "LIGGGHTS, Yade, DualSPHysics, PySPH) as extra cross-checks. "
+                             if have else
+                             "Flow, Granular, Free surface, Nonlinear and the extra cross-checks need either the "
+                             "Windows solver pack (a folder SolverStudio-WindowsPack next to the program - no "
+                             "administrator needed) or the Linux solver pack. ")
+                            + "The Linux pack runs through a Windows feature (WSL) that is not switched on yet on this "
+                              "PC.", parent=self)
             m.setInformativeText("Switching it on needs an administrator and one restart of Windows. After the "
                                  "restart, start SolverStudio again and it will offer to install the solver pack.\n\n"
                                  + (why[:300] if why else ""))
@@ -914,43 +923,38 @@ class MainWindow(QMainWindow):
         job.start()
         dlg.show()
 
-    def solver_status(self):
-        from ..modules.structural import solvers as ss
-        rows = []
-        for name, (_, types, check) in ss.ADAPTERS.items():
-            try:
-                ok = check()
-            except Exception:  # noqa: BLE001
-                ok = False
-            rows.append((name, "Structural: " + ", ".join(types), "installed" if ok else "not installed"))
+    def solver_status(self, show=True):
+        """Every solver and where it runs: built into the program, the Windows solver pack, WSL, or not installed
+        (core/solver_table.py). show=False builds the dialog without running it (the GUI test)."""
+        from ..core import solver_table
         try:
-            from impactstudio import solver as isol
-            rows.append(("OpenRadioss (OpenCourant)", "Drop / impact", "installed" if isol.find_install() else
-                         "not installed"))
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            from flowstudio import foam
-            inst = foam.find_install()
-            rows.append(("OpenFOAM", "Flow (meshing)", f"installed ({inst['version']})" if inst else "not installed"))
-            rows.append(("OpenFOAM v2412 (ESI)", "Flow (solving)", "installed" if foam.esi_env(inst) else
-                         "not installed - flow is solved by OpenFOAM 13, which is inaccurate here. In WSL: "
-                         "conda create -n of2412 -c conda-forge openfoam=2412"))
-        except Exception:  # noqa: BLE001
-            pass
+            rows = solver_table.rows()
+            head = solver_table.header()
+        except Exception as e:  # noqa: BLE001 - the table must open even when a probe fails
+            rows, head = [], (f"Could not list the solvers: {type(e).__name__}: {e}", "")
         d = QDialog(self)
-        d.setWindowTitle("Solvers")
-        d.resize(760, 360)
+        d.setWindowTitle("Solvers and where they run")
+        d.resize(980, 620)
         v = QVBoxLayout(d)
+        lab = QLabel("<br>".join(h for h in head if h) + "<br>A solver with a Windows build runs from the Windows "
+                     "solver pack; WSL is used only for what the pack does not have. Each study type still needs two "
+                     "independent solvers (or one solver and an exact answer for every output) to be VERIFIED.")
+        lab.setWordWrap(True)
+        v.addWidget(lab)
         t = QTableWidget(len(rows), 3)
-        t.setHorizontalHeaderLabels(["Solver", "Used for", "Status"])
+        t.setHorizontalHeaderLabels(["Solver", "Used for", "Runs on this PC"])
         for i, r in enumerate(rows):
             for j, x in enumerate(r):
                 t.setItem(i, j, QTableWidgetItem(x))
         t.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        t.resizeColumnToContents(0)
+        t.resizeColumnToContents(2)
         t.setEditTriggers(QAbstractItemView.NoEditTriggers)
         v.addWidget(t)
-        d.exec()
+        self._status_dialog = d
+        if show:
+            d.exec()
+        return d
 
 
 def main():

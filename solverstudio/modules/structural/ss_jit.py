@@ -42,7 +42,11 @@ def install():
         c_file = os.path.join(tmpdir, module_name + ".c")
         self.emit_c_code(c_file)
         out = os.path.join(tmpdir, module_name + ".pyd")
-        inc = [sysconfig.get_paths()["include"]] + list(kwds.get("include_dirs", []))
+        # the environment's own include / lib folders, given here as well: conda's gcc specs name them with the
+        # absolute path the pack was built at (conda.specs: -isystem <prefix>/Library/include), which is wrong once
+        # the pack folder has been copied somewhere else
+        lib_inc = os.path.join(sys.base_prefix, "Library", "include")
+        inc = [sysconfig.get_paths()["include"]] + list(kwds.get("include_dirs", [])) + [lib_inc]
         pylib = f"python{sys.version_info[0]}{sys.version_info[1]}"
         # -D__STDC_NO_COMPLEX__: DOLFINx itself is built with Microsoft's compiler, which defines it, so its view of
         # the form structs (ufcx.h) has no complex kernels; without it GCC adds two pointers to ufcx_integral and
