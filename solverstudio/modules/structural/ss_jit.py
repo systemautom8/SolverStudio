@@ -46,13 +46,13 @@ def install():
         # absolute path the pack was built at (conda.specs: -isystem <prefix>/Library/include), which is wrong once
         # the pack folder has been copied somewhere else
         lib_inc = os.path.join(sys.base_prefix, "Library", "include")
-        inc = [sysconfig.get_paths()["include"]] + list(kwds.get("include_dirs", [])) + [lib_inc]
+        inc = [sysconfig.get_paths()["include"]] + list(kwds.get("include_dirs", []))
         pylib = f"python{sys.version_info[0]}{sys.version_info[1]}"
         # -D__STDC_NO_COMPLEX__: DOLFINx itself is built with Microsoft's compiler, which defines it, so its view of
         # the form structs (ufcx.h) has no complex kernels; without it GCC adds two pointers to ufcx_integral and
         # DOLFINx reads the fields after them from the wrong place ("geometry element does not match", hash 0)
         cmd = ([gcc, "-shared", "-O2", "-std=c17", "-DNDEBUG", "-D__STDC_NO_COMPLEX__", "-static-libgcc"] +
-               [f"-I{d}" for d in inc] +
+               [f"-I{d}" for d in inc] + ["-isystem", lib_inc] +
                [c_file, "-o", out, f"-L{sys.base_prefix}", f"-L{os.path.join(sys.base_prefix, 'libs')}", f"-l{pylib}"])
         r = subprocess.run(cmd, capture_output=True, text=True, errors="replace",
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
