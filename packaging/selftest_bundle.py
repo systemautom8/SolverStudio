@@ -153,13 +153,16 @@ top = tb.find_face([0, 0, 10])
 ist = IM.IllumStudy(name="selftest light", sources=[IM.LightSource("Bulb", "point", 1000.0, [], [0, 0, 1010])],
                     targets=[IM.Target("Plate", [top])], cells=20)
 isc = IS.build(tb.nodes, tb.tris, tb.tri_face, tb.face_body, tb.bodies, ist, tb.body_names)
-ra = IT.run(isc, 4_000_000, record_paths=0)
-rb = IMI.run(isc, 1_600_000, workdir=scratch)
-iv = IM.verdict(isc, [ra, rb])
-check("illumination: both light tracers vs the exact 1000/6 lm", iv[0] == "verified" and all(
-      abs(r.target_flux[0] - 1000 / 6) / (1000 / 6) < 0.015 for r in (ra, rb)),
-      f"{iv[0]}, {ra.target_flux[0]:.3f} / {rb.target_flux[0]:.3f} lm (exact {1000 / 6:.3f}), Mitsuba in "
-      f"{rb.processes} worker process(es)")
+try:            # a package without Mitsuba has failed the check above; the rest of the test still runs
+    ra = IT.run(isc, 4_000_000, record_paths=0)
+    rb = IMI.run(isc, 1_600_000, workdir=scratch)
+    iv = IM.verdict(isc, [ra, rb])
+    check("illumination: both light tracers vs the exact 1000/6 lm", iv[0] == "verified" and all(
+          abs(r.target_flux[0] - 1000 / 6) / (1000 / 6) < 0.015 for r in (ra, rb)),
+          f"{iv[0]}, {ra.target_flux[0]:.3f} / {rb.target_flux[0]:.3f} lm (exact {1000 / 6:.3f}), Mitsuba in "
+          f"{rb.processes} worker process(es)")
+except Exception as e:  # noqa: BLE001
+    check("illumination: both light tracers vs the exact 1000/6 lm", False, f"{type(e).__name__}: {str(e)[:200]}")
 
 # the window (as the launcher starts it)
 p = subprocess.Popen([os.path.join(pkg, "python", "pythonw.exe"), "-m", "solverstudio"], cwd=os.path.join(pkg, "app"))
