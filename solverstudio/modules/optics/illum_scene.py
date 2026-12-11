@@ -33,9 +33,17 @@ class TargetGrid:
     mask: np.ndarray = None  # (nv * RASTER, nu * RASTER) bool raster of the target
     area: float = 0.0      # mm^2 (exact, from the triangles)
     reflectance: float = 0.0   # the face's own matte reflectance (0 = black)
+    # curved target: the cells are patches of the target's own triangles (nv = 1, nu = number of patches); a photon
+    # landing on triangle j counts in cell tri_cell[j] (no projection onto a plane)
+    curved: bool = False
+    tris_idx: np.ndarray = None     # the target's triangles (scene order)
+    tri_cell: np.ndarray = None     # their cell
+    cell_xyz: np.ndarray = None     # (n, 3) cell centres (area-weighted)
 
     def centers(self):
         """(nv, nu, 3) cell centres in model coordinates."""
+        if self.curved:
+            return self.cell_xyz.reshape(1, -1, 3)
         u = (np.arange(self.nu) + 0.5) * self.du
         v = (np.arange(self.nv) + 0.5) * self.dv
         U, V = np.meshgrid(u, v)
@@ -51,12 +59,15 @@ class TargetGrid:
 
 @dataclass
 class Source:
-    kind: int              # tr.SRC_LAMBERT / SRC_BEAM / SRC_POINT
+    kind: int              # tr.SRC_LAMBERT / SRC_BEAM / SRC_POINT / SRC_IES
     lumens: float
     tris: np.ndarray = None   # original triangle indices (face sources)
     pos: np.ndarray = None    # point sources
     name: str = ""
     area: float = 0.0
+    bands: tuple = None       # colour runs: (lambda nm, probability, X/Y, Z/Y) of its spectrum (illum_spectra.bands)
+    ies: object = None        # SRC_IES: illum_ies.Photometry
+    frame: tuple = None       # SRC_IES: (nadir, zero axis, ninety axis) unit vectors
 
 
 @dataclass
@@ -80,6 +91,9 @@ class Scene:
     owner: dict = field(default_factory=dict)        # face -> what set its surface ("mirror 'Reflector'")
     body_faces: dict = field(default_factory=dict)   # body -> its faces
     closed: dict = field(default_factory=dict)       # body -> closed solid?
+    spectral: bool = False                            # colour run: wavelengths, dispersion, X Y Z on the targets
+    gid: np.ndarray = None                            # (M,) dispersive glass index into sell, -1 = constant n
+    sell: np.ndarray = None                           # (G, 6) Sellmeier B1 B2 B3 C1 C2 C3 (um^2)
     _arrays: dict = None
 
     @property
@@ -109,7 +123,7 @@ class Scene:
         ar["s_pos"] = np.array([s.pos if s.pos is not None else (0.0, 0.0, 0.0) for s in self.sources], float).reshape(S, 3)
         off, tri, tcdf = [0], [], []
         for s in self.sources:
-            if s.kind == tr.SRC_POINT:
+            if s.kind in (tr.SRC_POINT, tr.SRC_IES):
                 off.append(off[-1])
                 continue
             t = np.asarray(s.tris, np.int64)
@@ -134,6 +148,50 @@ class Scene:
         ar["nbins"] = int(sum(t.nu * t.nv for t in self.targets))
         ar["nfaces"] = int(len(self.face_tags))
         ar["ntgt"] = K
+        # colour runs: every source's bands as one table (offsets per source), the dispersive glass per triangle
+        boff, lam, cdf, rx, rz = [0], [], [], [], []
+        for sr in self.sources:
+            bd = sr.bands if (self.spectral and sr.bands is not None) else (np.array([555.0]), np.array([1.0]),
+                                                                            np.array([0.0]), np.array([0.0]))
+            c = np.cumsum(bd[1]) / np.sum(bd[1])
+            c[-1] = 1.0
+            lam.append(bd[0]), cdf.append(c), rx.append(bd[2]), rz.append(bd[3])
+            boff.append(boff[-1] + len(bd[0]))
+        ar["b_off"] = np.array(boff, np.int64)
+        ar["b_lam"], ar["b_cdf"] = np.concatenate(lam).astype(float), np.concatenate(cdf).astype(float)
+        ar["b_rx"], ar["b_rz"] = np.concatenate(rx).astype(float), np.concatenate(rz).astype(float)
+        gid = self.gid if self.gid is not None else np.full(len(self.tris), -1, np.int64)
+        ar["gid"] = np.asarray(gid, np.int64)[order]
+        ar["sell"] = (np.asarray(self.sell, float).reshape(-1, 6) if self.sell is not None and len(self.sell)
+                      else np.zeros((1, 6)))
+        ar["spectral"] = bool(self.spectral)
+        # photometric-file lamps: one sampling table per lamp (the same angular cells for all), the lamp's axes
+        from . import illum_ies as ies
+        s_ies, cdfs, frames = [], [], []
+        for sr in self.sources:
+            if sr.ies is not None:
+                p_, ce, pe = sr.ies.sampling()
+                c = np.cumsum(p_)
+                c[-1] = 1.0
+                s_ies.append(len(cdfs))
+                cdfs.append(c)
+                frames.append(np.concatenate([np.asarray(v, float) for v in sr.frame]))
+            else:
+                s_ies.append(-1)
+                frames.append(np.zeros(9))
+        ar["s_ies"] = np.array(s_ies, np.int64)
+        ar["ies_cdf"] = np.concatenate(cdfs) if cdfs else np.ones(1)
+        ar["ies_nc"] = int(ies.NT * ies.NP)
+        ar["ies_ce"] = np.cos(np.radians(np.linspace(0.0, 180.0, ies.NT + 1)))
+        ar["ies_pe"] = np.radians(np.linspace(0.0, 360.0, ies.NP + 1))
+        ar["s_frame"] = np.array(frames, float).reshape(len(self.sources), 9)
+        # curved targets: a cell per triangle (BVH order), the target's kind
+        tcell = np.full(len(self.tris), -1, np.int64)
+        for tg in self.targets:
+            if tg.curved:
+                tcell[tg.tris_idx] = tg.tri_cell
+        ar["tcell"] = tcell[order]
+        ar["t_kind"] = np.array([1 if tg.curved else 0 for tg in self.targets], np.int64)
         self._arrays = ar
         return ar
 
@@ -300,6 +358,32 @@ def _target_grid(P, T, normal, name, faces, cells):
                       cov=cov, mask=mask, area=area)
 
 
+def _curved_grid(P, T, normal, idx, name, faces, cells):
+    """A target that is not flat: its triangles grouped into patches of about 1 % of its area each (k-means on the
+    triangle centres, a fixed seed - the same patches every run), at most one patch per triangle."""
+    from scipy.cluster.vq import kmeans2
+    a, b, c = P[T[:, 0]], P[T[:, 1]], P[T[:, 2]]
+    area = 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1)
+    cen = (a + b + c) / 3.0
+    n = int(np.clip(round(int(cells) ** 2 / 36.0), 25, 400))
+    n = max(1, min(n, len(T)))
+    if n == len(T):
+        lab = np.arange(len(T))
+    else:
+        _c, lab = kmeans2(cen, n, seed=12345, minit="++")
+    used = np.unique(lab)
+    lab = np.searchsorted(used, lab)                    # cells numbered 0..n-1 without gaps
+    n = len(used)
+    cov = np.bincount(lab, weights=area, minlength=n)
+    cxyz = np.stack([np.bincount(lab, weights=area * cen[:, k], minlength=n) for k in range(3)], axis=1) / cov[:, None]
+    nm = (normal * area[:, None]).sum(axis=0)
+    nm = nm / (np.linalg.norm(nm) or 1.0)
+    return TargetGrid(name=name, faces=list(faces), o=cxyz.mean(axis=0), eu=np.array([1.0, 0, 0]),
+                      ev=np.array([0, 1.0, 0]), n=nm, du=1.0, dv=1.0, nu=n, nv=1, cov=cov.reshape(1, n),
+                      mask=np.ones((1, n), bool), area=float(area.sum()), curved=True, tris_idx=np.asarray(idx),
+                      tri_cell=lab.astype(np.int64), cell_xyz=cxyz)
+
+
 def _inside_closed(P, T, p):
     """True when point p is inside the closed triangle set T (ray parity along a skewed direction)."""
     d = np.array([0.5772156649, 0.3141592654, 0.7536594451])
@@ -368,7 +452,16 @@ def build(nodes, tris, tri_face, face_body, bodies, study, body_names=None):
         claim(d.faces, what)
         sel = np.isin(tri_face, d.faces)
         kind[sel], refl[sel] = tr.DIFFUSE, float(d.reflectance)
+    spectral = bool(getattr(study, "colour", False))
+    gid = np.full(M, -1, np.int64)
+    sell_names = []
     for le in study.lenses:
+        disp = None
+        if spectral:
+            from .illum_model import GLASS_DISPERSION
+            disp = GLASS_DISPERSION.get(le.glass)
+            if disp is not None and disp not in sell_names:
+                sell_names.append(disp)
         for bdy in le.bodies:
             if not closed_of.get(int(bdy), False):
                 raise ValueError(f"Lens '{le.name}': the body {bname(bdy)} is not a closed solid, so it has no "
@@ -377,17 +470,34 @@ def build(nodes, tris, tri_face, face_body, bodies, study, body_names=None):
             claim(fs, f"lens '{le.name}'")
             sel = np.isin(tri_face, fs)
             kind[sel], nglass[sel] = tr.GLASS, float(le.n)
+            if disp is not None:
+                gid[sel] = sell_names.index(disp)
     sources = []
     for k, s in enumerate(study.sources):
         if s.lumens <= 0:
             raise ValueError(f"Light source '{s.name}': enter its luminous flux in lumens (more than 0).")
-        if s.kind == "point":
+        if s.kind in ("point", "ies"):
             p = np.asarray(s.position, float)
             for bdy, idx in zip(bodies, groups):
                 if closed_of[int(bdy)] and _inside_closed(P, tris[idx], p):
                     raise ValueError(f"Light source '{s.name}': the point ({p[0]:g}, {p[1]:g}, {p[2]:g}) mm is "
                                      f"inside {bname(bdy)}. Move it into the air.")
-            sources.append(Source(tr.SRC_POINT, float(s.lumens), pos=p, name=s.name))
+            if s.kind == "ies":
+                from . import illum_ies as ies
+                if not getattr(s, "ies_path", ""):
+                    raise ValueError(f"Light source '{s.name}': choose the lamp's photometric file (.ies).")
+                try:
+                    ph = ies.read(s.ies_path)
+                    fr = ies.frame(getattr(s, "aim", [0, 0, -1]), getattr(s, "zero_axis", [1, 0, 0]))
+                except OSError as e:
+                    raise ValueError(f"Light source '{s.name}': the file could not be read ({e}).") from None
+                except ValueError as e:
+                    raise ValueError(f"Light source '{s.name}': {e}") from None
+                sources.append(Source(tr.SRC_IES, float(s.lumens), pos=p, name=s.name, ies=ph, frame=fr,
+                                      bands=_bands(s) if spectral else None))
+            else:
+                sources.append(Source(tr.SRC_POINT, float(s.lumens), pos=p, name=s.name,
+                                      bands=_bands(s) if spectral else None))
             continue
         if not s.faces:
             raise ValueError(f"Light source '{s.name}': select the face(s) that give off the light.")
@@ -403,7 +513,7 @@ def build(nodes, tris, tri_face, face_body, bodies, study, body_names=None):
         t = np.nonzero(np.isin(tri_face, s.faces))[0]
         src[t] = k
         sources.append(Source(tr.SRC_BEAM if s.kind == "beam" else tr.SRC_LAMBERT, float(s.lumens), tris=t,
-                              name=s.name, area=float(0.5 * ln[t].sum())))
+                              name=s.name, area=float(0.5 * ln[t].sum()), bands=_bands(s) if spectral else None))
     if not sources:
         raise ValueError("Add a light source (Light Source in the toolbar): the lumens it gives off and where.")
     targets, off = [], 0
@@ -416,7 +526,12 @@ def build(nodes, tris, tri_face, face_body, bodies, study, body_names=None):
                 raise ValueError(f"Target '{tg.name}': face {f} is {o_}. A target is a surface the light lands "
                                  "on - a matte or black face.")
         t = np.nonzero(np.isin(tri_face, tg.faces))[0]
-        g = _target_grid(P, tris[t], normal[t], f"'{tg.name}'", tg.faces, study.cells)
+        try:
+            g = _target_grid(P, tris[t], normal[t], f"'{tg.name}'", tg.faces, study.cells)
+        except ValueError as e:
+            if "not flat" not in str(e):
+                raise
+            g = _curved_grid(P, tris[t], normal[t], t, f"'{tg.name}'", tg.faces, study.cells)
         rho = refl[t]
         g.reflectance = float(rho.max()) if (kind[t] == tr.DIFFUSE).any() else 0.0
         if (kind[t] == tr.DIFFUSE).any() and np.ptp(rho[kind[t] == tr.DIFFUSE]) > 1e-12:
@@ -436,8 +551,18 @@ def build(nodes, tris, tri_face, face_body, bodies, study, body_names=None):
         if s.pos is not None:
             lo, hi = np.minimum(lo, s.pos), np.maximum(hi, s.pos)
     diag = float(np.linalg.norm(hi - lo)) or 1.0
+    from .illum_spectra import GLASSES as _SELL
+    sell = np.array([list(_SELL[g][0]) + list(_SELL[g][1]) for g in sell_names], float).reshape(-1, 6)
     sc = Scene(nodes=P, tris=tris, normal=normal, kind=kind, refl=refl, nglass=nglass, tri_face=tri_face,
                tgt=tgt, src=src, face_tags=faces_all, face_local=face_local, sources=sources, targets=targets,
                diag=diag, eps=1e-7 * max(diag, float(np.abs(np.r_[lo, hi]).max())),
-               owner=owner, body_faces=body_faces, closed=closed_of)
+               owner=owner, body_faces=body_faces, closed=closed_of, spectral=spectral, gid=gid, sell=sell)
     return sc
+
+
+def _bands(s):
+    from . import illum_spectra as sp
+    try:
+        return sp.bands(getattr(s, "spectrum", "white"), getattr(s, "spectrum_value", 0.0))
+    except ValueError as e:
+        raise ValueError(f"Light source '{s.name}': {e}") from None

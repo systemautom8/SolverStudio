@@ -42,16 +42,19 @@ class Model:
         return self.faces[(body, name)]
 
 
-def box(m, name, p0, size, n=1, rot_y_deg=0.0):
+def box(m, name, p0, size, n=1, rot_y_deg=0.0, rot_x_deg=0.0):
     """Axis-aligned box p0 .. p0 + size; faces -x, +x, -y, +y, -z, +z, each an n x n grid of quads. rot_y_deg turns
-    it about the y axis through its centre."""
-    if rot_y_deg:
+    it about the y axis through its centre, rot_x_deg about the x axis (one of the two)."""
+    if rot_y_deg or rot_x_deg:
         tmp = Model()
         box(tmp, "t", p0, size, n)
         N, T, F, _fb, _b, _n = tmp.arrays()
         c = np.asarray(p0, float) + 0.5 * np.asarray(size, float)
-        a = np.radians(rot_y_deg)
-        Rm = np.array([[np.cos(a), 0, np.sin(a)], [0, 1, 0], [-np.sin(a), 0, np.cos(a)]])
+        a = np.radians(rot_y_deg or rot_x_deg)
+        if rot_y_deg:
+            Rm = np.array([[np.cos(a), 0, np.sin(a)], [0, 1, 0], [-np.sin(a), 0, np.cos(a)]])
+        else:
+            Rm = np.array([[1, 0, 0], [0, np.cos(a), -np.sin(a)], [0, np.sin(a), np.cos(a)]])
         N = (N - c) @ Rm.T + c
         return m.add(name, N, {nm: T[F == k + 1] for k, nm in enumerate(("-x", "+x", "-y", "+y", "-z", "+z"))})
     p0, s = np.asarray(p0, float), np.asarray(size, float)
@@ -185,3 +188,71 @@ def paraboloid(m, name, f, r1, r2, thick, n_ang=256, n_r=200):
 def rect_solid_angle(a, b, d):
     """Solid angle of an a x b rectangle seen from a point at distance d on the normal through its centre."""
     return 4.0 * np.arctan(a * b / (4.0 * d * np.sqrt(d * d + (a * a + b * b) / 4.0)))
+
+
+def _icosphere(level):
+    """Unit icosphere: (nodes, triangles) after `level` midpoint subdivisions (20 * 4^level triangles)."""
+    t = (1.0 + 5 ** 0.5) / 2.0
+    P = [(-1, t, 0), (1, t, 0), (-1, -t, 0), (1, -t, 0), (0, -1, t), (0, 1, t), (0, -1, -t), (0, 1, -t),
+         (t, 0, -1), (t, 0, 1), (-t, 0, -1), (-t, 0, 1)]
+    P = [np.array(p, float) / np.linalg.norm(p) for p in P]
+    F = [(0, 11, 5), (0, 5, 1), (0, 1, 7), (0, 7, 10), (0, 10, 11), (1, 5, 9), (5, 11, 4), (11, 10, 2), (10, 7, 6),
+         (7, 1, 8), (3, 9, 4), (3, 4, 2), (3, 2, 6), (3, 6, 8), (3, 8, 9), (4, 9, 5), (2, 4, 11), (6, 2, 10),
+         (8, 6, 7), (9, 8, 1)]
+    for _ in range(level):
+        cache, G = {}, []
+
+        def mid(a, b):
+            k = (min(a, b), max(a, b))
+            if k not in cache:
+                q = P[a] + P[b]
+                P.append(q / np.linalg.norm(q))
+                cache[k] = len(P) - 1
+            return cache[k]
+        for a, b, c in F:
+            ab, bc, ca = mid(a, b), mid(b, c), mid(c, a)
+            G += [(a, ab, ca), (b, bc, ab), (c, ca, bc), (ab, bc, ca)]
+        F = G
+    return np.array(P), np.array(F, np.int64)
+
+
+def sphere_shell(m, name, centre, r_in, r_out, level=4):
+    """Hollow sphere (one body, two shells): inner face 'in' (radius r_in), outer face 'out'."""
+    P, F = _icosphere(level)
+    c = np.asarray(centre, float)
+    nodes = np.concatenate([c + r_out * P, c + r_in * P])
+    return m.add(name, nodes, {"out": F, "in": F[:, ::-1] + len(P)})
+
+
+def dome(m, name, centre, R, n_ang=96, n_pol=32):
+    """Solid hemisphere on the plane z = centre z, bulging up: faces 'dome' (curved) and 'base' (flat disc)."""
+    c = np.asarray(centre, float)
+    pts = [c + np.array([0.0, 0.0, R])]
+    for k in range(1, n_pol + 1):
+        th = 0.5 * np.pi * k / n_pol
+        for j in range(n_ang):
+            a = 2 * np.pi * j / n_ang
+            pts.append(c + R * np.array([np.sin(th) * np.cos(a), np.sin(th) * np.sin(a), np.cos(th)]))
+    T = [(0, 1 + j, 1 + (j + 1) % n_ang) for j in range(n_ang)]
+    for k in range(1, n_pol):
+        b0, b1 = 1 + (k - 1) * n_ang, 1 + k * n_ang
+        for j in range(n_ang):
+            j1 = (j + 1) % n_ang
+            T += [(b0 + j, b1 + j, b1 + j1), (b0 + j, b1 + j1, b0 + j1)]
+    eq = 1 + (n_pol - 1) * n_ang
+    ci = len(pts)
+    pts.append(c.copy())
+    B = [(ci, eq + (j + 1) % n_ang, eq + j) for j in range(n_ang)]
+    return m.add(name, np.array(pts), {"dome": np.array(T, np.int64), "base": np.array(B, np.int64)})
+
+
+def tri_solid_angle(p, a, b, c):
+    """Solid angle (sr) of triangles a-b-c (arrays (n, 3)) seen from point p: Van Oosterom and Strackee's
+    tan(omega / 2) = |a.(b x c)| / (|a||b||c| + (a.b)|c| + (a.c)|b| + (b.c)|a|), with a, b, c relative to p.
+    Checked in the curved-target benchmark against Gauss quadrature of the inverse-square law."""
+    A, B, C = a - p, b - p, c - p
+    la, lb, lc = (np.linalg.norm(X, axis=1) for X in (A, B, C))
+    num = np.abs(np.einsum("ij,ij->i", A, np.cross(B, C)))
+    den = (la * lb * lc + np.einsum("ij,ij->i", A, B) * lc + np.einsum("ij,ij->i", A, C) * lb
+           + np.einsum("ij,ij->i", B, C) * la)
+    return 2.0 * np.arctan2(num, den)

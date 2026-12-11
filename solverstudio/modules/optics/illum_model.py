@@ -2,11 +2,14 @@
 parts of a CAD model, and flat targets where the illuminance (lux) is measured.
 
 Solved by two independent light tracers (illum_trace: SolverStudio's own; illum_mitsuba: Mitsuba 3) and checked
-against exact answers in tests/bench_illumination.py. What the model leaves out (both tracers alike):
-  * colour: light is one colour (no dispersion); a glass's refractive index is its catalogue n_d (587.56 nm);
-  * polarisation: every surface reflects the average of its s and p Fresnel reflectances. Exact for one surface;
-    light that meets several tilted surfaces in a row is slightly off (an N-BK7 plate at 45 deg passes 0.9001 of
-    the light instead of 0.9033 when polarisation is followed, -0.36 %; at normal incidence it makes no difference);
+against exact answers in tests/bench_illumination.py. Options (both tracers alike):
+  * colour (study.colour): the light is split into 5 nm wavelength bands from each source's spectrum (equal-energy
+    white, a blackbody, or one wavelength); N-BK7 and fused silica then disperse (Sellmeier), the targets give the
+    colour (CIE x, y) as well as the illuminance. Off: one colour, every glass at its catalogue n_d (587.56 nm);
+  * polarisation (study.polarized): s and p followed through every lens surface. Off: every surface reflects the
+    average of its s and p Fresnel reflectances - exact for one surface; light that meets several tilted surfaces in a
+    row is slightly off (an N-BK7 plate at 45 deg passes 0.9001 of the light instead of 0.9033, -0.36 %).
+What the model leaves out:
   * absorption inside lenses (clear glass) and scattering by rough surfaces (mirrors are perfectly specular, matte
     surfaces perfectly Lambertian).
 Every constant below is quoted with its source in docs/research_illumination.md (section 7: summary table)."""
@@ -20,6 +23,7 @@ SOURCE_TYPES = {
     "lambert": "Emitting face(s): LED or lamp surface (Lambertian)",
     "beam": "Emitting face(s): parallel beam (sunlight, laser, collimated)",
     "point": "Point: bare bulb, equal in all directions",
+    "ies": "Point: luminaire from its photometric file (IES LM-63, type C)",
 }
 
 # name: (n_d, source note) - refractive index at 587.56 nm (float glass: 589.3 nm) from the maker's data sheet
@@ -65,6 +69,10 @@ DIFFUSE = {
 CUSTOM = "Custom value"
 
 
+# glasses with dispersion data (illum_spectra.GLASSES, Sellmeier); the others keep their n_d at every wavelength
+GLASS_DISPERSION = {"N-BK7 (SCHOTT optical glass)": "N-BK7", "Fused silica (Heraeus Suprasil)": "Fused silica"}
+
+
 @dataclass
 class LightSource:
     name: str = "Light source 1"
@@ -72,11 +80,23 @@ class LightSource:
     lumens: float = 1000.0
     faces: list = field(default_factory=list)
     position: list = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    spectrum: str = "white"                    # illum_spectra.SPECTRA key - used when the study follows colour
+    spectrum_value: float = 0.0                # blackbody temperature K / wavelength nm
+    # "ies": the photometric file, the lamp's downward (nadir) axis and its zero-degree horizontal axis (the length
+    # of the luminaire); the study's lumens scale the file's distribution
+    ies_path: str = ""
+    aim: list = field(default_factory=lambda: [0.0, 0.0, -1.0])
+    zero_axis: list = field(default_factory=lambda: [1.0, 0.0, 0.0])
 
     def describe(self):
-        where = (f"point at ({', '.join(f'{x:g}' for x in self.position)}) mm" if self.kind == "point"
+        import os as _os
+        where = (f"point at ({', '.join(f'{x:g}' for x in self.position)}) mm" if self.kind in ("point", "ies")
                  else f"{len(self.faces)} face(s)" + (", parallel beam" if self.kind == "beam" else ""))
-        return f"{self.name}: {self.lumens:g} lm, {where}"
+        if self.kind == "ies":
+            where += f", {_os.path.basename(self.ies_path) or 'no file'}"
+        col = {"blackbody": f", blackbody {self.spectrum_value:g} K", "mono": f", {self.spectrum_value:g} nm"}.get(
+            self.spectrum, "")
+        return f"{self.name}: {self.lumens:g} lm, {where}{col}"
 
 
 @dataclass
@@ -123,11 +143,18 @@ class IllumStudy:
     rays: int = 2_000_000                      # photons for the SolverStudio tracer (Mitsuba gets half)
     cells: int = 60                            # map cells across the longer side of a target
     seed: int = 1
+    # follow the light's polarisation through the lens surfaces (Fresnel s and p separately): both tracers then
+    # carry a Stokes vector; Mitsuba's side runs the app's light loop on Mitsuba's Mueller functions (illum_jit)
+    polarized: bool = False
+    # split the light into wavelengths (source spectra, glass dispersion, target colour) - see the module text
+    colour: bool = False
 
 
 # ------------------------------------------------------------------ outputs and the cross-check
 TOL = {"light on the target (lm)": 0.02, "average illuminance (lux)": 0.02,
-       "peak illuminance (lux)": 0.05}
+       "peak illuminance (lux)": 0.05,
+       # colour runs: the target's average chromaticity (1 % of x or y - about 0.004 at white)
+       "colour x (CIE 1931)": 0.01, "colour y (CIE 1931)": 0.01}
 NOISE_FACTOR = 3.0          # a comparison needs 3 x its statistical uncertainty to fit inside the tolerance
 
 
@@ -146,6 +173,8 @@ def _box(a, p):
 
 
 def _patches(tg, flux, se=None):
+    if getattr(tg, "curved", False):          # a curved target's cells are already patches of ~1 % of its area
+        return np.ones(np.shape(flux), bool), np.asarray(flux, float), tg.cov, (se ** 2 if se is not None else None)
     p = min(patch_cells(tg), tg.nu, tg.nv)
     full = tg.cov >= 0.999 * tg.du * tg.dv
     ok = _box(full.astype(float), p) >= p * p - 0.5                # patches the target covers completely
@@ -190,6 +219,10 @@ def key_outputs(scene, res):
         out[f"{nm}: average illuminance (lux)"] = (f / tg.area * 1e6, s / tg.area * 1e6)
         out[f"{nm}: peak illuminance (lux)"] = peak(tg, res.maps[k], res.maps_se[k])
         out[f"{nm}: uniformity (min / average)"] = (uniformity(tg, res.maps[k]), None)
+        if getattr(res, "chroma", None) is not None:
+            (x, y), (sx, sy) = res.chroma[k], res.chroma_se[k]
+            out[f"{nm}: colour x (CIE 1931)"] = (x, sx if np.isfinite(sx) else None)
+            out[f"{nm}: colour y (CIE 1931)"] = (y, sy if np.isfinite(sy) else None)
     out["share of the source light that reaches the targets (%)"] = (100.0 * tot / scene.lumens_total, None)
     return out
 

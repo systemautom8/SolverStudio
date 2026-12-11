@@ -11,7 +11,7 @@ import traceback
 import numpy as np
 from PySide6.QtCore import Qt, Signal, QObject, QSize
 from PySide6.QtGui import QAction, QFont
-from PySide6.QtWidgets import (
+from PySide6.QtWidgets import (QCheckBox, 
     QMainWindow, QToolBar, QTreeWidget, QTreeWidgetItem, QSplitter, QStackedWidget, QMessageBox, QDialog,
     QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QDialogButtonBox, QFormLayout, QLineEdit, QPushButton,
     QFileDialog, QWidget, QTableWidget, QTableWidgetItem, QProgressBar, QPlainTextEdit, QAbstractItemView,
@@ -342,16 +342,26 @@ class SettingsPanel(Panel):
         f.addRow("Rays (SolverStudio tracer)", self.rays)
         f.addRow("Map cells across a target", self.cells)
         f.addRow("Random seed", self.seed)
-        tip = QLabel("<span style='color:#555'>Mitsuba traces a quarter as many rays (it is slower per ray). "
-                     "Both are Monte Carlo methods: the answer carries a statistical uncertainty that falls as "
-                     "1 / sqrt(rays). The results say when there are too few rays on a target to check the two "
-                     "solvers against each other; finer maps need more rays.</span>")
+        g = self.group("Physics")
+        self.pol = QCheckBox("Follow polarisation through lenses (s and p separately)")
+        self.pol.setChecked(bool(getattr(st, "polarized", False)))
+        self.pol.setToolTip("Light that has crossed a tilted glass surface is partly polarised, and the next surface "
+                            "treats s and p differently. Off: every surface uses the unpolarised average (0.4 % low "
+                            "for a slab at 45 deg, 1.5 % at 60 deg).")
+        g.addRow(self.pol)
+        tip = QLabel("<span style='color:#555'>Mitsuba traces a quarter as many rays on the processor (as many on an "
+                     "NVIDIA graphics card). Both are Monte Carlo methods: the answer carries a statistical uncertainty "
+                     "that falls as 1 / sqrt(rays). The results say when there are too few rays on a target to check "
+                     "the two solvers against each other; finer maps need more rays. With polarisation, Mitsuba's side "
+                     "is a light loop of this app on Mitsuba's ray tracing and Mueller matrices (Mitsuba's own light "
+                     "tracer does not follow polarisation).</span>")
         tip.setWordWrap(True)
         self.body.addWidget(tip)
 
     def apply(self):
         st = self.main.study
         st.rays, st.cells, st.seed = self.rays.value(), self.cells.value(), self.seed.value()
+        st.polarized = self.pol.isChecked()
 
 
 # ====================================================================== workspace
@@ -468,7 +478,8 @@ class IllumWorkspace(QMainWindow):
         group("Targets", "target", "target", st.targets)
         it = QTreeWidgetItem(root, ["Every other face: absorbs all light (black)"])
         it.setIcon(0, icon("body"))
-        it = QTreeWidgetItem(root, [f"Settings: {st.rays:,} rays, map {st.cells} cells across"])
+        it = QTreeWidgetItem(root, [f"Settings: {st.rays:,} rays, map {st.cells} cells across"
+                                    + (", polarisation followed" if getattr(st, "polarized", False) else "")])
         it.setIcon(0, icon("settings"))
         it.setData(0, Qt.UserRole, ("settings", 0))
         it = QTreeWidgetItem(root, ["Solvers: " + " + ".join(solvers_available())])
@@ -696,7 +707,9 @@ class IllumWorkspace(QMainWindow):
 
         def work():
             try:
-                res = [TR.run(sc, int(st.rays), seed=int(st.seed), record_paths=400, log=self.bridge.line.emit)]
+                pol = bool(getattr(st, "polarized", False))
+                res = [TR.run(sc, int(st.rays), seed=int(st.seed), record_paths=400, log=self.bridge.line.emit,
+                              polarized=pol)]
                 if MI.available():
                     gpu = MI.gpu_available()          # a child process, once per session (never Mitsuba in here)
                     self.bridge.line.emit("Mitsuba light tracer (independent check)" +
@@ -704,7 +717,7 @@ class IllumWorkspace(QMainWindow):
                                            " on the processor..."))
                     # on the card the check is cheap: as many rays as SolverStudio's own (a tighter cross-check)
                     res.append(MI.run(sc, int(st.rays) if gpu else n_mi, seed=int(st.seed), workdir=self.workdir,
-                                      log=self.bridge.line.emit, device="gpu" if gpu else "cpu"))
+                                      log=self.bridge.line.emit, device="gpu" if gpu else "cpu", polarized=pol))
                 self.bridge.done.emit((sc, res), "")
             except Exception as ex:  # noqa: BLE001
                 self.bridge.done.emit(None, f"{ex}\n{traceback.format_exc()[-1500:]}")

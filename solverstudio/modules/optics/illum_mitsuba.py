@@ -32,6 +32,8 @@ RHO_BLACK = 1e-3
 _LOCK = threading.Lock()
 _STATE = {"variant": None, "meters": {}, "next": 1}
 GPU_VARIANT = "cuda_ad_rgb"
+GPU_POL_VARIANT = "cuda_ad_mono_polarized"         # polarisation followed (Stokes vectors, Fresnel Mueller matrices)
+CPU_POL_VARIANT = "llvm_ad_mono_polarized"         # the same on the processor (LLVM JIT, all cores, one process)
 _GPU = {"checked": False, "ok": False, "why": ""}
 
 
@@ -114,16 +116,18 @@ def _register_jit_meter(mi):
             ds.uv = mi.Point2f(u * self.su, v * self.sv)
             ds.pdf = dr.select(ok, 1.0, 0.0)
             ds.delta = mi.Bool(True)
-            return ds, mi.Color3f(dr.select(ok, self.w, 0.0))
+            wgt = mi.UnpolarizedSpectrum(dr.select(ok, self.w, 0.0))
+            # polarised variants: the meter reads intensity only - a depolariser (its (0, 0) entry alone)
+            return ds, (mi.depolarizer(wgt) if mi.is_polarized else wgt)
 
         def pdf_direction(self, it, ds, active=True):
             return mi.Float(0.0)
 
         def eval(self, si, active=True):
-            return mi.Color3f(0.0)
+            return mi.Spectrum(0.0)
 
         def sample_ray(self, time_, sample1, sample2, sample3, active=True):
-            return mi.Ray3f(mi.Point3f(0.0), mi.Vector3f(0.0, 0.0, 1.0), time_), mi.Color3f(0.0)
+            return mi.Ray3f(mi.Point3f(0.0), mi.Vector3f(0.0, 0.0, 1.0), time_), mi.Spectrum(0.0)
 
         def bbox(self):
             return mi.ScalarBoundingBox3f()
@@ -224,18 +228,67 @@ def spec_of(scene):
     V = P - c0
     reach = float(np.abs(V).max()) + 1.0
     sp = dict(V=V, tris=scene.tris, kind=scene.kind, refl=scene.refl, nglass=scene.nglass, tgt=scene.tgt,
-              src=scene.src, eps=np.array(5e-4 * reach),       # > Mitsuba's ray offset (~1e-4 |p|, single precision)
+              src=scene.src, normal=scene.normal,
+              eps=np.array(5e-4 * reach),       # > Mitsuba's ray offset (~1e-4 |p|, single precision)
               s_kind=np.array([s.kind for s in scene.sources], np.int64),
               s_lumens=np.array([s.lumens for s in scene.sources], float),
               s_area=np.array([s.area for s in scene.sources], float),
               s_pos=np.array([(s.pos - c0) if s.pos is not None else (0.0, 0.0, 0.0) for s in scene.sources],
                              float).reshape(-1, 3))
+    # colour runs: every source's bands padded to one length (a single wavelength fills its row), so a photon's band
+    # is found by a binary search in its source's row; the dispersive glass per triangle and the Sellmeier table
+    sp["spectral"] = np.array(1 if scene.spectral else 0)
+    NB = max([len(s.bands[0]) for s in scene.sources if s.bands is not None] + [1])
+    bl, bc, bx, bz = (np.zeros((len(scene.sources), NB)) for _ in range(4))
+    for i, s in enumerate(scene.sources):
+        lam, p, rx, rz = s.bands if (scene.spectral and s.bands is not None) else ([555.0], [1.0], [0.0], [0.0])
+        m = len(lam)
+        cdf = np.cumsum(p) / np.sum(p)
+        bl[i, :m], bc[i, :m], bx[i, :m], bz[i, :m] = lam, cdf, rx, rz
+        bl[i, m:], bc[i, m:], bx[i, m:], bz[i, m:] = lam[-1], 1.0, rx[-1], rz[-1]
+        bc[i, m - 1:] = 1.0
+    sp["b_lam"], sp["b_cdf"], sp["b_rx"], sp["b_rz"], sp["b_n"] = bl, bc, bx, bz, np.array(NB)
+    # photometric-file lamps: two-level sampling tables (a theta row, then phi inside it - each short enough for
+    # single precision), the lamp's axes (9 numbers per source)
+    from . import illum_ies as ies
+    s_ies, mc, cc, fr = [], [], [], []
+    for s in scene.sources:
+        if s.ies is not None:
+            p, _ce, _pe = s.ies.sampling()
+            P = p.reshape(ies.NT, ies.NP)
+            row = P.sum(axis=1)
+            m = np.cumsum(row) / row.sum()
+            m[-1] = 1.0
+            cond = np.where(row[:, None] > 0, np.cumsum(P, axis=1) / np.where(row > 0, row, 1.0)[:, None],
+                            np.linspace(1.0 / ies.NP, 1.0, ies.NP)[None, :])
+            cond[:, -1] = 1.0
+            s_ies.append(len(mc))
+            mc.append(m)
+            cc.append(cond.ravel())
+            fr.append(np.concatenate([np.asarray(v, float) for v in s.frame]))
+        else:
+            s_ies.append(-1)
+            fr.append(np.zeros(9))
+    sp["s_ies"], sp["ies_n"] = np.array(s_ies, np.int64), np.array(len(mc))
+    sp["ies_mcdf"] = np.concatenate(mc) if mc else np.ones(1)
+    sp["ies_ccdf"] = np.concatenate(cc) if cc else np.ones(1)
+    sp["ies_nt"], sp["ies_np"] = np.array(ies.NT), np.array(ies.NP)
+    sp["s_frame"] = np.array(fr, float).reshape(len(scene.sources), 9)
+    sp["gid"] = np.asarray(scene.gid if scene.gid is not None else np.full(len(scene.tris), -1), np.int64)
+    sp["sell"] = np.asarray(scene.sell if scene.sell is not None and len(scene.sell) else np.zeros((1, 6)), float)
     for k, tg in enumerate(scene.targets):
         sp[f"t{k}_o"] = tg.o - c0
         sp[f"t{k}_eu"], sp[f"t{k}_ev"], sp[f"t{k}_n"] = tg.eu, tg.ev, tg.n
         sp[f"t{k}_grid"] = np.array([tg.nu, tg.nv, tg.du, tg.dv, tg.reflectance], float)
         sp[f"t{k}_mask"] = tg.mask
     sp["ntgt"] = np.array(len(scene.targets))
+    # curved targets (cells = patches of the target's triangles): the kind per target, the cell per triangle
+    sp["t_curved"] = np.array([1 if getattr(tg, "curved", False) else 0 for tg in scene.targets], np.int64)
+    tcell = np.full(len(scene.tris), -1, np.int64)
+    for tg in scene.targets:
+        if getattr(tg, "curved", False):
+            tcell[tg.tris_idx] = tg.tri_cell
+    sp["tcell"] = tcell
     return sp
 
 
@@ -335,10 +388,12 @@ class MitsubaResult:
     def __init__(self):
         self.solver = f"Mitsuba {version()} light tracer"
         self.maps, self.maps_se, self.target_flux, self.target_se = [], [], [], []
+        self.maps_X = self.maps_Z = self.chroma = self.chroma_se = None      # colour runs
         self.seconds = 0.0
         self.nphot = 0
         self.processes = 1
         self.device = "CPU"
+        self.polarized = False
 
 
 def default_processes(ntasks):
@@ -384,7 +439,8 @@ def gpu_name():
     return _GPU["why"] if _GPU["ok"] else ""
 
 
-def run(scene, nphot=1_000_000, seed=1, batches=16, workdir=None, log=None, processes=None, device="auto"):
+def run(scene, nphot=1_000_000, seed=1, batches=16, workdir=None, log=None, processes=None, device="auto",
+        polarized=False):
     """Illuminance maps of every target of an illum_scene.Scene with Mitsuba's light tracer, in worker processes
     (never in the calling process - see available()). device: 'auto' = the graphics card when there is a usable
     one, otherwise CPU worker processes; 'gpu' / 'cpu' force one (the expected answer is the same - only the
@@ -402,12 +458,29 @@ def run(scene, nphot=1_000_000, seed=1, batches=16, workdir=None, log=None, proc
     gpu = device == "gpu" or (device == "auto" and gpu_available())
     if gpu:
         gpu_available()                       # (cached) - for the card's name in the log
+        res.device = f"GPU ({gpu_name() or 'NVIDIA'})"
+    has_ies = any(getattr(sr, "ies", None) is not None for sr in scene.sources)
+    curved = any(getattr(tg, "curved", False) for tg in scene.targets)       # the plane meter cannot read these
+    if polarized or scene.spectral or has_ies or curved:
+        # Mitsuba's particle tracer carries light from the sources unpolarised and has no dispersive glass: the light
+        # loop of illum_jit on Mitsuba's ray tracing, Fresnel and Mueller functions - every target in one pass
+        nb = int(np.ceil(nphot / batches))
+        tasks = [(b, nb, int(seed) * 7919 + b) for b in range(batches)]
+        res.nphot = nb * batches
+        res.solver = f"Mitsuba {version()} ray tracing + Mueller optics (light loop of this app)"
+        nproc = 1
+        if polarized:
+            var = GPU_POL_VARIANT if gpu else CPU_POL_VARIANT
+        else:
+            var = "cuda_ad_mono" if gpu else "llvm_ad_mono"
+        imgs = _run_children(sp, tasks, 1, workdir, variant=var, mode="loop")
+    elif gpu:
         nproc = 1
         imgs = _run_children(sp, tasks, 1, workdir, variant=GPU_VARIANT)
-        res.device = f"GPU ({gpu_name() or 'NVIDIA'})"
     else:
         nproc = max(1, processes or default_processes(len(tasks)))
         imgs = _run_children(sp, tasks, nproc, workdir)
+    res.polarized = bool(polarized)
     for k, tg in enumerate(scene.targets):
         R = np.array([imgs[(k, b)] for b in range(batches)])
         res.maps.append(R.mean(axis=0))
@@ -415,15 +488,27 @@ def run(scene, nphot=1_000_000, seed=1, batches=16, workdir=None, log=None, proc
         tot = R.sum(axis=(1, 2))
         res.target_flux.append(float(tot.mean()))
         res.target_se.append(float(tot.std(ddof=1) / np.sqrt(batches)) if batches > 1 else 0.0)
+    if scene.spectral:
+        from .illum_trace import add_colour
+        X = {k: np.array([imgs[("X", k, b)] for b in range(batches)]) for k in range(len(scene.targets))}
+        Z = {k: np.array([imgs[("Z", k, b)] for b in range(batches)]) for k in range(len(scene.targets))}
+        bX = np.concatenate([X[k].mean(axis=0).ravel() for k in range(len(scene.targets))])
+        bZ = np.concatenate([Z[k].mean(axis=0).ravel() for k in range(len(scene.targets))])
+        chunks = np.zeros((batches, len(scene.targets), 3))
+        for k in range(len(scene.targets)):
+            Y = np.array([imgs[(k, b)] for b in range(batches)])
+            chunks[:, k, 0], chunks[:, k, 1], chunks[:, k, 2] = X[k].sum(axis=(1, 2)), Y.sum(axis=(1, 2)), Z[k].sum(axis=(1, 2))
+        add_colour(res, scene, bX, bZ, chunks)
     res.processes = nproc
     res.seconds = time.time() - t0
     if log:
         where = f"on the {res.device}" if gpu else f"{nproc} CPU process{'es' if nproc > 1 else ''}"
-        log(f"  Mitsuba {version()} light tracer: {res.nphot:,} light paths in {res.seconds:.1f} s ({where})")
+        log(f"  Mitsuba {version()} light tracer: {res.nphot:,} light paths in {res.seconds:.1f} s ({where}"
+            + (", polarisation followed)" if polarized else ")"))
     return res
 
 
-def _run_children(sp, tasks, nproc, workdir, variant="scalar_rgb"):
+def _run_children(sp, tasks, nproc, workdir, variant="scalar_rgb", mode="ptracer"):
     tmp = tempfile.mkdtemp(prefix="ss_mitsuba_jobs_", dir=workdir if workdir and os.path.isdir(workdir) else None)
     try:
         spec = os.path.join(tmp, "spec.npz")
@@ -435,7 +520,7 @@ def _run_children(sp, tasks, nproc, workdir, variant="scalar_rgb"):
             with open(tj, "w", encoding="utf-8") as fh:
                 json.dump([list(map(int, t)) for t in ch], fh)
             procs.append((subprocess.Popen([sys.executable, "-m", "solverstudio.modules.optics.illum_mitsuba", spec,
-                                            tj, out, variant], cwd=_root(), stdout=subprocess.PIPE,
+                                            tj, out, variant, mode], cwd=_root(), stdout=subprocess.PIPE,
                                            stderr=subprocess.PIPE, creationflags=_flags()), out))
         imgs = {}
         errs = []
@@ -446,8 +531,9 @@ def _run_children(sp, tasks, nproc, workdir, variant="scalar_rgb"):
                 continue
             with np.load(out) as z:
                 for name in z.files:
-                    _, k, b = name.split("_")
-                    imgs[(int(k), int(b))] = z[name]
+                    pre, k, b = name.split("_")
+                    key = (int(k), int(b)) if pre == "img" else (pre[-1], int(k), int(b))    # imgX / imgZ
+                    imgs[key] = z[name]
         if errs:
             raise RuntimeError("Mitsuba worker failed: " + " | ".join(" / ".join(x) for x in errs))
         return imgs
@@ -463,13 +549,18 @@ def _run_children(sp, tasks, nproc, workdir, variant="scalar_rgb"):
             pass
 
 
-def _child(spec_path, tasks_path, out_path, variant="scalar_rgb"):
+def _child(spec_path, tasks_path, out_path, variant="scalar_rgb", mode="ptracer"):
     with np.load(spec_path) as z:
         sp = {k: z[k] for k in z.files}
     with open(tasks_path, encoding="utf-8") as fh:
         tasks = [tuple(t) for t in json.load(fh)]
-    imgs = render_tasks(sp, tasks, os.path.dirname(spec_path), variant)
-    np.savez(out_path, **{f"img_{k}_{b}": v for (k, b), v in imgs.items()})
+    if mode == "loop":
+        from . import illum_jit
+        imgs = illum_jit.trace_batches(sp, tasks, os.path.dirname(spec_path), variant)
+    else:
+        imgs = render_tasks(sp, tasks, os.path.dirname(spec_path), variant)
+    np.savez(out_path, **{(f"img_{key[0]}_{key[1]}" if len(key) == 2 else f"img{key[0]}_{key[1]}_{key[2]}"): v
+                          for key, v in imgs.items()})
 
 
 def _gpu_check():
@@ -495,4 +586,5 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--gpu-check"]:
         _gpu_check()
     else:
-        _child(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else "scalar_rgb")
+        _child(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else "scalar_rgb",
+               sys.argv[5] if len(sys.argv) > 5 else "ptracer")

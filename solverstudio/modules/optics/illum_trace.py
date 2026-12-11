@@ -3,8 +3,17 @@
 Written for SolverStudio and independent of Mitsuba (its own BVH, intersection, emission sampling, Fresnel,
 reflection and refraction). Light leaves the sources as photons that all carry the same luminous flux
 (source lumens / number of photons) and is followed through mirrors (specular, reflectance R), matte surfaces
-(Lambertian, reflectance rho), lens bodies (Snell's law + unpolarised Fresnel, total internal reflection) and
-absorbers. Every photon that reaches a target from its front side adds its flux to the target's map cell.
+(Lambertian, reflectance rho), lens bodies (Snell's law + Fresnel, total internal reflection) and absorbers. Every
+photon that reaches a target from its front side adds its flux to the target's map cell.
+
+Polarisation (polarized=True): every photon carries its normalised Stokes vector (q, u, v) and a reference axis e1
+(e2 = d x e1). At a lens surface the Stokes vector is turned into the (s, d x s) frame of the plane of incidence and
+the Fresnel Mueller matrix of the event is applied - reflection [[a, b, 0, 0], [b, a, 0, 0], [0, 0, Re c, -Im c],
+[0, 0, Im c, Re c]] with a = (Rs + Rp)/2, b = (Rs - Rp)/2, c = rs conj(rp) (complex under total internal reflection),
+transmission the same with Ts = 1 - Rs, Tp = 1 - Rp and c = sqrt(Ts Tp); the photon reflects with the probability
+a + b q (its flux is unchanged, the state is renormalised). A mirror keeps q and flips u, v (an ideal conductor:
+rs = -1, rp = 1); a matte surface depolarises. Without the flag, every lens surface uses the unpolarised average
+(Rs + Rp)/2, as before.
 
 Units: millimetres and lumens; illuminance = lm / mm^2 * 1e6 = lux.
 Random numbers: a counter-based generator per photon (splitmix64 seed -> xorshift64*), so a run gives the same
@@ -16,7 +25,7 @@ import numpy as np
 from numba import njit, prange
 
 ABSORB, MIRROR, DIFFUSE, GLASS = 0, 1, 2, 3
-SRC_LAMBERT, SRC_BEAM, SRC_POINT = 0, 1, 2
+SRC_LAMBERT, SRC_BEAM, SRC_POINT, SRC_IES = 0, 1, 2, 3
 MAX_DEPTH = 1000          # bounces; a photon still alive after this is counted as "lost"
 RR_DEPTH = 32             # Russian roulette (unbiased) for weak photons after this many bounces
 _U = np.uint64
@@ -192,6 +201,36 @@ def _cosine_dir(nx, ny, nz, r1, r2):
 
 
 @njit(cache=True, inline="always")
+def _rotate_stokes(q, u, dx, dy, dz, ex, ey, ez, sx, sy, sz):
+    """Normalised Stokes (q, u) from the frame (e, d x e) to the frame (s, d x s) (s, e unit, both normal to d)."""
+    e2x, e2y, e2z = dy * ez - dz * ey, dz * ex - dx * ez, dx * ey - dy * ex
+    cp = ex * sx + ey * sy + ez * sz
+    sp = e2x * sx + e2y * sy + e2z * sz
+    c2, s2 = cp * cp - sp * sp, 2.0 * cp * sp
+    return c2 * q + s2 * u, -s2 * q + c2 * u
+
+
+@njit(cache=True, inline="always")
+def _plane_normal(dx, dy, dz, fx, fy, fz, ex, ey, ez):
+    """s = d x f normalised (normal to the plane of incidence); the current axis e at normal incidence."""
+    sx, sy, sz = dy * fz - dz * fy, dz * fx - dx * fz, dx * fy - dy * fx
+    sn = np.sqrt(sx * sx + sy * sy + sz * sz)
+    if sn < 1e-12:
+        return ex, ey, ez
+    return sx / sn, sy / sn, sz / sn
+
+
+@njit(cache=True, inline="always")
+def _sellmeier(sell, g, lam_nm):
+    """Refractive index of dispersive glass g at lam_nm (Sellmeier, wavelength in micrometres)."""
+    l2 = (lam_nm * 1e-3) ** 2
+    n2 = 1.0
+    for i in range(3):
+        n2 += sell[g, i] * l2 / (l2 - sell[g, 3 + i])
+    return np.sqrt(n2)
+
+
+@njit(cache=True, inline="always")
 def _pick(cdf, a, b, r):
     """Index in [a, b) of the cumulative table cdf[a:b] (last entry 1) for a uniform number r."""
     lo, hi = a, b - 1
@@ -210,7 +249,9 @@ def _follow(i, seed, w0, V0, E1, E2, N, kind, refl, nglass, face, tgt,
             nlo, nhi, child, start, count,
             s_kind, s_cdf, s_pos, s_off, s_tri, s_tcdf,
             t_o, t_u, t_v, t_du, t_dv, t_nu, t_nv, t_off,
-            bins, bins2, fabs, tsum, out, stack, rec, path, eps):
+            bins, bins2, fabs, tsum, out, stack, rec, path, eps, pol,
+            spec, b_off, b_cdf, b_lam, b_rx, b_rz, gid, sell, binsX, binsZ, txyz,
+            s_ies, ies_cdf, ies_nc, ies_ce, ies_pe, s_frame, t_kind, tcell):
     """Trace photon i. Adds into bins/bins2 (target cells), fabs (absorbed per face), tsum (this photon's flux
     per target, for the variance), out[0] escaped, out[1] lost. Records up to path.shape[0] vertices when rec.
     Returns the number of recorded vertices."""
@@ -221,6 +262,10 @@ def _follow(i, seed, w0, V0, E1, E2, N, kind, refl, nglass, face, tgt,
     # ---- emission
     si = _pick(s_cdf, 0, s_cdf.shape[0], _rand(st))
     sk = s_kind[si]
+    lam, rxx, rzz = 555.0, 0.0, 0.0                       # colour runs: wavelength band, X/Y and Z/Y of the photon
+    if spec:
+        bi = _pick(b_cdf, b_off[si], b_off[si + 1], _rand(st))
+        lam, rxx, rzz = b_lam[bi], b_rx[bi], b_rz[bi]
     skip = -1
     if sk == SRC_POINT:
         ox, oy, oz = s_pos[si, 0], s_pos[si, 1], s_pos[si, 2]
@@ -228,6 +273,21 @@ def _follow(i, seed, w0, V0, E1, E2, N, kind, refl, nglass, face, tgt,
         r = np.sqrt(max(0.0, 1.0 - z * z))
         ph = 2.0 * np.pi * _rand(st)
         dx, dy, dz = r * np.cos(ph), r * np.sin(ph), z
+    elif sk == SRC_IES:
+        # photometric file: a cell of the lamp's table (probability = intensity x solid angle), then a direction
+        # uniform in solid angle inside it; theta from the lamp's nadir, phi from its zero axis towards its 90 axis
+        ox, oy, oz = s_pos[si, 0], s_pos[si, 1], s_pos[si, 2]
+        o0 = s_ies[si] * ies_nc
+        cell = _pick(ies_cdf, o0, o0 + ies_nc, _rand(st)) - o0
+        npp = ies_pe.shape[0] - 1
+        it, ip = cell // npp, cell % npp
+        ct = ies_ce[it] + (ies_ce[it + 1] - ies_ce[it]) * _rand(st)
+        ph = ies_pe[ip] + (ies_pe[ip + 1] - ies_pe[ip]) * _rand(st)
+        sn = np.sqrt(max(0.0, 1.0 - ct * ct))
+        cp, sp_ = np.cos(ph), np.sin(ph)
+        dx = ct * s_frame[si, 0] + sn * (cp * s_frame[si, 3] + sp_ * s_frame[si, 6])
+        dy = ct * s_frame[si, 1] + sn * (cp * s_frame[si, 4] + sp_ * s_frame[si, 7])
+        dz = ct * s_frame[si, 2] + sn * (cp * s_frame[si, 5] + sp_ * s_frame[si, 8])
     else:
         j = s_tri[_pick(s_tcdf, s_off[si], s_off[si + 1], _rand(st))]
         a = np.sqrt(_rand(st))
@@ -244,6 +304,8 @@ def _follow(i, seed, w0, V0, E1, E2, N, kind, refl, nglass, face, tgt,
         ox, oy, oz = ox + nx * eps, oy + ny * eps, oz + nz * eps
         skip = j
     w = w0
+    pq, pu, pv = 0.0, 0.0, 0.0                            # normalised Stokes vector (unpolarised at the source)
+    e1x, e1y, e1z = _basis(dx, dy, dz)[0]
     nrec = 0
     if rec:
         path[0, 0], path[0, 1], path[0, 2], path[0, 3] = ox, oy, oz, w
@@ -264,14 +326,23 @@ def _follow(i, seed, w0, V0, E1, E2, N, kind, refl, nglass, face, tgt,
         cs = dx * nx + dy * ny + dz * nz                 # < 0: arrives on the outward (front) side
         k = tgt[j]
         if k >= 0 and cs < 0.0:
-            ru = (px - t_o[k, 0]) * t_u[k, 0] + (py - t_o[k, 1]) * t_u[k, 1] + (pz - t_o[k, 2]) * t_u[k, 2]
-            rv = (px - t_o[k, 0]) * t_v[k, 0] + (py - t_o[k, 1]) * t_v[k, 1] + (pz - t_o[k, 2]) * t_v[k, 2]
-            iu = min(max(int(np.floor(ru / t_du[k])), 0), t_nu[k] - 1)
-            iv = min(max(int(np.floor(rv / t_dv[k])), 0), t_nv[k] - 1)
-            c = t_off[k] + iv * t_nu[k] + iu
+            if t_kind[k] == 1:                            # curved target: the triangle's own patch
+                c = t_off[k] + tcell[j]
+            else:
+                ru = (px - t_o[k, 0]) * t_u[k, 0] + (py - t_o[k, 1]) * t_u[k, 1] + (pz - t_o[k, 2]) * t_u[k, 2]
+                rv = (px - t_o[k, 0]) * t_v[k, 0] + (py - t_o[k, 1]) * t_v[k, 1] + (pz - t_o[k, 2]) * t_v[k, 2]
+                iu = min(max(int(np.floor(ru / t_du[k])), 0), t_nu[k] - 1)
+                iv = min(max(int(np.floor(rv / t_dv[k])), 0), t_nv[k] - 1)
+                c = t_off[k] + iv * t_nu[k] + iu
             bins[c] += w
             bins2[c] += w * w
             tsum[k] += w
+            if spec:
+                binsX[c] += w * rxx
+                binsZ[c] += w * rzz
+                txyz[k, 0] += w * rxx
+                txyz[k, 1] += w
+                txyz[k, 2] += w * rzz
         # side the photon came from: fx = normal pointing back into the incoming medium
         if cs < 0.0:
             fx, fy, fz = nx, ny, nz
@@ -284,6 +355,11 @@ def _follow(i, seed, w0, V0, E1, E2, N, kind, refl, nglass, face, tgt,
         elif mk == MIRROR:
             fabs[face[j]] += w * (1.0 - refl[j])
             w *= refl[j]
+            if pol:                                       # ideal conductor: q kept, u and v flip
+                sx, sy, sz = _plane_normal(dx, dy, dz, fx, fy, fz, e1x, e1y, e1z)
+                pq, pu = _rotate_stokes(pq, pu, dx, dy, dz, e1x, e1y, e1z, sx, sy, sz)
+                pu, pv = -pu, -pv
+                e1x, e1y, e1z = sx, sy, sz
             dd = 2.0 * (dx * fx + dy * fy + dz * fz)
             dx, dy, dz = dx - dd * fx, dy - dd * fy, dz - dd * fz
             ox, oy, oz = px + fx * eps, py + fy * eps, pz + fz * eps
@@ -292,23 +368,52 @@ def _follow(i, seed, w0, V0, E1, E2, N, kind, refl, nglass, face, tgt,
             w *= refl[j]
             dx, dy, dz = _cosine_dir(fx, fy, fz, _rand(st), _rand(st))
             ox, oy, oz = px + fx * eps, py + fy * eps, pz + fz * eps
+            if pol:                                       # a matte surface depolarises
+                pq, pu, pv = 0.0, 0.0, 0.0
+                e1x, e1y, e1z = _basis(dx, dy, dz)[0]
         else:                                             # GLASS: entering when cs < 0
+            ng = nglass[j]
+            if spec and gid[j] >= 0:
+                ng = _sellmeier(sell, gid[j], lam)        # dispersion: the photon's own wavelength
             if cs < 0.0:
-                eta = 1.0 / nglass[j]
+                eta = 1.0 / ng
             else:
-                eta = nglass[j]
+                eta = ng
             ci = -(dx * fx + dy * fy + dz * fz)          # cos of incidence (> 0)
             s2 = eta * eta * max(0.0, 1.0 - ci * ci)
+            n1, n2 = 1.0, 1.0 / eta                       # only the ratio matters
+            rs, rp = 1.0, 1.0
             if s2 >= 1.0:
                 R = 1.0
                 ct = 0.0
             else:
                 ct = np.sqrt(1.0 - s2)
-                n1, n2 = 1.0, 1.0 / eta                   # only the ratio matters
                 rs = (n1 * ci - n2 * ct) / (n1 * ci + n2 * ct)
                 rp = (n2 * ci - n1 * ct) / (n2 * ci + n1 * ct)
                 R = 0.5 * (rs * rs + rp * rp)
-            if _rand(st) < R:
+            if pol:
+                # the Stokes vector in the (s, d x s) frame of the plane of incidence, then the event's Mueller matrix
+                sx, sy, sz = _plane_normal(dx, dy, dz, fx, fy, fz, e1x, e1y, e1z)
+                pq, pu = _rotate_stokes(pq, pu, dx, dy, dz, e1x, e1y, e1z, sx, sy, sz)
+                e1x, e1y, e1z = sx, sy, sz
+                if s2 >= 1.0:                             # total internal reflection: |rs| = |rp| = 1, a phase lag
+                    kap = np.sqrt(s2 - 1.0)
+                    rsc = (n1 * ci - 1j * n2 * kap) / (n1 * ci + 1j * n2 * kap)
+                    rpc = (n2 * ci - 1j * n1 * kap) / (n2 * ci + 1j * n1 * kap)
+                    cc = rsc * np.conj(rpc)
+                    a_r, b_r, cre, cim = 1.0, 0.0, cc.real, cc.imag
+                else:
+                    a_r, b_r, cre, cim = 0.5 * (rs * rs + rp * rp), 0.5 * (rs * rs - rp * rp), rs * rp, 0.0
+                R = a_r + b_r * pq                        # reflectance of THIS photon's polarisation state
+                if _rand(st) < R:
+                    pq, pu, pv = (b_r + a_r * pq) / R, (cre * pu - cim * pv) / R, (cim * pu + cre * pv) / R
+                else:
+                    Ts, Tp = 1.0 - rs * rs, 1.0 - rp * rp
+                    a_t, b_t, c_t = 0.5 * (Ts + Tp), 0.5 * (Ts - Tp), np.sqrt(Ts * Tp)
+                    T_ = a_t + b_t * pq
+                    pq, pu, pv = (b_t + a_t * pq) / T_, c_t * pu / T_, c_t * pv / T_
+                    R = -1.0                              # transmit (the draw above decided)
+            if (pol and R >= 0.0) or (not pol and _rand(st) < R):
                 dd = -2.0 * ci
                 dx, dy, dz = dx - dd * fx, dy - dd * fy, dz - dd * fz
                 ox, oy, oz = px + fx * eps, py + fy * eps, pz + fz * eps
@@ -330,9 +435,15 @@ def _follow(i, seed, w0, V0, E1, E2, N, kind, refl, nglass, face, tgt,
 @njit(parallel=True, cache=True)
 def _trace_all(nphot, seed, nchunks, w0, V0, E1, E2, N, kind, refl, nglass, face, tgt,
                nlo, nhi, child, start, count, s_kind, s_cdf, s_pos, s_off, s_tri, s_tcdf,
-               t_o, t_u, t_v, t_du, t_dv, t_nu, t_nv, t_off, nbins, nfaces, ntgt, eps):
+               t_o, t_u, t_v, t_du, t_dv, t_nu, t_nv, t_off, nbins, nfaces, ntgt, eps, pol,
+               spec, b_off, b_cdf, b_lam, b_rx, b_rz, gid, sell, s_ies, ies_cdf, ies_nc, ies_ce, ies_pe, s_frame,
+               t_kind, tcell):
     bins = np.zeros((nchunks, max(nbins, 1)))
     bins2 = np.zeros((nchunks, max(nbins, 1)))
+    nb_c = max(nbins, 1) if spec else 1
+    binsX = np.zeros((nchunks, nb_c))
+    binsZ = np.zeros((nchunks, nb_c))
+    txyz = np.zeros((nchunks, max(ntgt, 1), 3))
     fabs = np.zeros((nchunks, max(nfaces, 1)))
     tsq = np.zeros((nchunks, max(ntgt, 1)))
     out = np.zeros((nchunks, 2))
@@ -345,22 +456,30 @@ def _trace_all(nphot, seed, nchunks, w0, V0, E1, E2, N, kind, refl, nglass, face
         for i in range(i0, i1):
             _follow(i, seed, w0, V0, E1, E2, N, kind, refl, nglass, face, tgt, nlo, nhi, child, start, count,
                     s_kind, s_cdf, s_pos, s_off, s_tri, s_tcdf, t_o, t_u, t_v, t_du, t_dv, t_nu, t_nv, t_off,
-                    bins[c], bins2[c], fabs[c], tsum, out[c], stack, False, path, eps)
+                    bins[c], bins2[c], fabs[c], tsum, out[c], stack, False, path, eps, pol,
+                    spec, b_off, b_cdf, b_lam, b_rx, b_rz, gid, sell, binsX[c], binsZ[c], txyz[c],
+                    s_ies, ies_cdf, ies_nc, ies_ce, ies_pe, s_frame, t_kind, tcell)
             for k in range(ntgt):
                 tsq[c, k] += tsum[k] * tsum[k]
-    return bins.sum(axis=0), bins2.sum(axis=0), fabs.sum(axis=0), tsq.sum(axis=0), out.sum(axis=0)
+    return (bins.sum(axis=0), bins2.sum(axis=0), fabs.sum(axis=0), tsq.sum(axis=0), out.sum(axis=0),
+            binsX.sum(axis=0), binsZ.sum(axis=0), txyz)
 
 
 @njit(cache=True)
 def _trace_paths(nrec, nphot, seed, w0, V0, E1, E2, N, kind, refl, nglass, face, tgt,
                  nlo, nhi, child, start, count, s_kind, s_cdf, s_pos, s_off, s_tri, s_tcdf,
-                 t_o, t_u, t_v, t_du, t_dv, t_nu, t_nv, t_off, nbins, nfaces, ntgt, eps, maxv):
+                 t_o, t_u, t_v, t_du, t_dv, t_nu, t_nv, t_off, nbins, nfaces, ntgt, eps, pol,
+                 spec, b_off, b_cdf, b_lam, b_rx, b_rz, gid, sell, s_ies, ies_cdf, ies_nc, ies_ce, ies_pe, s_frame,
+                 t_kind, tcell, maxv):
     """Paths of nrec photons spread over the run's photon indices (the same photons the run traced)."""
     paths = np.zeros((nrec, maxv, 4))
     nv = np.zeros(nrec, np.int64)
     stack = np.empty(256, np.int64)
     bins = np.zeros(max(nbins, 1))
     bins2 = np.zeros(max(nbins, 1))
+    binsX = np.zeros(max(nbins, 1))
+    binsZ = np.zeros(max(nbins, 1))
+    txyz = np.zeros((max(ntgt, 1), 3))
     fabs = np.zeros(max(nfaces, 1))
     tsum = np.zeros(max(ntgt, 1))
     out = np.zeros(2)
@@ -368,7 +487,9 @@ def _trace_paths(nrec, nphot, seed, w0, V0, E1, E2, N, kind, refl, nglass, face,
         i = (r * nphot) // max(nrec, 1)
         nv[r] = _follow(i, seed, w0, V0, E1, E2, N, kind, refl, nglass, face, tgt, nlo, nhi, child, start,
                         count, s_kind, s_cdf, s_pos, s_off, s_tri, s_tcdf, t_o, t_u, t_v, t_du, t_dv, t_nu,
-                        t_nv, t_off, bins, bins2, fabs, tsum, out, stack, True, paths[r], eps)
+                        t_nv, t_off, bins, bins2, fabs, tsum, out, stack, True, paths[r], eps, pol,
+                        spec, b_off, b_cdf, b_lam, b_rx, b_rz, gid, sell, binsX, binsZ, txyz,
+                        s_ies, ies_cdf, ies_nc, ies_ce, ies_pe, s_frame, t_kind, tcell)
     return paths, nv
 
 
@@ -386,6 +507,7 @@ class TraceResult:
         self.lost = float(out[1])
         self.paths, self.npath = paths, npath
         self.maps, self.maps_se, self.target_flux, self.target_se = [], [], [], []
+        self.maps_X = self.maps_Z = self.chroma = self.chroma_se = None      # colour runs (add_colour)
         w0 = scene.lumens_total / nphot
         for k, tg in enumerate(scene.targets):
             b = bins[tg.off:tg.off + tg.nu * tg.nv].reshape(tg.nv, tg.nu)
@@ -403,8 +525,9 @@ def _threads():
     return max(1, numba.get_num_threads())
 
 
-def run(scene, nphot=2_000_000, seed=1, record_paths=300, log=None):
-    """Trace nphot photons through the scene (illum_scene.Scene). Deterministic for a given seed."""
+def run(scene, nphot=2_000_000, seed=1, record_paths=300, log=None, polarized=False):
+    """Trace nphot photons through the scene (illum_scene.Scene). Deterministic for a given seed. polarized: follow
+    every photon's polarisation through the lens surfaces (see the module text)."""
     import time
     a = scene.arrays()
     t0 = time.time()
@@ -414,12 +537,49 @@ def run(scene, nphot=2_000_000, seed=1, record_paths=300, log=None):
             a["nlo"], a["nhi"], a["child"], a["start"], a["count"],
             a["s_kind"], a["s_cdf"], a["s_pos"], a["s_off"], a["s_tri"], a["s_tcdf"],
             a["t_o"], a["t_u"], a["t_v"], a["t_du"], a["t_dv"], a["t_nu"], a["t_nv"], a["t_off"],
-            int(a["nbins"]), int(a["nfaces"]), int(a["ntgt"]), float(scene.eps))
-    bins, bins2, fabs, tsq, out = _trace_all(int(nphot), int(seed), int(nchunks), float(w0), *args)
+            int(a["nbins"]), int(a["nfaces"]), int(a["ntgt"]), float(scene.eps), bool(polarized),
+            bool(a["spectral"]), a["b_off"], a["b_cdf"], a["b_lam"], a["b_rx"], a["b_rz"], a["gid"], a["sell"],
+            a["s_ies"], a["ies_cdf"], int(a["ies_nc"]), a["ies_ce"], a["ies_pe"], a["s_frame"], a["t_kind"],
+            a["tcell"])
+    bins, bins2, fabs, tsq, out, bX, bZ, txyz = _trace_all(int(nphot), int(seed), int(nchunks), float(w0), *args)
     paths, npath = (np.zeros((0, 1, 4)), np.zeros(0, np.int64))
     if record_paths:
         paths, npath = _trace_paths(int(record_paths), int(nphot), int(seed), float(w0), *args, 40)
     dt = time.time() - t0
     if log:
-        log(f"  SolverStudio light tracer: {nphot:,} photons in {dt:.1f} s")
-    return TraceResult(scene, nphot, bins, bins2, fabs, tsq, out, paths, npath, dt)
+        log(f"  SolverStudio light tracer: {nphot:,} photons in {dt:.1f} s" + (", polarisation followed" if polarized else ""))
+    res = TraceResult(scene, nphot, bins, bins2, fabs, tsq, out, paths, npath, dt)
+    if scene.spectral:
+        add_colour(res, scene, bX, bZ, txyz)
+    return res
+
+
+def add_colour(res, scene, bX, bZ, chunks):
+    """Colour of a run: X and Z maps (lm-weighted, Y = the flux maps) and every target's average chromaticity (x, y)
+    with its standard error from the spread over independent chunks (chunks: (n, targets, 3) X, Y, Z totals)."""
+    res.maps_X, res.maps_Z, res.chroma, res.chroma_se = [], [], [], []
+    for k, tg in enumerate(scene.targets):
+        sl = slice(tg.off, tg.off + tg.nu * tg.nv)
+        res.maps_X.append(np.asarray(bX[sl], float).reshape(tg.nv, tg.nu))
+        res.maps_Z.append(np.asarray(bZ[sl], float).reshape(tg.nv, tg.nu))
+        c = np.asarray(chunks, float)[:, k, :]
+        tot = c.sum(axis=0)
+        s_ = tot.sum()
+        if s_ <= 0:
+            res.chroma.append((float("nan"), float("nan")))
+            res.chroma_se.append((float("nan"), float("nan")))
+            continue
+        x, y = tot[0] / s_, tot[1] / s_
+        ok = c.sum(axis=1) > 0
+        n = int(ok.sum())
+        if n >= 2:
+            # ratio estimates per chunk, weighted by the chunk's light (the run's estimate is the pooled ratio)
+            w = c[ok].sum(axis=1)
+            xs, ys = c[ok, 0] / w, c[ok, 1] / w
+            wn = w / w.sum()
+            sx = float(np.sqrt(np.sum(wn ** 2 * (xs - x) ** 2) * n / (n - 1)))
+            sy = float(np.sqrt(np.sum(wn ** 2 * (ys - y) ** 2) * n / (n - 1)))
+        else:
+            sx = sy = float("nan")
+        res.chroma.append((float(x), float(y)))
+        res.chroma_se.append((sx, sy))
