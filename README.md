@@ -745,7 +745,7 @@ this app and solved by every installed solver. Values are this app's; the last c
 
 | Case | Quantity | Target | This app (error) | Published by | Result |
 |---|---|---|---|---|---|
-| C1 | NAFEMS LE1 sigma_yy at D | 92.7 MPa | Kratos 90.003 (-2.91 %), scikit-fem 90.308 (-2.58 %), CalculiX 90.003 (-2.91 %), FEniCSx 90.006 (-2.91 %), Elmer 90.006 (-2.91 %) | COMSOL 92.7, Abaqus CPS8 92.81, Fusion 92.83, Ansys 93.03, Altair Tetra10 95.28 | PASS |
+| C1 | NAFEMS LE1 sigma_yy at D | 92.7 MPa | Kratos 92.643 (-0.06 %), scikit-fem 92.744 (+0.05 %), CalculiX 92.642 (-0.06 %), FEniCSx 92.643 (-0.06 %), Elmer 92.643 (-0.06 %) | COMSOL 92.7, Abaqus CPS8 92.81, Fusion 92.83, Ansys 93.03, Altair Tetra10 95.28 | PASS |
 | C2 | NAFEMS LE10 sigma_yy at D | -5.38 MPa | Kratos -5.3376 (-0.79 %), scikit-fem -5.3696 (-0.19 %), CalculiX -5.3375 (-0.79 %), FEniCSx -5.3364 (-0.81 %), Elmer -5.3364 (-0.81 %) | COMSOL -5.72, Abaqus C3D10 -5.77 / C3D20 -5.64, Altair Tetra10 5.03 (unsigned) | PASS |
 | C3 | NAFEMS LE11 sigma_zz at A | -105 MPa | scikit-fem -103.21 (-1.70 %), CalculiX -104.08 (-0.87 %), FEniCSx -104.08 (-0.88 %) | Ansys SOLID186 -103.27, Abaqus C3D20 -103.26, Altair Tetra10 -98.68 | PASS |
 | C4a | VM25 sigma_t at r = a | 50000 psi | Kratos 49991 (-0.02 %), scikit-fem 49705 (-0.59 %), CalculiX 49986 (-0.03 %), FEniCSx 49985 (-0.03 %), Elmer 49985 (-0.03 %) | Mechanical APDL 49 908 (0.998) | PASS |
