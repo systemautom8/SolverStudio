@@ -175,6 +175,11 @@ CASES = [
      "refusals", "tests/gui_smoke_melting.py", [], ROOT, 2400),
     ("GUI: radiation actual views - OpenMC photon tracks in slow motion, computed fluence map vs Geant4 cell by cell, "
      "exact beam fluence", "tests/gui_smoke_radiation_actual.py", [], ROOT, 3600),
+    ("Radiation B9: 14.1 MeV neutrons through water / polyethylene / iron / lead vs exp(-Sigma_t x) (ENDF/B-VIII.0; "
+     "Geant4 G4NDL library difference measured), slabs of three layers (gamma + neutron), 1 MeV point source: exact "
+     "uncollided flux and NUREG/CR-5740 buildup (OpenMC + Geant4)", "tests/bench_radiation_b9.py", [], ROOT, 10800),
+    ("GUI: radiation B9 - particle and source choices, up to three layers, neutron / gamma / point-source runs VERIFIED, "
+     "refusals, views, graphs, exports", "tests/gui_smoke_radiation_b9.py", [], ROOT, 3600),
     ("Johnson-Cook on OpenRadioss vs its exact formulas: failure strain at three stress states (sign of sigma*), rate "
      "term, strength rate term, adiabatic heating", "tests/bench_jc_failure.py", [], ROOT, 3600),
     ("Taylor bar (OFHC copper 190 m/s, Armco iron 197 m/s) vs experiment and published Johnson-Cook simulations",

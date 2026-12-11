@@ -52,7 +52,8 @@ CATALOG = [
     ("Systems", "multibody", "Mechanisms (multibody)", "settings", None),
     ("Systems", "rotor", "Rotor dynamics", "settings", None),
     ("Systems", "battery", "Batteries", "settings", None),
-    ("Systems", "radiation", "Radiation shielding (gamma, slab)", "warning", None),
+    ("Systems", "radiation", "Radiation shielding (gamma rays or neutrons; layered slab or point source)", "warning",
+     None),
     ("Systems", "corrosion", "Corrosion over the years (ISO 9223 / 9224)", "warning", None),
     ("Systems", "optimise", "Design optimisation", "graph", None),
 ]

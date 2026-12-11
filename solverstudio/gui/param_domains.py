@@ -49,10 +49,11 @@ class Group:
     """A feature-tree item (and toolbar button): the values it edits and how the tree summarises them."""
 
     def __init__(self, key, label, icon, params, summary, toolbar=True, tip=None, note=None, widget=None, box=None,
-                 reset=None, visible=None):
+                 reset=None, visible=None, label_for=None):
         self.key, self.label, self.icon, self.params, self.summary = key, label, icon, params, summary
         self.toolbar, self.tip, self.note, self.widget, self.box, self.reset = toolbar, tip, note, widget, box, reset
         self.visible = visible          # (p, key) -> bool: a value shown only when it applies (else always shown)
+        self.label_for = label_for      # (p, key) -> str or None: a label that follows the choices (None: its own)
 
 
 class View:
@@ -285,7 +286,8 @@ class SystemsSpec(Spec):
             r.setdefault("dec", 0 if integer else 3)
             meta[k] = Meta(lab, v, unit, integer=integer, **r)
         for k, opts in dom.get("choices", {}).items():
-            meta[k] = Meta(k.capitalize(), opts[0], choices=list(opts), **ranges.get(k, {}))
+            meta[k] = Meta(k.capitalize(), dom.get("choice_defaults", {}).get(k, opts[0]), choices=list(opts),
+                           **ranges.get(k, {}))
         self.meta = meta
 
     def solver_list(self):
@@ -913,40 +915,256 @@ class AntennaSpec(SystemsSpec):
 
 
 # ======================================================================= radiation shielding
+RAD_COLOURS = {"iron": "#7c8794", "lead": "#4f5660", "aluminium": "#c3cad2", "water": WATER, "polyethylene": "#e6e0cc"}
+M_NEUTRON_MEV = 939.56542                # neutron rest energy (MeV), for the neutron's speed in the track view
+
+
 class RadiationSpec(SystemsSpec):
+    """A gamma-ray or neutron pencil beam through a slab of one to three layers, or a 1 MeV gamma-ray point source
+    inside a medium (modules/systems/domains.py: rad_*). OpenMC and Geant4 run the same problem."""
     key, short, icon, study_name = "radiation", "Radiation shielding", "warning", "Shield 1"
-    names = {"rad_openmc": ("OpenMC", "OpenMC 0.15 Monte Carlo, ENDF/B-VIII.0 photon data"),
-             "rad_geant4": ("Geant4", "Geant4 Monte Carlo, Livermore electromagnetic physics")}
+    names = {"rad_openmc": ("OpenMC", "OpenMC 0.15 Monte Carlo, ENDF/B-VIII.0 photon and neutron data"),
+             "rad_geant4": ("Geant4", "Geant4 Monte Carlo: Livermore electromagnetic physics for gamma rays, "
+                                      "high-precision (HP) neutron models on G4NDL 4.7.1 (JEFF-3.3) for neutrons")}
     HALF = 1000.0                # the slab's half-width in the solvers: 100 cm
 
     def __init__(self):
-        super().__init__({"energy_MeV": dict(lo=0.01, hi=20, dec=4, step=0.1), "thickness_cm": dict(lo=0.001, hi=500, dec=3),
-                          "particles": dict(lo=1000, hi=1e9, integer=True)})
-        self.meta["material"].label = "Material"
-        self.meta["material"].labels = {"iron": "Iron", "lead": "Lead", "aluminium": "Aluminium", "water": "Water"}
+        super().__init__({"energy_MeV": dict(lo=0.01, hi=20, dec=4, step=0.1),
+                          "thickness_cm": dict(lo=0.001, hi=500, dec=3),
+                          "particles": dict(lo=1000, hi=1e9, integer=True),
+                          "n_particles": dict(lo=1000, hi=1e9, integer=True),
+                          "n_energy_MeV": dict(lo=0.1, hi=20, dec=4, step=0.1),
+                          "thickness2_cm": dict(lo=0.001, hi=500, dec=3),
+                          "thickness3_cm": dict(lo=0.001, hi=500, dec=3),
+                          "r_mfp": dict(lo=0.5, hi=10, dec=1, step=0.5)})
+        M = self.meta
+        for k in ("material", "material2", "material3"):
+            M[k].labels = dict(D.RAD_LABELS)
+        M["material"].label = "Material"
+        M["material2"].label, M["material3"].label = "Layer 2 material", "Layer 3 material"
+        M["ptype"].label = "Particle"
+        M["ptype"].labels = {"gamma": "Gamma rays (photons)", "neutron": "Neutrons"}
+        M["source"].label = "Source"
+        M["source"].labels = {"beam": "Beam onto a slab", "point": "Point source inside a medium"}
+        M["n_layers"].label = "Layers"
+        M["n_layers"].labels = {1: "1 (one material)", 2: "2", 3: "3"}
+        M["r_mfp"].tip = ("How far from the source the flux and the buildup factor are reported, in mean free paths of "
+                          "1 MeV photons in the medium (1 mfp = 14.2 cm of water, 2.14 cm of iron, 1.30 cm of lead)")
         self.groups = [
-            Group("source", "Source", "load", ["energy_MeV", "particles"],
-                  lambda p: f"{p['energy_MeV']:g} MeV photon pencil beam, {int(p['particles']):,} photons",
-                  note="A narrow beam of mono-energetic photons hits the slab head-on."),
-            Group("shield", "Shield", "material", ["material", "thickness_cm"],
-                  lambda p: f"{p['material']} slab, {p['thickness_cm']:g} cm thick (2 x 2 m)"),
+            Group("source", "Source", "load",
+                  ["ptype", "source", "energy_MeV", "n_energy_MeV", "particles", "n_particles"],
+                  self._source_text, visible=self._source_visible,
+                  note="Beam: a narrow beam of particles of one energy hits the slab head-on. Point source: 1 MeV "
+                       "gamma rays sent out evenly in every direction from a point inside a large block of the "
+                       "medium. Neutrons: 0.1 - 20 MeV (D-T fusion neutrons are 14.1 MeV), followed down to 1 eV; "
+                       "Geant4 needs about 3 ms per neutron, so neutrons have their own, smaller default count."),
+            Group("shield", "Shield", "material",
+                  ["n_layers", "material", "thickness_cm", "material2", "thickness2_cm", "material3", "thickness3_cm",
+                   "r_mfp"], self._shield_text, visible=self._shield_visible, label_for=self._shield_label,
+                  note="Beam: layer 1 faces the beam; the slab is 2 x 2 m. Neutron shields: water, polyethylene, iron "
+                       "or lead. Point source: water, iron or lead (the media with published 1 MeV buildup factors); "
+                       "the distance is in mean free paths of 1 MeV photons, and the medium reaches 5 mean free paths "
+                       "beyond the farthest point reported."),
         ]
 
-    def _mu(self, p, out=None):
-        """Linear attenuation coefficient (1/mm): NIST table when it has the energy, else from the uncollided
-        transmission the solvers found."""
-        mu = D.NIST_MU.get(p["material"], {}).get(round(float(p["energy_MeV"]), 6))
-        if mu is not None:
-            return mu * D.RAD_MATERIALS[p["material"]][1] / 10.0, "NIST XCOM"
-        un = [r["uncollided"] for r in ok_results(out or {}) if r.get("uncollided")]
-        if un:
-            return -math.log(max(float(np.mean(un)), 1e-300)) / (p["thickness_cm"] * 10.0), "the solvers"
+    # ------------------------------------------------------------------ values
+    @staticmethod
+    def _neutron(p):
+        return D.rad_kind(p) == "neutron"
+
+    def _word(self, p):
+        return "neutron" if self._neutron(p) else "photon"
+
+    @staticmethod
+    def _mu_point(p):
+        """1 MeV mu without coherent scattering of the medium (1/cm): the ENDF/B-VIII.0 value once it has been read
+        for a run, else NUREG/CR-5740's (they differ by at most 0.7 %) - drawing and labels only."""
+        m = p["material"]
+        xs = D.rad_xs_cached("photon", D.RAD_POINT_MEV, [m])
+        if xs and m in xs:
+            return xs[m]["endf_nc"]
+        return D.NUREG_MU_NC_1MEV.get(m, 0.07) * D.RAD_MATERIALS[m][1]
+
+    def _source_text(self, p):
+        n = D.rad_histories(p)
+        if D.rad_is_point(p):
+            return f"1 MeV gamma-ray point source (isotropic), {n:,} photons"
+        if self._neutron(p):
+            return f"{p['n_energy_MeV']:g} MeV neutron pencil beam, {n:,} neutrons"
+        return f"{p['energy_MeV']:g} MeV photon pencil beam, {n:,} photons"
+
+    def _source_visible(self, p, k):
+        if k == "energy_MeV":
+            return not self._neutron(p) and not D.rad_is_point(p)
+        if k == "n_energy_MeV":
+            return self._neutron(p)
+        if k == "particles":
+            return not self._neutron(p)
+        if k == "n_particles":
+            return self._neutron(p)
+        return True
+
+    def _shield_text(self, p):
+        if D.rad_is_point(p):
+            mu = self._mu_point(p)
+            return (f"{D.RAD_LABELS[p['material']].lower()} all around the source; flux reported at "
+                    f"{p['r_mfp']:g} mean free paths ({p['r_mfp'] / mu:.3g} cm)")
+        lay = D.rad_layers(p)
+        if len(lay) == 1:
+            return f"{p['material']} slab, {p['thickness_cm']:g} cm thick (2 x 2 m)"
+        return " + ".join(f"{t:g} cm {m}" for m, t in lay) + " (2 x 2 m)"
+
+    def _shield_visible(self, p, k):
+        if D.rad_is_point(p):
+            return k in ("material", "r_mfp")
+        n = int(p.get("n_layers", 1))
+        return {"r_mfp": False, "material2": n >= 2, "thickness2_cm": n >= 2, "material3": n >= 3,
+                "thickness3_cm": n >= 3}.get(k, True)
+
+    def _shield_label(self, p, k):
+        n = int(p.get("n_layers", 1))
+        if k == "material":
+            if D.rad_is_point(p):
+                return "Medium (all around the source)"
+            return "Material" if n == 1 else "Layer 1 material (beam side)"
+        if k == "thickness_cm":
+            return "Slab thickness" if n == 1 else "Layer 1 thickness"
+        return None
+
+    def check(self, p):
+        out = []
+        if D.rad_is_point(p):
+            if self._neutron(p):
+                out.append("The point source sends out 1 MeV gamma rays (the energy of the published buildup "
+                           "factors) - choose gamma rays, or a beam onto a slab for neutrons.")
+            if p["material"] not in D.RAD_POINT_MATERIALS:
+                out.append("Around the point source: water, iron or lead (the media with published 1 MeV buildup "
+                           "factors).")
+            if abs(p["r_mfp"] * 10 - round(p["r_mfp"] * 10)) > 1e-6:
+                out.append("The distance goes in steps of 0.1 mean free path.")
+            return out
+        lay = D.rad_layers(p)
+        if self._neutron(p):
+            bad = sorted({D.RAD_LABELS[m].lower() for m, _ in lay if m not in D.RAD_NEUTRON_MATERIALS})
+            if bad:
+                out.append(f"Neutron shields: water, polyethylene, iron or lead (not {', '.join(bad)}).")
+        if sum(t for _m, t in lay) > 500.0:
+            out.append("The slab may be at most 500 cm thick in all.")
+        return out
+
+    def solve(self, p, workdir, disabled, progress):
+        out = super().solve(p, workdir, disabled, progress)
+        out["notes"] = self._notes(p)
+        return out
+
+    def _notes(self, p):
+        """What the banner says under the verdict: the data each code used, where they differ, what 'uncollided'
+        means for this source."""
+        notes = []
+        if D.rad_is_point(p):
+            m = p["material"]
+            xs = D.rad_xs_cached("photon", D.RAD_POINT_MEV, [m])
+            if xs:
+                mu = xs[m]["endf_nc"]
+                nu = D.NUREG_MU_NC_1MEV[m] * D.RAD_MATERIALS[m][1]
+                notes.append(f"Uncollided = photons still at 1 MeV (coherent scattering is not counted as a collision, "
+                             f"as for the published buildup factors). Exact: mu without coherent scattering "
+                             f"{mu:.5g} /cm (ENDF/B-VIII.0; NUREG/CR-5740: {nu:.5g} /cm). Exposure buildup: weighted "
+                             f"by E x mu_en/rho of air (NIST).")
+            b = D.NUREG_B_1MEV.get(m, {}).get(round(float(p["r_mfp"]), 6))
+            if b is not None:
+                notes.append(f"Published exposure buildup at {p['r_mfp']:g} mfp (NUREG/CR-5740): {b:g}.")
+            return notes
+        if self._neutron(p):
+            lay = D.rad_layers(p)
+            E = D.rad_energy(p)
+            xs = D.rad_xs_cached("neutron", E, [m for m, _ in lay])
+            if xs:
+                parts = [f"{m} {xs[m]['endf']:.5g} vs {xs[m]['g4ndl']:.5g} /cm "
+                         f"({100 * (xs[m]['g4ndl'] / xs[m]['endf'] - 1):+.2f} %)"
+                         for m in dict.fromkeys(m for m, _ in lay) if "g4ndl" in xs[m]]
+                shift = D.rad_library_shift(p)
+                txt = (f"Neutron data: OpenMC ENDF/B-VIII.0, Geant4 G4NDL 4.7.1 (JEFF-3.3). Total cross sections at "
+                       f"{E:g} MeV: " + "; ".join(parts) + ".")
+                if shift is not None:
+                    txt += (f" So Geant4's uncollided transmission is expected {100 * (shift - 1):+.2f} % from "
+                            "OpenMC's; the tolerance allows it.")
+                notes.append(txt)
+                if abs(E - 14.0) <= 0.15:
+                    jd = [f"{m} {D.JENDL5_SIGMA_T_14MEV[m]:.5g} /cm" for m in dict.fromkeys(m for m, _ in lay)
+                          if m in D.JENDL5_SIGMA_T_14MEV]
+                    notes.append("JENDL-5 at 14 MeV (an independent evaluation, information): " + "; ".join(jd) + ".")
+        return notes
+
+    # ------------------------------------------------------------------ attenuation (exact, uncollided beam)
+    def _atten(self, p, out=None):
+        """Attenuation coefficient of each layer (1/cm) and where it comes from: gamma rays - the NIST table; neutrons
+        - Sigma_t of ENDF/B-VIII.0 (OpenMC's data, read for the run); one layer otherwise - from the solvers'
+        uncollided transmission. (None, '') when not known."""
+        lay = D.rad_layers(p)
+        E = D.rad_energy(p)
+        if self._neutron(p):
+            xs = D.rad_xs_cached("neutron", E, [m for m, _ in lay])
+            if xs and all(m in xs for m, _ in lay):
+                return [xs[m]["endf"] for m, _ in lay], "ENDF/B-VIII.0, OpenMC's data"
+        else:
+            mus = [D.NIST_MU.get(m, {}).get(round(float(E), 6)) for m, _ in lay]
+            if all(mu is not None for mu in mus):
+                return [mu * D.RAD_MATERIALS[m][1] for mu, (m, _t) in zip(mus, lay)], "NIST XCOM"
+        if len(lay) == 1:
+            un = [r["uncollided"] for r in ok_results(out or {}) if r.get("uncollided")]
+            if un:
+                return [-math.log(max(float(np.mean(un)), 1e-300)) / lay[0][1]], "the solvers"
         return None, ""
 
+    def _mu(self, p, out=None):
+        """One layer: its linear attenuation coefficient (1/mm) and where it comes from; (None, '') otherwise."""
+        mus, src = self._atten(p, out)
+        if mus is None or len(mus) != 1:
+            return None, ""
+        return mus[0] / 10.0, src
+
+    def _layer_x(self, p):
+        """Faces of the layers along the beam (cm): 0, ..., the slab's back face."""
+        return np.r_[0.0, np.cumsum([t for _m, t in D.rad_layers(p)])]
+
+    def _tau(self, p, mus, s):
+        """Optical depth (mean free paths) of the unscattered beam at depth s (cm), layer by layer."""
+        xs = self._layer_x(p)
+        s = np.asarray(s, float)
+        tau = np.zeros_like(s)
+        for i, mu in enumerate(mus):
+            tau += mu * np.clip(s - xs[i], 0.0, xs[i + 1] - xs[i])
+        return tau
+
+    def _halvings_mm(self, p, mus):
+        """Depths (mm) where the unscattered beam is halved, quartered, ... inside the slab."""
+        xs = self._layer_x(p)
+        if len(mus) == 1:                                   # one layer: every half-value layer, ln 2 / mu
+            hvl = math.log(2.0) / mus[0] * 10.0
+            return [k * hvl for k in range(1, int(xs[-1] * 10.0 / hvl) + 1)]
+        s = np.linspace(0.0, xs[-1], 20001)
+        tau = self._tau(p, mus, s)
+        n = int(tau[-1] / math.log(2.0))
+        return [float(np.interp(k * math.log(2.0), tau, s)) * 10.0 for k in range(1, n + 1)]
+
+    # ------------------------------------------------------------------ drawing
+    C_CM_NS = 29.9792458                 # speed of light, cm per ns
+    FRAMES = 60
+
+    def camera(self):
+        return (0.0, -1.0, 0.0), (0.0, 0.0, 1.0)            # side view: the beam runs to the right, the map faces us
+
     def geometry(self, p, beam=None):
-        t = p["thickness_cm"] * 10.0
+        if D.rad_is_point(p):
+            return self._point_geometry(p)
+        xs = self._layer_x(p) * 10.0
+        t = xs[-1]
         H = self.HALF
-        sh = [solid("slab", box(0, t, -H, H, -H, H), "#7c8794", opacity=0.55 if beam is not None else 1.0)]
+        sh = []
+        for i, (m, _t) in enumerate(D.rad_layers(p)):
+            sh.append(solid("slab" if i == 0 else f"slab{i + 1}", box(xs[i], xs[i + 1], -H, H, -H, H),
+                            RAD_COLOURS.get(m, "#7c8794"), opacity=0.55 if beam is not None else 1.0))
         sh.append(solid("source", sphere((-300, 0, 0), 12), RED, in_bounds=False))
         sh.append(solid("detector", box(t + 1, t + 3, -H, H, -H, H), GREEN, opacity=0.25, cap=None, in_bounds=False))
         if beam is None:
@@ -955,11 +1173,18 @@ class RadiationSpec(SystemsSpec):
             sh.append(beam)
         return sh
 
-    C_CM_NS = 29.9792458                 # speed of light, cm per ns
-    FRAMES = 60
+    @staticmethod
+    def _ring(name, r, color=GREEN, width=3.0, y=-1.0):
+        a = np.linspace(0.0, 2.0 * math.pi, 181)
+        return line_shape(name, np.c_[r * np.cos(a), np.full(len(a), y), r * np.sin(a)], color=color, width=width)
 
-    def camera(self):
-        return (0.0, -1.0, 0.0), (0.0, 0.0, 1.0)            # side view: the beam runs to the right, the map faces us
+    def _point_geometry(self, p):
+        mu = self._mu_point(p)
+        r = float(p["r_mfp"]) / mu * 10.0                   # mm
+        R = (float(p["r_mfp"]) + 1.0) / mu * 10.0           # the shells reported (the solvers' medium is 5 mfp bigger)
+        return [solid("medium", sphere((0, 0, 0), R), RAD_COLOURS.get(p["material"], WATER), opacity=0.35),
+                solid("source", sphere((0, 0, 0), max(0.03 * R, 2.0)), RED, in_bounds=False),
+                self._ring("distance", r)]
 
     @staticmethod
     def _computed(out):
@@ -986,41 +1211,46 @@ class RadiationSpec(SystemsSpec):
 
     def _slab_box(self, p, r, opacity=0.16):
         x, z = self._region(r)
-        t = p["thickness_cm"] * 10.0
+        xs = self._layer_x(p) * 10.0
         R = float(z[-1])
-        return solid("slab", box(0, t, -R, R, -R, R), "#7c8794", opacity=opacity, cap=None)
+        return [solid("slab" if i == 0 else f"slab{i + 1}", box(xs[i], xs[i + 1], -R, R, -R, R),
+                      RAD_COLOURS.get(m, "#7c8794"), opacity=opacity, cap=None)
+                for i, (m, _t) in enumerate(D.rad_layers(p))]
 
     def _slab_outline(self, p, r, color="#e8eef5"):
         x, z = self._region(r)
-        t, R = p["thickness_cm"] * 10.0, float(z[-1])
-        return line_shape("slab_edge", [(0, -0.5, -R), (t, -0.5, -R), (t, -0.5, R), (0, -0.5, R), (0, -0.5, -R)],
-                          color=color, width=2.5, in_bounds=True)
+        xs = self._layer_x(p) * 10.0
+        t, R = xs[-1], float(z[-1])
+        sh = [line_shape("slab_edge", [(0, -0.5, -R), (t, -0.5, -R), (t, -0.5, R), (0, -0.5, R), (0, -0.5, -R)],
+                         color=color, width=2.5, in_bounds=True)]
+        for i, xi in enumerate(xs[1:-1]):                  # the faces between layers
+            sh.append(line_shape(f"layer_edge{i + 1}", [(xi, -0.5, -R), (xi, -0.5, R)], color=color, width=1.5,
+                                 in_bounds=True))
+        return sh
 
-    def _hvl_mm(self, p, out):
-        """Half-value layer (mm) of the unscattered beam, ln 2 / mu - None when mu is not known."""
-        mu, src = self._mu(p, out)
-        return (math.log(2.0) / mu, src) if mu else (None, "")
-
-    def _labels(self, p, r, hvl=None):
+    def _labels(self, p, r, ticks=None):
         x, z = self._region(r)
-        t, R = p["thickness_cm"] * 10.0, float(z[-1])
-        lab = {"iron": "Iron", "lead": "Lead", "aluminium": "Aluminium", "water": "Water"}.get(p["material"],
-                                                                                              p["material"])
+        xs = self._layer_x(p) * 10.0
+        t, R = xs[-1], float(z[-1])
+        w = self._word(p)
+        lay = D.rad_layers(p)
         tot, unc = float(r.get("total") or 0), float(r.get("uncollided") or 0)
-        through = "photons that got through"
+        through = f"{w}s that got through"
         if tot > 0:                                         # the solver's own counts
-            through = f"1 in {1 / tot:.3g} photons gets through" + (f" (1 in {1 / unc:.3g} without scattering)"
-                                                                    if unc > 0 else "")
+            through = f"1 in {1 / tot:.3g} {w}s gets through" + (f" (1 in {1 / unc:.3g} without scattering)"
+                                                                 if unc > 0 else "")
+        name = (f"{D.RAD_LABELS.get(lay[0][0], lay[0][0])} slab, {lay[0][1]:g} cm" if len(lay) == 1 else
+                " | ".join(f"{D.RAD_LABELS.get(m, m)} {tt:g} cm" for m, tt in lay))
+        beam = f"{D.rad_energy(p):g} MeV beam" if not self._neutron(p) else f"{D.rad_energy(p):g} MeV neutron beam"
         pts = [(t / 2, 0.0, 0.9 * R), (float(x[0]) + 4.0, 0.0, 0.0), (t + 0.5 * (float(x[-1]) - t), 0.0, -0.6 * R)]
-        txt = [f"{lab} slab, {p['thickness_cm']:g} cm", f"{p['energy_MeV']:g} MeV beam", through]
-        if hvl:
-            for k in range(1, int(t / hvl) + 1):
-                pts.append((k * hvl, 0.0, -0.22 * R))
-                txt.append(f"1/{2 ** k}")
+        txt = [name, beam, through]
+        for k, xk in enumerate(ticks or [], 1):
+            pts.append((xk, 0.0, -0.22 * R))
+            txt.append(f"1/{2 ** k}")
         return pts, txt
 
     def _tracks(self, r):
-        """The solver's photon histories in mm, keV and ns: [(points (n, 3), energy per point, time per point)]."""
+        """The solver's histories in mm, keV and ns: [(points (n, 3), energy per point, time per point)]."""
         out = []
         for tr in r.get("_tracks") or []:
             P = np.asarray(tr["p"], float) * 10.0
@@ -1035,9 +1265,9 @@ class RadiationSpec(SystemsSpec):
         return out
 
     def _track_shapes(self, p, r, tracks, t_now):
-        """The tracks up to time t_now (ns): each straight piece coloured by the energy the photon had on it, and a
-        dot where each photon still in flight is now."""
-        E0 = float(p["energy_MeV"]) * 1e3
+        """The tracks up to time t_now (ns): each straight piece coloured by the energy the particle had on it, and a
+        dot where each particle still in flight is now."""
+        E0 = float(D.rad_energy(p)) * 1e3
         a, b, e, heads, he = [], [], [], [], []
         for P, E, T in tracks:
             if T[0] > t_now:
@@ -1055,8 +1285,11 @@ class RadiationSpec(SystemsSpec):
                 a.append(P[j])
                 b.append(q)
                 e.append(E[j])
-        sh = [self._slab_box(p, r)]
-        clim = (10.0, max(E0, 10.001))
+        sh = self._slab_box(p, r)
+        neutron = self._neutron(p)
+        lo = D.RAD_N_CUT_EV / 1e3 if neutron else D.RAD_G_CUT_EV / 1e3          # keV
+        clim = (lo, max(E0, lo * 1.001))
+        title = "Neutron energy [keV]" if neutron else "Photon energy [keV]"
         if a:
             n = len(a)
             pts = np.empty((2 * n, 3))
@@ -1064,16 +1297,15 @@ class RadiationSpec(SystemsSpec):
             lines = np.c_[np.full(n, 2), np.arange(0, 2 * n, 2), np.arange(1, 2 * n, 2)].ravel()
             m = pv.PolyData(pts, lines=lines)
             m.cell_data["E"] = np.clip(np.asarray(e, float), clim[0], clim[1])
-            sh.append(field("tracks", m, "E", clim, "Photon energy [keV]", cap=None, log=True, in_bounds=False,
-                            line_width=2.0))
+            sh.append(field("tracks", m, "E", clim, title, cap=None, log=True, in_bounds=False, line_width=2.0))
         if heads:
             hm = pv.PolyData(np.asarray(heads, float))
             hm.point_data["E"] = np.clip(np.asarray(he, float), clim[0], clim[1])
-            sh.append(field("photons", hm, "E", clim, "Photon energy [keV]", cap=None, bar=False, log=True,
+            sh.append(field("neutrons" if neutron else "photons", hm, "E", clim, title, cap=None, bar=False, log=True,
                             in_bounds=False, render_points_as_spheres=True, point_size=11))
         return sh
 
-    def _map_shapes(self, p, r, hvl=None):
+    def _map_shapes(self, p, r, ticks=None):
         x, z = self._region(r)
         phi = np.asarray(r["_map"]["mean"], float)
         pos = phi[phi > 0]
@@ -1081,69 +1313,157 @@ class RadiationSpec(SystemsSpec):
         lo = max(float(np.percentile(pos, 2)) if len(pos) else 1e-6, hi * 1e-6)
         g = pv.RectilinearGrid(x, np.array([0.0]), z)
         g.cell_data["phi"] = np.clip(phi.ravel(), lo, hi)                  # x fastest, then z: the map's own order
-        sh = [field("fluence", g, "phi", (lo, hi), "Photon fluence\nper source photon [1/cm²]", cmap="inferno",
-                    cap=None, log=True), self._slab_outline(p, r)]
-        if hvl:                                             # half-value-layer ruler: a tick where each half is gone
-            R = float(z[-1])
-            for k in range(1, int(p["thickness_cm"] * 10.0 / hvl) + 1):
-                sh.append(line_shape(f"hvl_{k}", [(k * hvl, -0.6, -0.15 * R), (k * hvl, -0.6, 0.15 * R)],
-                                     color="#9fe7ff", width=2.0, in_bounds=False))
+        W = "Neutron" if self._neutron(p) else "Photon"
+        sh = [field("fluence", g, "phi", (lo, hi), f"{W} fluence\nper source {self._word(p)} [1/cm²]", cmap="inferno",
+                    cap=None, log=True)] + self._slab_outline(p, r)
+        R = float(z[-1])
+        for k, xk in enumerate(ticks or [], 1):           # halving ruler: a tick where each half is gone
+            sh.append(line_shape(f"hvl_{k}", [(xk, -0.6, -0.15 * R), (xk, -0.6, 0.15 * R)], color="#9fe7ff",
+                                 width=2.0, in_bounds=False))
         return sh
 
+    def _time_frames(self, p, tracks):
+        """Frame k -> time (ns). Photons: evenly in time up to when most histories have ended. Neutrons slow down from
+        centimetres per nanosecond to a few per microsecond: evenly in log time."""
+        ends = np.array([T[-1] for _P, _E, T in tracks])
+        t_end = float(np.percentile(ends, 95)) if len(ends) else 1.0
+        if not self._neutron(p):
+            return lambda k: t_end * k / (self.FRAMES - 1)
+        E = D.rad_energy(p)
+        v = self.C_CM_NS * math.sqrt(1.0 - (M_NEUTRON_MEV / (M_NEUTRON_MEV + E)) ** 2)     # cm / ns at E0
+        t0 = 0.5 / v                                         # half-way from the source to the slab
+        t_end = max(t_end, 2.0 * t0)
+        return lambda k: t0 * (t_end / t0) ** (k / (self.FRAMES - 1))
+
     def views(self, p, out):
-        mu, src = self._mu(p, out)
+        if D.rad_is_point(p):
+            return self._point_views(p, out)
+        mus, src = self._atten(p, out)
+        neutron = self._neutron(p)
+        w, W = self._word(p), ("Neutron" if neutron else "Photon")
         vs = []
         rs = self._computed(out)
+        ticks = self._halvings_mm(p, mus) if mus else []
         if rs:
             r = rs[0]
             nm = r["name"].split(" (")[0]
-            N = int(p["particles"])
+            N = D.rad_histories(p)
             tracks = self._tracks(r)
             if tracks:
-                ends = np.array([T[-1] for _P, _E, T in tracks])
-                t_end = float(np.percentile(ends, 95)) if len(ends) else 1.0
-                tk = lambda k: t_end * k / (self.FRAMES - 1)                  # noqa: E731
+                tk = self._time_frames(p, tracks)
                 n_src = int(r.get("_tracks_n") or 0)
+                if neutron:
+                    v = self.C_CM_NS * math.sqrt(1.0 - (M_NEUTRON_MEV / (M_NEUTRON_MEV + D.rad_energy(p))) ** 2)
+                    ftxt = (lambda k: f"t = {tk(k):.3g} ns after the neutrons left the source ({D.rad_energy(p):g} MeV "
+                                      f"neutrons cover {v:.3g} cm per ns, slowed-down ones far less; the time runs on a "
+                                      "log scale). Press play to run it slowly.")
+                    what = ("Straight between collisions; every kink is a collision with a nucleus (elastic or "
+                            "inelastic scattering). Neutrons below 1 eV are no longer followed. Not drawn: the gamma "
+                            "rays and charged particles the neutrons make (not followed in this study).")
+                else:
+                    ftxt = (lambda k: f"t = {tk(k):.3f} ns after the photons left the source (light covers 30 cm "
+                                      "per ns). Press play to run it slowly.")
+                    what = ("Straight between interactions; every kink is a scattering. Not drawn: the electrons the "
+                            "photons set free (their energy is left where they start).")
                 vs.append(View(
-                    f"Photon tracks - actual ({nm}, slow motion)",
+                    f"{W} tracks - actual ({nm}, slow motion)",
                     lambda k: self._track_shapes(p, r, tracks, tk(k)), frames=self.FRAMES,
-                    frame_text=lambda k: (f"t = {tk(k):.3f} ns after the photons left the source (light covers 30 cm "
-                                          "per ns). Press play to run it slowly."),
-                    labels=lambda _k: self._labels(p, r),
-                    fit=True,
-                    caption=(f"Computed by {nm}: the histories of {n_src} source photons from its {N:,}-photon run "
-                             "(with any photons they gave off), all started "
-                             "together, each coloured by its energy. Straight between interactions; every kink is a "
-                             "scattering. The slab is 2 x 2 m - the view shows its middle. Not drawn: the electrons "
-                             "the photons set free (their energy is left where they start).")))
+                    frame_text=ftxt, labels=lambda _k: self._labels(p, r), fit=True,
+                    caption=(f"Computed by {nm}: the histories of {n_src} source {w}s from its {N:,}-{w} run (with "
+                             f"any {w}s they gave off), all started together, each coloured by its energy. "
+                             f"{what} The slab is 2 x 2 m - the view shows its middle.")))
             agree = self._agreement(r, rs[1]) if len(rs) > 1 else None
             if agree:
                 chk = (f"{rs[1]['name'].split(' (')[0]} computed the same map: median difference {agree[0]:.2f} σ over "
                        f"{agree[1]} cells (random noise alone gives 0.67 σ).")
             else:
                 chk = "Single solver: not cross-checked."
-            hvl, hsrc = self._hvl_mm(p, out)
-            ruler = (f" Blue ticks: every {hvl / 10:.3g} cm (the half-value layer, from {hsrc}) halves the photons "
-                     "that have not interacted yet (1/2, 1/4, ...)." if hvl else "")
-            vs.append(View(f"Photon fluence map - computed ({nm})", lambda _k: self._map_shapes(p, r, hvl),
-                           labels=lambda _k: self._labels(p, r, hvl), fit=True,
-                           caption=(f"Computed by {nm} ({N:,} photons): how much photon track passes through each "
-                                    "cell of a thin plane through the beam, per source photon (log colour scale). "
-                                    f"{chk}{ruler} Not drawn: electrons.")))
-        if mu is not None:
-            t = p["thickness_cm"] * 10.0
-            x = np.r_[np.linspace(-300, 0, 30), np.linspace(0, t, 120), np.linspace(t, t + 300, 30)]
-            I = np.where(x < 0, 1.0, np.exp(-mu * np.clip(x, 0, t)))
+            if mus and len(mus) == 1:
+                ruler = (f" Blue ticks: every {math.log(2) / mus[0]:.3g} cm (the half-value layer, from {src}) halves "
+                         f"the {w}s that have not interacted yet (1/2, 1/4, ...).")
+            else:
+                ruler = (f" Blue ticks: each halves the {w}s that have not interacted yet (1/2, 1/4, ...; attenuation "
+                         f"from {src})." if ticks else "")
+            vs.append(View(f"{W} fluence map - computed ({nm})", lambda _k: self._map_shapes(p, r, ticks),
+                           labels=lambda _k: self._labels(p, r, ticks), fit=True,
+                           caption=(f"Computed by {nm} ({N:,} {w}s): how much {w} track passes through each cell of a "
+                                    f"thin plane through the beam, per source {w} (log colour scale). {chk}{ruler} "
+                                    + ("Not drawn: gamma rays and charged particles made by the neutrons."
+                                       if neutron else "Not drawn: electrons."))))
+        if mus is not None:
+            T = float(self._layer_x(p)[-1])
+            t = T * 10.0
+            x = np.r_[np.linspace(-300, 0, 30), np.linspace(0, t, 160), np.linspace(t, t + 300, 30)]
+            I = np.where(x < 0, 1.0, np.exp(-self._tau(p, mus, np.clip(x, 0.0, t) / 10.0)))
             tube = pv.Spline(np.c_[x, np.zeros_like(x), np.zeros_like(x)], len(x)).tube(radius=10, n_sides=24)
             tube.point_data["I"] = np.interp(np.asarray(tube.points)[:, 0], x, I)
             lo = max(float(I.min()), 1e-12)
             beam = field("beam", tube, "I", (lo, 1.0), "Uncollided I / I0", cap=None, log=True, in_bounds=False)
             vs.append(View(f"Uncollided beam through the slab (attenuation from {src})", lambda _k: self.geometry(p, beam),
-                           caption=f"Exact: the photons that never interact fall off as exp(-μx), μ from {src}. "
-                                   "Scattered photons are not in this picture - see the fluence map."))
+                           caption=f"Exact: the {w}s that never interact fall off as exp(-Σ μx) layer by layer, μ "
+                                   f"from {src}. Scattered {w}s are not in this picture - see the fluence map."))
         vs.append(View("Model", lambda _k: self.geometry(p)))
         return vs
 
+    def _point_views(self, p, out):
+        vs = []
+        rs = [r for r in ok_results(out) if r.get("_profile")]
+        if rs:
+            r = rs[0]
+            nm = r["name"].split(" (")[0]
+            pr = r["_profile"]
+            e = np.asarray(pr["edges_cm"], float) * 10.0                   # mm
+            phi = np.asarray(pr["all"], float)
+            j = int(pr["j"])
+            mu = float(pr["mu_nc"])
+            other = [o for o in rs[1:] if o.get("phi_tot")]
+            chk = (f" {other[0]['name'].split(' (')[0]} gives {other[0]['phi_tot']:.4g} /cm² there "
+                   f"({100 * (other[0]['phi_tot'] / r['phi_tot'] - 1):+.2f} %)." if other
+                   else " Single solver: not cross-checked.")
+            b = D.NUREG_B_1MEV.get(p["material"], {}).get(round(float(p["r_mfp"]), 6))
+            pub = f" Published (NUREG/CR-5740): {b:g}." if b is not None else ""
+            vs.append(View(
+                f"Flux around the source - computed ({nm})",
+                lambda _k: self._flux_disc(p, e, phi, j, mu),
+                labels=lambda _k: self._point_labels(p, r, e, j), fit=True,
+                caption=(f"Computed by {nm} ({D.rad_histories(p):,} photons): the flux of all photons above 10 keV "
+                         "around the source, averaged over spherical shells 0.1 mean free path thick, drawn on a plane "
+                         f"through the source (log colour scale). At the green ring ({p['r_mfp']:g} mean free paths, "
+                         f"{float(p['r_mfp']) / mu:.3g} cm) it is {r['phi_tot']:.4g} per cm² per source photon.{chk} "
+                         f"There the exposure is {r.get('B_exp', float('nan')):.3g} times what the photons that never "
+                         f"collided would give (the exposure buildup factor).{pub} Not drawn: electrons.")))
+        vs.append(View("Model", lambda _k: self.geometry(p)))
+        return vs
+
+    def _flux_disc(self, p, e, phi, j, mu):
+        """Shells as rings on the plane y = 0, each coloured by its flux; the source and the distance asked for."""
+        th = np.linspace(0.0, 2.0 * math.pi, 145)
+        R, TH = np.meshgrid(e, th, indexing="ij")
+        X, Z = R * np.cos(TH), R * np.sin(TH)
+        g = pv.StructuredGrid(X[:, :, None], np.zeros_like(X)[:, :, None], Z[:, :, None])
+        vals = np.repeat(np.maximum(phi, 1e-300)[:, None], len(th) - 1, axis=1)
+        g.cell_data["phi"] = vals.ravel(order="F")
+        pos = phi[phi > 0]
+        hi = float(pos.max()) if len(pos) else 1.0
+        lo = max(float(pos.min()) if len(pos) else hi * 1e-9, hi * 1e-12)
+        g.cell_data["phi"] = np.clip(g.cell_data["phi"], lo, hi)
+        r_mm = 0.5 * (e[j] + e[j + 1])
+        try:
+            surf = g.extract_surface(algorithm="dataset_surface")
+        except TypeError:                                   # older PyVista: no 'algorithm' keyword
+            surf = g.extract_surface()
+        return [field("flux", surf, "phi", (lo, hi), "Photon flux\nper source photon [1/cm²]",
+                      cmap="inferno", cap=None, log=True),
+                solid("source", sphere((0, 0, 0), max(0.02 * float(e[-1]), 1.0)), RED, in_bounds=False),
+                self._ring("distance", r_mm, color="#7CFC00", width=3.0, y=-1.0)]
+
+    def _point_labels(self, p, r, e, j):
+        r_mm = 0.5 * (e[j] + e[j + 1])
+        txt = [f"1 MeV source in {D.RAD_LABELS[p['material']].lower()}",
+               f"{p['r_mfp']:g} mfp: flux {r['phi_tot']:.3g} /cm², buildup {r.get('B_exp', float('nan')):.3g}"]
+        return [(0.0, 0.0, 0.08 * float(e[-1])), (r_mm * 0.71, 0.0, r_mm * 0.71)], txt
+
+    # ------------------------------------------------------------------ graphs
     def _axis(self, p, r):
         """Fluence along the beam axis (cell centres in cm, mean, sd) from a code's map."""
         m = r["_map"]
@@ -1151,52 +1471,85 @@ class RadiationSpec(SystemsSpec):
         zc = len(m["mean"]) // 2
         return 0.5 * (x[1:] + x[:-1]), np.asarray(m["mean"][zc], float), np.asarray(m["sd"][zc], float)
 
-    def _axis_exact(self, p, r, mu_mm):
-        """Exact fluence of the photons that never interact, cell by cell along the beam axis (1/cm^2): the beam
-        (from the source at x = -1 cm) averaged over each cell, / the cell's cross-section."""
+    def _axis_exact(self, p, r, mu_mm=None):
+        """Exact fluence of the particles that never interact, cell by cell along the beam axis (1/cm^2): the beam
+        (from the source at x = -1 cm) averaged over each cell, / the cell's cross-section. mu_mm: one layer's
+        attenuation (1/mm); None - every layer's (self._atten)."""
         m = r["_map"]
         x = np.asarray(m["x"], float)
         dz = float(m["z"][1] - m["z"][0])
-        t, mu = float(p["thickness_cm"]), mu_mm * 10.0
+        mus = [mu_mm * 10.0] if mu_mm is not None else self._atten(p)[0]
         out = []
         for xa, xb in zip(x[:-1], x[1:]):
             s = np.linspace(xa, xb, 401)
-            I = np.where(s < -1.0, 0.0, np.exp(-mu * np.clip(s, 0.0, t)))
+            I = np.where(s < -1.0, 0.0, np.exp(-self._tau(p, mus, np.clip(s, 0.0, None))))
             out.append(np.trapezoid(I, s) / (xb - xa) / (float(m["dy"]) * dz))
         return np.asarray(out)
 
-    def graphs(self, p, out):
-        mu, src = self._mu(p, out)
-        t = p["thickness_cm"]
-        xs = np.linspace(0, 2 * t, 200)
+    def _bar(self, p, out, key, label):
+        """One output of every solver as bars, with the reference value if there is one."""
+        lab0 = D.outputs(self.key, p)[key][0]
 
         def plot(ax, _k):
-            if mu is not None:
-                ax.semilogy(xs, np.exp(-mu * xs * 10.0), color="black", lw=1, label=f"uncollided, exp(-mu x) ({src})")
+            rr = [r for r in ok_results(out) if r.get(key) is not None]
+            ax.bar(range(len(rr)), [r[key] for r in rr], color=["#1f6fd1", "#e07b16", "#2e9d48", "#8a3fc4"][:len(rr)])
+            ax.set_xticks(range(len(rr)))
+            ax.set_xticklabels([r["name"] for r in rr], rotation=12, fontsize=8)
+            ex = next((row[4] for row in out.get("rows", []) if row[0].startswith(lab0)), None)
+            if ex is not None:
+                ax.axhline(ex, color="black", ls="--", lw=1, label=f"reference {ex:.5g}")
+            ax.set_ylabel(label)
+
+        def series():
+            rr = [r for r in ok_results(out) if r.get(key) is not None]
+            return [(r["name"], ([0], [r[key]]), ("-", label)) for r in rr]
+        return Graph(label + " by solver", plot, series)
+
+    def graphs(self, p, out):
+        if D.rad_is_point(p):
+            return self._point_graphs(p, out)
+        mus, src = self._atten(p, out)
+        w = self._word(p)
+        T = float(self._layer_x(p)[-1])
+        one = len(D.rad_layers(p)) == 1
+        xs = np.linspace(0, 2 * T, 200) if one else np.linspace(0, T, 300)
+        Iex = (np.exp(-mus[0] * xs) if one else np.exp(-self._tau(p, mus, xs))) if mus is not None else None
+        cut = "1 eV" if self._neutron(p) else "10 keV"
+
+        def plot(ax, _k):
+            if Iex is not None:
+                ax.semilogy(xs, Iex, color="black", lw=1,
+                            label=f"uncollided, exp(-{'' if one else 'Σ '}μ x) ({src})")
+            if not one:
+                for xi in self._layer_x(p)[1:-1]:
+                    ax.axvline(xi, color="#7c8794", lw=0.8, ls=":")
             for i, r in enumerate(ok_results(out)):
                 sd = r.get("_sd", {})
-                ax.errorbar([t], [r["uncollided"]], yerr=[3 * sd.get("uncollided", 0)], fmt="o", capsize=4,
+                ax.errorbar([T], [r["uncollided"]], yerr=[3 * sd.get("uncollided", 0)], fmt="o", capsize=4,
                             label=f"{r['name']}: uncollided")
-                ax.errorbar([t * (1 + 0.02 * (i + 1))], [r["total"]], yerr=[3 * sd.get("total", 0)], fmt="s", capsize=4,
-                            label=f"{r['name']}: all photons > 10 keV")
-            ax.set_xlabel("slab thickness [cm]")
-            ax.set_ylabel("transmitted photons per source photon")
-        grs = [Graph("Transmission vs slab thickness", plot,
-                     lambda: [("exp(-mu x)", (xs, np.exp(-mu * xs * 10.0)), ("x [cm]", "T"))] if mu is not None else [])]
+                ax.errorbar([T * (1 + 0.02 * (i + 1))], [r["total"]], yerr=[3 * sd.get("total", 0)], fmt="s",
+                            capsize=4, label=f"{r['name']}: all {w}s > {cut}")
+            ax.set_xlabel("slab thickness [cm]" if one else "depth into the slab [cm] (dotted: faces between layers)")
+            ax.set_ylabel(f"transmitted {w}s per source {w}")
+        grs = [Graph("Transmission vs slab thickness" if one else "Transmission through the layers", plot,
+                     lambda: [("exp(-mu x)", (xs, Iex), ("x [cm]", "T"))] if Iex is not None else [])]
         rs = self._computed(out)
         if rs:
             def plot_axis(ax, _k):
                 for r in rs:
                     xc, m, s = self._axis(p, r)
-                    ln, = ax.semilogy(xc, m, lw=1.4, label=f"{r['name'].split(' (')[0]} (all photons)")
+                    ln, = ax.semilogy(xc, m, lw=1.4, label=f"{r['name'].split(' (')[0]} (all {w}s)")
                     ax.fill_between(xc, np.maximum(m - 2 * s, 1e-30), m + 2 * s, color=ln.get_color(), alpha=0.2)
-                if mu is not None:
+                if mus is not None:
                     xc = self._axis(p, rs[0])[0]
-                    ax.semilogy(xc, self._axis_exact(p, rs[0], mu), "k--", lw=1,
-                                label=f"exact: photons that never interact ({src})")
-                ax.axvspan(0, t, color="#7c8794", alpha=0.15, label="slab")
+                    ax.semilogy(xc, self._axis_exact(p, rs[0]), "k--", lw=1,
+                                label=f"exact: {w}s that never interact ({src})")
+                lx = self._layer_x(p)
+                for i, (mname, _t) in enumerate(D.rad_layers(p)):
+                    ax.axvspan(lx[i], lx[i + 1], color=RAD_COLOURS.get(mname, "#7c8794"), alpha=0.15,
+                               label=("slab" if one else D.RAD_LABELS.get(mname, mname)))
                 ax.set_xlabel("distance along the beam [cm]")
-                ax.set_ylabel("photon fluence per source photon [1/cm²]")
+                ax.set_ylabel(f"{w} fluence per source {w} [1/cm²]")
 
             def series_axis():
                 ser = []
@@ -1204,12 +1557,77 @@ class RadiationSpec(SystemsSpec):
                     xc, m, s = self._axis(p, r)
                     ser.append((f"{r['name']} fluence", (xc, m), ("x [cm]", "fluence [1/cm2]")))
                     ser.append((f"{r['name']} 1 sigma", (xc, s), ("x [cm]", "sigma [1/cm2]")))
-                if mu is not None:
+                if mus is not None:
                     xc = self._axis(p, rs[0])[0]
-                    ser.append(("exact uncollided", (xc, self._axis_exact(p, rs[0], mu)), ("x [cm]", "fluence [1/cm2]")))
+                    ser.append(("exact uncollided", (xc, self._axis_exact(p, rs[0])), ("x [cm]", "fluence [1/cm2]")))
                 return ser
             grs.append(Graph("Fluence along the beam (both codes, ±2σ)", plot_axis, series_axis))
-        grs.append(self.bar_graph(out, "total", "Photons leaving the back face (per photon)"))
+        grs.append(self._bar(p, out, "total", f"{w.capitalize()}s leaving the back face (per {w})"))
+        return grs
+
+    def _point_graphs(self, p, out):
+        rs = [r for r in ok_results(out) if r.get("_profile")]
+        m = p["material"]
+
+        def prof(r):
+            pr = r["_profile"]
+            rc = np.asarray(pr["r_cm"], float)
+            return rc, rc * float(pr["mu_nc"]), pr
+
+        def plot_flux(ax, _k):
+            for r in rs:
+                rc, n, pr = prof(r)
+                a = 4.0 * math.pi * rc ** 2
+                nm = r["name"].split(" (")[0]
+                ln, = ax.semilogy(n[1:], (a * np.asarray(pr["all"]))[1:], lw=1.4, label=f"{nm}: all photons > 10 keV")
+                ax.semilogy(n[1:], (a * np.asarray(pr["full"]))[1:], ":", color=ln.get_color(), lw=1.4,
+                            label=f"{nm}: uncollided (still 1 MeV)")
+            if rs:
+                rc, n, pr = prof(rs[0])
+                ax.semilogy(n[1:], (4.0 * math.pi * rc ** 2 * np.asarray(pr["exact_unc"]))[1:], "k--", lw=1,
+                            label="exact uncollided, exp(-μr)")
+            ax.axvline(float(p["r_mfp"]), color="#2e9d48", lw=1, label="the distance asked for")
+            ax.set_xlabel("distance from the source [mean free paths]")
+            ax.set_ylabel("4πr² × flux per source photon")
+
+        def series_flux():
+            ser = []
+            for r in rs:
+                rc, n, pr = prof(r)
+                ser.append((f"{r['name']} flux all", (rc, pr["all"]), ("r [cm]", "flux [1/cm2]")))
+                ser.append((f"{r['name']} flux uncollided", (rc, pr["full"]), ("r [cm]", "flux [1/cm2]")))
+            if rs:
+                rc, n, pr = prof(rs[0])
+                ser.append(("exact uncollided", (rc, pr["exact_unc"]), ("r [cm]", "flux [1/cm2]")))
+            return ser
+
+        def plot_b(ax, _k):
+            for r in rs:
+                rc, n, pr = prof(r)
+                if "B_exp" not in pr:
+                    continue
+                B, s = np.asarray(pr["B_exp"]), np.asarray(pr["B_exp_sd"])
+                ln, = ax.plot(n[1:], B[1:], lw=1.4, label=r["name"].split(" (")[0])
+                ax.fill_between(n[1:], (B - 2 * s)[1:], (B + 2 * s)[1:], color=ln.get_color(), alpha=0.2)
+            pub = D.NUREG_B_1MEV.get(m, {})
+            ax.plot(list(pub), list(pub.values()), "ko", ms=5, label="NUREG/CR-5740 (published)")
+            gw = D.GW_B_1MEV.get(m, {})
+            ax.plot(list(gw), list(gw.values()), "k^", ms=5, mfc="none", label="Goldstein-Wilkins 1954 (published)")
+            ax.axvline(float(p["r_mfp"]), color="#2e9d48", lw=1, label="the distance asked for")
+            ax.set_xlabel("distance from the source [mean free paths]")
+            ax.set_ylabel("exposure buildup factor")
+
+        def series_b():
+            ser = [(r["name"], (prof(r)[1], r["_profile"]["B_exp"]), ("r [mfp]", "B exposure"))
+                   for r in rs if "B_exp" in r["_profile"]]
+            pub = D.NUREG_B_1MEV.get(m, {})
+            ser.append(("NUREG/CR-5740", (list(pub), list(pub.values())), ("r [mfp]", "B exposure")))
+            return ser
+        grs = []
+        if rs:
+            grs.append(Graph("Flux vs distance (both codes, exact uncollided)", plot_flux, series_flux))
+            grs.append(Graph("Exposure buildup factor vs distance (both codes, published)", plot_b, series_b))
+        grs.append(self._bar(p, out, "phi_tot", "Flux at the distance (per photon) [1/cm²]"))
         return grs
 
 

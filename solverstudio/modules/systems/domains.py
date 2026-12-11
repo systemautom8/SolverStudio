@@ -394,25 +394,164 @@ def ant_exact(p):
     return None
 
 
-# ======================================================================= radiation (photon slab shielding)
-RAD_MATERIALS = {      # name: (elements by atom fraction, density g/cm3, Geant4 NIST material)
+# ======================================================================= radiation shielding
+# A gamma-ray or neutron pencil beam through a slab of one to three layers, or an isotropic 1 MeV gamma point source
+# in an (effectively infinite) medium; OpenMC and Geant4. Every constant below is quoted with its URL in
+# docs/research_closeout_em_radiation.md (Topic 2 and "B9 implementation").
+RAD_MATERIALS = {      # name: (elements by atom fraction, density g/cm3, Geant4 NIST material - None: built from atoms)
     "iron": ({"Fe": 1.0}, 7.874, "G4_Fe"),
     "lead": ({"Pb": 1.0}, 11.35, "G4_Pb"),
     "aluminium": ({"Al": 1.0}, 2.699, "G4_Al"),
     "water": ({"H": 2.0, "O": 1.0}, 1.0, "G4_WATER"),
+    # NIST X-ray Table 2 density 9.300E-01; Geant4's G4_POLYETHYLENE is 0.94 g/cm3, so Geant4 builds it from C + 2 H
+    "polyethylene": ({"C": 1.0, "H": 2.0}, 0.930, None),
 }
+RAD_LABELS = {"iron": "Iron", "lead": "Lead", "aluminium": "Aluminium", "water": "Water",
+              "polyethylene": "Polyethylene"}
+RAD_NEUTRON_MATERIALS = ("water", "polyethylene", "iron", "lead")       # benchmarked: tests/bench_radiation_b9.py
+RAD_POINT_MATERIALS = ("water", "iron", "lead")                          # the published 1 MeV buildup factors
 # NIST XCOM / Hubbell & Seltzer mass attenuation coefficients mu/rho (cm2/g), read from the NIST tables 2026-12-06
+# (polyethylene: ComTab/polyethylene.html, read 2026-12-10)
 NIST_MU = {"iron": {0.5: 8.414e-2, 1.0: 5.995e-2, 2.0: 4.265e-2}, "lead": {0.5: 1.614e-1, 1.0: 7.102e-2, 2.0: 4.606e-2},
-           "aluminium": {0.5: 8.445e-2, 1.0: 6.146e-2, 2.0: 4.324e-2}, "water": {0.5: 9.687e-2, 1.0: 7.072e-2, 2.0: 4.942e-2}}
+           "aluminium": {0.5: 8.445e-2, 1.0: 6.146e-2, 2.0: 4.324e-2}, "water": {0.5: 9.687e-2, 1.0: 7.072e-2, 2.0: 4.942e-2},
+           "polyethylene": {0.5: 9.947e-2, 1.0: 7.262e-2, 2.0: 5.064e-2}}
 ENDF = "~/nucdata/endfb80/endf-b8.0-hdf5/endfb-viii.0-hdf5/cross_sections.xml"
+RAD_PY = "~/miniconda3/envs/rad/bin/python"
+RAD_G_CUT_EV = 1e4          # photons below 10 keV are stopped in both codes
+RAD_N_CUT_EV = 1.0          # neutrons below 1 eV are stopped in both codes (neither has the water / polyethylene
+#                             thermal-scattering data switched on, so thermal neutrons are left out of both)
+RAD_POINT_MEV = 1.0         # the point source: 1 MeV gamma rays, the energy of the published buildup factors
+# NUREG/CR-5740 (ANS-6.4.3 data) Table 3, exposure buildup factors, point isotropic source in an infinite medium,
+# 1 MeV, at R mean free paths (mu without coherent scattering) - research 2b, CONFIRMED
+NUREG_B_1MEV = {
+    "water": {0.5: 1.47, 1.0: 2.08, 2.0: 3.62, 3.0: 5.50, 4.0: 7.68, 5.0: 10.1, 6.0: 12.8, 7.0: 15.8, 8.0: 19.0,
+              10.0: 26.1},
+    "iron": {0.5: 1.41, 1.0: 1.85, 2.0: 2.85, 3.0: 4.00, 4.0: 5.30, 5.0: 6.74, 6.0: 8.31, 7.0: 10.0, 8.0: 11.8,
+             10.0: 15.8},
+    "lead": {0.5: 1.20, 1.0: 1.38, 2.0: 1.68, 3.0: 1.95, 4.0: 2.19, 5.0: 2.43, 6.0: 2.66, 7.0: 2.89, 8.0: 3.10,
+             10.0: 3.51}}
+# Goldstein & Wilkins (1954) dose buildup, ANL-6000 Table 5.6, 1 MeV - the second published set (research 2b)
+GW_B_1MEV = {"water": {1.0: 2.13, 2.0: 3.71, 4.0: 7.68, 7.0: 16.2, 10.0: 27.1},
+             "iron": {1.0: 1.87, 2.0: 2.89, 4.0: 5.39, 7.0: 10.2, 10.0: 16.2},
+             "lead": {1.0: 1.37, 2.0: 1.69, 4.0: 2.26, 7.0: 3.02, 10.0: 3.74}}
+# NUREG/CR-5740 Table 1a mu/rho without coherent scattering at 1 MeV (cm2/g) - information beside the exact value
+NUREG_MU_NC_1MEV = {"water": 7.062e-2, "iron": 5.957e-2, "lead": 6.844e-2}
+# NIST mass energy-absorption coefficient of dry air (near sea level), mu_en/rho (cm2/g), 10 keV - 2 MeV
+# (physics.nist.gov/PhysRefData/XrayMassCoef/ComTab/air.html): the exposure response is E x mu_en/rho
+AIR_MU_EN = ((1.0e-2, 4.742), (1.5e-2, 1.334), (2.0e-2, 5.389e-1), (3.0e-2, 1.537e-1), (4.0e-2, 6.833e-2),
+             (5.0e-2, 4.098e-2), (6.0e-2, 3.041e-2), (8.0e-2, 2.407e-2), (1.0e-1, 2.325e-2), (1.5e-1, 2.496e-2),
+             (2.0e-1, 2.672e-2), (3.0e-1, 2.872e-2), (4.0e-1, 2.949e-2), (5.0e-1, 2.966e-2), (6.0e-1, 2.953e-2),
+             (8.0e-1, 2.882e-2), (1.0, 2.789e-2), (1.25, 2.666e-2), (1.5, 2.547e-2), (2.0, 2.345e-2))
+# JENDL-5 Sigma_t at 14 MeV (research 2a, my calc from the JAEA tables) - an independent evaluation, information only
+JENDL5_SIGMA_T_14MEV = {"water": 0.09982, "polyethylene": 0.10705, "iron": 0.22134, "lead": 0.17472}
+_XS_CACHE: dict = {}
+
+
+def rad_kind(p):
+    """'neutron' or 'photon' - the particle the study follows."""
+    return "neutron" if p.get("ptype") == "neutron" else "photon"
+
+
+def rad_is_point(p):
+    return p.get("source") == "point"
+
+
+def rad_histories(p):
+    """Source particles (histories) the run follows: photons and neutrons have their own counts."""
+    return int(p.get("n_particles", 50000)) if rad_kind(p) == "neutron" else int(p["particles"])
+
+
+def rad_energy(p):
+    """Source energy (MeV)."""
+    if rad_is_point(p):
+        return RAD_POINT_MEV
+    return float(p.get("n_energy_MeV", 14.1)) if rad_kind(p) == "neutron" else float(p["energy_MeV"])
+
+
+def rad_layers(p):
+    """[(material, thickness cm)] of the slab, front (beam side) to back."""
+    n = int(p.get("n_layers", 1) or 1)
+    out = [(p["material"], float(p["thickness_cm"]))]
+    for i in range(2, n + 1):
+        out.append((p[f"material{i}"], float(p[f"thickness{i}_cm"])))
+    return out
+
+
+def rad_xs(particle, energy_mev, materials):
+    """Total attenuation (1/cm) of each material at the energy from the data the codes load (radiation/xs_lib.py
+    in WSL; cached): neutron {material: {"endf": Sigma_t of ENDF/B-VIII.0 (OpenMC), "g4ndl": Sigma_t of G4NDL
+    (Geant4 HP)}}, photon {material: {"endf": mu, "endf_nc": mu without coherent scattering}} (ENDF/B-VIII.0)."""
+    mats = tuple(sorted(set(materials)))
+    key = (particle, round(float(energy_mev), 9), mats)
+    if key not in _XS_CACHE:
+        job = {"particle": particle, "energy_mev": float(energy_mev), "cross_sections": ENDF,
+               "materials": {m: {"elements": RAD_MATERIALS[m][0], "density": RAD_MATERIALS[m][1],
+                                 "g4": RAD_MATERIALS[m][2]} for m in mats}}
+        _XS_CACHE[key] = _wsl_job(RAD_PY, os.path.join("radiation", "xs_lib.py"), job, "xs", timeout=1800)["materials"]
+    return _XS_CACHE[key]
+
+
+def rad_xs_cached(particle, energy_mev, materials):
+    """rad_xs only if it has been computed already (never starts WSL: for drawing and labels)."""
+    return _XS_CACHE.get((particle, round(float(energy_mev), 9), tuple(sorted(set(materials)))))
+
+
+def rad_library_shift(p):
+    """Neutron beam: the uncollided transmission Geant4's library (G4NDL) gives over OpenMC's (ENDF/B-VIII.0),
+    exp(-sum (Sigma_G4NDL - Sigma_ENDF) t) - None until the cross sections have been read."""
+    if rad_is_point(p) or rad_kind(p) != "neutron":
+        return None
+    lay = rad_layers(p)
+    xs = rad_xs_cached("neutron", rad_energy(p), [m for m, _ in lay])
+    if not xs or any("g4ndl" not in xs[m] for m, _ in lay):
+        return None
+    return math.exp(-sum((xs[m]["g4ndl"] - xs[m]["endf"]) * t for m, t in lay))
+
+
+def rad_mu_point(p):
+    """Point source: mu without coherent scattering (1/cm) of the medium at 1 MeV, ENDF/B-VIII.0 (as OpenMC loads)."""
+    m = p["material"]
+    return rad_xs("photon", RAD_POINT_MEV, [m])[m]["endf_nc"]
+
+
+def rad_air_response():
+    return {"E_mev": [e for e, _ in AIR_MU_EN], "mu_en_rho": [v for _, v in AIR_MU_EN]}
 
 
 def _rad_job(p):
-    el, rho, g4 = RAD_MATERIALS[p["material"]]
-    return {"energy_mev": p["energy_MeV"], "thickness_cm": p["thickness_cm"], "half_width_cm": 100.0,
-            "material": p["material"], "elements": el, "density": rho, "g4_material": g4,
-            "particles": int(p["particles"]), "cut_kev": 10.0, "seed": 1, "threads": 8, "cross_sections": ENDF,
+    kind = rad_kind(p)
+    layers = [{"material": m, "elements": RAD_MATERIALS[m][0], "density": RAD_MATERIALS[m][1], "thickness_cm": t,
+               "g4_material": RAD_MATERIALS[m][2]} for m, t in rad_layers(p)]
+    return {"particle": kind, "energy_mev": rad_energy(p), "layers": layers, "half_width_cm": 100.0,
+            "particles": rad_histories(p), "cut_ev": RAD_N_CUT_EV if kind == "neutron" else RAD_G_CUT_EV,
+            "seed": 1, "threads": 8, "cross_sections": ENDF,
             "workdir": "~/ss_runs/openmc_slab"}         # openmc_slab.py appends its process id: runs never share it
+
+
+def _rad_point_job(p):
+    """Shells 0.1 mean free path wide, centred on whole tenths (the first is 0 - 0.05), out to one mfp past the
+    distance asked for (or to p['_profile_mfp'] if further); the medium reaches 5 mfp further (an infinite medium for
+    these distances)."""
+    m = p["material"]
+    mu = rad_mu_point(p)
+    r = float(p["r_mfp"])
+    K = int(round(10 * max(r + 1.0, float(p.get("_profile_mfp", 0.0)))))
+    k = np.arange(1, K + 1)
+    edges = np.r_[0.0, (k - 0.5) * 0.1 / mu]
+    el, rho, g4 = RAD_MATERIALS[m]
+    return {"energy_mev": RAD_POINT_MEV, "material": m, "elements": el, "density": rho, "g4_material": g4,
+            "r_edges_cm": edges.tolist(), "R_out_cm": float(edges[-1] + 5.0 / mu), "particles": int(p["particles"]),
+            "cut_ev": RAD_G_CUT_EV, "seed": 1, "threads": 8, "cross_sections": ENDF,
+            "workdir": "~/ss_runs/openmc_point", "response": rad_air_response(), "mu_nc": mu, "r_mfp": r}
+
+
+def rad_point_exact_shells(edges, mu):
+    """Exact uncollided flux averaged over each shell, per source particle (1/cm^2):
+    (1/V) integral of exp(-mu r) / (4 pi r^2) dV = (exp(-mu r1) - exp(-mu r2)) / (mu V)."""
+    e = np.asarray(edges, float)
+    r1, r2 = e[:-1], e[1:]
+    V = 4.0 / 3.0 * math.pi * (r2 ** 3 - r1 ** 3)
+    return (np.exp(-mu * r1) - np.exp(-mu * r2)) / (mu * V)
 
 
 def _rad_result(name, d, p=None):
@@ -422,37 +561,117 @@ def _rad_result(name, d, p=None):
     if "path_cm" in d:                         # computed by both codes (track-length estimates)
         out["path_cm"] = d["path_cm"]
         out["_sd"]["path_cm"] = d.get("path_cm_sd", 0.0)
-    for k in ("map", "tracks", "tracks_n"):   # the actual view: computed fluence map and real photon histories
+    for k in ("map", "tracks", "tracks_n", "layers_x"):   # the actual view: computed fluence map and real histories
         if k in d:
             out["_" + k] = d[k]
     m = d.get("map")
     if m and p is not None:                    # the map's beam-axis cell just behind the slab, compared too
         x = np.asarray(m["x"], float)
         zc = len(m["mean"]) // 2               # odd row count: the beam runs through this row's middle
-        i = int(np.searchsorted(x, float(p["thickness_cm"]) - 1e-9))
+        T = sum(t for _m, t in rad_layers(p))
+        i = int(np.searchsorted(x, T - 1e-9))
         if 0 <= i < len(x) - 1:
             out["behind"] = float(m["mean"][zc][i])
             out["_sd"]["behind"] = float(m["sd"][zc][i])
     return out
 
 
+def _rad_point_result(name, d, job):
+    """The flux at the distance asked for (the shell centred on it) and the radial profile."""
+    mu = float(job["mu_nc"])
+    edges = np.asarray(d["edges_cm"], float)
+    ex = rad_point_exact_shells(edges, mu)
+    j = int(round(10 * float(job["r_mfp"])))
+    al, asd = np.asarray(d["all"], float), np.asarray(d["all_sd"], float)
+    fu, fsd = np.asarray(d["full"], float), np.asarray(d["full_sd"], float)
+    out = {"name": name, "phi_unc": float(fu[j]), "phi_tot": float(al[j]), "B_flux": float(al[j] / ex[j]),
+           "_sd": {"phi_unc": float(fsd[j]), "phi_tot": float(asd[j]), "B_flux": float(asd[j] / ex[j])}}
+    prof = {"edges_cm": edges.tolist(), "r_cm": (0.5 * (edges[:-1] + edges[1:])).tolist(), "mu_nc": mu,
+            "all": al.tolist(), "all_sd": asd.tolist(), "full": fu.tolist(), "full_sd": fsd.tolist(),
+            "exact_unc": ex.tolist(), "j": j, "particles": d.get("particles")}
+    if "expo" in d:
+        R0 = float(d["R_E0"])
+        xp, xsd = np.asarray(d["expo"], float), np.asarray(d["expo_sd"], float)
+        out["B_exp"] = float(xp[j] / (ex[j] * R0))
+        out["_sd"]["B_exp"] = float(xsd[j] / (ex[j] * R0))
+        prof.update({"B_exp": (xp / (ex * R0)).tolist(), "B_exp_sd": (xsd / (ex * R0)).tolist()})
+    out["_profile"] = prof
+    return out
+
+
 def rad_openmc(p):
+    if rad_is_point(p):
+        job = _rad_point_job(p)
+        return _rad_point_result("OpenMC 0.15 (ENDF/B-VIII.0)",
+                                 _wsl_job(RAD_PY, os.path.join("radiation", "openmc_point.py"), job, "openmc"), job)
     return _rad_result("OpenMC 0.15 (ENDF/B-VIII.0)",
-                       _wsl_job("~/miniconda3/envs/rad/bin/python", os.path.join("radiation", "openmc_slab.py"),
-                                _rad_job(p), "openmc"), p)
+                       _wsl_job(RAD_PY, os.path.join("radiation", "openmc_slab.py"), _rad_job(p), "openmc"), p)
 
 
 def rad_geant4(p):
-    return _rad_result("Geant4 (Livermore EM)",
-                       _wsl_job("~/miniconda3/envs/rad/bin/python", os.path.join("radiation", "geant4_slab.py"),
-                                _rad_job(p), "geant4"), p)
+    if rad_is_point(p):
+        job = _rad_point_job(p)
+        return _rad_point_result("Geant4 (Livermore EM)",
+                                 _wsl_job(RAD_PY, os.path.join("radiation", "geant4_point.py"), job, "geant4"), job)
+    name = "Geant4 (HP neutrons, G4NDL 4.7.1)" if rad_kind(p) == "neutron" else "Geant4 (Livermore EM)"
+    return _rad_result(name, _wsl_job(RAD_PY, os.path.join("radiation", "geant4_slab.py"), _rad_job(p), "geant4"), p)
 
 
 def rad_exact(p):
-    mu = NIST_MU.get(p["material"], {}).get(round(float(p["energy_MeV"]), 6))
-    if mu is None:
+    """Beam: uncollided transmission exp(-sum mu_i t_i) - photons with NIST mu (with coherent scattering: the
+    tally's 'uncollided' photon has not even been turned), neutrons with Sigma_t of the ENDF/B-VIII.0 data OpenMC loads
+    (the exact answer for that data set). Point source: the uncollided flux averaged over the shell at the distance,
+    mu without coherent scattering of the ENDF/B-VIII.0 photo-atomic data; and the published NUREG/CR-5740 exposure
+    buildup factor when the distance is one it tabulates."""
+    try:
+        if rad_is_point(p):
+            m = p["material"]
+            if m not in RAD_POINT_MATERIALS or rad_kind(p) != "photon":
+                return None
+            mu = rad_mu_point(p)
+            r = float(p["r_mfp"])
+            j = int(round(10 * r))
+            edges = [max((j - 0.5) * 0.1 / mu, 0.0), (j + 0.5) * 0.1 / mu]
+            out = {"phi_unc": float(rad_point_exact_shells(edges, mu)[0])}
+            b = NUREG_B_1MEV.get(m, {}).get(round(r, 6))
+            if b is not None:
+                out["B_exp"] = b
+            return out
+        lay = rad_layers(p)
+        if rad_kind(p) == "neutron":
+            xs = rad_xs("neutron", rad_energy(p), [m for m, _ in lay])
+            return {"uncollided": math.exp(-sum(xs[m]["endf"] * t for m, t in lay))}
+        E = round(rad_energy(p), 6)
+        mus = [NIST_MU.get(m, {}).get(E) for m, _ in lay]
+        if any(mu is None for mu in mus):
+            return None
+        return {"uncollided": math.exp(-sum(mu * RAD_MATERIALS[m][1] * t for mu, (m, t) in zip(mus, lay)))}
+    except Exception:  # noqa: BLE001 - no reference value (the cross sections could not be read); the solvers still run
         return None
-    return {"uncollided": math.exp(-mu * RAD_MATERIALS[p["material"]][1] * p["thickness_cm"])}
+
+
+RAD_N_TOTAL_TOL = 0.03      # neutron beam: the codes' totals (all neutrons > 1 eV) - see tests/bench_radiation_b9.py
+
+
+def rad_outputs(p):
+    """The study's outputs for its source and particle: {key: (label, unit, tolerance)} (D.run uses these)."""
+    if rad_is_point(p):
+        return {"phi_unc": ("Uncollided flux at the distance (photons still at 1 MeV, per source photon)", "1/cm²",
+                            0.02),
+                "phi_tot": ("Flux of all photons > 10 keV at the distance (per source photon)", "1/cm²", 0.03),
+                "B_exp": ("Exposure buildup factor at the distance", "", 0.03),
+                "B_flux": ("Flux buildup factor (all photons / uncollided)", "", None)}
+    if rad_kind(p) == "neutron":
+        tol_unc = 0.02
+        shift = rad_library_shift(p)
+        if shift is not None:     # the two libraries' Sigma_t differ: their measured effect is allowed on top
+            tol_unc += abs(shift - 1.0)
+        return {"uncollided": ("Uncollided transmission (per source neutron)", "", tol_unc),
+                "total": ("Neutrons leaving the back face > 1 eV (per source neutron)", "", RAD_N_TOTAL_TOL),
+                "path_cm": ("Mean neutron path inside the slab (per source neutron)", "cm", 0.03),
+                "behind": ("Neutron fluence on the beam axis just behind the slab (per source neutron)", "1/cm²",
+                           0.03)}
+    return DOMAINS["radiation"]["outputs"]
 
 
 # ======================================================================= radio through a wall (plane wave, normal incidence)
@@ -679,11 +898,20 @@ DOMAINS = {
                     "loss": ("Loss through the wall", "dB", 0)},
     },
     "radiation": {
-        "title": "Radiation shielding: gamma-ray pencil beam through a slab",
+        "title": "Radiation shielding: a gamma-ray or neutron beam through a slab of up to three layers, or a gamma "
+                 "point source in a medium",
         "params": [("energy_MeV", "Photon energy", 1.0, "MeV"), ("thickness_cm", "Slab thickness", 5.0, "cm"),
-                   ("particles", "Source photons", 400000, "")],
-        "choices": {"material": list(RAD_MATERIALS)},
-        "solvers": [rad_openmc, rad_geant4], "exact": rad_exact,
+                   ("particles", "Source photons (histories)", 400000, ""),
+                   ("n_energy_MeV", "Neutron energy", 14.1, "MeV"),
+                   # Geant4's HP neutron models take ~3 ms a history (10 cm iron): fewer histories by default
+                   ("n_particles", "Source neutrons (histories)", 50000, ""),
+                   ("thickness2_cm", "Layer 2 thickness", 2.0, "cm"), ("thickness3_cm", "Layer 3 thickness", 10.0, "cm"),
+                   ("r_mfp", "Distance from the source", 4.0, "mean free paths")],
+        "choices": {"material": list(RAD_MATERIALS), "ptype": ["gamma", "neutron"], "source": ["beam", "point"],
+                    "n_layers": [1, 2, 3], "material2": list(RAD_MATERIALS), "material3": list(RAD_MATERIALS)},
+        "choice_defaults": {"material2": "lead", "material3": "water"},
+        "solvers": [rad_openmc, rad_geant4], "exact": rad_exact, "outputs_for": rad_outputs,
+        # the gamma beam's outputs (rad_outputs gives the neutron beam's and the point source's)
         "outputs": {"uncollided": ("Uncollided transmission (per source photon)", "", 0.02),
                     "total": ("Photons leaving the back face > 10 keV (per source photon)", "", 0.03),
                     "path_cm": ("Mean photon path inside the slab (per source photon)", "cm", 0.03),
@@ -708,8 +936,16 @@ DOMAINS = {
 def defaults(key):
     d = {k: v for k, _, v, _ in DOMAINS[key]["params"]}
     for k, opts in DOMAINS[key].get("choices", {}).items():
-        d[k] = opts[0]
+        d[k] = DOMAINS[key].get("choice_defaults", {}).get(k, opts[0])
     return d
+
+
+def outputs(key, p):
+    """The outputs of a domain for these values: {key: (label, unit, tolerance)} - most domains have one fixed set,
+    a domain with 'outputs_for' gives the set that fits the values (radiation: beam or point source, photon or
+    neutron)."""
+    dom = DOMAINS[key]
+    return dom["outputs_for"](p) if "outputs_for" in dom else dom["outputs"]
 
 
 def run(key, p, skip=()):
@@ -730,7 +966,7 @@ def run(key, p, skip=()):
     exact = dom["exact"](p)
     rows, worst = [], 0.0
     ok = [r for r in res if "error" not in r and "_advisory" not in r]
-    for k, (lab, unit, tol) in dom["outputs"].items():
+    for k, (lab, unit, tol) in outputs(key, p).items():
         vals = [r.get(k) for r in res]
         v = [r.get(k) for r in res if "_advisory" not in r and r.get(k) is not None]
         sp = (max(v) - min(v)) / (max(abs(x) for x in v) or 1) if len(v) >= 2 else None

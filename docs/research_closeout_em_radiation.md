@@ -688,3 +688,195 @@ PDF: https://www.compumag.org/wp/wp-content/uploads/2018/06/problem7.pdf. The PD
 | 3b TEAM 20 | Centre-pole force, 1000–5000 AT, 38-point B-H | Measured Fz 8.1/54.4/75.0/80.1 N; Bz P1 0.36/0.84/0.99/1.03 T; P2 0.24/0.63/0.72/0.74 T; centre-pole average 0.72/1.75/2.01/2.05 T | compumag.org problem20.pdf; integratedsoft.com tech_2ax.pdf Tables I–III |
 | 3b TEAM 7 (eddy current, optional) | Al plate with a hole, 2742 AT, 50/200 Hz | σ = 3.526e7 S/m; measured Bz along A1–B1, for example x = 126 mm: 78.11 G (50 Hz, ωt = 0°) | compumag.org problem7.pdf pp. 3, 8, 15 |
 | 3c Permanent magnet | On-axis cylinder field B = (B_r/2)[(D+z)/√(R²+(D+z)²) − z/√(R²+z²)] | Camacho cylinder (μ₀M = 0.830 T, R = 38.1 mm, L = 12.7 mm): face 0.1312 T, 10 mm 0.1071 T, 50 mm 0.0246 T (my calc); sphere: B = (2/3)μ₀M inside, dipole outside | Camacho & Sosa, Rev. Mex. Fís. E 59 (2013) eq. (7) and Table I; supermagnete FAQ; Fitzpatrick node61 eqs. (731)–(734) |
+
+---
+
+## B9 implementation (2026-12-10): neutrons, layered slabs, point source
+
+Owner request 2026-12-10: "finish engineering for ... radiation gamma slab only". Built in `solverstudio/modules/radiation/` (`openmc_slab.py`, `geant4_slab.py`, `openmc_point.py`, `geant4_point.py`, `xs_lib.py`), `solverstudio/modules/systems/domains.py` (`rad_*`) and `solverstudio/gui/param_domains.py` (`RadiationSpec`). Benchmarks: `tests/bench_radiation_b9.py`; GUI: `tests/gui_smoke_radiation_b9.py`. Status markers as at the top of this file.
+
+### B9-1. What each code loads (sources)
+
+| Item | Verbatim quote | URL | Status |
+|---|---|---|---|
+| OpenMC library | "This library includes incident neutron, photoatomic, atomic relaxation, and thermal scattering data from ENDF/B-VIII.0." / "All ACE files were produced using NJOY 2016.68." / "Incident neutron data is available at six temperatures: 250 K, 293.6 K, 600 K, 900 K, 1200 K, and 2500 K." | https://openmc.org/data/ | CONFIRMED |
+| OpenMC electrons | electron_treatment: "Whether to deposit all energy from electrons locally ('led') or create secondary bremsstrahlung photons ('ttb')." | https://docs.openmc.org/en/stable/pythonapi/generated/openmc.Settings.html | CONFIRMED |
+| OpenMC energy cut-off | cutoff: "Value of energy should be a float indicating energy in eV below which particle type will be killed." | same page | CONFIRMED |
+| OpenMC photon interactions | "Photons undergo four basic interactions as they pass through matter: coherent (Rayleigh) scattering, incoherent (Compton) scattering, photoelectric effect, and pair/triplet production." | https://docs.openmc.org/en/stable/methods/photon_physics.html | CONFIRMED |
+| Geant4 11.4 data sets | dataset list: "G4NDL" ("G4NDL-4.7.1"), "G4EMLOW" ("G4EMLOW-8.8"); G4NDL link `https://cern.ch/geant4-data/datasets/G4NDL.4.7.1.tar.gz` | https://geant4.web.cern.ch/download/11.4.0.html | CONFIRMED (the versions installed in WSL: `~/.geant4_pybind/G4NDL4.7.1`, `G4EMLOW8.8`; geant4_pybind reports `geant4-11-04-patch-01`) |
+| G4NDL base library | "Neutron cross-sections and final states are obtained from JEFF-3.3." and "previously, before release 10.6, they were based mainly on ENDF/B-VII.1." | https://geant4.web.cern.ch/download/data_files_citations | CONFIRMED |
+| G4NDL README (inside the data set) | G4NDL4.7.1: "As G4NDL4.7 (see below), except the following two changes"; README.old3 (G4NDL4.6): "G4NDL4.6 neutron cross sections and final states have been obtained from JEFF-3.3 [1]. The previous release, G4NDL4.5, was based mainly on ENDF/B-VII.1 [2]." | read from `~/.geant4_pybind/G4NDL4.7.1/README` and `README.old3` (the tar file above) | CONFIRMED |
+| Geant4 Livermore photon data | "Livermore models data (except for the photoelectric_angular module) are derived from the Livermore data libraries:" ... "EPDL97 - Evaluated Photon Data Library" | https://geant4.web.cern.ch/download/data_files_citations | CONFIRMED |
+| QGSP_BIC_HP | "identical to QGSP_BIC except that neutrons of 20 MeV and lower use the High Precision neutron models" "and cross sections to describe elastic and inelastic scattering, capture and fission." "The G4NDL database is required for this physics list." | https://geant4.web.cern.ch/documentation/dev/plg_html/PhysicsListGuide/reference_PL/QGSP_BIC.html | CONFIRMED |
+| Neutron time cut | "Neutrons may be killed if they fall below the energy cut (zero by default)" "or above the time cut (10 microsecond by default)." | same page | CONFIRMED |
+| How Geant4 HP builds an element's cross section (Geant4 11.4.1 source) | constructor: `precision = 0.02;` - but `Init()` calls no `ThinOut` (the tables are not thinned); each isotope is merged into the element with `Harmonise(theElasticData, theBuffer);` (energy grids merged, values summed) | https://raw.githubusercontent.com/Geant4/geant4/v11.4.1/source/processes/hadronic/models/particle_hp/src/G4ParticleHPElementData.cc | CONFIRMED (code) |
+| How Geant4 HP reads an isotope (same source) | `G4double abundance = abun / 100.;` ... `theChannelData->Init(theChannel, nData, CLHEP::eV, abundance * CLHEP::barn);`; hydrogen given another isotope's file: `if (Z == 1 && (aFile.GetZ() != Z || aFile.GetA() != A)) {` ... `// 080901 TKDB No more necessary below protection, cross sections set to 0`; channels from `baseName + "/Fission"` (only `Z > 87`), `"/Capture"`, `"/Elastic"`, `"/Inelastic"` | https://raw.githubusercontent.com/Geant4/geant4/v11.4.1/source/processes/hadronic/models/particle_hp/src/G4ParticleHPIsoData.cc | CONFIRMED (code) |
+
+So the G4NDL Sigma_t below - each isotope's Elastic + Inelastic + Capture (+ Fission) file, linear between points, weighted by abundance, H-1 inelastic = 0 - is what Geant4 itself builds; the Monte Carlo checks N1b-N4b and L2b confirm it to 0.03-0.43 % (within 1.5 sigma).
+
+**Correction to the brief.** G4NDL 4.7.1 is not an ENDF/B-VII.1 base: since Geant4 10.6 (G4NDL 4.6) it is JEFF-3.3. The library-to-library difference measured below is therefore ENDF/B-VIII.0 (OpenMC) against JEFF-3.3 (Geant4).
+
+**What the app runs.**
+- Photons: OpenMC photon transport with `electron_treatment = "led"`, photons below 10 keV stopped; Geant4 `G4EmLivermorePhysics` with `/process/em/fluo true` and `/process/em/deexcitationIgnoreCut true`, electrons and positrons stopped where they are made, photons below 10 keV stopped.
+- Neutrons: OpenMC continuous-energy transport at 294 K (free-gas target motion; no S(alpha,beta)), neutrons below 1 eV stopped, no photons made; Geant4: the hadronic part of QGSP_BIC_HP (`G4HadronElasticPhysicsHP`, `G4HadronPhysicsQGSP_BIC_HP`, with `G4DecayPhysics`, `G4StoppingPhysics`, `G4IonPhysics`) without its 10 microsecond neutron time cut and without EM physics; every particle but neutrons is stopped where it is made; neutrons below 1 eV are stopped. Both codes therefore leave thermal neutrons out (neither has water / polyethylene thermal-scattering data switched on).
+
+### B9-2. The 14.1 MeV default
+
+| Source | Verbatim quote | Status |
+|---|---|---|
+| https://en.wikipedia.org/wiki/Deuterium%E2%80%93tritium_fusion | "80% of the energy (14.1 MeV) becomes kinetic energy of the neutron traveling at 1/6 the speed of light." (the sentence carries no citation) | CONFIRMED |
+| https://hyperphysics.gsu.edu/hbase/NucEne/fusion.html (Georgia State University; the Wikipedia page's reference [1]) | "With a total yield of 17.59 MeV for this reaction, the neutron carries 79.87% of the yield." | CONFIRMED |
+
+DERIVED (my calc): 0.7987 x 17.59 MeV = 14.05 MeV for a reaction at rest. "14.1 MeV" is the usual rounded value (the beam's kinetic energy in a D-T generator adds to it). The study default is 14.1 MeV; the JENDL-5 column of 2a is at 14.0 MeV.
+
+### B9-3. Neutron total cross sections at 14.1 MeV from the data the codes load (DERIVED)
+
+Method (`radiation/xs_lib.py`, run in WSL):
+- **ENDF/B-VIII.0 (OpenMC):** for every nuclide OpenMC's `add_element` makes (its natural abundances), the sum of the non-redundant reactions of the HDF5 file at 294 K, linear in energy between the file's points (how OpenMC builds its total). Atom densities as OpenMC's C++ code computes them from g/cm3: atomic weight ratio x neutron mass (1.00866491595 u), N_A = 0.6022140857e24.
+- **G4NDL 4.7.1 (Geant4 HP):** per isotope, Elastic + Inelastic + Capture (+ Fission) cross-section files, linear between points; Geant4 NIST material composition (`G4NistManager.GetIsotopeAbundance`). C-12 has no file: the natural-carbon file `6_nat_Carbon` is used (as Geant4 does); H-1 has no inelastic file (no inelastic channel).
+- These are the exact Sigma_t of each data set; no Monte Carlo is involved.
+
+| Material (density) | Sigma_t ENDF/B-VIII.0 (1/cm) | Sigma_t G4NDL 4.7.1 (1/cm) | G4NDL vs ENDF | JENDL-5, 14.0 MeV (2a, information) |
+|---|---|---|---|---|
+| Water (1.000) | 0.098892 | 0.098905 | +0.013 % | 0.09982 (+0.94 %) |
+| Polyethylene (0.930) | 0.107337 | 0.107358 | +0.019 % | 0.10705 (-0.27 %) |
+| Iron (7.874) | 0.218637 | 0.219588 | +0.435 % | 0.22134 (+1.24 %) |
+| Lead (11.35) | 0.176253 | 0.175716 | -0.305 % | 0.17472 (-0.87 %) |
+
+Per nuclide at 14.1 MeV (barn), ENDF/B-VIII.0 / G4NDL: H-1 0.68303 / 0.68275; H-2 0.80566 / 0.79827; C-12 1.32050 / 1.32049 (nat file); C-13 1.42218 / 1.57711; O-16 1.59302 / 1.59305; O-17 1.68209 / 1.65314; O-18 1.20495 / 1.67659; Fe-54 2.50769 / 2.59564; Fe-56 2.57908 / 2.58275; Fe-57 2.56875 / 2.68934; Fe-58 2.65971 / 2.70861; Pb-204 5.25218 / 5.25268; Pb-206 5.27800 / 5.32260; Pb-207 5.29088 / 5.33803; Pb-208 5.39800 / 5.32650. The main isotopes agree within 0.14 % (Fe-56), 0.04 % (H-1), 0.002 % (O-16); the minor ones differ most (O-18 +39 %, Fe-57 +4.7 %, Fe-54 +3.5 %, C-13 +11 %), and lead's isotopes split +0.8 % (206, 207) / -1.3 % (208).
+
+The study's tolerance on the uncollided transmission between the two codes is 2 % plus |exp(-sum (Sigma_G4NDL - Sigma_ENDF) t) - 1| (`domains.rad_library_shift`), e.g. +0.95 % more for 10 cm of iron, 0.54 % for 10 cm of lead.
+
+### B9-4. Photon attenuation at 1 MeV (DERIVED) and polyethylene (CONFIRMED)
+
+mu/rho (cm2/g) at 1 MeV, with / without coherent scattering:
+
+| Medium | ENDF/B-VIII.0 photo-atomic (OpenMC, `xs_lib.py`) | Geant4 Livermore (G4EmCalculator: phot + compt + conv (+ Rayl)) | NIST XCOM (with) / NUREG/CR-5740 Table 1a (without) |
+|---|---|---|---|
+| Water | 7.06367e-2 / 7.05802e-2 | 7.06363e-2 / 7.05802e-2 | 7.072e-2 / 7.062e-2 |
+| Iron | 5.98703e-2 / 5.94354e-2 | 5.98713e-2 / 5.94365e-2 | 5.995e-2 / 5.957e-2 |
+| Lead | 7.07575e-2 / 6.79772e-2 | 7.07481e-2 / 6.79678e-2 | 7.102e-2 / 6.844e-2 |
+| Aluminium | 6.13996e-2 / 6.12555e-2 | 6.13997e-2 / 6.12556e-2 | 6.146e-2 / - |
+| Polyethylene | 7.25471e-2 / 7.25137e-2 (rho 0.93) | 7.25495e-2 / 7.25161e-2 (G4_POLYETHYLENE) | 7.262e-2 / - |
+
+- The two codes' photon data agree within 0.02 %. The tables differ from them by up to 0.37 % (lead, with coherent) and 0.68 % (lead, without coherent): 2.7 % in exp(-mu r) at 4 mean free paths, 6.8 % at 10. "Exact" therefore names its data set: the point-source uncollided flux uses mu without coherent scattering of ENDF/B-VIII.0 (the data both codes load); NUREG/CR-5740's value is shown beside it.
+- The gamma beam keeps NIST mu (with coherent) as the study's reference, as before (3 % tolerance); `tests/bench_radiation_b9.py` L1 also checks the codes against the ENDF/B-VIII.0 values within 3 sigma + 0.1 %.
+
+**NIST, polyethylene** (https://physics.nist.gov/PhysRefData/XrayMassCoef/ComTab/polyethylene.html, "Polyethylene", columns "Energy (MeV) | μ/ρ (cm2/g) | μen/ρ (cm2/g)"), CONFIRMED:
+- "5.00000E-01  9.947E-02  3.390E-02"
+- "1.00000E+00  7.262E-02  3.190E-02"
+- "2.00000E+00  5.064E-02  2.677E-02"
+
+Density, NIST Table 2 (https://physics.nist.gov/PhysRefData/XrayMassCoef/tab2.html), CONFIRMED: "Polyethylene | 0.57033 | 57.4 | 9.300E-01 | 1: 0.143716 6: 0.856284". Geant4's `G4_POLYETHYLENE` has 0.94 g/cm3, so Geant4 builds polyethylene from C + 2 H at 0.930.
+
+### B9-5. Exposure response for the buildup factor (CONFIRMED + DERIVED)
+
+NIST, dry air (https://physics.nist.gov/PhysRefData/XrayMassCoef/ComTab/air.html, "Air, Dry (Near Sea Level)", columns "Energy (MeV) | μ/ρ (cm2/g) | μen/ρ (cm2/g)"), the rows used (10 keV - 2 MeV), CONFIRMED (read twice):
+
+| Energy (MeV) | μ/ρ | μen/ρ |
+|---|---|---|
+| 1.00000E-02 | 5.120E+00 | 4.742E+00 |
+| 1.50000E-02 | 1.614E+00 | 1.334E+00 |
+| 2.00000E-02 | 7.779E-01 | 5.389E-01 |
+| 3.00000E-02 | 3.538E-01 | 1.537E-01 |
+| 4.00000E-02 | 2.485E-01 | 6.833E-02 |
+| 5.00000E-02 | 2.080E-01 | 4.098E-02 |
+| 6.00000E-02 | 1.875E-01 | 3.041E-02 |
+| 8.00000E-02 | 1.662E-01 | 2.407E-02 |
+| 1.00000E-01 | 1.541E-01 | 2.325E-02 |
+| 1.50000E-01 | 1.356E-01 | 2.496E-02 |
+| 2.00000E-01 | 1.233E-01 | 2.672E-02 |
+| 3.00000E-01 | 1.067E-01 | 2.872E-02 |
+| 4.00000E-01 | 9.549E-02 | 2.949E-02 |
+| 5.00000E-01 | 8.712E-02 | 2.966E-02 |
+| 6.00000E-01 | 8.055E-02 | 2.953E-02 |
+| 8.00000E-01 | 7.074E-02 | 2.882E-02 |
+| 1.00000E+00 | 6.358E-02 | 2.789E-02 |
+| 1.25000E+00 | 5.687E-02 | 2.666E-02 |
+| 1.50000E+00 | 5.175E-02 | 2.547E-02 |
+| 2.00000E+00 | 4.447E-02 | 2.345E-02 |
+
+(The table's "3.20290E-03 ... 18 K" row is the argon K absorption edge, below the 10 keV cut-off.)
+
+NIST section 3 (https://physics.nist.gov/PhysRefData/XrayMassCoef/chap3.html), CONFIRMED (short quotes): energy fluence "ψ = ΦE, where Φ is the photon fluence and E the photon energy"; "The mass energy-absorption coefficient involves the further emission of radiation"; eq. (13) μen/ρ = (1 - g) μtr/ρ.
+
+DERIVED (my reading): NUREG/CR-5740 defines B_D with "The energy response function is that of absorption in air" (2b). The energy absorbed in air per unit fluence is E x μen/ρ(air), so B_X(r) = ∫ φ(r, E) E μen/ρ(E) dE / (φ_unc(r) E0 μen/ρ(E0)), with log-log interpolation in the table (OpenMC `EnergyFunctionFilter(interpolation="log-log")`; Geant4: the same interpolation in numpy on every step). The constant e/W of air cancels.
+
+### B9-6. What "uncollided" means in each study
+
+- **Beam on a slab:** a particle crossing the back face with the full source energy and still along +x (within 1e-5 rad in OpenMC's angle bins; |cos| > 1 - 1e-9 in Geant4). Coherent scattering turns the photon, so it counts as a collision: the exact answer uses mu with coherent scattering (NIST) or Sigma_t (neutrons).
+- **Point source:** a photon still at the source energy, in any direction ("coherent scattering is not counted as a collision", as for the published buildup factors: NUREG/CR-5740 §4.1, quoted in 2b). Exact: S exp(-mu r) / (4 pi r^2) averaged over the shell, (exp(-mu r1) - exp(-mu r2)) / (mu V), with mu without coherent scattering. Coherent scattering at 1 MeV turns the photon by a degree or two (lead: 3.9 % of mu); the change in path length it causes is far below the statistical error.
+- Rayleigh scattering is left ON in both codes (OpenMC has no switch for it).
+
+### B9-7. Benchmark results (`tests/bench_radiation_b9.py`, full run)
+
+Full run of `python tests/bench_radiation_b9.py`, 2026-12-10 (this worktree; OpenMC 0.15.3, Geant4 11.4.1 via geant4_pybind). Uncertainties are one standard deviation of the Monte Carlo mean. "Exact" means: computed from the data the code loads, as described in B9-3 and B9-4.
+
+**Neutrons, 14.1 MeV pencil beam, one layer (N1-N4).** Uncollided transmission, 10^6 histories per code (Geant4: each history stopped at its first collision). The study (both codes, 50,000 histories, every output) was VERIFIED in all four.
+
+| Case | OpenMC | exact, ENDF/B-VIII.0 | Geant4 | exact, G4NDL | Geant4 vs ENDF exact (library difference predicts) | Totals > 1 eV, OpenMC / Geant4 |
+|---|---|---|---|---|---|---|
+| N1 water 20 cm | 0.138646 ± 0.000390 (+0.20 %) | 0.138367 | 0.138077 ± 0.000345 (-0.18 %) | 0.138331 | -0.21 % (-0.03 %) | 0.44268 / 0.44160 |
+| N2 polyethylene 20 cm | 0.116971 ± 0.000361 (+0.09 %) | 0.116863 | 0.116780 ± 0.000321 (-0.03 %) | 0.116816 | -0.07 % (-0.04 %) | 0.40654 / 0.40720 |
+| N3 iron 10 cm | 0.112387 ± 0.000333 (+0.06 %) | 0.112323 | 0.110781 ± 0.000314 (-0.43 %, 1.5 sigma) | 0.111260 | -1.37 % (-0.95 %) | 0.64926 / 0.65126 |
+| N4 lead 10 cm | 0.171872 ± 0.000442 (+0.15 %) | 0.171610 | 0.172499 ± 0.000378 (-0.02 %) | 0.172535 | +0.52 % (+0.54 %) | 0.92038 / 0.92548 |
+
+- Tolerances: OpenMC vs its exact answer and Geant4 vs its exact answer, 3 sigma + 0.1 %; Geant4 vs the ENDF/B-VIII.0 answer, 3 sigma + 0.1 % + the measured library difference (0.026 %, 0.040 %, 0.946 %, 0.539 % for N1-N4). All PASS.
+- The totals (neutrons above 1 eV leaving the back face) of the two codes agree within 0.55 %; the study's tolerance for them is 3 % (`domains.RAD_N_TOTAL_TOL`).
+- Lead shows the library difference directly: Geant4 sits +0.52 % above the ENDF/B-VIII.0 answer, where the cross sections predict +0.54 %, and 0.02 % from its own library's answer.
+- JENDL-5 (2a, 14.0 MeV) differs from ENDF/B-VIII.0 at 14.1 MeV by +0.94 % (water), -0.27 % (polyethylene), +1.24 % (iron), -0.87 % (lead): information only.
+
+**Layered slabs (L1, L2).**
+
+| Case | Quantity | OpenMC | Geant4 | Exact | Result |
+|---|---|---|---|---|---|
+| L1 1 MeV gamma, 2 cm iron + 1 cm lead + 5 cm water, 400,000 histories | uncollided | 0.122275 ± 0.000740 | 0.122980 ± 0.000519 | 0.122564 with the codes' ENDF/B-VIII.0 mu (-0.24 % / +0.34 %, within 3 sigma + 0.1 %); 0.121996 with NIST mu (+0.23 % / +0.81 %, within 3 %) | PASS |
+| | photons > 10 keV out of the back face | 0.278365 | 0.279025 | - (codes agree within 0.24 %) | study VERIFIED |
+| | mean path in the slab (cm) | 5.22251 | 5.22214 | - (0.007 %) | |
+| L2 14.1 MeV neutrons, 10 cm polyethylene + 5 cm iron + 5 cm lead | uncollided, 10^6 histories | 0.047726 ± 0.000283 (+0.56 %, 0.9 sigma) | 0.047601 ± 0.000213 (+0.52 %, 1.2 sigma) | 0.047462 (ENDF/B-VIII.0) / 0.047354 (G4NDL) | PASS |
+| | neutrons > 1 eV out of the back face (50,000 histories) | 0.508674 | 0.501160 | - (1.48 %: the largest library effect seen; tolerance 3 %) | study VERIFIED |
+
+Both codes come out about one standard deviation high in L2 while the same materials one at a time (N2-N4) show no offset; with two independent implementations this is taken as chance, and noted.
+
+**1 MeV point source (P1-P3), 10^6 histories per code, shells 0.1 mfp thick out to 11 mfp (the medium 5 mfp further).** Uncollided flux in the shell vs the exact shell average (mu without coherent scattering, ENDF/B-VIII.0): tolerance 3 sigma + 0.5 %. Exposure buildup factor vs NUREG/CR-5740 Table 3 (the Goldstein-Wilkins 1954 value beside it where it exists): tolerance 3 sigma + max(5 %, the spread between the two published sets). The study (both codes at 4 mfp: uncollided flux, total flux, exposure buildup) VERIFIED for all three.
+
+| Medium | Uncollided flux / exact at 1, 2, 4 mfp: OpenMC; Geant4 | Exposure buildup at 1, 2, 4, 7, 10 mfp: OpenMC; Geant4 | NUREG/CR-5740 (Goldstein-Wilkins 1954) |
+|---|---|---|---|
+| Water | +0.00, -0.10, +0.66 %; -0.07, -0.28, -0.43 % | 2.085, 3.638, 7.760, 16.15, 26.03 (± 0.84); 2.084, 3.636, 7.746, 16.20, 24.99 (± 0.72) | 2.08, 3.62, 7.68, 15.8, 26.1 (2.13, 3.71, 7.68, 16.2, 27.1) |
+| Iron | +0.01, -0.04, +0.72 %; -0.04, +0.10, +1.37 % (1.5 sigma) | 1.854, 2.859, 5.345, 10.22, 15.79 (± 0.57); 1.853, 2.861, 5.362, 10.17, 16.66 (± 0.71) | 1.85, 2.85, 5.30, 10.0, 15.8 (1.87, 2.89, 5.39, 10.2, 16.2) |
+| Lead | +0.02, -0.08, +0.19 %; +0.28, +0.50, +0.09 % | 1.369, 1.668, 2.184, 2.890, 3.394 (± 0.26); 1.371, 1.671, 2.198, 2.805, 3.728 (± 0.21) | 1.38, 1.68, 2.19, 2.89, 3.51 (1.37, 1.69, 2.26, 3.02, 3.74) |
+
+- Up to 4 mean free paths the two codes agree with each other within 0.3 % and with NUREG/CR-5740 within 1.2 %; at 7 mfp within 3 %; the 10 mfp values carry 3 - 8 % statistics. In lead both codes sit 0.5 - 0.8 % under the published value at 1 - 2 mfp; whether that is the bremsstrahlung both leave out (B9-9 item 6) was not checked.
+- At the study's own distance (4 mfp) the codes agree on the uncollided flux within 0.1 - 1.1 %, the total flux within 0.03 - 0.8 % and the exposure buildup within 0.2 - 0.6 %: VERIFIED in all three.
+
+**Pair production, 2 MeV gamma beam on 5 cm lead (L3), 300,000 histories.** Totals (photons > 10 keV out of the back face) OpenMC 0.16216, Geant4 0.16223 (+0.04 %, combined sigma 0.68 %; tolerance 3 sigma + 0.5 %); before Geant4 annihilated positrons where they are born, it came out 2.8 % low (20,000 histories, 1.2 sigma) - at 100,000 histories after the fix +0.8 %. Uncollided 0.073610 / 0.073347 vs exp(-4.606e-2 x 11.35 x 5) = 0.073248 (NIST): +0.49 % / +0.13 %. Study VERIFIED.
+
+**GUI (`tests/gui_smoke_radiation_b9.py`)** - B1-B7 below, ALL PASS (see the test's docstring): the Source and Shield panels with their new choices, three refusals, a neutron run through three layers, a gamma run through two layers (halving ticks across both, at 14.68, 29.37, 38.23 mm as the exact optical depth gives), a point-source run in lead at 2 mfp (references: exact uncollided flux 0.00160306 /cm2 and NUREG/CR-5740 buildup 1.68; codes 0.00160268 / 0.0016006 and 1.666 / 1.667), every view and graph, CSV and report (the report lists only the values that apply).
+
+### B9-8. Traps found
+
+- **G4NDL is JEFF-3.3, not ENDF/B-VII.1** (Geant4 >= 10.6). The brief's premise was out of date.
+- **geant4_pybind has no hadronic cross-section access:** `G4HadronicProcessStore` and `G4HadronicProcess` are not bound (processes come back as `G4VProcess`), and `G4EmCalculator.ComputeCrossSectionPerVolume` returns 0 for `hadElastic` / `neutronInelastic` / `nCaptureHP`. Geant4's neutron Sigma_t is therefore read from the G4NDL files, and checked against Geant4's own uncollided transmission (N1b-N4b, L2b).
+- **`G4Element.GetRelativeAbundanceVector()` returns only its first value** in geant4_pybind (a `double*`); use `G4NistManager.GetIsotopeAbundance(Z, N)`.
+- **`G4StepPoint.GetPhysicalVolume()` is not bound** (only `GetTouchable`, `GetMaterial`, ...): "inside the slab" is tested by material (the world is `G4_Galactic`).
+- **`G4Neutron.Definition()` before the physics list is set aborts the run** (G4Exception PART002, "Access to G4ParticleTable ... before G4VUserPhysicsList is instantiated"): look definitions up after `SetUserInitialization(physics)`.
+- **QGSP_BIC_HP kills neutrons older than 10 microseconds** (G4NeutronTrackingCut): the app's neutron list is built without it.
+- **Positrons (above 1.022 MeV):** OpenMC's local deposition still turns each positron into two 0.511 MeV photons where it is born; the Geant4 scripts used to kill positrons with the electrons and lost those photons (2 MeV on 5 cm lead: total -2.8 %). Now the stacking action gives a new positron zero kinetic energy (geant4_pybind lets `ClassifyNewTrack` change the track), so Geant4 annihilates it at rest on the spot (L3: +0.04 %).
+- **Geant4 does not make lead K x-rays by default:** the default 0.7 mm production cut is about 100 keV for photons in lead, above the 72-88 keV fluorescence lines, while OpenMC makes them; `/process/em/deexcitationIgnoreCut true` (photon slab and point source).
+- **Geant4 HP is slow:** about 2.9 ms per 14.1 MeV neutron history in 10 cm of iron (8 steps). The study therefore has its own neutron history count (default 50,000). The precise uncollided checks stop each history at its first collision (0.23 ms per history), which cannot change whether it gets through uncollided.
+- **Poisson errors on a transmitted fraction are wrong near 1:** Geant4's counts now carry per-history sums of squares (binomial for the uncollided count).
+- **Photon data sets differ by up to 0.7 % at 1 MeV** (lead without coherent scattering, NUREG vs EPICS2014): 7 % in exp(-mu r) at 10 mean free paths; "exact" names its data set.
+- **OpenMC's path tally over several cells:** the layers sit in one container cell filled with a universe, so one cell-filter bin collects a history's path in every layer (summing per-layer bins would give a wrong standard deviation).
+
+### B9-9. Not done / limits
+
+1. **Thermal neutrons are not modelled.** Both codes stop neutrons below 1 eV; neither has the water / polyethylene thermal-scattering data switched on. The neutron "total" is neutrons above 1 eV.
+2. **The gamma rays neutrons make are not followed** (capture and inelastic gammas): the neutron study gives neutron transmission, not the full dose behind a neutron shield.
+3. **Neutron energies other than 14.1 MeV are not benchmarked.** The study accepts 0.1 - 20 MeV (the HP models' range). At other energies the exact answer (ENDF/B-VIII.0) and the library difference (G4NDL files) are still computed for that energy; in resonance regions the two libraries can differ much more than at 14.1 MeV, and the tolerance follows the computed difference.
+4. **Neutron shields: water, polyethylene, iron, lead only** (the benchmarked materials; aluminium is refused for neutrons).
+5. **Point source: 1 MeV gamma rays in water, iron or lead only** (the published buildup factors gathered in 2b); no neutron point source.
+6. **Bremsstrahlung is left out** (electrons deposit their energy where they are set free, in both codes). Whether NUREG/CR-5740's 1 MeV buildup factors include bremsstrahlung was not checked here; the lead comparisons in P3 are consistent within their tolerance.
+7. **No published multi-layer benchmark** (2b: NOT FOUND). Layered slabs are verified by the exact uncollided answer and by the two codes' totals; the approximate multi-layer buildup rules of ANL-6000 (2b) are not used.
+8. **Statistics at 7 and 10 mean free paths** are a few per cent even with 10^6 histories (lead at 10 mfp: about 10 %); the buildup checks there carry their 3-sigma term.
+9. **Geant4's neutron cross sections are read from the G4NDL files**, not queried from Geant4 at run time (not bound in geant4_pybind); the Geant4 source (B9-1) and the Monte Carlo checks confirm the reading.
+10. **Found, not B9:** `tests/gui_abuse_panels.py` fails on HEAD as well as here: the optimisation study's Material panel at its minimum (E 0.001 GPa shown with two decimals becomes 0, then a division by zero in its check) and the optics Lens panel (the lens table previews before the panel has its `custom` attribute). Fixed in a separate commit after B9.
