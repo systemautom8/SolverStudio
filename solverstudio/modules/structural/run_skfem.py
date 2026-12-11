@@ -676,6 +676,28 @@ def main(job_path):
                     return h * T * v
                 K = K + rob.assemble(fb)
                 f += amb.assemble(fb)
+        for tc in (getattr(st, "tcr", None) or []):
+            # thermal contact resistance between the two sides a, b of a split interface: q = h (T_a - T_b), added
+            # as  + int_Gamma h (T_a - T_b)(v_a - v_b) dGamma  on side a's facets; every dof of side a is paired with
+            # the dof of side b at the same place (the split keeps both sides' triangulations identical)
+            import scipy.sparse as sps
+            from scipy.spatial import cKDTree
+            fa, fbf = facets_of(tc["a"]), facets_of(tc["b"])
+            hh = float(tc["h"])
+
+            @fe.BilinearForm
+            def gapc(u, v, w, hh=hh):
+                return hh * u * v
+            Mg = gapc.assemble(fe.FacetBasis(m, fe.ElementTetP2(), facets=fa)).tocsr()
+            da = np.unique(b.get_dofs(facets=fa).all())
+            db = np.unique(b.get_dofs(facets=fbf).all())
+            dist, jj = cKDTree(b.doflocs[:, db].T).query(b.doflocs[:, da].T)
+            if len(da) != len(db) or dist.max() > 1e-6 * max(float(np.ptp(P, axis=0).max()), 1.0):
+                raise SystemExit("thermal contact resistance: the two sides of the interface do not match")
+            n_a = len(da)
+            J = sps.csr_matrix((np.r_[np.ones(n_a), -np.ones(n_a)],
+                                (np.r_[np.arange(n_a), np.arange(n_a)], np.r_[da, db[jj]])), shape=(n_a, b.N))
+            K = K + (J.T @ Mg[da][:, da] @ J)
         D = np.unique(np.concatenate(D)) if D else np.array([], np.int64)
         if st.transient:
             # backward Euler:  (M / dt + K) T_new = M / dt T_old + f,  M = int rho cp u v  (J / (mm^3 K))

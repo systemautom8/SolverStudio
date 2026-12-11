@@ -58,6 +58,9 @@ class ParamPanel(Panel):
         super().__init__(group.label, group.icon, ws)
         self.ws, self.g = ws, group
         self.w = {}
+        # a custom widget (e.g. the optics lens table) may ask for a preview while it is being built: these exist
+        # first, and _preview waits until the panel is complete
+        self._built, self.custom, self._note, self._form, self.msg = False, None, None, None, None
         if group.params:
             f = self.group(group.box or group.label)
             for k in group.params:
@@ -91,11 +94,13 @@ class ParamPanel(Panel):
             n.setWordWrap(True)
             n.setStyleSheet("color:#555;")
             self.body.addWidget(n)
+            self._note = n
         self.msg = QLabel("")
         self.msg.setWordWrap(True)
         self.msg.setStyleSheet("color:#c62828;")
         self.body.addWidget(self.msg)
         self._form = f if group.params else None
+        self._built = True
         self._show_applicable()
 
     def _show_applicable(self):
@@ -127,12 +132,16 @@ class ParamPanel(Panel):
         return p
 
     def _preview(self, *_):
+        if not self._built:
+            return
         self._show_applicable()
         try:
             p = self._trial()
         except ValueError as e:
             self.msg.setText(str(e))
             return
+        if self._note is not None and callable(self.g.note):      # e.g. the antenna type changed: its own note
+            self._note.setText(self.g.note(p))
         issues = self.ws.spec.validate(p)
         self.msg.setText("<br>".join(issues))
         if not issues:
@@ -165,7 +174,8 @@ class SolversPanel(Panel):
             lab.setStyleSheet("color:#555;")
             f.addRow(lab)
             self.boxes[name] = c
-        n = QLabel("Results are VERIFIED only when two independent solvers run and agree.")
+        n = QLabel("Results are VERIFIED only when two independent solvers run and agree, or one solver matches an "
+                   "exact answer.")
         n.setWordWrap(True)
         self.body.addWidget(n)
 

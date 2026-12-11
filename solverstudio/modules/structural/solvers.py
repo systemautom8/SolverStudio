@@ -87,7 +87,7 @@ def _body_mats(st):
 
 
 LIMITS = {
-    "Kratos": lambda st: not (st.type == "nonlinear" and (st.plastic or st.hyper
+    "Kratos": lambda st: not st.tcr and not (st.type == "nonlinear" and (st.plastic or st.hyper
                                                           or any(l.kind == "pressure" for l in st.loads)))
     and not st.ortho and not (st.type == "frequency" and st.prestress)
     and not any(l.kind == "pressure_field" for l in st.loads)
@@ -101,13 +101,15 @@ LIMITS = {
     # specific heat steps over a narrow melting range, so melting studies are solved by scikit-fem and FEniCSx
     and not (st.type == "thermal" and st.transient and getattr(st, "phase_change", False)),
     "scikit-fem": lambda st: not (st.ortho and st.type in ("buckling", "nonlinear", "creep")),
-    "Elmer": lambda st: not st.ortho and not st.prestress and not st.transient and not st.heat_source
+    # a thermal contact resistance (split interface + conductance) is solved by scikit-fem (its own interface term)
+    # and CalculiX (*GAP CONDUCTANCE on a tied contact pair) only
+    "Elmer": lambda st: not st.tcr and not st.ortho and not st.prestress and not st.transient and not st.heat_source
     and not st.temp_field and not st.contact_pairs and not (st.crack and st.crack.get("model") != "full")
     and not st.fsi and not (_body_mats(st) and st.type not in ("static", "fatigue", "frequency", "thermal"))
     and not any(l.kind == "pressure_field" for l in st.loads)
     and not any(c.get("type") == "contact" for c in (st.connections or []))
     and all(f.kind in ("fixed", "fix_x", "fix_y", "fix_z", "roller") for f in st.fixtures),
-    "FEniCSx": lambda st: not (st.ortho and st.type == "nonlinear") and not (st.type == "nonlinear" and (st.nlgeom and st.plastic and not st.hyper or
+    "FEniCSx": lambda st: not st.tcr and not (st.ortho and st.type == "nonlinear") and not (st.type == "nonlinear" and (st.nlgeom and st.plastic and not st.hyper or
                                                            any(l.kind == "pressure" for l in st.loads))),
 }
 

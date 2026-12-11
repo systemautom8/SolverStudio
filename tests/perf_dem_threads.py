@@ -6,7 +6,7 @@ A pile of beads is chaotic: on a different number of cores the sums are added in
 end up elsewhere, so 'identical answers' means the bed: centre of mass height within 1 % (of the 1-core run of the
 same engine), every bead retained, nearly at rest. Prints the measured times - dem_threads() is set from them.
 
-    python tests/perf_dem_threads.py [count=10000] [cores=1,2,4]
+    python tests/perf_dem_threads.py [count=10000] [cores=1,2,4] [engines=LIGGGHTS,Yade]
 """
 import os
 import sys
@@ -25,6 +25,7 @@ def main():
     args = dict(a.split("=", 1) for a in sys.argv[1:] if "=" in a)
     count = int(args.get("count", 10000))
     cores = [int(x) for x in args.get("cores", "1,2,4").split(",")]
+    engines = [e for e in args.get("engines", "LIGGGHTS,Yade").split(",") if e]
     geo = {"kind": "box", "path": "", "dims": {"x": 60, "y": 60, "z": 150}, "scale_to_mm": 1.0}
     surf = mesher.run_mesher(geo, "tess", 1.0, 0.3, os.path.join(OUT, "geo"))
     rho, E, nu, e, mu = dm.MATERIALS["Glass beads"]
@@ -35,7 +36,7 @@ def main():
     print(f"{len(pos)} beads, dt {st.timestep():.3e} s, {int(round(st.end_time / st.timestep())):,} steps", flush=True)
     ok = True
     rows = {}
-    for eng in ("LIGGGHTS", "Yade"):
+    for eng in engines:
         for n in cores:
             t0 = time.time()
             r = run_dem.run(eng, st, wd, threads=n)
@@ -53,9 +54,10 @@ def main():
             ok &= good
             print(f"   {eng} {n} cores vs {cores[0]}: speed-up {t1 / tn:.2f}x, bed height {dz * 100:+.3f} %  "
                   f"{'ok' if good else 'FAIL'}", flush=True)
-    zl = rows[("LIGGGHTS", cores[0])][1]["centre of mass height (mm)"]
-    zy = rows[("Yade", cores[0])][1]["centre of mass height (mm)"]
-    print(f"LIGGGHTS vs Yade bed height (1 core): {zl:.3f} / {zy:.3f} mm ({(zy / zl - 1) * 100:+.2f} %)", flush=True)
+    if len(engines) == 2:
+        zl = rows[("LIGGGHTS", cores[0])][1]["centre of mass height (mm)"]
+        zy = rows[("Yade", cores[0])][1]["centre of mass height (mm)"]
+        print(f"LIGGGHTS vs Yade bed height (1 core): {zl:.3f} / {zy:.3f} mm ({(zy / zl - 1) * 100:+.2f} %)", flush=True)
     print("ALL PASS" if ok else "SOME FAIL")
     return ok
 

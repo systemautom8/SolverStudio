@@ -295,10 +295,10 @@ class SystemsSpec(Spec):
         skip = {f.__name__ for f in self.dom["solvers"] if self.names.get(f.__name__, (f.__name__,))[0] in disabled}
         progress("Running " + ", ".join(n for n, _ in self.solver_list() if n not in disabled) + " ...")
         status, res, rows = D.run(self.key, p, skip=skip)
-        ran = [f for f in self.dom["solvers"] if f.__name__ not in skip]          # same order as res
         names = [r["name"] for r in res]
-        short = [self.names.get(f.__name__, (r["name"],))[0] + (" (reference only)" if "_advisory" in r else "")
-                 for f, r in zip(ran, res)]
+        # a solver that does not model this case (returned None) is left out of res: name each result by its own
+        short = [self.names.get(r.get("_fn", ""), (r["name"],))[0] + (" (reference only)" if "_advisory" in r else "")
+                 for r in res]
         worst = [sp / tol for _l, _v, sp, tol, _e in rows if sp is not None and tol]
         return {"status": status, "res": res, "rows": rows, "names": names, "short": short,
                 "detail": ", ".join(names) + (f"; largest difference / tolerance {max(worst):.2g}" if worst else "")}
@@ -727,7 +727,7 @@ class OptimiseSpec(SystemsSpec):
     def __init__(self):
         rng = dict(lo=0.001, hi=1e6, dec=3)
         super().__init__({"F_N": dict(lo=0.001, hi=1e9, dec=3), "L_mm": dict(lo=1, hi=1e6, dec=2),
-                          "E_GPa": dict(lo=0.001, hi=2000, dec=2), "S_MPa": dict(lo=0.001, hi=1e5, dec=3),
+                          "E_GPa": dict(lo=0.001, hi=2000, dec=3), "S_MPa": dict(lo=0.001, hi=1e5, dec=3),
                           "dmax_mm": dict(lo=1e-4, hi=1e5, dec=4), "bmin": rng, "bmax": rng, "hmin": rng, "hmax": rng})
         self.groups = [
             Group("load", "Load", "load", ["F_N", "L_mm"],
@@ -747,9 +747,11 @@ class OptimiseSpec(SystemsSpec):
             out.append("Width: the minimum must be below the maximum.")
         if p["hmin"] >= p["hmax"]:
             out.append("Height: the minimum must be below the maximum.")
+        F, L, E, S = p["F_N"], p["L_mm"], p["E_GPa"] * 1000, p["S_MPa"]
+        b, h = p["bmax"], p["hmax"]
+        if min(E, b, h) <= 0:
+            out.append("Young's modulus and the largest width and height must be above zero.")
         if not out:
-            F, L, E, S = p["F_N"], p["L_mm"], p["E_GPa"] * 1000, p["S_MPa"]
-            b, h = p["bmax"], p["hmax"]
             if 6 * F * L / (b * h * h) > S or 4 * F * L ** 3 / (E * b * h ** 3) > p["dmax_mm"]:
                 out.append("Even the largest section breaks a constraint - there is no feasible design. Allow a "
                            "larger section or relax a limit.")
@@ -812,29 +814,125 @@ class OptimiseSpec(SystemsSpec):
 # ======================================================================= antennas
 class AntennaSpec(SystemsSpec):
     key, short, icon, study_name = "antenna", "Antenna", "settings", "Antenna 1"
-    names = {"ant_nec": ("NEC-2", "NEC-2 method of moments (thin-wire)"),
-             "ant_meep": ("Meep", "Meep FDTD in cylindrical coordinates"),
-             "ant_openems": ("openEMS", "openEMS FDTD, Cartesian grid - shown for reference only")}
+    names = {"ant_nec": ("NEC-2", "NEC-2 method of moments (thin wire): every antenna type"),
+             "ant_meep": ("Meep", "Meep FDTD in cylindrical coordinates: dipole and monopole"),
+             "ant_openems": ("openEMS", "openEMS FDTD, Cartesian grid: on a dipole, shown for reference only"),
+             "ant_mom": ("Wire MoM (own)", "Method of moments for parallel wires written for this app (Galerkin, "
+                                           "triangle currents): the Yagi-Uda's second solver"),
+             "ant_nec_gap": ("NEC-2, one feed gap", "A small loop fed at one gap (a real loop) - shown for reference")}
 
     def __init__(self):
-        super().__init__({"L_m": dict(lo=0.01, hi=100, dec=4, step=0.01), "radius_mm": dict(lo=0.01, hi=1000, dec=3),
-                          "f_start_MHz": dict(lo=0.1, hi=1e5, dec=3), "f_end_MHz": dict(lo=0.1, hi=1e5, dec=3)})
+        super().__init__({"L_m": dict(lo=0.01, hi=100, dec=4, step=0.01), "h_m": dict(lo=0.005, hi=50, dec=4, step=0.01),
+                          "radius_mm": dict(lo=0.01, hi=1000, dec=3),
+                          "loop_d_mm": dict(lo=0.1, hi=1e5, dec=2, step=1), "loop_wire_mm": dict(lo=0.001, hi=100, dec=3),
+                          "f0_MHz": dict(lo=0.1, hi=1e5, dec=3, step=10),
+                          "f_start_MHz": dict(lo=0.1, hi=1e5, dec=3), "f_end_MHz": dict(lo=0.1, hi=1e5, dec=3),
+                          "kind": dict(labels=D.ANT_KIND_LABELS)})
+        self.meta["kind"].label = "Antenna type"
+        self.meta["design"].label = "Yagi-Uda design (published)"
+
+        def vis(p, k):
+            kind = p.get("kind", "dipole")
+            return {"L_m": kind == "dipole", "h_m": kind == "monopole", "radius_mm": kind in ("dipole", "monopole"),
+                    "loop_d_mm": kind == "loop", "loop_wire_mm": kind == "loop", "design": kind == "yagi"}.get(k, True)
         self.groups = [
-            Group("dipole", "Dipole", "settings", ["L_m", "radius_mm"],
-                  lambda p: f"{p['L_m'] * 1000:g} mm tip to tip, wire radius {p['radius_mm']:g} mm, centre-fed"),
-            Group("sweep", "Frequency sweep", "graph", ["f_start_MHz", "f_end_MHz"],
-                  lambda p: f"{p['f_start_MHz']:g} - {p['f_end_MHz']:g} MHz"),
+            Group("antenna", "Antenna", "settings", ["kind", "L_m", "h_m", "radius_mm", "loop_d_mm", "loop_wire_mm",
+                                                     "design"], self._ant_text, visible=vis, note=self._ant_note),
+            Group("sweep", "Frequency", "graph", ["f_start_MHz", "f_end_MHz", "f0_MHz"], self._freq_text,
+                  visible=lambda p, k: (k == "f0_MHz") == (p.get("kind", "dipole") == "yagi")),
         ]
+
+    # ------------------------------------------------------------------ texts
+    @staticmethod
+    def _ant_text(p):
+        kind = p.get("kind", "dipole")
+        if kind == "monopole":
+            return (f"monopole {p['h_m'] * 1000:g} mm on an infinite ground plane, wire radius {p['radius_mm']:g} mm, "
+                    "fed at its base")
+        if kind == "loop":
+            return f"small loop Ø{p['loop_d_mm']:g} mm, wire radius {p['loop_wire_mm']:g} mm, the same current all round"
+        if kind == "yagi":
+            return f"Yagi-Uda, {p['design']}"
+        return f"dipole {p['L_m'] * 1000:g} mm tip to tip, wire radius {p['radius_mm']:g} mm, centre-fed"
+
+    @staticmethod
+    def _freq_text(p):
+        if p.get("kind", "dipole") == "yagi":
+            return f"design frequency {p['f0_MHz']:g} MHz (impedance swept ±10 %)"
+        return f"{p['f_start_MHz']:g} - {p['f_end_MHz']:g} MHz"
+
+    @staticmethod
+    def _ant_note(p):
+        kind = p.get("kind", "dipole")
+        if kind == "monopole":
+            return ("The ground plane is infinite and perfectly conducting (NEC-2's perfect ground; in Meep a conducting "
+                    "plane that runs into the absorbing boundary). By image theory a monopole has half the impedance "
+                    "of the dipole twice its height (Nikolova, Lecture 9, Eq. 9.66).")
+        if kind == "loop":
+            return ("The textbook small loop: the same current all round (NEC-2 with an in-phase source on every side), "
+                    "checked against the exact radiation resistance (Nikolova, Lecture 12, Eq. 12.28). A real loop fed "
+                    "at one gap reads higher - NEC-2's one-gap result is shown for reference. Small means a "
+                    "circumference under a third of a wavelength.")
+        if kind == "yagi":
+            d = D.YAGI_DESIGNS[p["design"]]
+            txt = ("A published design scaled to the design frequency (element lengths, spacing and wire radius in "
+                   "wavelengths). NEC-2 and this app's own wire method of moments (two independent formulations) "
+                   "compute the forward gain and the impedance.")
+            if "measured_dBd" in d:
+                txt += (f" Measured: {d['measured_dBd']:g} dB over a half-wave dipole (NBS Technical Note 688, "
+                        "within 0.5 dB). The report gives no driven-element length (it used a folded dipole): "
+                        "0.47 wavelength here.")
+            else:
+                txt += (" Published NEC-2 run of this design: 9.31 dBi, 9.03 + j28.9 ohm (University of Utah ECE 5324 "
+                        "NEC lecture).")
+            return txt
+        return "Checked by NEC-2 (method of moments) and Meep (FDTD in cylindrical coordinates); openEMS is shown for " \
+               "reference."
 
     def check(self, p):
         out = []
-        if p["f_end_MHz"] <= p["f_start_MHz"]:
+        kind = p.get("kind", "dipole")
+        if kind != "yagi" and p["f_end_MHz"] <= p["f_start_MHz"]:
             out.append("The sweep must end above where it starts.")
-        if p["radius_mm"] / 1000 >= p["L_m"] / 8:
+        if kind == "dipole" and p["radius_mm"] / 1000 >= p["L_m"] / 8:
             out.append("The wire is too thick for its length (radius must be under 1/8 of the length).")
+        if kind == "monopole" and p["radius_mm"] / 1000 >= p["h_m"] / 4:
+            out.append("The wire is too thick for its height (radius must be under 1/4 of the height).")
+        if kind == "loop":
+            lam = D.C_LIGHT / (p["f_end_MHz"] * 1e6) * 1000
+            if math.pi * p["loop_d_mm"] > lam / 3:
+                out.append(f"The loop is not small at {p['f_end_MHz']:g} MHz: its circumference must be under a third "
+                           f"of a wavelength (under {lam / 3 / math.pi:.4g} mm across).")
+            if p["loop_wire_mm"] >= math.pi * p["loop_d_mm"] / 90:
+                out.append("The loop wire is too thick for the thin-wire model (radius must be under 1/90 of the "
+                           "circumference).")
         return out
 
+    # ------------------------------------------------------------------ model
     def geometry(self, p, current=None):
+        kind = p.get("kind", "dipole")
+        if kind == "monopole":
+            return self._monopole(p, current)
+        if kind == "loop":
+            d, w = p["loop_d_mm"], max(p["loop_wire_mm"], p["loop_d_mm"] / 80)
+            tor = pv.ParametricTorus(ringradius=d / 2, crosssectionradius=w).triangulate()
+            return [solid("loop", tor, "#c8a03a")]
+        if kind == "yagi":
+            els, drv, a, _f0, _d = D.yagi_elements(p)
+            sh = []
+            gap = max(0.01 * els[drv][1] * 1000, 2.5 * a * 1000)
+            for i, (x, L) in enumerate(els):
+                x, L, r = x * 1000, L * 1000, max(a * 1000, L * 1000 / 150)
+                col = "#c8a03a" if i == drv else STEEL
+                if i == drv:
+                    arm = L / 2 - gap / 2
+                    for j, sgn in enumerate((1, -1)):
+                        sh.append(solid(f"el{i}_{j}", cylinder((x, 0, sgn * (gap / 2 + arm / 2)), (0, 0, 1), r, arm,
+                                                               res=32), col))
+                    sh.append(solid("feed", box(x - 1.6 * r, x + 1.6 * r, -1.6 * r, 1.6 * r, -gap / 2, gap / 2), RED))
+                else:
+                    sh.append(solid(f"el{i}", cylinder((x, 0, 0), (0, 0, 1), r, L, res=32), col))
+            return sh
         L, r = p["L_m"] * 1000, p["radius_mm"]
         gap = max(0.02 * L, 2.5 * r * 0.2, 1.0)
         arm = L / 2 - gap / 2
@@ -852,36 +950,72 @@ class AntennaSpec(SystemsSpec):
         sh.append(solid("feed", box(-1.6 * r, 1.6 * r, -1.6 * r, 1.6 * r, -gap / 2, gap / 2), RED))
         return sh
 
+    def _monopole(self, p, current=None):
+        h, r = p["h_m"] * 1000, p["radius_mm"]
+        gap = max(0.02 * h, 0.5 * r, 1.0)
+        m = cylinder((0, 0, gap + (h - gap) / 2), (0, 0, 1), r, h - gap, res=48)
+        if current is None:
+            sh = [solid("wire", m, "#c8a03a")]
+        else:
+            m.point_data["I"] = current(np.asarray(m.points)[:, 2])
+            sh = [field("wire", m, "I", (0, 1), "Current |I| / max (sinusoidal)", cmap="viridis", cap="solid")]
+        R = 1.3 * h
+        sh.append(solid("ground", pv.Disc(center=(0, 0, 0), inner=0, outer=R, normal=(0, 0, 1), c_res=96).triangulate(),
+                        "#8a96a3", opacity=0.55, cap=None))
+        sh.append(solid("feed", box(-1.6 * r, 1.6 * r, -1.6 * r, 1.6 * r, 0, gap), RED))
+        return sh
+
     def _f_res(self, out, p):
         fr = [r["f_res"] for r in ok_results(out) if r.get("f_res") and "_advisory" not in r]
         return (float(np.mean(fr)) if fr else 0.5 * (p["f_start_MHz"] + p["f_end_MHz"])), bool(fr)
 
-    def views(self, p, out):
-        f, at_res = self._f_res(out, p)
-        k = 2 * math.pi * f * 1e6 / D.C_LIGHT
-        L = p["L_m"]
-        hl = k * L / 2
-
-        # standard sinusoidal current of a centre-fed dipole, I(z) = I0 sin(k (L/2 - |z|)), normalised to its peak
-        zz = np.linspace(0.0, L / 2, 400)
-        i_peak = max(float(np.abs(np.sin(k * (L / 2 - zz))).max()), 1e-12)
-
-        def current(z_mm):
-            return np.abs(np.sin(k * np.clip(L / 2 - np.abs(z_mm) / 1000.0, 0.0, None))) / i_peak
-
-        th = np.linspace(1e-3, math.pi - 1e-3, 181)
-        F = (np.cos(hl * np.cos(th)) - math.cos(hl)) / np.sin(th)
-        U = F ** 2
+    @staticmethod
+    def _pattern_surface(th, U, R0, ph_max=2 * math.pi):
+        """A 3-D pattern surface from U(theta) (axisymmetric about z), coloured in dBi."""
         P = 2 * math.pi * np.trapezoid(U * np.sin(th), th)
         Dth = 4 * math.pi * U / P
-        R0 = 0.8 * L * 1000
-        ph = np.linspace(0, 2 * math.pi, 73)
+        ph = np.linspace(0, ph_max, 73)
         TT, PP = np.meshgrid(th, ph, indexing="ij")
         rr = R0 * (U / U.max())[:, None] * np.ones_like(PP)
         X, Y, Z = rr * np.sin(TT) * np.cos(PP), rr * np.sin(TT) * np.sin(PP), rr * np.cos(TT)
         surf = pv.StructuredGrid(X, Y, Z).extract_surface()
         dbi = 10 * np.log10(np.maximum(Dth, 1e-6))
         surf.point_data["D"] = np.repeat(dbi[:, None], len(ph), axis=1).ravel(order="F")
+        return surf, dbi
+
+    def views(self, p, out):
+        kind = p.get("kind", "dipole")
+        if kind == "yagi":
+            return self._yagi_views(p, out)
+        if kind == "loop":
+            th = np.linspace(1e-3, math.pi - 1e-3, 181)
+            surf, dbi = self._pattern_surface(th, np.sin(th) ** 2, 0.8 * p["loop_d_mm"] * 6)
+
+            def pattern(_k):
+                return self.geometry(p) + [field("pattern", surf, "D", (max(float(dbi.max()) - 20, -10), float(dbi.max())),
+                                                 "Directivity [dBi]", cap=None, opacity=0.85, in_bounds=False)]
+            return [View("Radiation pattern of a small loop: sin² θ, directivity 1.5 (formula, not from the solvers)",
+                         pattern),
+                    View("Model", lambda _k: self.geometry(p))]
+        f, at_res = self._f_res(out, p)
+        k = 2 * math.pi * f * 1e6 / D.C_LIGHT
+        half = p["L_m"] / 2 if kind == "dipole" else p["h_m"]          # arm length (the monopole: its height)
+        hl = k * half
+        zz = np.linspace(0.0, half, 400)
+        i_peak = max(float(np.abs(np.sin(k * (half - zz))).max()), 1e-12)
+
+        def current(z_mm):
+            return np.abs(np.sin(k * np.clip(half - np.abs(z_mm) / 1000.0, 0.0, None))) / i_peak
+
+        if kind == "monopole":
+            th = np.linspace(1e-3, math.pi / 2, 91)                    # the upper half space only
+        else:
+            th = np.linspace(1e-3, math.pi - 1e-3, 181)
+        F = (np.cos(hl * np.cos(th)) - math.cos(hl)) / np.sin(th)
+        surf, dbi = self._pattern_surface(th, F ** 2, 1.6 * half * 1000)
+        if kind == "monopole":                                          # half the space: twice the dipole's directivity
+            surf.point_data["D"] = surf.point_data["D"] + 10 * math.log10(2.0)
+            dbi = dbi + 10 * math.log10(2.0)
         name = "at resonance" if at_res else "at mid-sweep (no resonance found)"
 
         def pattern(_k):
@@ -893,23 +1027,90 @@ class AntennaSpec(SystemsSpec):
                      lambda _k: self.geometry(p, current=current)),
                 View("Model", lambda _k: self.geometry(p))]
 
+    def _yagi_views(self, p, out):
+        els, _drv, _a, f0, _d = D.yagi_elements(p)
+        span = max(abs(els[-1][0] - els[0][0]), max(L for _, L in els)) * 1000
+        rr = [r for r in ok_results(out) if "_pattern" in r]
+
+        def pattern(_k):
+            sh = self.geometry(p)
+            cx = 0.5 * (els[0][0] + els[-1][0]) * 1000
+            for i, r in enumerate(rr):
+                phi, g = r["_pattern"]
+                gmax = float(np.max(g))
+                rad = 1.2 * span * np.clip((g - gmax + 30.0) / 30.0, 0.0, None)      # 30 dB below the peak = centre
+                ph = np.radians(phi)
+                pts = np.c_[cx + rad * np.cos(ph), rad * np.sin(ph), np.zeros_like(ph)]
+                sh.append(line_shape(f"pat{i}", pts, color=["#1f6fd1", "#e07b16", "#2e9d48"][i % 3], width=3.0))
+            return sh
+        names = ", ".join(f"{r['name']} ({c})" for r, c in zip(rr, ("blue", "orange", "green")))
+        return [View(f"Gain in the horizontal plane at {f0 / 1e6:g} MHz, from the solvers: {names or 'no result'} "
+                     "(radius: 0 to 30 dB above the centre)", pattern,
+                     caption="Each curve is the computed gain around the antenna in the plane of the boom; the centre "
+                             "is 30 dB below the peak."),
+                View("Model", lambda _k: self.geometry(p))]
+
     def graphs(self, p, out):
+        kind = p.get("kind", "dipole")
         rr = [r for r in out.get("res", []) if "_curves" in r and "error" not in r]
+        if kind == "yagi":
+            pr = [r for r in ok_results(out) if "_pattern" in r]
+
+            def gplot(ax, _k):
+                for r in pr:
+                    phi, g = r["_pattern"]
+                    ax.plot(phi, g, label=r["name"])
+                ax.set_xlabel("direction in the horizontal plane φ [deg] (0 = forward)")
+                ax.set_ylabel("gain [dBi]")
+                ax.set_xlim(0, 360)
+
+            def zplot(ax, _k):
+                for r in rr:
+                    c = r["_curves"]
+                    ls = "-" if r.get("_fn") == "ant_nec" else "--"
+                    ax.plot(c["f_MHz"], c["R"], ls, label=f"R {r['name']}")
+                    if c.get("X") is not None:
+                        ax.plot(c["f_MHz"], c["X"], ls, label=f"X {r['name']}", alpha=0.7)
+                ax.axhline(0, color="black", lw=0.7)
+                ax.set_xlabel("frequency [MHz]")
+                ax.set_ylabel("input impedance [ohm]")
+            return [Graph("Gain around the antenna (horizontal plane)", gplot,
+                          lambda: [(r["name"], (r["_pattern"][0], r["_pattern"][1]), ("phi [deg]", "gain [dBi]"))
+                                   for r in pr]),
+                    Graph("Input impedance R + jX vs frequency", zplot),
+                    self.bar_graph(out, "G_fwd", "Forward gain [dBi]")]
 
         def plot(ax, _k):
             for r in rr:
                 c = r["_curves"]
                 ls = ":" if "_advisory" in r else "-"
                 ax.plot(c["f_MHz"], c["R"], ls, label=f"R {r['name']}")
-                ax.plot(c["f_MHz"], c["X"], ls, label=f"X {r['name']}", alpha=0.7)
-            ax.axhline(0, color="black", lw=0.7)
+                if c.get("X") is not None and kind != "loop":
+                    ax.plot(c["f_MHz"], c["X"], ls, label=f"X {r['name']}", alpha=0.7)
+            if kind == "loop":
+                ff = np.linspace(p["f_start_MHz"], p["f_end_MHz"], 41)
+                ax.plot(ff, [D.loop_rrad_exact(f * 1e6, p["loop_d_mm"] / 2000) for f in ff], "k--",
+                        label="exact, same current all round")
+                ax.set_yscale("log")
+                ax.set_ylabel("radiation resistance [ohm]")
+            else:
+                ax.axhline(0, color="black", lw=0.7)
+                ax.set_ylabel("input impedance [ohm]")
             ax.set_xlabel("frequency [MHz]")
-            ax.set_ylabel("input impedance [ohm]")
-        return [Graph("Input impedance R + jX vs frequency", plot,
-                      lambda: sum(([(f"R {r['name']}", (r['_curves']['f_MHz'], r['_curves']['R']), ("f [MHz]", "R [ohm]")),
-                                    (f"X {r['name']}", (r['_curves']['f_MHz'], r['_curves']['X']), ("f [MHz]", "X [ohm]"))]
-                                   for r in rr), [])),
-                self.bar_graph(out, "f_res", "First resonance [MHz]")]
+
+        def series():
+            s = []
+            for r in rr:
+                c = r["_curves"]
+                s.append((f"R {r['name']}", (c["f_MHz"], c["R"]), ("f [MHz]", "R [ohm]")))
+                if c.get("X") is not None:
+                    s.append((f"X {r['name']}", (c["f_MHz"], c["X"]), ("f [MHz]", "X [ohm]")))
+            return s
+        g = [Graph("Radiation resistance vs frequency" if kind == "loop" else "Input impedance R + jX vs frequency",
+                   plot, series)]
+        g.append(self.bar_graph(out, "Rrad_mid", "Radiation resistance at mid-sweep [ohm]") if kind == "loop" else
+                 self.bar_graph(out, "f_res", "First resonance [MHz]"))
+        return g
 
 
 # ======================================================================= radiation shielding

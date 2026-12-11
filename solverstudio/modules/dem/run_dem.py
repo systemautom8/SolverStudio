@@ -123,14 +123,17 @@ np.savez("yade_out.npz", t=np.array(T), p=np.array(P), v=np.array(V))
 """
 
 
-PARALLEL_FROM = 5000        # particles; below this one core is fastest (measured 2026-12-10, see dem_threads)
+YADE_THREADS_FROM = 1000    # beads; Yade gets several OpenMP threads from here (measured 2026-12-10, dem_threads)
 
 
-def dem_threads(n_particles, cores=None):
-    """Cores for one DEM run: 1 for small studies (start-up and communication cost more than they save), up to 4
-    for large ones - each engine already runs alongside the other, and Run All may run two studies at once.
-    Measured 2026-12-10 (docs/plan_closeout_2026-12-10.md, B20)."""
-    if n_particles < PARALLEL_FROM:
+def dem_threads(n_particles, engine="Yade", cores=None):
+    """Cores for one DEM run, from tests/perf_dem_threads.py (bead box settle, 2026-12-10; the settled bed the same
+    within 0.35 % on any core count):
+      Yade (OpenMP threads)     1000 beads 11.9 -> 9.5 s on 4 cores (1.26x); 2000 beads 49.5 -> 20.9 s (2.37x);
+                                8000 beads 1186 -> 744 s on 2 (1.60x) -> 309 s on 4 (3.83x)
+      LIGGGHTS (MPI processes)  8000 beads 74 s on 1, 120 s on 2, 114 s on 4 - slower: stays on one core
+    Up to 4: the other engine runs at the same time and Run All may run two studies side by side."""
+    if engine != "Yade" or n_particles < YADE_THREADS_FROM:
         return 1
     cores = cores or (os.cpu_count() or 2)
     return int(max(1, min(4, cores // 4)))
@@ -155,7 +158,7 @@ def run(engine, study: DemStudy, workdir, threads=None):
     gd = np.asarray(study.gravity, float) / (g or 1)
     E = study.contact_E()
     distro = wsl.distro_for("liggghts")
-    nt = int(threads) if threads else dem_threads(len(pos))
+    nt = int(threads) if threads else dem_threads(len(pos), engine)
     if engine == "LIGGGHTS":
         for f in glob.glob(os.path.join(d, "dump*.txt")):
             os.remove(f)

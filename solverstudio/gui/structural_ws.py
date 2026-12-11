@@ -1257,12 +1257,13 @@ class ConnectionsPanel(Panel):
         st, t = ws.study, ws.tess
         sm.sync_connections(st, t.interfaces if t is not None else [])
         names = dict(zip([int(b) for b in t.bodies], t.body_names)) if t is not None else {}
-        self.tbl = QTableWidget(len(st.connections), 2)
-        self.tbl.setHorizontalHeaderLabels(["Between", "Connection"])
+        types = sm.connection_types(st.type)            # only what this study type solves (SOLIDWORKS lists)
+        has_r = "resistance" in types                   # thermal: a contact resistance per interface
+        self.tbl = QTableWidget(len(st.connections), 3 if has_r else 2)
+        self.tbl.setHorizontalHeaderLabels(["Between", "Connection"] + (["Resistance (m²·K/W)"] if has_r else []))
         self.tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.combos = []
-        types = sm.connection_types(st.type)            # only what this study type solves (SOLIDWORKS lists)
+        self.combos, self.rspins = [], []
         for i, c in enumerate(st.connections):
             it = QTableWidgetItem(f"{names.get(c['a'], 'Part ' + str(c['a']))}  -  {names.get(c['b'], 'Part ' + str(c['b']))}")
             it.setFlags(it.flags() & ~Qt.ItemIsEditable)
@@ -1274,6 +1275,13 @@ class ConnectionsPanel(Panel):
             cb.setCurrentIndex(max(cb.findData(c.get("type", "bonded")), 0))
             self.tbl.setCellWidget(i, 1, cb)
             self.combos.append(cb)
+            if has_r:
+                sp = dspin(float(c.get("resistance", 1e-4)), 1e-8, 10.0, 8, "", 1e-5)
+                sp.setToolTip("Temperature drop across the interface per heat flux through it (m²·K/W)")
+                sp.setEnabled(cb.currentData() == "resistance")
+                cb.currentIndexChanged.connect(lambda _=0, cb=cb, sp=sp: sp.setEnabled(cb.currentData() == "resistance"))
+                self.tbl.setCellWidget(i, 2, sp)
+                self.rspins.append(sp)
         self.tbl.resizeColumnToContents(1)
         self.tbl.itemSelectionChanged.connect(self._show)
         self.body.addWidget(self.tbl, 1)
@@ -1297,7 +1305,9 @@ class ConnectionsPanel(Panel):
             txt = "This model is a single part - there are no connections to define."
         elif st.type == "thermal":
             txt = ("Each row is a face where two parts touch. <b>Bonded</b> (default): heat flows across freely. "
-                   "<b>Insulated</b>: no heat flows across. Select a row to see the face.")
+                   "<b>Contact resistance</b>: the temperature drops across the face by the resistance times the heat "
+                   "flux through it (SOLIDWORKS' distributed thermal resistance, m²·K/W) - solved by scikit-fem and "
+                   "CalculiX. <b>Insulated</b>: no heat flows across. Select a row to see the face.")
         elif "contact" in types:
             txt = ("Each row is a face where two parts touch. <b>Bonded</b> (default): the parts move together there. "
                    "<b>Contact</b>: they may separate and slide but not pass through each other - a static study is "
@@ -1320,6 +1330,12 @@ class ConnectionsPanel(Panel):
 
     def apply(self):
         st = self.main.study
+        for i, (c, cb) in enumerate(zip(st.connections, self.combos)):
+            if cb.currentData() == "resistance":
+                r = self.rspins[i].value()
+                if not r > 0:
+                    raise ValueError("A contact resistance must be above zero (use Bonded for none).")
+                c["resistance"] = float(r)
         for c, cb in zip(st.connections, self.combos):
             c["type"] = cb.currentData()
         st.friction = self.mu.value()
@@ -2451,8 +2467,13 @@ class StructuralWorkspace(QMainWindow):
         if st.connections:
             nb = sum(1 for c in st.connections if c.get("type") == "bonded")
             nc = sum(1 for c in st.connections if c.get("type") == "contact")
-            nf = len(st.connections) - nb - nc
-            cn = QTreeWidgetItem(root, [f"Connections ({nb} bonded, {nc} contact, {nf} free)"])
+            nr = sum(1 for c in st.connections if c.get("type") == "resistance")
+            nf = len(st.connections) - nb - nc - nr
+            if st.type == "thermal":
+                txt = f"Connections ({nb} bonded, {nr} contact resistance, {nf} insulated)"
+            else:
+                txt = f"Connections ({nb} bonded, {nc} contact, {nf} free)"
+            cn = QTreeWidgetItem(root, [txt])
             cn.setIcon(0, icon("contact"))
             cn.setData(0, Qt.UserRole, ("connections", None))
         if st.type == "contact":
@@ -2934,6 +2955,8 @@ class StructuralWorkspace(QMainWindow):
         if st.type not in sm.CONTACT_TYPES and any(c.get("type") == "contact" for c in st.connections):
             issues.append("Contact connections are solved in Static studies only: set them to Bonded or Free "
                           "(Connections).")
+        if st.type != "thermal" and any(c.get("type") == "resistance" for c in st.connections):
+            issues.append("A contact resistance is a thermal connection: set it to Bonded or Free (Connections).")
         try:
             st_eff, _geo = sm.effective_study(st, self.geometry)
         except ValueError:                  # contact in another study type: the issue above says what to do

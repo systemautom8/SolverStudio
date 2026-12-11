@@ -105,6 +105,7 @@ class DemResult:
     radii: np.ndarray                 # (N,)
     seconds: float = 0.0
     notes: list = field(default_factory=list)
+    threads: int = 1                  # cores the engine ran on (run_dem.dem_threads)
 
     def retained(self):
         return (~np.isnan(self.pos[:, :, 0])).sum(1)

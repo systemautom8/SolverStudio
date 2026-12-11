@@ -211,7 +211,16 @@ CASES = [
      "the exact single-mode SDOF (Ansys VM86) on scikit-fem, FEniCSx and CalculiX", "tests/bench_harmonic.py", [], ROOT,
      3600),
     ("GUI: harmonic / random vibration - Harmonic panel and PSD, run VERIFIED, response curve, PSD graph, every view, "
-     "one-cycle video, report", "tests/gui_smoke_harmonic.py", [], ROOT, 2700),
+     "one-cycle video, report", "tests/gui_smoke_harmonic.py", [], ROOT, 2700),    ("Antennas beyond the dipole: NEC-2 manual example, monopole = half the dipole (NEC-2, Meep), small loop vs the "
+     "exact radiation resistance, Yagi-Uda vs the published NEC-2 run and the NBS measured gain (NEC-2 + own MoM)",
+     "tests/bench_antennas.py", [], ROOT, 7200),
+    ("GUI: antenna types - each type's values only, tree, model, and a loop, monopole and Yagi run VERIFIED with every "
+     "view and graph", "tests/gui_smoke_antenna_types.py", [], ROOT, 7200),
+    ("GUI abuse, parametric studies: every panel at minimum / maximum / last choice / nonsense, OK, Run - no crash",
+     "tests/gui_abuse_param.py", [], ROOT, 1800),
+    ("DEM on several cores: the settled bed the same on 1 and 4 cores (Yade OpenMP, LIGGGHTS MPI), 2000 beads",
+     "tests/perf_dem_threads.py", ["count=2000", "cores=1,4"], ROOT, 3600),    ("Thermal contact resistance between parts: 1-D series resistances exact (equal and different metals, ~bonded, "
+     "~insulating) on scikit-fem and CalculiX (*GAP CONDUCTANCE)", "tests/bench_thermal_contact.py", [], ROOT, 1800),
 ]
 BAD = re.compile(r"\bFAIL\b|NOT VERIFIED|Traceback|SOME FAIL|RUN FAILED|TIMEOUT")
 KEEP = re.compile(r"PASS|FAIL|VERIFIED|verdict|agree|exact|theory|Cd |dp/dz|status|OK\b|summary|ERROR|Error")

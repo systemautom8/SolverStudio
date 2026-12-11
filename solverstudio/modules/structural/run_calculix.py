@@ -232,6 +232,18 @@ def write_inp(st, mesh, path):
             qn = np.asarray(st.heat_source, float)
             loads.append("*DFLUX")
             loads += [f"{e + 1}, BF, {qn[t].mean():.9e}" for e, t in enumerate(mesh.tets)]
+        for i, tc in enumerate(getattr(st, "tcr", None) or []):
+            # thermal contact resistance: the two sides of the split interface as a tied surface-to-surface pair
+            # with a gap conductance (CalculiX 2.21 manual 7.65: with a TIED pressure-overclosure "a contact spring
+            # element is generated no matter the size of the clearance"; conductance [energy]/([time][area][temp]))
+            for side, nm in (("b", "S"), ("a", "M")):
+                L.append(f"*SURFACE, NAME=R{i}{nm}, TYPE=ELEMENT")
+                for tri in mesh.face_tris(tc[side]):
+                    e, k = lut[tuple(sorted(int(x) for x in tri))]
+                    L.append(f"{e}, S{k}")
+            L += [f"*CONTACT PAIR, INTERACTION=RI{i}, TYPE=SURFACE TO SURFACE", f"R{i}S, R{i}M",
+                  f"*SURFACE INTERACTION, NAME=RI{i}", "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TIED", "1e6",
+                  "*GAP CONDUCTANCE", f"{float(tc['h']):.9e},,0."]
         step = ["*STEP", "*HEAT TRANSFER, STEADY STATE", "1., 1."]
         if st.transient:
             nst = max(int(st.n_steps), 1)

@@ -4,6 +4,10 @@ N1 Bonded (default): the stack behaves as one 20 mm bar - 10 MPa on top, rollers
    on every static solver (10-node elements, shared nodes on the interface).
 N2 Contact, frictionless, upper block nu = 0: solved by the two contact solvers; settlement 1.0e-3 mm and the lower
    block's lateral growth nu sigma L / E = 1.5e-4 mm while the upper block's is 0 (the interface slides).
+N3 Contact resistance (thermal, close-out B17): R'' = 1e-4 m^2 K/W between the blocks (k 50 W/(m K)), 0 degC under
+   the stack, 100 degC on top: 40 / 60 degC either side of the interface (the 1-D series formula), solved by the
+   two solvers that take it (scikit-fem, CalculiX), VERIFIED; the resistance box is live only for that type, the
+   tree counts it.
 Also: the Connections panel lists exactly one interface, refuses contact in a frequency study, and the study
 tree shows the connection counts.
 """
@@ -114,13 +118,43 @@ def main():
     ok &= refused
     print(f"frequency study: offers {offered}; a stored contact connection refused: {refused}  "
           f"{'PASS' if refused else 'FAIL'}")
-    # ---- a thermal study: Bonded or Insulated
+    # ---- a thermal study: Bonded, Contact resistance or Insulated
     st, ws, b1, b2, f = make("Thermal stack", "thermal")
     p = sw.ConnectionsPanel(ws)
     labels = [p.combos[0].itemText(i) for i in range(p.combos[0].count())]
-    good = labels == ["Bonded", "Insulated"]
+    good = labels == ["Bonded", "Contact resistance", "Insulated"]
     ok &= good
     print(f"thermal study: offers {labels}  {'PASS' if good else 'FAIL'}")
+    # ---- N3 contact resistance
+    st.fixtures = []
+    st.conductivity = 50.0
+    st.loads = [sm.Load("temperature", [f([0, 0, 0], b1)], 0.0), sm.Load("temperature", [f([0, 0, 20], b2)], 100.0)]
+    p = sw.ConnectionsPanel(ws)
+    sp = p.rspins[0]
+    off_before = not sp.isEnabled()
+    p.combos[0].setCurrentIndex(p.combos[0].findData("resistance"))
+    on_after = sp.isEnabled()
+    sp.setValue(1e-4)
+    p.apply()
+    ws._changed()
+    ws._tree()
+    tree_txt = next((it.text(0) for it in ws.tree.findItems("Connections", Qt.MatchStartsWith | Qt.MatchRecursive)), "")
+    good = off_before and on_after and st.connections[0]["type"] == "resistance" and         abs(st.connections[0]["resistance"] - 1e-4) < 1e-12 and "1 contact resistance" in tree_txt and run(ws)
+    if good:
+        status, names, rows, worst = ws.verdict
+        P = ws.mesh.nodes
+        at = abs(P[:, 2] - 10.0) < 1e-6
+        nb = {bb: set(ws.mesh.tets[ws.mesh.tet_body == bb].ravel().tolist()) for bb in (b1, b2)}
+        lo = [i for i in range(len(P)) if at[i] and i in nb[b1]]
+        hi = [i for i in range(len(P)) if at[i] and i in nb[b2]]
+        jumps = [(float(r.temp[lo].mean()), float(r.temp[hi].mean())) for r in ws.results]
+        good = status == "verified" and len(names) == 2 and all(abs(a - 40) < 0.05 and abs(c - 60) < 0.05 for a, c in jumps)
+        print(f"N3 contact resistance: solvers {[n.split()[0] for n in names]}, verdict {status}, interface "
+              f"{[(round(a, 3), round(c, 3)) for a, c in jumps]} degC (exact 40 / 60); tree '{tree_txt}'  "
+              f"{'PASS' if good else 'FAIL'}")
+    else:
+        print("N3 FAIL", off_before, on_after, st.connections, tree_txt, msgs[-3:])
+    ok &= bool(good)
     print("ALL PASS" if ok else "SOME FAIL")
     os._exit(0 if ok else 1)
 

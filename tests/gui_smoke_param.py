@@ -37,7 +37,7 @@ CASES = {
     "radiation": ("shield", "thickness_cm", 4.0, ("verified",), 3600, None, {"particles": 200000}),
     "rf_wall": ("wall", "thickness_cm", 10.0, ("verified",), 1800, None, {}),
     "corrosion": ("metal", "thickness_mm", 8.0, ("standard",), 120, None, {}),
-    "antenna": ("dipole", "radius_mm", 8.0, ("verified",), 7200, ("sweep", "f_end_MHz", 100.0), {}),
+    "antenna": ("antenna", "radius_mm", 8.0, ("verified",), 7200, ("sweep", "f_end_MHz", 100.0), {}),
     "sph": ("water", "block_h", 1.5, ("verified",), 7200, ("water", "block_w", 5.0),
             {"dx": 0.05, "tf": 0.8, "out_dt": 0.02}),
     "magnet": ("magnet", "d_mm", 12.0, ("verified",), 900, None, {}),

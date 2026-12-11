@@ -338,45 +338,145 @@ def _wsl_job(python, script_rel, job, tag, timeout=6 * 3600):
     return json.load(open(op))
 
 
-# ======================================================================= antennas (centre-fed dipole)
+# ======================================================================= antennas
 C_LIGHT = 299792458.0
+ETA0 = 376.730313668                    # impedance of free space (ohm), CODATA mu0 c
+ANT_KINDS = ["dipole", "monopole", "loop", "yagi"]
+ANT_KIND_LABELS = {"dipole": "Dipole (centre-fed)", "monopole": "Monopole on a ground plane",
+                   "loop": "Small loop (uniform current)", "yagi": "Yagi-Uda (published design)"}
+# Yagi-Uda designs, in wavelengths at the design frequency (docs/research_closeout_em_radiation.md, 1c):
+#   Stutzman & Thiele Table 8.1, 5 elements, spacing 0.15, conductor diameter 0.005; the NEC-2 run of this row in
+#   the University of Utah ECE 5324 NEC lecture (99 segments, radius 0.0025, centre feed) gives 9.31 dBi and
+#   9.03 + j28.9 ohm - reproduced here to the digit (2026-12-10)
+#   NBS Technical Note 688 (Viezbicke 1976) Table 1, 0.4-wavelength column: reflector 0.482, director 0.424,
+#   spacing 0.2, diameter 0.0085, measured 7.1 dB over a half-wave dipole (+-0.5 dB). The report gives no driven-
+#   element length (it used a folded dipole matched to 50 ohm); 0.47 wavelength is this app's choice (stated).
+YAGI_DESIGNS = {
+    "5 elements (Stutzman & Thiele)": {"x": [0.0, 0.15, 0.30, 0.45, 0.60], "L": [0.505, 0.476, 0.456, 0.456, 0.456],
+                                       "driven": 1, "radius": 0.0025, "segments": 99},
+    "3 elements (NBS TN 688)": {"x": [-0.2, 0.0, 0.2], "L": [0.482, 0.47, 0.424], "driven": 1, "radius": 0.00425,
+                                "segments": 31, "measured_dBd": 7.1},
+}
+
+
+def _ant_kind(p):
+    return p.get("kind", "dipole")
+
+
+def yagi_elements(p):
+    """[(x m, length m)], driven index, radius m, f0 Hz of the chosen Yagi design."""
+    d = YAGI_DESIGNS[p.get("design") or next(iter(YAGI_DESIGNS))]
+    f0 = p["f0_MHz"] * 1e6
+    lam = C_LIGHT / f0
+    return [(x * lam, L * lam) for x, L in zip(d["x"], d["L"])], d["driven"], d["radius"] * lam, f0, d
 
 
 def _ant_job(p):
-    return {"length": p["L_m"], "radius": p["radius_mm"] / 1000.0, "f_start": p["f_start_MHz"] * 1e6,
-            "f_end": p["f_end_MHz"] * 1e6, "n_freq": 101}
+    kind = _ant_kind(p)
+    j = {"kind": kind, "f_start": p["f_start_MHz"] * 1e6, "f_end": p["f_end_MHz"] * 1e6, "n_freq": 101}
+    if kind == "dipole":
+        j.update(length=p["L_m"], radius=p["radius_mm"] / 1000.0)
+    elif kind == "monopole":
+        j.update(height=p["h_m"], radius=p["radius_mm"] / 1000.0)
+    elif kind == "loop":
+        j.update(diameter=p["loop_d_mm"] / 1000.0, radius=p["loop_wire_mm"] / 1000.0, n_freq=21)
+    else:
+        els, drv, a, f0, d = yagi_elements(p)
+        j.update(elements=[list(e) for e in els], driven=drv, radius=a, f0=f0, f_start=0.9 * f0, f_end=1.1 * f0,
+                 n_freq=21, segments=d["segments"])
+    return j
 
 
-def _ant_result(name, d):
-    f, Rr, X = (np.array(d[k]) for k in ("f", "R", "X"))
+def _ant_result(name, d, kind="dipole"):
+    f, Rr = np.array(d["f"]), np.array(d["R"])
+    X = np.array(d["X"]) if d.get("X") is not None else None
     out = {"name": name, "_plot": (f / 1e6, Rr, "Input resistance R [ohm] vs f [MHz]"),
            "_curves": {"f_MHz": f / 1e6, "R": Rr, "X": X}}
+    fm = 0.5 * (f[0] + f[-1])
+    if kind == "loop":
+        out["Rrad_mid"] = float(np.interp(fm, f, Rr))
+        return out
+    if kind == "yagi":
+        out.update(G_fwd=d["gain_fwd_dBi"], FB=d["gain_fwd_dBi"] - d["gain_back_dBi"],
+                   _pattern=(np.array(d["pattern_phi_deg"]), np.array(d["pattern_dBi"])))
+        if "R_f0" in d:
+            out.update(R_f0=d["R_f0"], X_f0=d["X_f0"])
+        return out
     idx = np.nonzero((X[:-1] < 0) & (X[1:] >= 0))[0]
     if len(idx):
         i = idx[0]
         fr = f[i] - X[i] * (f[i + 1] - f[i]) / (X[i + 1] - X[i])
         out["f_res"] = float(fr / 1e6)
         out["R_res"] = float(np.interp(fr, f, Rr))
-    fm = 0.5 * (f[0] + f[-1])
     out["R_mid"] = float(np.interp(fm, f, Rr))
+    if "average_gain" in d:
+        out["_average_gain"] = d["average_gain"]
     return out
 
 
 def ant_nec(p):
-    return _ant_result("NEC-2 (method of moments)",
-                       _wsl_job("~/miniconda3/envs/em/bin/python", os.path.join("antenna", "nec_dipole.py"),
-                                _ant_job(p), "nec"))
+    kind = _ant_kind(p)
+    return _ant_result("NEC-2 (method of moments)" + (", a source on every side" if kind == "loop" else ""),
+                       _wsl_job("~/miniconda3/envs/em/bin/python", os.path.join("antenna", "nec_antenna.py"),
+                                _ant_job(p), "nec"), kind)
+
+
+def ant_nec_gap(p):
+    """Loops only: NEC-2 with one feed gap - a real loop's current is not uniform (shown, not counted)."""
+    if _ant_kind(p) != "loop":
+        return None
+    return _ant_result("NEC-2, one feed gap", _wsl_job("~/miniconda3/envs/em/bin/python",
+                                                        os.path.join("antenna", "nec_antenna.py"),
+                                                        dict(_ant_job(p), feed="gap"), "nec"), "loop")
+
+
+ant_nec_gap.advisory = ("shown for reference: a real loop fed at one gap does not carry the same current all round, so "
+                        "its resistance reads higher than the small-loop (uniform current) value - by about "
+                        "12.5 (C / wavelength)^2 (NEC-2, measured 2026-12-10; the same on 12 to 72 sides)")
 
 
 def ant_meep(p):
-    return _ant_result("Meep (FDTD, cylindrical)",
-                       _wsl_job("python3", os.path.join("antenna", "meep_dipole.py"), _ant_job(p), "meep"))
+    kind = _ant_kind(p)
+    script = {"dipole": "meep_dipole.py", "monopole": "meep_monopole.py"}.get(kind)
+    if script is None:
+        # Yagi: not axisymmetric (Meep runs here in cylindrical coordinates). Small loop: a ring current is
+        # axisymmetric, but its radiation resistance is ~1e-4 of its reactance, so the induced-EMF reading at the
+        # ring is ill-conditioned (tried 2026-12-10: 100x off) - the loop is checked against the exact formula.
+        return None
+    return _ant_result("Meep (FDTD, cylindrical)", _wsl_job("python3", os.path.join("antenna", script), _ant_job(p),
+                                                            "meep"), kind)
 
 
 def ant_openems(p):
-    return _ant_result("openEMS (FDTD, Cartesian)",
-                       _wsl_job("~/miniconda3/envs/oems/bin/python", os.path.join("antenna", "openems_dipole.py"),
-                                _ant_job(p), "oems"))
+    if _ant_kind(p) != "dipole":
+        # a Yagi on openEMS was tried 2026-12-10: its one-cell-thick wires act about one cell longer than drawn (a
+        # thin-wire dipole resonated 3.5 % low against NEC-2), which turns the directors into reflectors - so the
+        # Yagi's second solver is the app's own wire method of moments (ant_mom)
+        return None
+    return _ant_result("openEMS (FDTD, Cartesian)", _wsl_job("~/miniconda3/envs/oems/bin/python",
+                                                             os.path.join("antenna", "openems_dipole.py"), _ant_job(p),
+                                                             "oems"), "dipole")
+
+
+def ant_mom(p):
+    """The Yagi-Uda on the app's own wire method of moments (modules/antenna/hallen.py: Galerkin, triangle currents,
+    solid-wire kernel) - independent of NEC-2's formulation; runs in this process (no WSL)."""
+    if _ant_kind(p) != "yagi":
+        return None
+    from ..antenna import hallen as H
+    els, drv, a, f0, _d = yagi_elements(p)
+    d = H.antenna(els, a, f0, drv, freqs=[f0 * (0.9 + 0.02 * i) for i in range(11)])
+    return _ant_result("Wire method of moments (own)", d, "yagi")
+
+
+def loop_rrad_exact(f, b):
+    """Radiation resistance (ohm) of a circular loop of radius b (m) carrying the same current all round, at f (Hz):
+    R = (pi eta (beta b)^2 / 2) * integral_0^pi J1(beta b sin t)^2 sin t dt (Nikolova, Lecture 12, Eq. 12.28 with
+    (omega mu)^2 = beta^2 eta^2; small loop limit 20 pi^2 (C / lambda)^4 - research_closeout_em_radiation.md, 1b)."""
+    from scipy import integrate, special
+    bb = 2 * math.pi * f / C_LIGHT * b
+    val, _ = integrate.quad(lambda t: special.j1(bb * math.sin(t)) ** 2 * math.sin(t), 0.0, math.pi, limit=200)
+    return math.pi * ETA0 * bb * bb / 2 * val
 
 
 # openEMS is run and shown, but it is not counted in the verdict. On the default fat dipole (radius 10 mm,
@@ -385,12 +485,18 @@ def ant_openems(p):
 # and does not converge to NEC with mesh refinement (mesh study 2026-12-08). The lumped port on a Cartesian grid
 # does not model the feed gap of a fat cylinder the way the thin-wire (NEC) and cylindrical (Meep) models do.
 # With the app's default grid (2026-12-09 systems benchmark) its resonance is also 4 % low (261.6 MHz vs 272.6).
-ant_openems.advisory = ("shown for reference only, not counted in the verdict: with its lumped feed port on a "
-                        "Cartesian grid it reads the resonance about 4 % low and the resistance above resonance "
-                        "about 25 % high on fat wires")
+ant_openems.advisory = lambda p: (None if _ant_kind(p) == "yagi" else
+                                  "shown for reference only, not counted in the verdict: with its lumped feed port "
+                                  "on a Cartesian grid it reads the resonance about 4 % low and the resistance above "
+                                  "resonance about 25 % high on fat wires")
 
 
 def ant_exact(p):
+    """The small loop: the uniform-current radiation resistance at mid-sweep (exact). The others have no closed form
+    for a wire of finite radius (the monopole = half the dipole of twice its height, by image theory, is checked in
+    tests/bench_antennas.py)."""
+    if _ant_kind(p) == "loop":
+        return {"Rrad_mid": loop_rrad_exact(0.5 * (p["f_start_MHz"] + p["f_end_MHz"]) * 1e6, p["loop_d_mm"] / 2000.0)}
     return None
 
 
@@ -660,12 +766,22 @@ DOMAINS = {
                     "h": ("Height", "mm", None)},
     },
     "antenna": {
-        "title": "Antenna: centre-fed straight dipole (input impedance, resonance)",
-        "params": [("L_m", "Dipole length (tip to tip)", 0.5, "m"), ("radius_mm", "Wire radius", 10.0, "mm"),
+        "title": "Antenna: dipole, monopole on a ground plane, small loop, Yagi-Uda (impedance, resonance, gain)",
+        "params": [("L_m", "Dipole length (tip to tip)", 0.5, "m"),
+                   ("h_m", "Monopole height above the ground plane", 0.25, "m"),
+                   ("radius_mm", "Wire radius", 10.0, "mm"),
+                   ("loop_d_mm", "Loop diameter", 30.0, "mm"), ("loop_wire_mm", "Loop wire radius", 0.5, "mm"),
+                   ("f0_MHz", "Design frequency", 300.0, "MHz"),
                    ("f_start_MHz", "Sweep start", 200.0, "MHz"), ("f_end_MHz", "Sweep end", 400.0, "MHz")],
-        "solvers": [ant_nec, ant_meep, ant_openems], "exact": ant_exact,
+        "choices": {"kind": ANT_KINDS, "design": list(YAGI_DESIGNS)},
+        "solvers": [ant_nec, ant_meep, ant_openems, ant_mom, ant_nec_gap], "exact": ant_exact,
         "outputs": {"f_res": ("First resonance (X = 0)", "MHz", 0.03), "R_res": ("Resistance at resonance", "ohm", 0.10),
-                    "R_mid": ("Resistance at mid-sweep", "ohm", 0.10)},
+                    "R_mid": ("Resistance at mid-sweep", "ohm", 0.10),
+                    "Rrad_mid": ("Radiation resistance at mid-sweep (same current all round)", "ohm", 0.01),
+                    "G_fwd": ("Forward gain (directivity)", "dBi", 0.04),
+                    "FB": ("Front-to-back ratio", "dB", None),
+                    "R_f0": ("Input resistance at the design frequency", "ohm", None),
+                    "X_f0": ("Input reactance at the design frequency", "ohm", None)},
     },
     "rf_wall": {
         "title": "Radio through a wall: a plane wave straight onto a uniform wall",
@@ -723,15 +839,26 @@ def run(key, p, skip=()):
             r = f(p)
         except Exception as e:  # noqa: BLE001
             r = {"name": f.__name__, "error": f"{type(e).__name__}: {e}"}
-        if getattr(f, "advisory", None):     # shown, but never counted in the verdict
-            r["_advisory"] = f.advisory
+        if r is None:                       # this solver does not model this case (e.g. a Yagi in Meep's r-z plane)
+            continue
+        adv = getattr(f, "advisory", None)
+        if callable(adv):
+            adv = adv(p)
+        if adv:                             # shown, but never counted in the verdict
+            r["_advisory"] = adv
             r["name"] = r["name"] + " [reference only]"
+        r["_fn"] = f.__name__
         res.append(r)
     exact = dom["exact"](p)
     rows, worst = [], 0.0
     ok = [r for r in res if "error" not in r and "_advisory" not in r]
+    vs_exact = []                           # one solver + an exact answer: how far it is from it (/ tolerance)
+    unchecked = 0                           # scored outputs of a lone solver that have no exact answer
     for k, (lab, unit, tol) in dom["outputs"].items():
         vals = [r.get(k) for r in res]
+        ex = exact.get(k) if exact else None
+        if all(x is None for x in vals) and ex is None:
+            continue                        # an output of another case of this domain (e.g. a Yagi's gain)
         v = [r.get(k) for r in res if "_advisory" not in r and r.get(k) is not None]
         sp = (max(v) - min(v)) / (max(abs(x) for x in v) or 1) if len(v) >= 2 else None
         sds = [r["_sd"][k] for r in res if "_sd" in r and k in r["_sd"]]
@@ -739,10 +866,18 @@ def run(key, p, skip=()):
             tol = max(tol, 3.0 * math.sqrt(sum(x * x for x in sds)) / (max(abs(x) for x in v) or 1))
         if sp is not None and tol:
             worst = max(worst, sp / tol)
-        ex = exact.get(k) if exact else None
+        if len(v) == 1 and tol:
+            if ex is not None:
+                vs_exact.append(abs(v[0] - ex) / (max(abs(v[0]), abs(ex)) or 1) / tol)
+            else:
+                unchecked += 1
         rows.append((f"{lab} [{unit}]" if unit else lab, vals, sp, tol, ex))
     if len(ok) < 2:
-        status = "single"
+        # the project's rule: two independent solvers, or one solver and an exact answer for EVERY scored output
+        if len(ok) == 1 and vs_exact and not unchecked:
+            status = "verified" if max(vs_exact) <= 1 else "disagree"
+        else:
+            status = "single"
     elif worst <= 1:
         status = "same_package" if dom.get("same_package") else "verified"
     else:

@@ -347,7 +347,8 @@ class DemWorkspace(QMainWindow):
                 for e in engines:
                     self.bridge.line.emit(f"Running {e}...")
                     r = run_dem.run(e, self.study, self.workdir)
-                    self.bridge.line.emit(f"  {e}: {r.seconds:.0f} s, {int(r.retained()[-1])} particles remain")
+                    self.bridge.line.emit(f"  {e}: {r.seconds:.0f} s on {r.threads} core{'s' if r.threads > 1 else ''}, "
+                                          f"{int(r.retained()[-1])} particles remain")
                     res.append(r)
                 self.bridge.done.emit(res, "")
             except Exception as ex:  # noqa: BLE001

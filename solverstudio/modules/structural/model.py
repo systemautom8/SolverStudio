@@ -128,8 +128,12 @@ class StructStudy:
     increments_contact: int = 5
     # thermal expansion (coupled thermal -> stress): CTE (1/K), stress-free temperature (degC) and the nodal
     # temperature field (degC, mesh node order) handed from the thermal stage to the static stage
-    # connections of an assembly: one entry per interface (shared face of two parts), type bonded | contact | free
-    connections: list = field(default_factory=list)       # {"face", "a", "b", "type"}
+    # connections of an assembly: one entry per interface (shared face of two parts), type bonded | contact | free |
+    # resistance (thermal: a contact resistance "resistance" in m^2 K/W - SOLIDWORKS' distributed thermal resistance)
+    connections: list = field(default_factory=list)       # {"face", "a", "b", "type"[, "resistance"]}
+    # thermal contact resistances handed to the solvers (filled by effective_study from the connections):
+    # [{"a": [faces], "b": [faces], "h": conductance W/(mm^2 K)}] - the two sides of a split interface
+    tcr: list = field(default_factory=list)
     # piezoelectric / pyroelectric: constants (structural.piezo.PRESETS keys), poling direction, uniform
     # temperature change (pyroelectric charge + thermal strain); piezo_t = tensors handed to the solvers
     # transient thermal: temperature over time from a uniform initial temperature (backward Euler in every solver)
@@ -577,7 +581,9 @@ def connection_types(study_type: str) -> dict:
     if study_type in CONTACT_TYPES:
         return dict(CONNECTION_TYPES)
     if study_type == "thermal":
-        return {"bonded": "Bonded (heat flows freely across)", "free": "Insulated (no heat flows across)"}
+        return {"bonded": "Bonded (heat flows freely across)",
+                "resistance": "Contact resistance (a temperature drop across it: resistance x heat flux)",
+                "free": "Insulated (no heat flows across)"}
     return {k: CONNECTION_TYPES[k] for k in ("bonded", "free")}
 
 
@@ -603,6 +609,15 @@ def effective_study(study, geometry):
     if not study.connections:
         return study, geometry
     geo = dict(geometry, fragment=True, split_faces=split)
+    res = [c for c in study.connections if c.get("type") == "resistance"]
+    if res:
+        if study.type != "thermal":
+            raise ValueError("A contact resistance is a thermal connection: in this study type set it to Bonded or Free.")
+        st = copy.deepcopy(study)
+        # the two sides of the split interface; h = 1 / R'' (W/(m^2 K)) in W/(mm^2 K)
+        st.tcr = [{"a": [int(c["face"])], "b": [int(c["face"]) + SPLIT_OFFSET],
+                   "h": 1e-6 / float(c["resistance"])} for c in res]
+        return st, geo
     contact = [c for c in study.connections if c.get("type") == "contact"]
     if not contact:
         return study, geo
