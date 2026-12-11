@@ -1,0 +1,1169 @@
+"""Geometry + meshing via Gmsh, run in a child process (Gmsh is not thread
+safe and a crash in it must not take the GUI down).
+
+    python -m solverstudio.core.mesher <job.json> <out.npz>
+
+job.json: {"geometry": {...Geometry...}, "mode": "tess"|"mesh", "size": mm, "min_ratio": r}
+
+out.npz holds:
+    nodes      (N,3) float   coordinates, mm
+    node_ids   (N,)  int     1-based ids used in the deck
+    tets       (M,4) int     node ids (0-based row index into nodes)
+    tet_body   (M,)  int     gmsh volume tag
+    tris       (K,3) int     boundary triangles, outward oriented (0-based)
+    tri_face   (K,)  int     gmsh surface tag
+    face_body  (F,2) int     surface tag -> volume tag
+    bodies     (B,)  int     volume tags
+    body_names (B,)  str
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+
+import numpy as np
+
+
+# ---------------------------------------------------------------- child side
+def _build(gmsh, geom: dict):
+    occ = gmsh.model.occ
+    kind = geom.get("kind", "box")
+    d = geom.get("dims", {})
+    named = []                       # (volume tag, part name) of named parts
+    if kind == "box":
+        x, y, z = float(d.get("x", 50)), float(d.get("y", 50)), float(d.get("z", 50))
+        occ.addBox(-x / 2, -y / 2, 0, x, y, z)
+    elif kind == "cylinder":
+        r, h = float(d.get("r", 25)), float(d.get("h", 50))
+        occ.addCylinder(0, 0, 0, 0, 0, h, r)
+    elif kind == "sphere":
+        r = float(d.get("r", 25))
+        occ.addSphere(0, 0, r, r)
+    elif kind == "tube":
+        ro, ri, h = float(d.get("ro", 25)), float(d.get("ri", 22)), float(d.get("h", 100))
+        a = occ.addCylinder(0, 0, 0, 0, 0, h, ro)
+        b = occ.addCylinder(0, 0, -1, 0, 0, h + 2, ri)
+        occ.cut([(3, a)], [(3, b)])
+    elif kind == "parts":
+        # several separate solids (not fused: each body gets its own mesh -> contact between parts)
+        for q in d.get("parts", []):
+            before = {t for _d, t in occ.getEntities(3)}
+            if q["kind"] == "box":
+                occ.addBox(*q["p0"], *q["size"])
+            elif q["kind"] == "sphere":
+                occ.addSphere(*q["c"], q["r"])
+            elif q["kind"] == "cylinder":
+                occ.addCylinder(*q["p0"], *q["axis"], q["r"])
+            elif q["kind"] == "half_sphere":           # sphere cut flat at z = c_z (keeps the lower half)
+                s_ = occ.addSphere(*q["c"], q["r"])
+                b_ = occ.addBox(q["c"][0] - 2 * q["r"], q["c"][1] - 2 * q["r"], q["c"][2], 4 * q["r"], 4 * q["r"], 2 * q["r"])
+                occ.cut([(3, s_)], [(3, b_)])
+            elif q["kind"] == "paraboloid":
+                # reflector shell on the z axis: mirror face z = zf + s (r^2 / (4 f) - f) (focus at (cx, cy, zf);
+                # s = dir = +1 opens towards +z, -1 towards -z) from radius r1 to r2, `thick` behind it; the profile
+                # is revolved a full turn
+                cx, cy, zf = (float(v) for v in q["focus"])
+                f_, r1, r2, th = float(q["f"]), float(q["r1"]), float(q["r2"]), float(q["thick"])
+                s_ = 1.0 if float(q.get("dir", 1)) >= 0 else -1.0
+                rs = np.linspace(r1, r2, 41)
+                zz = zf + s_ * (rs * rs / (4 * f_) - f_)
+                front = [occ.addPoint(cx + r, cy, z) for r, z in zip(rs, zz)]
+                back = [occ.addPoint(cx + r, cy, z - s_ * th) for r, z in zip(rs, zz)]
+                c_front = occ.addSpline(front)
+                c_back = occ.addSpline(back)
+                c_rim = occ.addLine(front[-1], back[-1])
+                c_hole = occ.addLine(back[0], front[0])
+                loop = occ.addCurveLoop([c_front, c_rim, -c_back, c_hole])
+                surf = occ.addPlaneSurface([loop])
+                occ.revolve([(2, surf)], cx, cy, 0.0, 0.0, 0.0, 1.0, 2 * np.pi)
+                occ.remove([(2, surf)], recursive=True)
+            elif q["kind"] == "lens_pcx":
+                # plano-convex lens on the z axis: flat face at z_flat, spherical face (radius R) bulging towards
+                # +z (dir = +1) or -z (dir = -1), centre thickness ct, diameter D
+                cx, cy = (float(v) for v in q["axis_xy"])
+                zf, R, ct, D, sg = (float(q["z_flat"]), float(q["R"]), float(q["ct"]), float(q["D"]),
+                                    1.0 if float(q.get("dir", 1)) >= 0 else -1.0)
+                sph = occ.addSphere(cx, cy, zf + sg * (ct - R), R)
+                cyl = occ.addCylinder(cx, cy, zf, 0.0, 0.0, sg * ct, D / 2.0)
+                occ.intersect([(3, sph)], [(3, cyl)])
+            else:
+                raise ValueError(f"unknown part kind {q['kind']}")
+            if q.get("name"):
+                new = sorted({t for _d, t in occ.getEntities(3)} - before)
+                named += [(t, q["name"]) for t in new]
+        if d.get("clip"):                              # keep only what lies inside this box (symmetry models)
+            occ.synchronize()
+            c = d["clip"]
+            for (_, v) in gmsh.model.getEntities(3):
+                bx = occ.addBox(*c["p0"], *c["size"])
+                occ.intersect([(3, v)], [(3, bx)])
+    elif kind == "file":
+        path = geom["path"]
+        ext = os.path.splitext(path)[1].lower()
+        if ext in (".stl",):
+            gmsh.merge(path)
+            gmsh.model.mesh.classifySurfaces(40 * 3.14159 / 180, True, True, 180 * 3.14159 / 180)
+            gmsh.model.mesh.createGeometry()
+            s = gmsh.model.getEntities(2)
+            sl = gmsh.model.geo.addSurfaceLoop([e[1] for e in s])
+            gmsh.model.geo.addVolume([sl])
+            gmsh.model.geo.synchronize()
+            return
+        occ.importShapes(path)
+    else:
+        raise ValueError(f"unknown geometry kind {kind}")
+    occ.synchronize()
+    for t, nm in named:
+        gmsh.model.setEntityName(3, t, nm)               # the part's name becomes the body name
+    sc = float(geom.get("scale_to_mm", 1.0) or 1.0)
+    if abs(sc - 1.0) > 1e-12:
+        occ.dilate(gmsh.model.getEntities(3), 0, 0, 0, sc, sc, sc)
+        occ.synchronize()
+    if kind == "file":
+        remove_sliver_faces(gmsh)
+
+
+SLIVER_WIDTH_MM = 0.01   # CAD faces narrower than this are export artefacts, never real features
+
+
+def remove_sliver_faces(gmsh, width=SLIVER_WIDTH_MM):
+    """Delete hair-thin CAD faces (e.g. 0.0009 mm strips left by a STEP export).
+
+    The mesher must put nodes on every CAD edge, so one 1-micron face makes a
+    handful of 1-micron elements, and the explicit time step (set by the smallest
+    element) drops ~1000x: a 2 ms event then takes days. OpenCascade defeaturing
+    removes the faces and closes the gap. The threshold is absolute (not tied to the
+    mesh size) so the picking tessellation and the analysis mesh keep the same faces.
+    """
+    occ = gmsh.model.occ
+    thin = []
+    for _, f in gmsh.model.getEntities(2):
+        _, cs = gmsh.model.getAdjacencies(2, f)
+        per = sum(occ.getMass(1, c) for c in cs)
+        if per > 0 and 2.0 * occ.getMass(2, f) / per < width:   # strip width ~ 2A / perimeter
+            thin.append(int(f))
+    if not thin:
+        return 0
+    vols = [t for _, t in gmsh.model.getEntities(3)]
+    v0 = sum(occ.getMass(3, v) for v in vols)
+    names = [gmsh.model.getEntityName(3, v) for v in vols]
+    try:
+        occ.defeature(vols, thin)
+        occ.synchronize()
+        after = [t for _, t in gmsh.model.getEntities(3)]
+        if len(after) == len(vols):            # keep the part names from the STEP file
+            for v, nm in zip(after, names):
+                if nm:
+                    gmsh.model.setEntityName(3, v, nm)
+    except Exception as e:  # keep the original geometry; the run-time check will warn
+        print(f"Warning: could not remove {len(thin)} sliver face(s): {e}", flush=True)
+        return 0
+    v1 = sum(occ.getMass(3, v) for _, v in gmsh.model.getEntities(3))
+    print(f"Removed {len(thin)} sliver face(s) narrower than {width} mm "
+          f"(volume change {v1 - v0:+.3g} mm^3)", flush=True)
+    return len(thin)
+
+
+def _slice(gmsh, v0, sl):
+    """Cut the solid v0 into layers by parallel planes (a laminate's ply interfaces), keeping one conformal mesh.
+
+    sl = {"normal": [nx, ny, nz], "offsets": [d1, d2, ...]}: planes normal . x = d_i (mm).
+    Returns (layer volumes, {volume: layer index, counted along the normal}, {new outer face: face of the uncut
+    solid it is a piece of}). Faces between two layers are not in the last map.
+    The pieces of the outer faces are matched to the original faces geometrically (a point of the piece must lie on
+    the original face); a piece that cannot be matched to exactly one face is an error, never a guess."""
+    occ = gmsh.model.occ
+    sph = sl.get("kind") == "sphere"
+    cyl = sl.get("kind") == "cylinder" or sph           # curved interfaces (cylinders or spheres)
+    n = np.asarray(sl["normal"], float)                 # stacking direction, or the cylinder axis
+    n /= np.linalg.norm(n)
+    offs = sorted(float(d) for d in sl["offsets"])      # plane offsets, or interface radii
+    bb = gmsh.model.getBoundingBox(3, v0)
+    lo, hi = np.array(bb[:3]), np.array(bb[3:])
+    diag = float(np.linalg.norm(hi - lo))
+    c = 0.5 * (lo + hi)
+    orig = [int(f) for _, f in gmsh.model.getBoundary([(3, v0)], oriented=False)]
+    ref = [int(t) for _, t in occ.copy([(2, f) for f in orig])]        # untouched copies, same order
+    tools = []
+    z = np.array([0.0, 0.0, 1.0])
+    ax = np.cross(z, n)
+    ang = float(np.arccos(np.clip(n[2], -1.0, 1.0)))
+    if sph:
+        # spherical layup: the interfaces are spheres about the centre; each tool is the surface of a solid sphere
+        p_c = np.asarray(sl["point"], float)
+        for rad in offs:
+            sv = occ.addSphere(*p_c, rad)
+            occ.synchronize()
+            faces = [int(f) for _, f in gmsh.model.getBoundary([(3, sv)], oriented=False)]
+            occ.remove([(3, sv)])
+            tools += [(2, f) for f in faces]
+        occ.synchronize()
+    elif cyl:
+        # cylindrical layup: the interfaces are cylinders about the axis; each tool is the side face of a long
+        # solid cylinder (the solid itself and its end caps are removed again)
+        p_ax = np.asarray(sl["point"], float)
+        base = p_ax + (np.dot(c - p_ax, n) - 2 * diag) * n
+        for rad in offs:
+            cv = occ.addCylinder(*base, *(4 * diag * n), rad)
+            occ.synchronize()
+            faces = [int(f) for _, f in gmsh.model.getBoundary([(3, cv)], oriented=False)]
+            side = [f for f in faces if gmsh.model.getType(2, f) == "Cylinder"]
+            if len(side) != 1:
+                raise RuntimeError("could not build a ply-interface cylinder")
+            occ.remove([(3, cv)])
+            occ.remove([(2, f) for f in faces if f != side[0]], recursive=True)
+            tools.append((2, side[0]))
+        occ.synchronize()
+    for d in ([] if cyl else offs):
+        r = occ.addRectangle(-2 * diag, -2 * diag, 0.0, 4 * diag, 4 * diag)
+        if np.linalg.norm(ax) > 1e-12:
+            occ.rotate([(2, r)], 0, 0, 0, *ax, ang)
+        elif n[2] < 0:
+            occ.rotate([(2, r)], 0, 0, 0, 1, 0, 0, np.pi)
+        p = n * d + (c - np.dot(c, n) * n)
+        occ.translate([(2, r)], *p)
+        tools.append((2, r))
+    occ.fragment([(3, v0)], tools)
+    occ.synchronize()
+    vols = [int(t) for _, t in gmsh.model.getEntities(3)]
+    if len(vols) < len(offs) + 1 or (not cyl and len(vols) != len(offs) + 1):
+        raise RuntimeError(f"The ply interfaces cut the part into {len(vols)} pieces instead of {len(offs) + 1} layers "
+                           "(a ply interface misses the part, or a layer is not one piece).")
+    owners = {}
+    for v in vols:
+        for _, f in gmsh.model.getBoundary([(3, v)], oriented=False):
+            owners.setdefault(int(f), []).append(v)
+    stray = [(2, f) for _, f in gmsh.model.getEntities(2) if int(f) not in owners and int(f) not in ref]
+    if stray:                                           # the parts of the cutting planes outside the solid
+        occ.remove(stray, recursive=True)
+        occ.synchronize()
+    bounds = [-np.inf] + offs + [np.inf]
+    ply = {}
+    if not cyl:          # (cylindrical: a ring's centre of mass is on the axis - the plies are told apart later,
+        for v in vols:   #  from the radius of every element's centroid)
+            zc = float(np.dot(occ.getCenterOfMass(3, v), n))
+            ply[v] = int(np.searchsorted(bounds, zc) - 1)
+        if sorted(ply.values()) != list(range(len(vols))):
+            raise RuntimeError("The layers of the layup could not be told apart.")
+    parent = {}
+    tol = 1e-6 * diag
+    for f, vs in owners.items():
+        if len(vs) != 1:
+            continue                                    # between two layers
+        (u0, v0_), (u1, v1_) = gmsh.model.getParametrizationBounds(2, f)
+        hit = None
+        for a in (0.5, 0.31, 0.69, 0.17, 0.83, 0.05, 0.95):
+            for b in (0.5, 0.31, 0.69, 0.17, 0.83, 0.05, 0.95):
+                uv = [u0 + a * (u1 - u0), v0_ + b * (v1_ - v0_)]
+                if not gmsh.model.isInside(2, f, uv, True):
+                    continue
+                pt = np.asarray(gmsh.model.getValue(2, f, uv), float)
+                cand = []
+                for r, o in zip(ref, orig):
+                    q, _uv = gmsh.model.getClosestPoint(2, r, pt.tolist())
+                    if np.linalg.norm(np.asarray(q) - pt) < tol and gmsh.model.isInside(2, r, list(_uv), True):
+                        cand.append(o)
+                if len(cand) == 1:
+                    hit = cand[0]
+                    break
+            if hit is not None:
+                break
+        if hit is None:
+            raise RuntimeError("A piece of the sliced part could not be matched to a face of the original part.")
+        parent[f] = hit
+    occ.remove([(2, r) for r in ref], recursive=True)
+    occ.synchronize()
+    return vols, ply, parent
+
+
+GROW_OFFSET = 2000000       # face tag of the part of a face behind a crack-growth cut = tag + GROW_OFFSET
+
+
+def _cut_plane(gmsh, vols, cut):
+    """Crack growth: cut the solids by the plane through cut["point"] with normal cut["normal"] and give the pieces
+    of the faces cut["faces"] that lie BEHIND the plane (normal . (x - point) < 0) the tag face + GROW_OFFSET.
+    Everything else keeps the tags of the uncut model: the mesh is conformal across the cut and the output has the
+    original bodies. Returns (volumes, {volume: original volume}, {face: output tag}); faces between two pieces of
+    one body are not in the last map (they are inside the part)."""
+    occ = gmsh.model.occ
+    grow = {int(f) for f in cut["faces"]}
+    bb = gmsh.model.getBoundingBox(-1, -1)
+    diag = float(np.linalg.norm(np.array(bb[3:]) - np.array(bb[:3])))
+    orig = sorted({int(f) for v in vols for _, f in gmsh.model.getBoundary([(3, v)], oriented=False)})
+    ref = [int(t) for _, t in occ.copy([(2, f) for f in orig])]
+    if cut.get("kind") == "circle":
+        # a circular front (penny, corner, semicircular surface crack growing evenly): the cut is the exact
+        # cylinder of the new radius about the circle's axis (normal to the crack plane)
+        pn = np.asarray(cut["plane_normal"], float)
+        pn /= np.linalg.norm(pn)
+        cc = np.asarray(cut["center"], float)
+        R = float(cut["radius"])
+        # built from circular arcs swept along the normal (a full periodic cylinder face cannot be meshed once
+        # its seam lies in the part - "Impossible to mesh periodic surface"); the arcs span the front's angles
+        # plus a margin, or two half circles for a closed front
+        e1 = np.asarray(cut["e1"], float)
+        e1 = e1 - np.dot(e1, pn) * pn
+        e1 /= np.linalg.norm(e1)
+        a0, a1 = float(cut["angles"][0]), float(cut["angles"][1])
+        if cut.get("closed") or a1 - a0 > 1.8 * np.pi:
+            a0, a1 = -np.pi, np.pi
+        # angles counted from the arc's start (beyond the front's end, outside the part): the circle's seam
+        # (parameter 0) is then where the arc begins, never inside the part
+        e2 = np.cross(pn, e1)
+        xs = np.cos(a0) * e1 + np.sin(a0) * e2
+        span = a1 - a0
+        r_dims = []
+        base = cc - 2 * diag * pn
+        for b0, b1 in ((0.0, 0.5 * span), (0.5 * span, span)):
+            arc = occ.addCircle(*base, R, -1, b0, b1, zAxis=list(pn), xAxis=list(xs))
+            r_dims += [(d, t) for d, t in occ.extrude([(1, arc)], *(4 * diag * pn)) if d == 2]
+        occ.synchronize()
+        inside_is_crack = bool(cut.get("crack_inside", True))
+
+        def behind(pt):
+            v = pt - cc
+            rr = float(np.linalg.norm(v - np.dot(v, pn) * pn))
+            return (rr < R) == inside_is_crack
+    elif cut.get("kind") == "curve":
+        # curved front: the cut is the new front line (a spline through cut["points"], in the crack plane, with
+        # its ends carried on straight beyond the part) swept along the crack-plane normal through the whole part
+        pn = np.asarray(cut["plane_normal"], float)
+        pn /= np.linalg.norm(pn)
+        Q = np.asarray(cut["points"], float)
+        Lq = np.asarray(cut["l"], float)
+        closed = bool(cut.get("closed"))
+        pts = list(Q)
+        if not closed:
+            t0, t1 = Q[0] - Q[1], Q[-1] - Q[-2]
+            t0, t1 = t0 / np.linalg.norm(t0), t1 / np.linalg.norm(t1)
+            # carried on straight: several points on the end tangent (spaced like the front's own points, then far
+            # out) keep the spline from overshooting where it leaves the front
+            h0, h1 = float(np.linalg.norm(Q[1] - Q[0])), float(np.linalg.norm(Q[-1] - Q[-2]))
+            pre = [Q[0] + x * t0 for x in (2 * diag, diag, 3 * h0, 2 * h0, h0)]
+            post = [Q[-1] + x * t1 for x in (h1, 2 * h1, 3 * h1, diag, 2 * diag)]
+            pts = pre + pts + post
+        tags = [occ.addPoint(*(p - 2 * diag * pn)) for p in pts]
+        if closed:
+            tags.append(tags[0])
+        cv = occ.addSpline(tags)
+        ex = occ.extrude([(1, cv)], *(4 * diag * pn))
+        r_dims = [(d, t) for d, t in ex if d == 2]
+
+        def behind(pt):
+            d = np.linalg.norm(Q - pt, axis=1)
+            k = int(np.argmin(d))
+            return float(np.dot(pt - Q[k], Lq[k])) < 0.0
+    else:
+        n = np.asarray(cut["normal"], float)
+        n /= np.linalg.norm(n)
+        p0 = np.asarray(cut["point"], float)
+        r = occ.addRectangle(-2 * diag, -2 * diag, 0.0, 4 * diag, 4 * diag)
+        ax = np.cross([0.0, 0.0, 1.0], n)
+        if np.linalg.norm(ax) > 1e-12:
+            occ.rotate([(2, r)], 0, 0, 0, *ax, float(np.arccos(np.clip(n[2], -1.0, 1.0))))
+        elif n[2] < 0:
+            occ.rotate([(2, r)], 0, 0, 0, 1, 0, 0, np.pi)
+        c = 0.5 * (np.array(bb[:3]) + np.array(bb[3:]))
+        occ.translate([(2, r)], *(p0 + (c - p0) - np.dot(c - p0, n) * n))
+        r_dims = [(2, r)]
+
+        def behind(pt):
+            return float(np.dot(pt - p0, n)) < 0.0
+    _out, omap = occ.fragment([(3, v) for v in vols], r_dims)
+    occ.synchronize()
+    vparent = {}
+    for v, pieces in zip(vols, omap[:len(vols)]):
+        for d, t in pieces:
+            if d == 3:
+                vparent[int(t)] = int(v)
+    new_vols = [int(t) for _, t in gmsh.model.getEntities(3)]
+    if sorted(new_vols) != sorted(vparent):
+        raise RuntimeError("The crack-growth cut could not be traced back to the original bodies.")
+    owners = {}
+    for v in new_vols:
+        for _, f in gmsh.model.getBoundary([(3, v)], oriented=False):
+            owners.setdefault(int(f), []).append(v)
+    stray = [(2, f) for _, f in gmsh.model.getEntities(2) if int(f) not in owners and int(f) not in ref]
+    if stray:
+        occ.remove(stray, recursive=True)
+        occ.synchronize()
+    label = {}
+    tol = 1e-6 * diag
+    for f, vs in owners.items():
+        if len(vs) == 2 and vparent[vs[0]] == vparent[vs[1]]:
+            continue                                    # the cut itself: inside one body
+        (u0, v0_), (u1, v1_) = gmsh.model.getParametrizationBounds(2, f)
+        hit, pt = None, None
+        for a in (0.5, 0.31, 0.69, 0.17, 0.83, 0.05, 0.95):
+            for b in (0.5, 0.31, 0.69, 0.17, 0.83, 0.05, 0.95):
+                uv = [u0 + a * (u1 - u0), v0_ + b * (v1_ - v0_)]
+                if not gmsh.model.isInside(2, f, uv, True):
+                    continue
+                pt = np.asarray(gmsh.model.getValue(2, f, uv), float)
+                cand = []
+                for rf, o in zip(ref, orig):
+                    q, _uv = gmsh.model.getClosestPoint(2, rf, pt.tolist())
+                    if np.linalg.norm(np.asarray(q) - pt) < tol and gmsh.model.isInside(2, rf, list(_uv), True):
+                        cand.append(o)
+                if len(cand) == 1:
+                    hit = cand[0]
+                    break
+            if hit is not None:
+                break
+        if hit is None:
+            raise RuntimeError("A piece of the cut part could not be matched to a face of the original part.")
+        label[f] = hit + GROW_OFFSET if (hit in grow and behind(pt)) else hit
+    occ.remove([(2, rf) for rf in ref], recursive=True)
+    occ.synchronize()
+    if grow and not any(t >= GROW_OFFSET for t in label.values()):
+        raise RuntimeError("The crack-growth cut does not cross the ligament face.")
+    return new_vols, vparent, label
+
+
+CRACK_A_TAG = 3000001      # face tag of the crack surface, first side (full-model crack, geometry["crack_surface"])
+CRACK_B_TAG = 3000002      # face tag of the crack surface, second side (the duplicated nodes)
+
+
+def _match_faces(gmsh, new_vols, ref, orig, tol):
+    """Map every boundary face of new_vols to the original face (tag in orig, copy in ref) it lies on."""
+    label = {}
+    for v in new_vols:
+        for _, f in gmsh.model.getBoundary([(3, v)], oriented=False):
+            f = int(f)
+            if f in label:
+                continue
+            (u0, v0_), (u1, v1_) = gmsh.model.getParametrizationBounds(2, f)
+            hit = None
+            for a in (0.5, 0.31, 0.69, 0.17, 0.83, 0.05, 0.95):
+                for b in (0.5, 0.31, 0.69, 0.17, 0.83, 0.05, 0.95):
+                    uv = [u0 + a * (u1 - u0), v0_ + b * (v1_ - v0_)]
+                    if not gmsh.model.isInside(2, f, uv, True):
+                        continue
+                    pt = np.asarray(gmsh.model.getValue(2, f, uv), float)
+                    cand = []
+                    for rf, o in zip(ref, orig):
+                        q, _uv = gmsh.model.getClosestPoint(2, rf, pt.tolist())
+                        if np.linalg.norm(np.asarray(q) - pt) < tol and gmsh.model.isInside(2, rf, list(_uv), True):
+                            cand.append(o)
+                    if len(cand) == 1:
+                        hit = cand[0]
+                        break
+                if hit is not None:
+                    break
+            if hit is None:
+                raise RuntimeError("A face of the cracked part could not be matched to a face of the original part.")
+            label[f] = hit
+    return label
+
+
+def _embed_crack(gmsh, vols, crack_def):
+    """Full-model crack: the planar polygons crack_def["polys"] (each a list of points, mm; carried on beyond the
+    part where the crack is open) are embedded in the solid. Pieces outside the solid are deleted. Returns
+    (volumes, {volume: original volume}, {boundary face: original face}, info) with info = dict(faces (the crack's
+    surface entities), open (curves of the crack on the part's surface: its nodes are duplicated), front (curves bounded
+    by one crack face only: the crack front, nodes shared), kink (curves between two crack faces))."""
+    occ = gmsh.model.occ
+    bb = gmsh.model.getBoundingBox(-1, -1)
+    diag = float(np.linalg.norm(np.array(bb[3:]) - np.array(bb[:3])))
+    orig = sorted({int(f) for v in vols for _, f in gmsh.model.getBoundary([(3, v)], oriented=False)})
+    ref = [int(t) for _, t in occ.copy([(2, f) for f in orig])]
+    surfs = []
+    for poly in crack_def["polys"]:
+        P = [occ.addPoint(*[float(x) for x in p]) for p in poly]
+        L = [occ.addLine(P[i], P[(i + 1) % len(P)]) for i in range(len(P))]
+        surfs.append(occ.addPlaneSurface([occ.addCurveLoop(L)]))
+    _out, omap = occ.fragment([(3, v) for v in vols], [(2, s) for s in surfs])
+    occ.synchronize()
+    vparent = {}
+    for v, pieces in zip(vols, omap[:len(vols)]):
+        for d, t in pieces:
+            if d == 3:
+                vparent[int(t)] = int(v)
+    new_vols = [int(t) for _, t in gmsh.model.getEntities(3)]
+    if sorted(new_vols) != sorted(vparent) or len(new_vols) != len(vols):
+        raise RuntimeError("The crack surface cuts a body into separate pieces - a crack must end inside the part "
+                           "(its front).")
+    pieces = {int(t) for m in omap[len(vols):] for d, t in m if d == 2}
+    emb = {int(t) for v in new_vols for d, t in gmsh.model.mesh.getEmbedded(3, v) if d == 2}
+    crack = sorted(pieces & emb)
+    gone = sorted(pieces - emb)
+    if gone:
+        occ.remove([(2, t) for t in gone], recursive=True)
+        occ.synchronize()
+    if not crack:
+        raise RuntimeError("The crack surface does not lie inside the part.")
+    label = _match_faces(gmsh, new_vols, ref, orig, 1e-6 * diag)
+    occ.remove([(2, rf) for rf in ref], recursive=True)
+    occ.synchronize()
+    outer = [int(t) for _, t in gmsh.model.getEntities(2) if int(t) not in crack]
+    # the crack's edges ON the part's surface: curves that bound an outer face, or are embedded in one (a dangling
+    # edge on a top / bottom face does not split it)
+    on_outer = {int(t) for f in outer for d, t in gmsh.model.mesh.getEmbedded(2, f) if d == 1}
+    info = dict(faces=crack, open=[], front=[], kink=[])
+    for c in sorted({int(x) for f in crack for x in gmsh.model.getAdjacencies(2, f)[1]}):
+        up, _ = gmsh.model.getAdjacencies(1, c)
+        n_crack = sum(1 for s in up if int(s) in crack)
+        if any(int(s) in outer for s in up) or c in on_outer:
+            info["open"].append(c)
+        elif n_crack == 1:
+            info["front"].append(c)
+        else:
+            info["kink"].append(c)
+    if not info["front"]:
+        raise RuntimeError("The crack has no front inside the part (it runs right through it).")
+    return new_vols, vparent, label, info
+
+
+def _reattach_to_tets(tris, tets, coords):
+    """After the Crack plugin: a surface triangle that touches the crack can keep an original node while the
+    tetrahedron under it was moved to the node's copy (seen 2026-12-09 where two crack pieces meet on the part's
+    surface - the triangle's edge is then in no element and the solvers' face lookup fails). Every boundary triangle
+    that is not a face of some tetrahedron gets the copies of its nodes that make it one."""
+    corner = tets[:, :4]
+    faces = set()
+    for a, b, c, d in corner:
+        for tri in ((a, b, c), (a, b, d), (a, c, d), (b, c, d)):
+            faces.add(tuple(sorted((int(tri[0]), int(tri[1]), int(tri[2])))))
+    bad = [i for i, t in enumerate(tris) if tuple(sorted(int(x) for x in t)) not in faces]
+    if not bad:
+        return tris
+    used = np.unique(corner)
+    key = np.round(coords[used] / max(float(np.ptp(coords)), 1e-300) * 1e9).astype(np.int64)
+    groups = {}
+    for n, k in zip(used, map(tuple, key)):
+        groups.setdefault(k, []).append(int(n))
+    scale = max(float(np.ptp(coords)), 1e-300)
+
+    def twins(n):
+        k = tuple(np.round(coords[n] / scale * 1e9).astype(np.int64))
+        return groups.get(k, [int(n)])
+    import itertools
+    out = tris.copy()
+    for i in bad:
+        for combo in itertools.product(*(twins(int(x)) for x in tris[i])):
+            if tuple(sorted(combo)) in faces:
+                out[i] = combo
+                break
+        else:
+            raise RuntimeError("Crack: a surface triangle next to the crack belongs to no element after the crack "
+                               "surface was opened - the mesh is not valid.")
+    return out
+
+
+def _child(job_path: str, out_path: str):
+    import gmsh
+    with open(job_path, encoding="utf-8") as fh:
+        job = json.load(fh)
+    gmsh.initialize(interruptible=False)
+    gmsh.option.setNumber("General.Terminal", 1)
+    gmsh.option.setString("Geometry.OCCTargetUnit", "MM")
+    gmsh.model.add("m")
+    _build(gmsh, job["geometry"])
+
+    vols = [t for (_, t) in gmsh.model.getEntities(3)]
+    if not vols:
+        raise RuntimeError("The geometry has no solid bodies (is the file a closed solid?)")
+    if job["geometry"].get("fragment") and len(vols) > 1:
+        # assembly: imprint the bodies on each other. Touching faces become ONE shared face (an "interface"), the
+        # mesh is conformal across it (= bonded), and SPLIT_OFFSET-tagged copies are made later for the
+        # interfaces the study marks as contact / free.
+        gmsh.model.occ.fragment([(3, v) for v in vols], [])
+        gmsh.model.occ.synchronize()
+        vols = [t for (_, t) in gmsh.model.getEntities(3)]
+    names = []
+    for v in vols:
+        nm = (gmsh.model.getEntityName(3, v) or "").split("/")[-1].strip()
+        if not nm or "open cascade" in nm.lower() or "translator" in nm.lower():
+            nm = f"Body {len(names) + 1}"
+        if nm in names:
+            nm = f"{nm} ({len(names) + 1})"
+        names.append(nm)
+
+    # laminate: cut the solid at the ply interfaces (conformal mesh; the output keeps ONE body and the faces of
+    # the uncut solid, plus the ply index of every element)
+    sl = job["geometry"].get("slices") if job.get("mode", "mesh") in ("mesh", "mesh2") else None
+    ply_of = parent = v_orig = None
+    if sl and sl.get("offsets"):
+        if len(vols) != 1:
+            raise RuntimeError("A layup needs a part that is one solid body.")
+        v_orig = vols[0]
+        vols, ply_of, parent = _slice(gmsh, v_orig, sl)
+    vparent = {int(v): int(v_orig) for v in vols} if parent is not None else None
+    vols_out = [v_orig] if parent is not None else None
+    cut = job["geometry"].get("crack_cut") if job.get("mode", "mesh") in ("mesh", "mesh2") else None
+    if cut:
+        if parent is not None:
+            raise RuntimeError("Crack growth and a layup cannot be combined.")
+        vols_out = [int(v) for v in vols]
+        vols, vparent, parent = _cut_plane(gmsh, vols, cut)
+    crack_def = job["geometry"].get("crack_surface") if job.get("mode", "mesh") in ("mesh", "mesh2") else None
+    crack_info = None
+    if crack_def:
+        if parent is not None:
+            raise RuntimeError("A crack in the full model cannot be combined with a layup or a symmetric crack cut.")
+        vols_out = [int(v) for v in vols]
+        vols, vparent, parent, crack_info = _embed_crack(gmsh, vols, crack_def)
+
+    face_body = []
+    for v in vols:
+        _, down = gmsh.model.getAdjacencies(3, v)
+        for f in down:
+            face_body.append((int(f), int(v)))
+
+    size = float(job.get("size", 5.0))
+    mode = job.get("mode", "mesh")
+    if mode in ("tess", "walls"):
+        # tess: coarse surface triangulation for picking/display.  walls: as few triangles as possible on
+        # flat faces (DEM walls - every triangle edge is a potential double contact), curvature-refined.
+        bb = gmsh.model.getBoundingBox(-1, -1)
+        diag = float(np.linalg.norm(np.array(bb[3:]) - np.array(bb[:3])))
+        size = max(diag / (40.0 if mode == "tess" else 2.0), 1e-3)
+    refine = job["geometry"].get("refine") or []
+    if refine and mode in ("mesh", "mesh2"):
+        # local refinement: element size grows from `size` inside the ball to the global size outside
+        fids = []
+        for r in refine:
+            f = gmsh.model.mesh.field.add("Ball")
+            gmsh.model.mesh.field.setNumber(f, "Radius", float(r["radius"]))
+            gmsh.model.mesh.field.setNumber(f, "Thickness", float(r.get("thickness", r["radius"])))
+            gmsh.model.mesh.field.setNumber(f, "VIn", float(r["size"]))
+            gmsh.model.mesh.field.setNumber(f, "VOut", size)
+            for k, c in zip(("XCenter", "YCenter", "ZCenter"), r["center"]):
+                gmsh.model.mesh.field.setNumber(f, k, float(c))
+            fids.append(f)
+        fm = gmsh.model.mesh.field.add("Min")
+        gmsh.model.mesh.field.setNumbers(fm, "FieldsList", fids)
+        gmsh.model.mesh.field.setAsBackgroundMesh(fm)
+        gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
+        job["min_ratio"] = min(float(r["size"]) for r in refine) / size
+    sfield = job.get("size_field") if mode in ("mesh", "mesh2") else None
+    if sfield:
+        # adaptive refinement: the wanted element size is given at the nodes of a previous (linear tetrahedra)
+        # mesh; Gmsh interpolates it as a background field. `size` stays the upper limit.
+        d = np.load(sfield)
+        P, T, H = np.asarray(d["nodes"], float), np.asarray(d["tets"], np.int64)[:, :4], np.asarray(d["h"], float)
+        data = np.hstack([P[T].reshape(len(T), 12), H[T]]).ravel()
+        view = gmsh.view.add("size")
+        gmsh.view.addListData(view, "SS", len(T), data.tolist())
+        fpv = gmsh.model.mesh.field.add("PostView")
+        gmsh.model.mesh.field.setNumber(fpv, "ViewTag", view)
+        gmsh.model.mesh.field.setAsBackgroundMesh(fpv)
+        gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
+        gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
+        job["min_ratio"] = max(float(H.min()) / size, 1e-3)
+        refine = True
+    gmsh.option.setNumber("Mesh.MeshSizeMax", size)
+    gmsh.option.setNumber("Mesh.MeshSizeMin", size * float(job.get("min_ratio", 0.2)))
+    gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0 if sfield else int(job.get("curvature", 12)))
+    if not refine:
+        gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 1)
+    gmsh.option.setNumber("Mesh.Algorithm", 6)
+    gmsh.option.setNumber("Mesh.Algorithm3D", 10)  # HXT, multithreaded
+    gmsh.option.setNumber("Mesh.Optimize", 1)
+    # Deterministic meshing: Gmsh's parallel meshers give a slightly different mesh on every run (found
+    # 2026-12-06: the same box produced two different wall triangulations). One thread -> the same model always
+    # gets the same mesh, so results are reproducible to the last digit.
+    gmsh.option.setNumber("General.NumThreads", 1)
+    for _k in ("Mesh.MaxNumThreads1D", "Mesh.MaxNumThreads2D", "Mesh.MaxNumThreads3D"):
+        gmsh.option.setNumber(_k, 1)
+
+    quad = mode == "mesh2"
+    if quad:
+        gmsh.option.setNumber("Mesh.ElementOrder", 2)
+        gmsh.option.setNumber("Mesh.SecondOrderLinear", 0)      # mid-nodes on the curved CAD faces
+    gmsh.model.mesh.generate(2 if mode in ("tess", "walls") else 3)
+    if mode in ("mesh", "mesh2"):
+        remove_flat_tets(gmsh, quad)
+    crack_front_tags = []
+    if crack_info:
+        # Gmsh's Crack plugin: duplicate the nodes of the crack surface (the open edges on the part's surface and
+        # the kinks included, the front not), re-attach the elements on one side to the copies, and put that side's
+        # triangles on a new surface entity. Checked 2026-12-09: the crack then appears twice among the tets' free
+        # faces and the front stays closed (docs/plan_mixed_mode_crack.md).
+        for c in crack_info["front"]:
+            crack_front_tags += [int(x) for x in gmsh.model.mesh.getNodes(1, c, includeBoundary=True)[0]]
+        pg = gmsh.model.addPhysicalGroup(2, crack_info["faces"])
+        before = {int(t) for _, t in gmsh.model.getEntities(2)}
+        gmsh.plugin.setNumber("Crack", "Dimension", 2)
+        gmsh.plugin.setNumber("Crack", "PhysicalGroup", pg)
+        if crack_info["open"]:
+            gmsh.plugin.setNumber("Crack", "OpenBoundaryPhysicalGroup",
+                                  gmsh.model.addPhysicalGroup(1, crack_info["open"]))
+        gmsh.plugin.run("Crack")
+        side_b = sorted({int(t) for _, t in gmsh.model.getEntities(2)} - before)
+        if not side_b:
+            raise RuntimeError("The crack surface could not be opened (Gmsh Crack plugin made no second side).")
+        host = {}
+        for v in vols:
+            for d, t in gmsh.model.mesh.getEmbedded(3, v):
+                if d == 2:
+                    host[int(t)] = int(v)
+        v0 = host.get(crack_info["faces"][0], int(vols[0]))
+        for f in crack_info["faces"]:
+            face_body.append((int(f), host.get(int(f), v0)))
+            parent[int(f)] = CRACK_A_TAG
+        for f in side_b:
+            face_body.append((int(f), v0))
+            parent[int(f)] = CRACK_B_TAG
+
+    ntags, coords, _ = gmsh.model.mesh.getNodes()
+    ntags = ntags.astype(np.int64)
+    coords = coords.reshape(-1, 3)
+    order = np.argsort(ntags)
+    ntags, coords = ntags[order], coords[order]
+    lookup = {int(t): i for i, t in enumerate(ntags)}
+    idx = np.vectorize(lambda t: lookup[int(t)], otypes=[np.int64])
+    crack_front = np.array(sorted({lookup[t] for t in crack_front_tags}), np.int64) if crack_front_tags else None
+
+    tets, tet_body = [], []
+    if mode in ("mesh", "mesh2"):
+        want, nn = (11, 10) if quad else (4, 4)
+        for v in vols:
+            etypes, _, enodes = gmsh.model.mesh.getElements(3, v)
+            for et, en in zip(etypes, enodes):
+                if et != want:
+                    raise RuntimeError(f"unexpected element type {et} in volume {v}")
+                t = idx(en).reshape(-1, nn)
+                if quad:
+                    t = canonical_tet10(t, coords)
+                tets.append(t)
+                tet_body.append(np.full(len(t), v, dtype=np.int64))
+    tets = np.concatenate(tets) if tets else np.zeros((0, 4), np.int64)
+    tet_body = np.concatenate(tet_body) if tet_body else np.zeros(0, np.int64)
+    if quad and len(tets):
+        n_fix = straighten_invalid_tet10(tets, coords)
+        if n_fix:
+            print(f"Straightened {n_fix} quadratic element(s) whose curved mid-side nodes made them inside out or "
+                  f"flat (their edges are now straight)", flush=True)
+    tet_ply = None
+    if ply_of is not None and sl.get("kind") == "sphere":
+        d = coords[tets[:, :4]].mean(axis=1) - np.asarray(sl["point"], float)
+        tet_ply = np.searchsorted(np.array(sorted(float(x) for x in sl["offsets"])),
+                                  np.linalg.norm(d, axis=1)).astype(np.int64)
+    elif ply_of is not None and sl.get("kind") == "cylinder":
+        ax_n = np.asarray(sl["normal"], float) / np.linalg.norm(sl["normal"])
+        d = coords[tets[:, :4]].mean(axis=1) - np.asarray(sl["point"], float)
+        rad = np.linalg.norm(d - np.outer(d @ ax_n, ax_n), axis=1)
+        tet_ply = np.searchsorted(np.array(sorted(float(x) for x in sl["offsets"])), rad).astype(np.int64)
+    elif ply_of is not None:
+        tet_ply = np.vectorize(lambda v: ply_of[int(v)], otypes=[np.int64])(tet_body)
+    if vparent is not None and len(tet_body):
+        tet_body = np.vectorize(lambda v: vparent[int(v)], otypes=[np.int64])(tet_body)
+
+    # ---- interfaces: faces that belong to two bodies (only in imprinted assemblies)
+    owners = {}
+    for f, v in face_body:
+        owners.setdefault(f, []).append(v)
+    interfaces = [(f, vs[0], vs[1]) for f, vs in owners.items() if len(vs) == 2]
+    split = [int(x) for x in (job["geometry"].get("split_faces") or [])] if mode in ("mesh", "mesh2") else []
+    split_copies = []          # (new face tag, body, triangles) for the second side of each split interface
+    dup = {}                                                 # body -> {old node: new node}
+    if split and len(tets):
+        extra = []
+        nxt = len(coords)
+        for f, a, b in interfaces:
+            if f not in split:
+                continue
+            etypes, _, enodes = gmsh.model.mesh.getElements(2, f)
+            fn, ft = [], []
+            for et, en in zip(etypes, enodes):
+                if et in (2, 9):
+                    e2 = idx(en).reshape(-1, 3 if et == 2 else 6)
+                    fn.append(e2.ravel())
+                    ft.append(e2[:, :3])
+            if not fn:
+                continue
+            m = dup.setdefault(b, {})
+            for n0 in np.unique(np.concatenate(fn)):
+                if int(n0) not in m:
+                    m[int(n0)] = nxt
+                    extra.append(coords[n0])
+                    nxt += 1
+            split_copies.append((f + SPLIT_OFFSET, b, np.vectorize(lambda q, m=m: m[int(q)], otypes=[np.int64])(np.concatenate(ft))))
+            face_body = [(ff, vv) for (ff, vv) in face_body if not (ff == f and vv == b)] + [(f + SPLIT_OFFSET, b)]
+        if extra:
+            coords = np.vstack([coords, np.array(extra)])
+            for b, m in dup.items():
+                sel = np.nonzero(tet_body == b)[0]
+                tb = tets[sel]
+                keys = np.array(list(m.keys()), np.int64)
+                vals = np.array(list(m.values()), np.int64)
+                lut = np.arange(len(coords), dtype=np.int64)
+                lut[keys] = vals
+                tets[sel] = lut[tb]
+
+    tris, tri_face = [], []
+    for f in dict.fromkeys(f for f, _v in face_body if f < SPLIT_OFFSET):
+        if parent is not None and f not in parent:
+            continue                                         # face between two plies: inside the part
+        etypes, _, enodes = gmsh.model.mesh.getElements(2, f)
+        for et, en in zip(etypes, enodes):
+            if et not in (2, 9):
+                continue
+            t = idx(en).reshape(-1, 3 if et == 2 else 6)[:, :3]      # corner triangles for display/picking
+            own = owners.get(f, [])
+            if len(own) == 1 and own[0] in dup:
+                # an outer face of a body whose interface nodes were duplicated: its triangles along the split
+                # edge must use that body's own (duplicated) nodes, or fixtures / loads there hit the other part
+                mm = dup[own[0]]
+                t = np.vectorize(lambda q, mm=mm: mm.get(int(q), int(q)), otypes=[np.int64])(t)
+            tris.append(t)
+            tri_face.append(np.full(len(t), f if parent is None else parent[f], dtype=np.int64))
+    for ftag, _b, t in split_copies:
+        tris.append(t)
+        tri_face.append(np.full(len(t), ftag, dtype=np.int64))
+    tris = np.concatenate(tris) if tris else np.zeros((0, 3), np.int64)
+    tri_face = np.concatenate(tri_face) if tri_face else np.zeros(0, np.int64)
+    if crack_info and len(tets):
+        tris = _reattach_to_tets(tris, tets, coords)
+        # the opened mesh must have no hidden gap: its free element faces are exactly the boundary triangles (outer
+        # faces + both crack faces). A gap inside the part (seen 2026-12-09 with crack pieces facing opposite ways)
+        # would make the solvers compute a different body.
+        from collections import Counter
+        fc = Counter()
+        for a, b, c, d in tets[:, :4]:
+            for tri in ((a, b, c), (a, b, d), (a, c, d), (b, c, d)):
+                fc[tuple(sorted((int(tri[0]), int(tri[1]), int(tri[2]))))] += 1
+        free = {k for k, v in fc.items() if v == 1}
+        bt = {tuple(sorted(int(x) for x in t)) for t in tris}
+        if free != bt:
+            raise RuntimeError(f"Crack: the opened mesh has {len(free - bt)} element faces open inside the part and "
+                               f"{len(bt - free)} surface triangles on no element - the crack surface was not opened "
+                               "consistently (are all crack segments one connected surface?).")
+
+    # Orient boundary triangles outward (volume mesh only): find the tet that
+    # owns each triangle and flip when its normal points toward that tet.
+    if mode in ("mesh", "mesh2") and len(tets):
+        owner = {}
+        for k, (a, b, c, d) in enumerate(tets[:, :4]):
+            for tri, opp in (((a, b, c), d), ((a, b, d), c), ((a, c, d), b), ((b, c, d), a)):
+                owner.setdefault(tuple(sorted(tri)), opp)        # shared (bonded) faces keep their first owner
+        flip = np.zeros(len(tris), bool)
+        for i, (a, b, c) in enumerate(tris):
+            opp = owner.get(tuple(sorted((a, b, c))))
+            if opp is None:
+                continue
+            n = np.cross(coords[b] - coords[a], coords[c] - coords[a])
+            if np.dot(n, coords[opp] - coords[a]) > 0:
+                flip[i] = True
+        tris[flip] = tris[flip][:, [0, 2, 1]]
+    else:
+        # tessellation: orient using the volume centroid as a cheap guess
+        pass
+
+    mprops = occ_mass_props(gmsh)                # exact volume, centre of mass, inertia, area of each solid
+    gmsh.finalize()
+    extra_out = {}
+    if parent is not None:
+        fb = sorted({(int(parent[f]), int(vparent[v])) for f, v in face_body if f in parent})
+        own = {}
+        for f, v in fb:
+            own.setdefault(f, []).append(v)
+        interfaces = [(f, vs[0], vs[1]) for f, vs in own.items() if len(vs) == 2]
+        face_body, vols = fb, vols_out
+        if tet_ply is not None:
+            extra_out["tet_ply"] = tet_ply
+    if crack_front is not None:
+        extra_out["crack_front"] = crack_front
+    if mprops:
+        extra_out["mass_props"] = mass_props_array(mprops, vols, vparent if parent is not None else None)
+    np.savez_compressed(
+        out_path,
+        nodes=coords, node_ids=np.arange(1, len(coords) + 1),
+        tets=tets, tet_body=tet_body, tris=tris, tri_face=tri_face,
+        face_body=np.array(face_body, dtype=np.int64).reshape(-1, 2),
+        bodies=np.array(vols, dtype=np.int64), body_names=np.array(names),
+        interfaces=np.array(interfaces, dtype=np.int64).reshape(-1, 3),
+        **extra_out,
+    )
+
+
+def occ_mass_props(gmsh):
+    """{volume tag: (volume mm3, centre of mass (3,), inertia at the centre of mass for unit density (3, 3) mm^5,
+    surface area mm2)} from the CAD kernel (exact); {} when the model is not an OpenCASCADE one (STL)."""
+    import numpy as _np
+    out = {}
+    try:
+        occ = gmsh.model.occ
+        for _d, v in gmsh.model.getEntities(3):
+            m = float(occ.getMass(3, v))
+            c = _np.array(occ.getCenterOfMass(3, v), float)
+            inertia = _np.array(occ.getMatrixOfInertia(3, v), float).reshape(3, 3)
+            area = float(sum(occ.getMass(2, f) for _dd, f in gmsh.model.getBoundary([(3, v)], oriented=False)))
+            out[int(v)] = (m, c, inertia, area)
+    except Exception:  # noqa: BLE001 - discrete (STL) model: the GUI computes from the surface instead
+        return {}
+    return out
+
+
+def combine_mass_props(parts):
+    """(volume, centre, inertia at the centre, area) of several solids (unit density): parallel-axis theorem."""
+    import numpy as _np
+    M = sum(p[0] for p in parts)
+    if M <= 0:
+        return None
+    c = sum(p[0] * p[1] for p in parts) / M
+    inertia = _np.zeros((3, 3))
+    for m, ci, Ii, _a in parts:
+        d = ci - c
+        inertia += Ii + m * (float(d @ d) * _np.eye(3) - _np.outer(d, d))
+    return M, c, inertia, sum(p[3] for p in parts)
+
+
+def mass_props_array(props, vols, vparent=None):
+    """(B, 14) rows [volume, cx, cy, cz, I00 .. I22, area] in the order of the output bodies; NaN if unknown."""
+    import numpy as _np
+    rows = []
+    for b in vols:
+        parts = [props[v] for v in props if (vparent.get(v) if vparent else v) == b]
+        cm = combine_mass_props(parts) if parts else None
+        rows.append(_np.full(14, _np.nan) if cm is None else
+                    _np.concatenate([[cm[0]], cm[1], cm[2].ravel(), [cm[3]]]))
+    return _np.array(rows, float).reshape(-1, 14)
+
+
+SPLIT_OFFSET = 1000000      # face tag of the second side of a split (contact / free) interface = tag + SPLIT_OFFSET
+
+TET10_EDGES = ((0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3))   # canonical (Abaqus/CalculiX C3D10) order
+
+
+FLAT_GAMMA = 1e-3      # a tet whose inscribed / circumscribed radius ratio (normalised) is below this is flat
+
+
+def flat_tet_count(gmsh) -> int:
+    """Tetrahedra of (almost) zero volume: Gmsh's 'gamma' quality below FLAT_GAMMA."""
+    n = 0
+    for _t, etags, _n in zip(*gmsh.model.mesh.getElements(3)):
+        if len(etags):
+            n += int((np.asarray(gmsh.model.mesh.getElementQualities(etags, "gamma")) < FLAT_GAMMA).sum())
+    return n
+
+
+def remove_flat_tets(gmsh, quad):
+    """HXT can leave a flat 'sliver' whose four nodes all lie on the boundary, which the standard optimiser does not
+    move (found 2026-12-10 on NAFEMS LE10: a 20 mm band face, one tet of volume 1.7e-9 mm3 - CalculiX 'nonpositive
+    jacobian', Elmer 'degenerate element', Kratos element check; scikit-fem and FEniCSx ignore it). Netgen's optimiser
+    removes it; meshes without one are left exactly as they were. Raises if any remain."""
+    n0 = flat_tet_count(gmsh)
+    if not n0:
+        return 0
+    if quad:
+        gmsh.model.mesh.setOrder(1)
+    gmsh.model.mesh.optimize("Netgen")
+    n1 = flat_tet_count(gmsh)
+    if quad:
+        gmsh.model.mesh.setOrder(2)
+    if n1:
+        # Netgen could not move it (the explicit mesher's unbonded slabs, 2026-12-10): mesh the volume again with the
+        # Delaunay algorithm, which did not make the sliver there
+        gmsh.model.mesh.clear()
+        gmsh.option.setNumber("Mesh.Algorithm3D", 1)
+        gmsh.model.mesh.generate(3)
+        n1 = flat_tet_count(gmsh)
+        print(f"Meshed again with the Delaunay algorithm: {n0} flat element(s) from the first mesh, {n1} now",
+              flush=True)
+    else:
+        print(f"Removed {n0} flat (zero-volume) element(s) with the Netgen optimiser", flush=True)
+    if n1:
+        raise RuntimeError(f"The mesh still has {n1} flat (zero-volume) element(s) after optimisation. Try another "
+                           "element size, or a curvature-based mesh.")
+    return n0
+
+
+def straighten_invalid_tet10(tets, coords, ratio=0.02, passes=4):
+    """Quadratic tets that a mid-side node pulled onto a curved CAD face turned inside out (or nearly flat) - CalculiX
+    'nonpositive jacobian', Elmer 'degenerate 3D element', Kratos' element check (found 2026-12-10 on NAFEMS LE10):
+    their mid-side nodes go back to the edge midpoints, which is always valid for a valid linear tet. The Jacobian
+    determinant is checked at the 10 nodes and the 4 integration points of a C3D10; 'bad' = below `ratio` of the
+    straight element's value or of the other sign. coords is changed in place; returns the number of elements fixed."""
+    from ..modules.structural.stress import _dN10
+    g1, g2 = 0.1381966011250105, 0.5854101966249685
+    pts = [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (.5, 0, 0), (.5, .5, 0), (0, .5, 0), (0, 0, .5), (.5, 0, .5),
+           (0, .5, .5), (g1, g1, g1), (g2, g1, g1), (g1, g2, g1), (g1, g1, g2)]
+    dN = [_dN10(*p) for p in pts]
+    c = tets[:, :4]
+    fixed = np.zeros(len(tets), bool)
+    for _ in range(passes):
+        X = coords[tets]
+        lin = np.einsum("mi,mi->m", X[:, 1] - X[:, 0], np.cross(X[:, 2] - X[:, 0], X[:, 3] - X[:, 0]))
+        sgn = np.sign(lin)
+        bad = np.zeros(len(tets), bool)
+        for d in dN:
+            det = np.linalg.det(np.einsum("mia,ib->mab", X, d))
+            bad |= det * sgn <= ratio * np.abs(lin)
+        bad &= ~fixed
+        if not bad.any():
+            break
+        for k, (a, b) in enumerate(TET10_EDGES):
+            coords[tets[bad, 4 + k]] = 0.5 * (coords[c[bad, a]] + coords[c[bad, b]])
+        fixed |= bad
+    return int(fixed.sum())
+
+
+def canonical_tet10(t, coords):
+    """Reorder the 6 mid-edge nodes of each 10-node tet into TET10_EDGES order.
+
+    Solvers disagree on mid-node numbering; instead of trusting a remembered convention,
+    each mid node is matched to the corner pair whose midpoint it is closest to. Raises if a
+    mid node cannot be matched uniquely (badly curved element)."""
+    t = np.asarray(t)
+    out = t.copy()
+    P = coords
+    c = t[:, :4]
+    mids = t[:, 4:]
+    mp = np.stack([(P[c[:, a]] + P[c[:, b]]) / 2 for a, b in TET10_EDGES], axis=1)     # (M, 6 edges, 3)
+    d = np.linalg.norm(P[mids][:, :, None, :] - mp[:, None, :, :], axis=3)           # (M, 6 mids, 6 edges)
+    pick = np.argmin(d, axis=1)                                                       # (M, 6): mid for each edge
+    srt = np.sort(pick, axis=1)
+    if not np.all(srt == np.arange(6)):
+        bad = int(np.nonzero(~np.all(srt == np.arange(6), axis=1))[0][0])
+        raise RuntimeError(f"cannot order mid-nodes of element {bad}")
+    out[:, 4:] = np.take_along_axis(mids, pick, axis=1)
+    return out
+
+
+# ---------------------------------------------------------------- parent side
+class MeshData:
+    def __init__(self, path: str):
+        with np.load(path, allow_pickle=False) as _npz:      # read everything, then release the file
+            z = {k: _npz[k] for k in _npz.files}
+        self.nodes = z["nodes"]
+        self.tets = z["tets"]
+        self.tet_body = z["tet_body"]
+        # interfaces of an imprinted assembly: rows (shared face, body A, body B)
+        self.interfaces = z["interfaces"] if "interfaces" in z else np.zeros((0, 3), np.int64)
+        self.tris = z["tris"]
+        self.tri_face = z["tri_face"]
+        self.face_body = z["face_body"]
+        self.bodies = [int(b) for b in z["bodies"]]
+        self.body_names = [str(s) for s in z["body_names"]]
+        self.path = path
+        # laminate: ply index (0 = first ply of the layup) of every tetrahedron; None = no layup
+        self.tet_ply = z["tet_ply"] if "tet_ply" in z else None
+        # full-model crack (geometry["crack_surface"]): node ids on the front (shared by both crack faces); the two
+        # faces are the face tags CRACK_A_TAG / CRACK_B_TAG
+        self.crack_front = z["crack_front"] if "crack_front" in z else None
+        self.mass_props = z["mass_props"] if "mass_props" in z else None     # (B, 14), see mass_props_array
+        # hexahedral meshes (core.hexmesh): 27-node bricks + 9-node boundary quads; tets is then empty
+        self.is_hex = "hexes" in z
+        if self.is_hex:
+            self.hexes, self.hex_body, self.hex_ref = z["hexes"], z["hex_body"], z["hex_ref"]
+            self.quads, self.quad_face, self.quad_ref = z["quads"], z["quad_face"], z["quad_ref"]
+            self.structured = bool(z["structured"])
+
+    def face_quads(self, faces) -> np.ndarray:
+        """(K, 9) boundary quadrilaterals of the faces (hex meshes)."""
+        return self.quads[np.isin(self.quad_face, list(faces))]
+
+    def face_all_nodes(self, faces) -> np.ndarray:
+        """Every node on the faces: corners and, for second-order meshes, the mid-side / centre nodes."""
+        if self.is_hex:
+            return np.unique(self.face_quads(faces).ravel())
+        return self.face_nodes(faces)
+
+    @property
+    def faces(self):
+        return sorted(set(int(f) for f in self.face_body[:, 0]))
+
+    def face_nodes(self, faces) -> np.ndarray:
+        m = np.isin(self.tri_face, list(faces))
+        return np.unique(self.tris[m].ravel())
+
+    def face_tris(self, faces) -> np.ndarray:
+        return self.tris[np.isin(self.tri_face, list(faces))]
+
+    def face_area(self, faces) -> float:
+        t = self.face_tris(faces)
+        if len(t) == 0:
+            return 0.0
+        p = self.nodes
+        return float(0.5 * np.linalg.norm(np.cross(p[t[:, 1]] - p[t[:, 0]], p[t[:, 2]] - p[t[:, 0]]), axis=1).sum())
+
+    def face_centroid(self, f) -> np.ndarray:
+        t = self.face_tris([f])
+        return self.nodes[t].reshape(-1, 3).mean(axis=0)
+
+    def find_face(self, point, body=None) -> int:
+        """Face whose centroid is nearest to point (handy for scripts/tests)."""
+        best, bd = -1, np.inf
+        for f in self.faces:
+            if body is not None and self.body_of_face(f) != body:
+                continue
+            d = np.linalg.norm(self.face_centroid(f) - np.asarray(point, float))
+            if d < bd:
+                best, bd = f, d
+        return best
+
+    def body_of_face(self, f) -> int:
+        m = self.face_body[:, 0] == f
+        return int(self.face_body[m, 1][0]) if m.any() else -1
+
+    def body_nodes(self, body) -> np.ndarray:
+        return np.unique(self.tets[self.tet_body == body].ravel())
+
+    @property
+    def quadratic(self):
+        return self.tets.shape[1] == 10
+
+    def summary(self):
+        if getattr(self, "is_hex", False):
+            return (f"{len(self.nodes):,} nodes, {len(self.hexes):,} hexahedra "
+                    f"({'structured' if self.structured else 'subdivided'}), {len(self.bodies)} bodies")
+        if len(self.tets) == 0:
+            return f"{len(self.bodies)} bodies, {len(self.faces)} faces"
+        return f"{len(self.nodes):,} nodes, {len(self.tets):,} elements, {len(self.bodies)} bodies"
+
+
+MAX_TETS = 1_500_000        # more than this is refused before meshing (memory and hours on a workstation)
+
+
+def estimate_tets(tess, size: float) -> float:
+    """Rough number of tetrahedra a uniform mesh of element size `size` (mm) would have: volume / (size^3 / 8.5).
+    The volume comes from the picking tessellation (divergence theorem); if its triangles are not consistently
+    oriented the bounding box is used instead (an overestimate)."""
+    P, T = np.asarray(tess.nodes, float), np.asarray(tess.tris)
+    bb = float(np.prod(np.maximum(P.max(0) - P.min(0), 1e-12)))
+    if len(T) == 0 or size <= 0:
+        return 0.0
+    a, b, c = P[T[:, 0]], P[T[:, 1]], P[T[:, 2]]
+    vol = abs(float(np.einsum("ij,ij->i", a - P.mean(0), np.cross(b - P.mean(0), c - P.mean(0))).sum()) / 6.0)
+    if vol < 1e-3 * bb or vol > bb:
+        vol = bb
+    return 8.5 * vol / size ** 3
+
+
+def size_for(tess, n_tets: float = MAX_TETS) -> float:
+    """Smallest uniform element size (mm) that stays within n_tets tetrahedra."""
+    return (estimate_tets(tess, 1.0) / n_tets) ** (1.0 / 3.0)
+
+
+def run_mesher(geometry: dict, mode: str, size: float, min_ratio: float, out_dir: str,
+               log=None, size_field: str | None = None, curvature: int = 12) -> MeshData:
+    """size_field: path of an .npz with nodes (N, 3), tets (M, >= 4) and h (N,) = wanted element size at those
+    nodes (adaptive refinement); `size` is then the upper limit. curvature: elements per full circle on curved
+    faces (SOLIDWORKS 'min number of elements in a circle'); 0 = sizes not taken from curvature (Standard mesh)."""
+    os.makedirs(out_dir, exist_ok=True)
+    job = os.path.join(out_dir, f"{mode}_job.json")
+    out = os.path.join(out_dir, f"{mode}.npz")
+    with open(job, "w", encoding="utf-8") as fh:
+        json.dump({"geometry": geometry, "mode": mode, "size": size, "min_ratio": min_ratio,
+                   "size_field": size_field, "curvature": int(curvature)}, fh)
+    if os.path.exists(out):
+        os.remove(out)
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    p = subprocess.run([sys.executable, "-m", "solverstudio.core.mesher", job, out],
+                       capture_output=True, text=True, creationflags=flags,
+                       cwd=os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    if log:
+        notes = [l for l in p.stdout.splitlines() if "sliver" in l]
+        log("\n".join(notes + [p.stdout[-4000:]]))
+    if p.returncode != 0 or not os.path.exists(out):
+        from impactstudio.mesher import child_error
+        raise RuntimeError("Meshing failed: " + child_error(p.stderr or p.stdout))
+    return MeshData(out)
+
+
+if __name__ == "__main__":
+    _child(sys.argv[1], sys.argv[2])

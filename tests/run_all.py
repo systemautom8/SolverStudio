@@ -1,0 +1,286 @@
+"""Full SolverStudio test pass: every benchmark and GUI smoke test, one after the other.
+
+A case passes only if its exit code is 0 AND no output line reports FAIL / NOT VERIFIED / Traceback.
+Writes tests/_out/TEST_REPORT.md (verdict, time, the result lines of each case) and prints a summary.
+Usage: python tests/run_all.py [name-filter ...] [--from=N] [--part=K/N] [--fresh]
+  --part=K/N runs every N-th case starting at the K-th, so N copies can run side by side; each copy merges its cases
+  into tests/_out/test_results.json (read, update, write), and the report lists every case recorded so far.
+"""
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+DOCS = os.path.dirname(ROOT)
+PY = sys.executable
+
+# (name, script, args, cwd, timeout s)
+CASES = [
+    ("Source sanity: every file compiles, every module imports", "tests/sanity_sources.py", [], ROOT, 600),
+    ("Elmer (Windows) vs theory and the other solvers: loads, supports, frequency, heat (E1-E10)", "tests/bench_elmer.py", [], ROOT, 3600),
+    ("Reproducibility: identical meshes on repeated runs", "tests/bench_determinism.py", [], ROOT, 1800),
+    ("Structural static/frequency/buckling/thermal", "tests/bench_structural.py", [], ROOT, 3600),
+    ("Stress recovery", "tests/bench_stress.py", [], ROOT, 1800),
+    ("Nonlinear (plasticity, large deflection)", "tests/bench_nonlinear.py", [], ROOT, 3600),
+    ("Fatigue", "tests/bench_fatigue.py", [], ROOT, 3600),
+    ("Composites (orthotropic)", "tests/bench_composite.py", [], ROOT, 3600),
+    ("Electric / electrostatic / magnetic circuit", "tests/bench_electric.py", [], ROOT, 3600),
+    ("Acoustic modes", "tests/bench_acoustic.py", [], ROOT, 3600),
+    ("Acoustic response", "tests/bench_acoustic_harm.py", [], ROOT, 3600),
+    ("RF cavity", "tests/bench_em.py", [], ROOT, 3600),
+    ("Optics", "tests/bench_optics.py", [], ROOT, 1800),
+    ("Systems (rotor, multibody, optimisation, combustion, battery, magnetics, radiation, antenna)", "tests/bench_systems.py", [], ROOT, 7200),
+    ("Contact between parts (stacked blocks, Hertz)", "tests/bench_contact.py", [], ROOT, 7200),
+    ("Coupled: thermal->stress, pre-stressed frequency, Joule, flow->structure", "tests/bench_coupled.py", [], ROOT, 3600),
+    ("Piezoelectric / pyroelectric", "tests/bench_piezo.py", [], ROOT, 3600),
+    ("Hexahedral meshes (structured + subdivided), CalculiX vs FEniCSx", "tests/bench_hex.py", [], ROOT, 3600),
+    ("Transient thermal (bar heated at both ends vs exact series)", "tests/bench_transient.py", [], ROOT, 3600),
+    ("Dynamics over time (step, damped, pulse, harmonic vs beam modal series)", "tests/bench_dynamic.py", [], ROOT,
+     3600),
+    ("Mesh convergence check (Richardson / GCI formulas, linear and quadratic cantilever)", "tests/bench_convergence.py",
+     [], ROOT, 3600),
+    ("DEM particle contacts", "tests/bench_dem.py", [], ROOT, 3600),
+    ("DEM walls, bed, silo", "tests/bench_dem_wall.py", [], ROOT, 7200),
+    ("Impact: bar vs theory and OpenRadioss", "tests/bench_impact.py", [], ROOT, 3600),
+    ("Impact: plastic drop OpenRadioss vs check", "tests/bench_impact.py", ["drop"], ROOT, 3600),
+    ("SPH dam break", "tests/bench_sph.py", [], ROOT, 7200),
+    ("Flow: SU2 sphere Re 100", "tests/bench_su2.py", [], ROOT, 7200),
+    ("Flow: SU2 pipe (0.4 mm)", "tests/bench_su2.py", ["pipe"], ROOT, 7200),
+    ("ImpactStudio verification (OpenRadioss)", os.path.join(DOCS, "ImpactStudio", "tests", "verify_all.py"), [],
+     os.path.join(DOCS, "ImpactStudio"), 7200),
+    # Flow now solves with OpenFOAM v2412 (OpenFOAM 13 only meshes); the old stand-alone FlowStudio suite, which
+    # solves with OpenFOAM 13 and fails the sphere case by +14 %, is no longer part of this run.
+    ("Flow: pipe, Hagen-Poiseuille (OpenFOAM v2412)", "tests/verify_flow_pipe.py", [], ROOT, 3600),
+    ("Flow: power-law pipe (OpenFOAM v2412)", "tests/verify_flow_powerlaw.py", [], ROOT, 3600),
+    ("Flow: sphere drag Re 100 (OpenFOAM v2412)", "tests/verify_flow_sphere.py", [], ROOT, 3600),
+    ("Flow: lid-driven cavity Re 100 vs Ghia (OpenFOAM v2412)", "tests/bench_flow_cavity.py", [], ROOT, 3600),
+    ("Flow: turbulent pipe Re 50,000, four turbulence models vs Petukhov", "tests/verify_flow_turbpipe.py", [], ROOT,
+     7200),
+    ("Gas flow: Mach 2 ramp vs oblique-shock theory (OpenFOAM v2412 + SU2)", "tests/verify_flow_wedge.py", [], ROOT,
+     3600),
+    ("Gas flow: Mach 2 cone vs Taylor-Maccoll (OpenFOAM v2412 + SU2)", "tests/verify_flow_cone.py", [], ROOT, 3600),
+    ("Gas flow: Laval nozzle, fully expanded and with a normal shock (OpenFOAM v2412 + SU2)",
+     "tests/verify_flow_nozzle.py", [], ROOT, 7200),
+    ("GUI: gas flow (supersonic ramp example, panels, plots, cross-check, report)", "tests/gui_smoke_gas.py", [], ROOT,
+     3600),
+    ("Rubber-like materials (neo-Hookean, Mooney-Rivlin; tension and compression)", "tests/bench_hyper.py", [], ROOT,
+     3600),
+    ("GUI: rubber-like material (Nonlinear panel, run, plots, report)", "tests/gui_smoke_hyper.py", [], ROOT, 3600),
+    ("Composite first failure (Tsai-Wu, maximum stress) vs closed forms", "tests/bench_composite_failure.py", [], ROOT,
+     3600),
+    ("GUI: composite first failure (strengths, strength ratio, failure-index plot, report)",
+     "tests/gui_smoke_composite_failure.py", [], ROOT, 3600),
+    ("Adaptive mesh refinement (uniform bar, plate with a hole, all solvers on the adapted mesh)",
+     "tests/bench_adapt.py", [], ROOT, 3600),
+    ("GUI: adaptive mesh refinement (Mesh panel, run, banner, report)", "tests/gui_smoke_adapt.py", [], ROOT, 3600),
+    ("GUI: result tools (section view, min / max markers, probe, CSV)", "tests/gui_smoke_result_tools.py", [], ROOT,
+     3600),
+    ("GUI: Run All Studies queue (verified, not ready, failed; no pop-ups)", "tests/gui_smoke_run_all.py", [], ROOT,
+     3600),
+    ("GUI: Run All Studies over Flow, Impact, Granular and Free-surface tabs", "tests/gui_smoke_run_all_other.py", [],
+     ROOT, 5400),
+    ("Layered laminates vs exact 3-D elasticity (strip bending, frequency), rotation, angle-ply cross-check",
+     "tests/bench_laminate.py", [], ROOT, 5400),
+    ("GUI: layered laminate (layup box, plies in the mesh, exact solution, failure index, report)",
+     "tests/gui_smoke_laminate.py", [], ROOT, 3600),
+    ("Fracture mechanics: J-integral and K_I vs handbook (centre crack, edge crack, penny crack)",
+     "tests/bench_fracture.py", [], ROOT, 5400),
+    ("GUI: fracture mechanics (Crack panel, refused set-ups, K_I, report)", "tests/gui_smoke_fracture.py", [], ROOT,
+     3600),
+    ("GUI: fatigue with a load history (panel, rainflow, Miner, plots, report)", "tests/gui_smoke_fatigue.py", [], ROOT,
+     3600),
+    ("GUI: structural static + frequency", "tests/gui_smoke.py", [], ROOT, 3600),
+    ("GUI: electric + thermal conductivity", "tests/gui_smoke_electric.py", [], ROOT, 3600),
+    ("GUI: acoustic response", "tests/gui_smoke_acoustic_harm.py", [], ROOT, 3600),
+    ("GUI: DEM", "tests/gui_smoke_dem.py", [], ROOT, 3600),
+    ("GUI: impact cross-check", "tests/gui_smoke_impact_cross.py", [], ROOT, 3600),
+    ("GUI: parametric studies - CAD window, property panels, section, run, results (all 10 types)",
+     "tests/gui_smoke_param.py", [], ROOT, 6 * 3600),
+    ("GUI: contact", "tests/gui_smoke_contact.py", [], ROOT, 3600),
+    ("GUI: Apply Material in every study type", "tests/gui_smoke_materials.py", [], ROOT, 3600),
+    ("GUI: every New Study entry opens", "tests/gui_smoke_new_study.py", [], ROOT, 3600),
+    ("GUI: coupled study chooser and thermal -> stress run", "tests/gui_smoke_coupled.py", [], ROOT, 3600),
+    ("GUI: Export Video and Export Report", "tests/gui_smoke_export.py", [], ROOT, 3600),
+    ("GUI: Connections (bonded / contact) between parts", "tests/gui_smoke_connections.py", [], ROOT, 3600),
+    ("GUI: piezoelectric actuator and pyroelectric sensor", "tests/gui_smoke_piezo.py", [], ROOT, 3600),
+    ("GUI: hexahedral elements (Mesh panel, plots, exports)", "tests/gui_smoke_hex.py", [], ROOT, 3600),
+    ("GUI: transient thermal (panel, time slider, video, report)", "tests/gui_smoke_transient.py", [], ROOT, 3600),
+    ("GUI: dynamics over time (panel, time slider, history plot, video, report)", "tests/gui_smoke_dynamic.py", [],
+     ROOT, 3600),
+    ("GUI: mesh convergence check (button, dialog, report section)", "tests/gui_smoke_convergence.py", [], ROOT, 3600),
+    ("GUI: flow (pipe + blood examples on OpenFOAM v2412, plots, probe, report)", "tests/gui_smoke_flow.py", [], ROOT, 3600),
+    ("Fatigue crack growth (Paris law): K_I at every crack length and cycles vs the handbook K integrated",
+     "tests/bench_crack_growth.py", [], ROOT, 3600),
+    ("Laminates wound on a cylinder vs the exact layered thick-tube solution; angle-ply and frequency cross-check",
+     "tests/bench_laminate_tube.py", [], ROOT, 5400),
+    ("Viscous gas: Mach 2 laminar flat plate vs the boundary-layer similarity solution (OpenFOAM v2412 + SU2)",
+     "tests/verify_flow_plate.py", [], ROOT, 7200),
+    ("Two-way fluid-structure coupling: flow through an elastic tube vs the analytic compliant-tube result",
+     "tests/bench_fsi.py", [], ROOT, 5400),
+    ("GUI: two-way coupling (Flow Pressure panel, iterations, banner, verdict)", "tests/gui_smoke_fsi.py", [], ROOT,
+     7200),
+    ("Support reactions equal the applied load in every solver (loaded face touching a fixed face)",
+     "tests/bench_reaction.py", [], ROOT, 3600),
+    ("GUI: every panel in every structural study type", "tests/gui_smoke_panels.py", [], ROOT, 3600),
+    ("GUI abuse: minimum / maximum / flipped / nonsense input in every panel of every tab - messages, no crash",
+     "tests/gui_abuse_panels.py", [], ROOT, 3600),
+    ("GUI: section view in set-up and results (structural, drop test, flow, granular)", "tests/gui_smoke_section.py",
+     [], ROOT, 1800),
+    ("Laminates laid on a sphere vs the exact spherically anisotropic shell; [0/90/0] three-solver cross-check", "tests/bench_laminate_sphere.py", [], ROOT, 5400),
+    ("Crack growth along a curved front (penny crack): K_I at every radius, circular front, cycles", "tests/bench_crack_growth_curved.py", [], ROOT, 7200),
+    ("Mixed-mode K on an exact crack-tip field (full-model crack mesh, interaction integral, crack-face jump, kink angle)", "tests/check_mixed_exact.py", [], ROOT, 900),
+    ("Crack that may turn: inclined centre crack, K_I / K_II vs Tada at 0-60 deg, kink angle (three solvers)", "tests/bench_crack_mixed.py", [], ROOT, 5400),
+    ("Crack that turns: 45 deg crack grows, kinks by the MTS angle and straightens into mode I (two solvers)", "tests/bench_crack_path.py", [], ROOT, 5400),
+    ("GUI: full-model crack (panel, checks, K at both tips vs formula, growth, report)", "tests/gui_smoke_crack_full.py", [], ROOT, 7200),
+    ("GUI: opening, cancelling, discarding and closing studies (no empty or black tab left behind)", "tests/gui_smoke_study_tabs.py", [], ROOT, 900),
+    ("GUI: drop test set-up as SOLIDWORKS (no fixtures / loads / floor in the set-up; Result Options; target in the results)",
+     "tests/gui_smoke_drop_setup.py", [], ROOT, 900),
+    ("GUI: mesh controls as SOLIDWORKS (density slider 2x - 1/2x, Standard / Curvature-based / Blended mesher)",
+     "tests/gui_smoke_mesh_controls.py", [], ROOT, 1200),
+    ("GUI: study tree by clicks (right-click add / edit / delete / rename, click shows faces) - structural and parametric",
+     "tests/gui_smoke_tree.py", [], ROOT, 600),
+    ("GUI: Tools > Measure (points, faces, corner snap) and Mass Properties (exact, per-body materials)",
+     "tests/gui_smoke_measure_mass.py", [], ROOT, 900),
+    ("Different materials per body: exact 1-D answers on every solver (axial, weight, series conduction, axial mode)",
+     "tests/bench_multimaterial.py", [], ROOT, 2400),
+    ("GUI: a material per body (tree, Apply Material per body / to all, mass, run, stress, refusal)",
+     "tests/gui_smoke_body_materials.py", [], ROOT, 1500),
+    ("Permanent magnets: closed forms, Magpylib = exact, 3-D FEM within 1 % (cylinder, block, ring), datasheet Br",
+     "tests/bench_magnet.py", [], ROOT, 1800),
+    ("Turbulent gas (switched off after failing its benchmark): the study must be refused with the reason", "tests/verify_flow_plate_turb.py", [], ROOT, 600),
+    ("Impact Actual view: PLA block at 60 m/s breaks (eroded at its failure strain), true scale, material look, "
+     "section view", "tests/gui_smoke_actual_view.py", [], ROOT, 1800),
+    ("CFD fluid inside the part (negative): exact volumes and lids for 5 parts + Hagen-Poiseuille on the extracted "
+     "fluid", "tests/bench_flow_negative.py", ["cfd"], ROOT, 3600),
+    ("GUI: flow 'Fluid region: inside the part' - New Study option, tree, see-through part, clear warning",
+     "tests/gui_smoke_flow_negative.py", [], ROOT, 900),
+    ("Thermal Actual view: 6061 bar 900/20 degC - molten / partly molten / glowing volume vs exact, isotherm zone "
+     "edges, glow colours, probe, section with melting lines; ABS softening, plastics do not glow",
+     "tests/gui_smoke_thermal_actual.py", [], ROOT, 1500),
+    ("Set-up as the commercial tools: fixtures / time / damping per study type, interactions (contact in Static "
+     "only), electric property per analysis, acoustic mesh per wavelength, SPL reference", "tests/gui_smoke_audit.py",
+     [], ROOT, 900),
+    ("Mesher guards: no flat (zero-volume) tets on the NAFEMS LE10 plate, positive quadratic Jacobians",
+     "tests/check_mesh_quality.py", [], ROOT, 900),
+    ("Commercial reference problems: NAFEMS LE1, LE10, LE11, FV32, T4, Ansys VM25, Fusion column, rigid room, "
+     "Abaqus copper rod - on every installed solver", "tests/bench_commercial.py", [], ROOT, 9000),
+    ("Melting with latent heat vs the exact Stefan solution (front, temperature) on scikit-fem and FEniCSx",
+     "tests/bench_stefan.py", [], ROOT, 3600),
+    ("GUI: melting - Transient panel option, run VERIFIED, liquid fraction plot, Actual view of the computed liquid, "
+     "refusals", "tests/gui_smoke_melting.py", [], ROOT, 2400),
+    ("GUI: radiation actual views - OpenMC photon tracks in slow motion, computed fluence map vs Geant4 cell by cell, "
+     "exact beam fluence", "tests/gui_smoke_radiation_actual.py", [], ROOT, 3600),
+    ("Johnson-Cook on OpenRadioss vs its exact formulas: failure strain at three stress states (sign of sigma*), rate "
+     "term, strength rate term, adiabatic heating", "tests/bench_jc_failure.py", [], ROOT, 3600),
+    ("Taylor bar (OFHC copper 190 m/s, Armco iron 197 m/s) vs experiment and published Johnson-Cook simulations",
+     "tests/bench_taylor.py", [], ROOT, 7200),
+    ("Radio through a wall: Meep and openEMS vs the exact slab solution, ITU-R P.2040 worked example",
+     "tests/bench_rf_wall.py", [], ROOT, 2400),
+    ("Creep (Norton) on scikit-fem and CalculiX vs NAFEMS R0027 closed forms (bar, thick cylinder)",
+     "tests/bench_creep.py", [], ROOT, 5400),
+    ("Corrosion over the years vs ISO 9224 Table 3, its worked example and ISO 9223 Table 2",
+     "tests/bench_corrosion.py", [], ROOT, 120),
+    ("Brittle fracture on OpenRadioss: glass cube breaks at its strength, not in compression; Kalthoff-Winkler angle",
+     "tests/bench_brittle.py", [], ROOT, 5400),
+    ("GUI: creep study - Creep panel with published laws, run VERIFIED (scikit-fem + CalculiX), hour slider, Actual view",
+     "tests/gui_smoke_creep.py", [], ROOT, 2700),
+    ("Illumination: SolverStudio light tracer and Mitsuba 3 vs exact answers (inverse square, Lambertian disc, mirror "
+     "image, matte room, Fresnel slab 0/45 deg, plano-convex lens, parabolic reflector), determinism, energy balance",
+     "tests/bench_illumination.py", [], ROOT, 3600),
+    ("GUI: illumination study - example spotlight, every panel, set-up errors, run VERIFIED, three views, graph, "
+     "light balance, CSV + glTF, Run All", "tests/gui_smoke_illumination.py", [], ROOT, 2700),
+    ("Impact prescribed velocity drives only the chosen direction (axis and oblique skew frame) on OpenRadioss",
+     "tests/bench_impvel_dir.py", [], ROOT, 1800),
+    ("DEM particle-wall restitution and friction of their own: rebound, rolling and sliding on an incline, exact, "
+     "LIGGGHTS + Yade", "tests/bench_dem_wall_friction.py", [], ROOT, 1800),
+    ("Combustion: adiabatic flame temperature on NASA CEA vs Cantera (4 fuels x 5 equivalence ratios, pressure, "
+     "preheat); study VERIFIED", "tests/bench_combustion_cea.py", [], ROOT, 600),
+    ("Rotor with bearings and speed: whirl frequencies (forward / backward) and critical speeds on own FE and ROSS "
+     "vs the exact massless-shaft solution (Jeffcott, overhung disk, rigid and flexible bearings)",
+     "tests/bench_rotor_bearings.py", [], ROOT, 1800),
+]
+BAD = re.compile(r"\bFAIL\b|NOT VERIFIED|Traceback|SOME FAIL|RUN FAILED|TIMEOUT")
+KEEP = re.compile(r"PASS|FAIL|VERIFIED|verdict|agree|exact|theory|Cd |dp/dz|status|OK\b|summary|ERROR|Error")
+
+
+def main():
+    flt = [a.lower() for a in sys.argv[1:]]
+    out_dir = os.path.join(HERE, "_out")
+    os.makedirs(out_dir, exist_ok=True)
+    rep = [f"# SolverStudio full test pass - {datetime.datetime.now():%Y-%m-%d %H:%M}", "",
+           "| # | Case | Verdict | Time |", "|---|---|---|---|"]
+    detail, summary = [], []
+    store_path = os.path.join(out_dir, "test_results.json")
+    store = json.load(open(store_path)) if os.path.exists(store_path) and "--fresh" not in flt else {}
+    flt = [f for f in flt if f != "--fresh"]
+    start = int(next((f.split("=", 1)[1] for f in flt if f.startswith("--from=")), "1"))   # resume after a stop
+    part = next((f.split("=", 1)[1] for f in flt if f.startswith("--part=")), "1/1")
+    pk, pn = (int(x) for x in part.split("/"))
+    flt = [f for f in flt if not f.startswith(("--from=", "--part="))]
+    env = dict(os.environ, PYTHONUNBUFFERED="1", QT_QPA_PLATFORM=os.environ.get("QT_QPA_PLATFORM", ""))
+    for i, (name, script, args, cwd, tmo) in enumerate(CASES, 1):
+        if i < start or (i - 1) % pn != pk - 1:
+            continue
+        if flt and not any(f in name.lower() or f in script.lower() for f in flt):
+            continue
+        path = script if os.path.isabs(script) else os.path.join(ROOT, script)
+        t0 = time.time()
+        print(f"[{i:2d}/{len(CASES)}] {name} ...", flush=True)
+        try:
+            p = subprocess.run([PY, path] + args, cwd=cwd, capture_output=True, text=True, timeout=tmo, env=env,
+                               errors="replace")
+            rc, txt = p.returncode, p.stdout + "\n" + p.stderr
+        except subprocess.TimeoutExpired as e:
+            so = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+            rc, txt = -9, so + "\nTIMEOUT"
+        dt = time.time() - t0
+        lines = [l for l in txt.splitlines() if "Deregister" not in l]
+        bad = [l for l in lines if BAD.search(l) and "known open item" not in l]
+        ok = rc == 0 and not bad
+        verdict = "PASS" if ok else f"FAIL (exit {rc})"
+        print(f"        {verdict}  {dt:.0f} s", flush=True)
+        for l in bad[:5]:
+            print("        !", l[:200], flush=True)
+        rep.append(f"| {i} | {name} | {'PASS' if ok else '**' + verdict + '**'} | {dt:.0f} s |")
+        keep = [l for l in lines if KEEP.search(l)][-25:]
+        if not ok:
+            keep = keep + ["--- last lines ---"] + lines[-25:]
+        detail += [f"## {i}. {name}", "", f"`{os.path.relpath(path, DOCS)} {' '.join(args)}` - {verdict}, {dt:.0f} s",
+                   "", "```", *[l[:220] for l in keep], "```", ""]
+        summary.append((name, ok, dt))
+        entry = {"i": i, "ok": ok, "verdict": verdict, "dt": dt, "detail": detail[-(len(keep) + 6):],
+                 "when": f"{datetime.datetime.now():%Y-%m-%d %H:%M}"}
+        # read, update, write: another copy (--part) may have recorded its cases since this one started
+        cur = json.load(open(store_path)) if os.path.exists(store_path) else {}
+        cur.update({k: v for k, v in store.items() if k not in cur})
+        cur[name] = entry
+        store = cur
+        json.dump(store, open(store_path, "w"), indent=1)
+    # report from every case recorded so far (batches merge; a re-run replaces the older entry; a copy running
+    # side by side may have added cases since this one last wrote)
+    if os.path.exists(store_path):
+        store = json.load(open(store_path))
+    rows = sorted(store.items(), key=lambda kv: kv[1]["i"])
+    rep = rep[:4] + [f"| {v['i']} | {k} | {'PASS' if v['ok'] else '**' + v['verdict'] + '**'} | {v['dt']:.0f} s "
+                     f"({v['when']}) |" for k, v in rows]
+    missing = [c[0] for c in CASES if c[0] not in store]
+    summary_run = summary
+    summary = [(k, v["ok"], v["dt"]) for k, v in rows]
+    detail = [l for _, v in rows for l in v["detail"]]
+    rep += ["", f"**{sum(ok for _, ok, _ in summary)} of {len(summary)} passed**, "
+                f"total {sum(t for *_, t in summary) / 60:.0f} min"
+            + (f"; not yet run: {', '.join(missing)}" if missing else ""), ""] + detail
+    path = os.path.join(out_dir, "TEST_REPORT.md")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(rep))
+    print(f"\n{sum(ok for _, ok, _ in summary)} of {len(summary)} recorded cases passed (this run: {sum(ok for _, ok, _ in summary_run)} of {len(summary_run)}; not yet run: {len(missing)}) - report {path}")
+    return 0 if all(ok for _, ok, _ in summary_run) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,661 @@
+"""CalculiX (ccx, in WSL) adapter: static, frequency, buckling, steady thermal.
+
+Independent of the other adapters where it matters: pressure, gravity and convection use CalculiX's
+own *DLOAD / *FILM element-face loads; reactions and heat flows are CalculiX's own *NODE PRINT
+totals. A uniform traction ("force" load) is applied as consistent nodal loads of the quadratic
+surface triangles (corner nodes 0, mid-side nodes A/3 each), which is exact for flat faces.
+
+    python -m solverstudio.modules.structural.run_calculix job.json
+"""
+from __future__ import annotations
+
+import os
+import re
+import sys
+
+import numpy as np
+
+from ...core import wsl
+from .common import load_job, face_tri6, face_node_ids
+from .model import mm_units, plastic_params
+
+# C3D10 / C3D4 face numbering (CalculiX manual): F1 = 1-2-3, F2 = 1-4-2, F3 = 2-4-3, F4 = 3-4-1
+FACES = ((0, 1, 2), (0, 3, 1), (1, 3, 2), (2, 3, 0))
+
+
+def _face_lookup(tets):
+    lut = {}
+    for e, t in enumerate(tets[:, :4]):
+        for k, f in enumerate(FACES):
+            lut[tuple(sorted(int(t[i]) for i in f))] = (e + 1, k + 1)
+    return lut
+
+
+HELD = {}      # "mask": (N,3) bool - dofs held by fixtures (filled by write_inp, used for the reaction sum)
+#                "load": (3,) the part of the applied loads that acts directly on held dofs (see _load_on_held)
+
+
+def _load_on_held(st, mesh, held, nf):
+    """The part of the applied loads whose consistent nodal forces fall on dofs that a fixture holds, summed (3,).
+
+    CalculiX's RF at a held dof is the internal force only: a load applied directly on a held node (the edge where
+    a pressure face meets a fixed face) goes into the support without appearing in RF, so the RF total is short by
+    exactly this amount (0.6 % on a slender part, several % on a short, coarsely meshed one - enough to make a
+    correct result look as if the solvers disagreed). The support reaction is RF minus this vector.
+    Consistent nodal forces: 6-node face - a third of the face load on each mid-side node, none on the corners;
+    3-node face - a third on each corner; 10-node tetrahedron body force - corners -1/20, mid-side nodes 1/5 of the
+    element's weight; 4-node - a quarter each. `nf` holds the nodal forces of the "force" loads (already built)."""
+    if getattr(mesh, "is_hex", False) or st.type != "static":
+        return None                                  # tetrahedra, linear static only (the case the verdict compares)
+    P = mesh.nodes
+    quad = mesh.quadratic
+    f = np.array(nf, float)
+    for ld in st.loads:
+        if ld.kind in ("pressure", "pressure_field"):
+            t6 = face_tri6(mesh, ld.faces)
+            t3 = mesh.face_tris(ld.faces)
+            an = 0.5 * np.cross(P[t3[:, 1]] - P[t3[:, 0]], P[t3[:, 2]] - P[t3[:, 0]])      # area x outward normal
+            if ld.kind == "pressure":
+                p = np.full(len(t3), float(ld.value))
+            else:
+                pn = np.asarray(st.pfield, float) * ld.value
+                p = pn[t6[:, 3:6]].mean(axis=1) if quad else pn[t3].mean(axis=1)
+            fe = -(p[:, None] * an) / 3.0                                                # pushes into the face
+            for j in ((3, 4, 5) if quad else (0, 1, 2)):
+                np.add.at(f, t6[:, j], fe)
+        elif ld.kind == "gravity":
+            d = np.asarray(ld.direction, float)
+            g = d / np.linalg.norm(d) * ld.value * 1000.0                                # mm/s^2
+            from .model import element_materials
+            rho = element_materials(st, mesh)["rho"]                                    # each body its own density
+            T = mesh.tets
+            X = P[T[:, :4]]
+            vol = np.abs(np.einsum("mi,mi->m", X[:, 1] - X[:, 0], np.cross(X[:, 2] - X[:, 0], X[:, 3] - X[:, 0]))) / 6.0
+            w = (rho * vol)[:, None] * g[None, :]
+            if quad:
+                for j in range(4):
+                    np.add.at(f, T[:, j], -w / 20.0)
+                for j in range(4, 10):
+                    np.add.at(f, T[:, j], w / 5.0)
+            else:
+                for j in range(4):
+                    np.add.at(f, T[:, j], w / 4.0)
+    return np.where(held, f, 0.0).sum(axis=0)
+
+
+def write_inp(st, mesh, path):
+    P = mesh.nodes
+    quad = mesh.quadratic
+    E, nu, rho = mm_units(st.material)
+    L = ["*HEADING", "SolverStudio", "*NODE, NSET=NALL"]
+    L += [f"{i + 1}, {p[0]:.12e}, {p[1]:.12e}, {p[2]:.12e}" for i, p in enumerate(P)]
+    etype = ("DC3D10" if quad else "DC3D4") if st.type == "thermal" else ("C3D10" if quad else "C3D4")
+    L.append(f"*ELEMENT, TYPE={etype}, ELSET=EALL")
+    # C3D10 node order: corners, then edges (1-2)(2-3)(3-1)(1-4)(2-4)(3-4) = mesher's canonical order
+    L += [f"{k + 1}, " + ", ".join(str(int(x) + 1) for x in t) for k, t in enumerate(mesh.tets)]
+    from .model import has_body_materials
+    multi = st.type != "contact" and has_body_materials(st) and not st.ortho and st.type != "nonlinear"
+    if st.type == "contact":
+        _contact_materials(st, mesh, L)
+    elif multi:
+        _body_materials(st, mesh, L)                 # each body its own material, element set and section
+    else:
+        L += ["*MATERIAL, NAME=M1"]
+    if st.type == "contact" or multi:
+        pass
+    elif st.type == "thermal":
+        L += ["*CONDUCTIVITY", f"{st.conductivity * 1e-3:.9e}"]
+        if st.transient:
+            # Heat is in W here (conductivity W/(mm K), fluxes in W), so the capacity rho c must be J/(mm^3 K):
+            # with rho in t/mm^3 (= 1e-12 x kg/m^3) the specific heat is cp x 1e3. (cp x 1e6, the mm-N-s-tonne
+            # value, would be mJ and made heat diffuse 1000 x too slowly - caught by the TT1 benchmark.)
+            L += ["*DENSITY", f"{st.material['density'] * 1e-12:.9e}", "*SPECIFIC HEAT", f"{st.cp * 1e3:.9e}"]
+    else:
+        if st.ortho:
+            from .ortho import axes
+            o = st.ortho
+            g = [o[k] * 1000.0 for k in ("E1", "E2", "E3")] + [o["nu12"], o["nu13"], o["nu23"]] + \
+                [o[k] * 1000.0 for k in ("G12", "G13", "G23")]
+            L += ["*ELASTIC, TYPE=ENGINEERING CONSTANTS", ", ".join(f"{x:.9e}" for x in g[:8]), f"{g[8]:.9e}",
+                  "*DENSITY", f"{rho:.9e}"]
+        elif st.type == "nonlinear" and st.hyper:
+            # CalculiX: U = C10 (I1bar - 3) + C01 (I2bar - 3) + (J - 1)^2 / D1
+            from .model import hyper_params
+            c10, c01, d1 = hyper_params(st)
+            if c01:
+                L += ["*HYPERELASTIC, MOONEY-RIVLIN", f"{c10:.9e}, {c01:.9e}, {d1:.9e}"]
+            else:
+                L += ["*HYPERELASTIC, NEO HOOKE", f"{c10:.9e}, {d1:.9e}"]
+            L += ["*DENSITY", f"{rho:.9e}"]
+        else:
+            L += ["*ELASTIC", f"{E:.9e}, {nu:.9e}", "*DENSITY", f"{rho:.9e}"]
+        if st.type == "dynamic" and (st.damp_alpha or st.damp_beta):
+            L += [f"*DAMPING, ALPHA={st.damp_alpha:.9e}, BETA={st.damp_beta:.9e}"]
+        if st.temp_field and st.type == "static":
+            L += [f"*EXPANSION, ZERO={st.t_ref:.9e}", f"{st.alpha:.9e}"]
+        if st.type == "nonlinear" and st.plastic and not st.hyper:
+            sy, et, H = plastic_params(st, E)
+            L += ["*PLASTIC", f"{sy:.9e}, 0.0", f"{sy + H * 1.0:.9e}, 1.0"]      # linear isotropic hardening
+        if st.type == "creep":
+            # Norton creep rate A q^n t^m (time in hours, MPa); with no *PLASTIC card CalculiX takes a zero yield
+            # surface, i.e. pure creep (CalculiX manual, *CREEP)
+            L += ["*CREEP, LAW=NORTON", f"{st.creep_A:.9e}, {st.creep_n:.9e}, {st.creep_m:.9e}"]
+    if st.type == "contact" or multi:
+        pass
+    elif st.ortho and st.type != "thermal" and st.ortho.get("layup") and st.ortho.get("layup_kind") in ("cylinder",
+                                                                                                       "sphere"):
+        # plies wound on a cylinder: CalculiX's own cylindrical orientation (local 1 = radial, 2 = hoop, 3 = axial)
+        # and, per ply, the fully anisotropic stiffness in those axes (a ply at an angle is not orthotropic there)
+        from . import laminate
+        tp = laminate.tet_ply(mesh, st.ortho)
+        pa, za = laminate.cyl_axis(st.ortho)
+        idx = ((0, 0, 0, 0), (0, 0, 1, 1), (1, 1, 1, 1), (0, 0, 2, 2), (1, 1, 2, 2), (2, 2, 2, 2), (0, 0, 0, 1),
+               (1, 1, 0, 1), (2, 2, 0, 1), (0, 1, 0, 1), (0, 0, 0, 2), (1, 1, 0, 2), (2, 2, 0, 2), (0, 1, 0, 2),
+               (0, 2, 0, 2), (0, 0, 1, 2), (1, 1, 1, 2), (2, 2, 1, 2), (0, 1, 1, 2), (0, 2, 1, 2), (1, 2, 1, 2))
+        for k, Ck in enumerate(laminate.ply_tensors_rtz(st.ortho)):
+            d = [float(Ck[i]) for i in idx]            # D1111, D1122, D2222, D1133, ... (CalculiX manual order)
+            L += [f"*MATERIAL, NAME=MP{k + 1}", "*ELASTIC, TYPE=ANISO", ", ".join(f"{x:.9e}" for x in d[:8]),
+                  ", ".join(f"{x:.9e}" for x in d[8:16]), ", ".join(f"{x:.9e}" for x in d[16:]),
+                  "*DENSITY", f"{rho:.9e}"]
+        if laminate.is_sphere(st.ortho):
+            # on a sphere: CalculiX has no spherical system - every element gets its own local axes (radial, hoop,
+            # meridian at its centroid) through a *DISTRIBUTION
+            _r, rh, th, _m = laminate.cyl_frames(st.ortho, mesh.nodes[mesh.tets[:, :4]].mean(axis=1))
+            L += ["*DISTRIBUTION, NAME=DSPH", ", 1., 0., 0., 0., 1., 0."]
+            L += [f"{k + 1}, " + ", ".join(f"{x:.12e}" for x in np.r_[rh[k], th[k]]) for k in range(len(rh))]
+            L += ["*ORIENTATION, NAME=ORC", "DSPH"]
+        else:
+            L += ["*ORIENTATION, NAME=ORC, SYSTEM=CYLINDRICAL", ", ".join(f"{x:.9e}" for x in np.r_[pa, pa + za])]
+        for k in range(len(laminate.plies(st.ortho))):
+            ids = np.nonzero(tp == k)[0] + 1
+            L.append(f"*ELSET, ELSET=EPLY{k + 1}")
+            L += [", ".join(str(int(i)) for i in ids[j:j + 12]) for j in range(0, len(ids), 12)]
+            L.append(f"*SOLID SECTION, ELSET=EPLY{k + 1}, MATERIAL=MP{k + 1}, ORIENTATION=ORC")
+    elif st.ortho and st.type != "thermal" and st.ortho.get("layup"):
+        # laminate: one element set, orientation and section per ply (same material, turned fibre direction)
+        from . import laminate
+        from .ortho import axes
+        tp = laminate.tet_ply(mesh, st.ortho)
+        for k, q in enumerate(laminate.ply_orthos(st.ortho)):
+            ids = np.nonzero(tp == k)[0] + 1
+            L.append(f"*ELSET, ELSET=EPLY{k + 1}")
+            L += [", ".join(str(int(i)) for i in ids[j:j + 12]) for j in range(0, len(ids), 12)]
+            R = axes(q)
+            L += [f"*ORIENTATION, NAME=OR{k + 1}, SYSTEM=RECTANGULAR",
+                  ", ".join(f"{x:.9e}" for x in np.r_[R[0], R[1]]),
+                  f"*SOLID SECTION, ELSET=EPLY{k + 1}, MATERIAL=M1, ORIENTATION=OR{k + 1}"]
+    elif st.ortho and st.type != "thermal":
+        from .ortho import axes
+        R = axes(st.ortho)
+        L += ["*ORIENTATION, NAME=OR1, SYSTEM=RECTANGULAR",
+              ", ".join(f"{x:.9e}" for x in np.r_[R[0], R[1]])]       # point on local 1, point in local 1-2 plane
+        L += ["*SOLID SECTION, ELSET=EALL, MATERIAL=M1, ORIENTATION=OR1"]
+    else:
+        L += ["*SOLID SECTION, ELSET=EALL, MATERIAL=M1"]
+    lut = _face_lookup(mesh.tets)
+
+    def faces_of(faces):
+        return [lut[tuple(sorted(int(x) for x in t))] for t in mesh.face_tris(faces)]
+
+    def nset(name, ids):
+        L.append(f"*NSET, NSET={name}")
+        ids = [int(i) + 1 for i in ids]
+        for k in range(0, len(ids), 12):
+            L.append(", ".join(str(i) for i in ids[k:k + 12]))
+
+    step, bc, loads, prints = [], [], [], []
+    if st.type == "thermal":
+        fixed_sets = []
+        for i, ld in enumerate(st.loads):
+            if ld.kind == "temperature":
+                nset(f"T{i}", face_node_ids(mesh, ld.faces))
+                bc.append(f"T{i}, 11, 11, {ld.value:.9e}")
+                fixed_sets.append(f"T{i}")
+            elif ld.kind == "heat_flux":
+                tris = face_tri6(mesh, ld.faces)
+                q = ld.value / mesh.face_area(ld.faces)            # W/mm^2
+                fl = np.zeros(len(P))
+                a = 0.5 * np.linalg.norm(np.cross(P[tris[:, 1]] - P[tris[:, 0]], P[tris[:, 2]] - P[tris[:, 0]]), axis=1)
+                if quad:
+                    for j in (3, 4, 5):
+                        np.add.at(fl, tris[:, j], q * a / 3)
+                else:
+                    for j in (0, 1, 2):
+                        np.add.at(fl, tris[:, j], q * a / 3)
+                loads.append("*CFLUX")
+                loads += [f"{n + 1}, 11, {fl[n]:.12e}" for n in np.nonzero(fl)[0]]
+            elif ld.kind == "convection":
+                loads.append("*FILM")
+                loads += [f"{e}, F{k}, {ld.value2:.9e}, {ld.value * 1e-6:.9e}" for e, k in faces_of(ld.faces)]
+        if st.heat_source:                               # volumetric source per element (mean of its nodes)
+            qn = np.asarray(st.heat_source, float)
+            loads.append("*DFLUX")
+            loads += [f"{e + 1}, BF, {qn[t].mean():.9e}" for e, t in enumerate(mesh.tets)]
+        step = ["*STEP", "*HEAT TRANSFER, STEADY STATE", "1., 1."]
+        if st.transient:
+            nst = max(int(st.n_steps), 1)
+            L += ["*INITIAL CONDITIONS, TYPE=TEMPERATURE", f"NALL, {st.t_init:.9e}"]
+            step = [f"*STEP, INC={nst + 10}", "*HEAT TRANSFER, DIRECT", f"{st.t_end / nst:.9e}, {st.t_end:.9e}"]
+        prints = ["*NODE PRINT, NSET=NALL", "NT"] + sum(
+            ([f"*NODE PRINT, NSET={s}, TOTALS=ONLY", "RFL"] for s in fixed_sets), [])
+    else:
+        held = np.zeros((len(P), 3), bool)
+        for i, fx in enumerate(st.fixtures):
+            ids_fx = face_node_ids(mesh, fx.faces)
+            nset(f"F{i}", ids_fx)
+            if fx.kind == "fixed":
+                bc.append(f"F{i}, 1, 3")
+                held[ids_fx] = True
+            else:
+                if fx.kind == "roller":
+                    t = mesh.face_tris(fx.faces)
+                    n = np.cross(P[t[:, 1]] - P[t[:, 0]], P[t[:, 2]] - P[t[:, 0]]).sum(0)
+                    n = np.abs(n / np.linalg.norm(n))
+                    ax = int(np.argmax(n))
+                    if n[ax] < 0.999:
+                        raise SystemExit("Roller fixtures are supported on axis-aligned faces only")
+                else:
+                    ax = "xyz".index(fx.kind[-1])
+                bc.append(f"F{i}, {ax + 1}, {ax + 1}")
+                held[ids_fx, ax] = True
+        HELD["mask"] = held
+        if st.fixtures:      # union of all fixture nodes: reaction total without double counting shared nodes
+            nset("FALL", np.unique(np.concatenate([face_node_ids(mesh, fx.faces) for fx in st.fixtures])))
+        nf = np.zeros((len(P), 3))
+        dl = []
+        for ld in st.loads:
+            if ld.kind == "gravity":
+                d = np.asarray(ld.direction, float)
+                d = d / np.linalg.norm(d)
+                dl.append(f"EALL, GRAV, {ld.value * 1000.0:.9e}, {d[0]:.9e}, {d[1]:.9e}, {d[2]:.9e}")
+            elif ld.kind == "pressure":
+                dl += [f"{e}, P{k}, {ld.value:.9e}" for e, k in faces_of(ld.faces)]
+            elif ld.kind == "pressure_field":
+                pn = np.asarray(st.pfield, float) * ld.value
+                t6 = face_tri6(mesh, ld.faces)
+                for t3, t in zip(mesh.face_tris(ld.faces), t6):
+                    e, k = lut[tuple(sorted(int(x) for x in t3))]
+                    # 6-node face: the mid-side nodes carry the integral of a quadratic field; 3-node: the corners
+                    pm = pn[t[3:6]].mean() if quad else pn[t3].mean()
+                    dl.append(f"{e}, P{k}, {pm:.9e}")
+            elif ld.kind == "force":
+                tris = face_tri6(mesh, ld.faces)
+                d = np.asarray(ld.direction, float)
+                tr = d / np.linalg.norm(d) * ld.value / mesh.face_area(ld.faces)
+                a = 0.5 * np.linalg.norm(np.cross(P[tris[:, 1]] - P[tris[:, 0]], P[tris[:, 2]] - P[tris[:, 0]]), axis=1)
+                for j in ((3, 4, 5) if quad else (0, 1, 2)):
+                    np.add.at(nf, tris[:, j], (a / 3)[:, None] * tr[None, :])
+        HELD["load"] = _load_on_held(st, mesh, held, nf)
+        if np.abs(nf).sum() > 0:
+            loads.append("*CLOAD")
+            for n in np.nonzero(np.abs(nf).sum(1))[0]:
+                for c in range(3):
+                    if nf[n, c] != 0:
+                        loads.append(f"{n + 1}, {c + 1}, {nf[n, c]:.12e}")
+        if dl:
+            loads = ["*DLOAD"] + dl + loads
+        if st.type == "contact":
+            _contact_pairs(st, mesh, L, lut)
+            n = max(int(st.increments_contact), 1)
+            step = ["*STEP, INC=1000", "*STATIC", f"{1.0 / n:.9e}, 1.0, {1e-5:.1e}, {1.0 / n:.9e}"]
+            prints = ["*NODE PRINT, NSET=NALL", "U"] + (["*NODE PRINT, NSET=FALL", "RF"] if st.fixtures else []) + \
+                ["*NODE FILE", "U", "*EL FILE", "S", "*CONTACT FILE", "CDIS, CSTR"]
+        elif st.type == "nonlinear":
+            n = max(int(st.increments), 1)
+            step = [f"*STEP{', NLGEOM' if st.nlgeom or st.hyper else ''}, INC=10000", "*STATIC",
+                    f"{1.0 / n:.9e}, 1.0, {1e-6:.1e}, {1.0 / n:.9e}"]
+            prints = ["*NODE PRINT, NSET=NALL", "U"] + (["*NODE PRINT, NSET=FALL", "RF"] if st.fixtures else []) + \
+                ["*NODE FILE", "U", "*EL FILE", "S, PEEQ"]
+        elif st.type == "static":
+            step = ["*STEP", "*STATIC"]
+            if st.temp_field:                 # thermal expansion: nodal temperatures (CalculiX's own *TEMPERATURE)
+                L += ["*INITIAL CONDITIONS, TYPE=TEMPERATURE", f"NALL, {st.t_ref:.9e}"]
+                loads += ["*TEMPERATURE"] + [f"{i + 1}, {t:.9e}" for i, t in enumerate(st.temp_field)]
+            prints = ["*NODE PRINT, NSET=NALL", "U"] + (["*NODE PRINT, NSET=FALL", "RF"] if st.fixtures else [])
+        elif st.type == "dynamic":
+            # implicit direct integration; ALPHA=0 turns CalculiX's HHT scheme into Newmark average acceleration
+            # (beta 1/4, gamma 1/2), the same scheme as the other two solvers. Every load follows amplitude A1.
+            from .model import dyn_amplitude, dyn_times, dyn_probe_node
+            tt = dyn_times(st)
+            g = dyn_amplitude(st, tt)
+            nst = len(tt) - 1
+            L += ["*AMPLITUDE, NAME=A1"] + [f"{a:.12e}, {b_:.12e}" for a, b_ in zip(tt, g)]
+            loads = [l + ", AMPLITUDE=A1" if l in ("*CLOAD", "*DLOAD") else l for l in loads]
+            nset("PROBE", [dyn_probe_node(st, mesh)])
+            step = [f"*STEP, INC={nst + 10}", "*DYNAMIC, DIRECT, ALPHA=0.", f"{tt[1] - tt[0]:.12e}, {tt[-1]:.12e}"]
+            # Both outputs at every increment: CalculiX has ONE output interval (the last FREQUENCY given applies
+            # to *NODE PRINT and *NODE FILE alike, checked 2026-12-07) and TIME POINTS are refused with DIRECT.
+            # The frame file is thinned to ~60 frames on the Linux side before it is copied back (see main).
+            prints = ["*NODE PRINT, NSET=PROBE", "U", "*NODE FILE", "U"]
+        elif st.type == "creep":
+            # ONE *VISCO step: the loads ramp on over the first 1e-6 h (amplitude AC; creep in that time is
+            # negligible) and are held for the hours asked; CalculiX picks the increments from the creep strain
+            # tolerance; frames at 60 time points. A *STATIC load step followed by a *VISCO step failed at the step
+            # change ("*VISCO procedure is mandatory ... ISOTROPIC", thick cylinder 2026-12-10), as did two *VISCO steps.
+            # CalculiX refuses increments below a millionth of the step ("increment size smaller than one millionth
+            # of step size"): the first increment is 2e-6 of the run and the loads ramp on over exactly that one
+            th = float(st.creep_hours)
+            dt0 = 2e-6 * th
+            L += ["*AMPLITUDE, NAME=AC", f"0., 0., {dt0:.9e}, 1., {th:.9e}, 1."]
+            loads = [l + ", AMPLITUDE=AC" if l in ("*CLOAD", "*DLOAD") else l for l in loads]
+            step = ["*STEP, INC=1000000", f"*VISCO, CETOL={CREEP_CETOL:.3e}",
+                    f"{dt0:.9e}, {th:.9e}, {1.1e-6 * th:.9e}, {th / 60.0:.9e}"]
+            prints = ["*NODE FILE, TIME POINTS=TP", "U", "*EL FILE, TIME POINTS=TP", "S, CEEQ"]
+        elif st.type == "frequency":
+            step = ["*STEP", "*FREQUENCY", f"{int(st.n_modes)}"]
+            prints = ["*NODE FILE", "U"]
+            loads = []
+        elif st.type == "buckling":
+            step = ["*STEP", "*BUCKLE", f"{int(st.n_buckling)}"]
+            prints = ["*NODE FILE", "U"]
+    L += ["*BOUNDARY"] + bc if bc else []
+    if st.type == "creep":
+        tp = np.linspace(st.creep_hours / 60.0, st.creep_hours, 60)
+        L += ["*TIME POINTS, NAME=TP"] + [", ".join(f"{x:.9e}" for x in tp[i:i + 6]) for i in range(0, len(tp), 6)]
+    L += step + loads + prints + ["*END STEP"]
+    with open(path, "w", encoding="ascii") as fh:
+        fh.write("\n".join(L) + "\n")
+
+
+CREEP_CETOL = 2e-5            # *VISCO creep strain tolerance per increment (sets CalculiX's time steps)
+
+
+def _body_materials(st, mesh, L):
+    """A different material per body: one element set, material and solid section each (the properties the study
+    type needs: conductivity and heat capacity for thermal, elasticity, density, damping, expansion otherwise)."""
+    from .model import body_material, body_conductivity, body_expansion, body_cp
+    for b in sorted(set(int(x) for x in mesh.tet_body)):
+        m = body_material(st, b)
+        E, nu, rho = mm_units(m)
+        ids = np.nonzero(mesh.tet_body == b)[0] + 1
+        L.append(f"*ELSET, ELSET=B{b}")
+        L += [", ".join(str(int(i)) for i in ids[k:k + 12]) for k in range(0, len(ids), 12)]
+        L.append(f"*MATERIAL, NAME=M{b}")
+        if st.type == "thermal":
+            L += ["*CONDUCTIVITY", f"{body_conductivity(st, m) * 1e-3:.9e}"]
+            if st.transient:
+                L += ["*DENSITY", f"{m['density'] * 1e-12:.9e}", "*SPECIFIC HEAT", f"{body_cp(st, m) * 1e3:.9e}"]
+        else:
+            L += ["*ELASTIC", f"{E:.9e}, {nu:.9e}", "*DENSITY", f"{rho:.9e}"]
+            if st.type == "dynamic" and (st.damp_alpha or st.damp_beta):
+                L += [f"*DAMPING, ALPHA={st.damp_alpha:.9e}, BETA={st.damp_beta:.9e}"]
+            if st.temp_field and st.type == "static":
+                L += [f"*EXPANSION, ZERO={st.t_ref:.9e}", f"{body_expansion(st, m):.9e}"]
+        L.append(f"*SOLID SECTION, ELSET=B{b}, MATERIAL=M{b}")
+
+
+def _contact_materials(st, mesh, L):
+    from .model import body_material
+    for b in sorted(set(int(x) for x in mesh.tet_body)):
+        E, nu, rho = mm_units(body_material(st, b))
+        ids = np.nonzero(mesh.tet_body == b)[0] + 1
+        L.append(f"*ELSET, ELSET=B{b}")
+        for k in range(0, len(ids), 12):
+            L.append(", ".join(str(int(i)) for i in ids[k:k + 12]))
+        L += [f"*MATERIAL, NAME=M{b}", "*ELASTIC", f"{E:.9e}, {nu:.9e}", "*DENSITY", f"{rho:.9e}",
+              f"*SOLID SECTION, ELSET=B{b}, MATERIAL=M{b}"]
+
+
+def _contact_pairs(st, mesh, L, lut):
+    """Surface-to-surface penalty contact (CalculiX's recommended formulation). Penalty slope = 50 x the
+    stiffer body's E / (element size near the contact), so penetration is ~1e-3 of the elastic strain."""
+    from .model import body_material
+    P = mesh.nodes
+    Emax = max(mm_units(body_material(st, b))[0] for b in set(int(x) for x in mesh.tet_body))
+    for i, pr in enumerate(st.contact_pairs):
+        for side in ("slave", "master"):
+            L.append(f"*SURFACE, NAME=C{i}{side[0].upper()}, TYPE=ELEMENT")
+            for t in mesh.face_tris(pr[side]):
+                e, k = lut[tuple(sorted(int(x) for x in t))]
+                L.append(f"{e}, S{k}")
+        t = mesh.face_tris(pr["slave"])
+        h = float(np.mean(np.linalg.norm(P[t[:, 1]] - P[t[:, 0]], axis=1)))
+        K = 50.0 * Emax / h
+        # ADJUST: slave nodes within h/1000 of the master surface start exactly on it, so parts that touch at
+        # t = 0 are in contact from the first iteration (otherwise a part held only by the contact is a
+        # rigid-body mode: "too many cutbacks", found on the Hertz benchmark)
+        L += [f"*CONTACT PAIR, INTERACTION=I{i}, TYPE=SURFACE TO SURFACE, ADJUST={h * 1e-3:.6e}", f"C{i}S, C{i}M",
+              f"*SURFACE INTERACTION, NAME=I{i}", "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR",
+              f"{K:.9e}, 0.0"]
+        if st.friction > 0:
+            L += ["*FRICTION", f"{st.friction:.9e}, {K / 10:.9e}"]
+
+
+_NUM = r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?"
+
+
+def parse_dat(path, n_nodes, held=None):
+    txt = open(path, encoding="latin-1").read()
+    out = {}
+    ms = list(re.finditer(r"displacements \(vx,vy,vz\) for set NALL.*?\n\s*\n(.*?)(?:\n\s*\n|\Z)", txt, re.S))
+    m = ms[-1] if ms else None          # nonlinear runs print every increment: take the last
+    if m:
+        u = np.zeros((n_nodes, 3))
+        for line in m.group(1).splitlines():
+            v = re.findall(_NUM, line)
+            if len(v) >= 4:
+                u[int(v[0]) - 1] = [float(x) for x in v[1:4]]
+        out["disp"] = u
+    m = re.search(r"temperatures for set NALL.*?\n\s*\n(.*?)(?:\n\s*\n|\Z)", txt, re.S)
+    if m:
+        T = np.zeros(n_nodes)
+        for line in m.group(1).splitlines():
+            v = re.findall(_NUM, line)
+            if len(v) >= 2:
+                T[int(v[0]) - 1] = float(v[1])
+        out["temp"] = T
+    # reactions: per-node table of the union fixture set, last time; only the dofs a node is actually held in
+    # count (CalculiX's RF at a free dof of a loaded node is minus the applied load, not a reaction)
+    fb = list(re.finditer(r"forces \(fx,fy,fz\) for set FALL and time.*?\n\s*\n(.*?)(?:\n\s*\n|\Z)", txt, re.S))
+    if fb and held is not None:
+        Rn = np.zeros(3)
+        for line in fb[-1].group(1).splitlines():
+            v = re.findall(_NUM, line)
+            if len(v) >= 4:
+                k = int(v[0]) - 1
+                Rn += np.where(held[k], [float(x) for x in v[1:4]], 0.0)
+        out["reaction"] = Rn
+    times = re.findall(r"total force \(fx,fy,fz\) for set \w+ and time\s+(" + _NUM + ")", txt)
+    tlast = times[-1] if times else None
+    R = np.zeros(3)
+    for m in re.finditer(r"total force \(fx,fy,fz\) for set \w+ and time.*?\n\s*\n\s*(" + _NUM + r")\s+(" + _NUM +
+                         r")\s+(" + _NUM + r")", txt, re.S):
+        tm = re.search(r"and time\s+(" + _NUM + ")", txt[m.start():m.start() + 200])
+        if tlast is None or (tm and tm.group(1) == tlast):
+            R += [float(m.group(i)) for i in (1, 2, 3)]
+    if "total force" in txt and "reaction" not in out:
+        out["reaction"] = R
+    # heat through the held faces at the LAST printed time (a transient run prints every increment)
+    hg = [(m.group(1), float(m.group(2))) for m in re.finditer(
+        r"heat generation for set \w+ and time\s+(" + _NUM + r").*?\n\s*\n\s*(" + _NUM + ")", txt, re.S)]
+    flows = [v for t_, v in hg if t_ == hg[-1][0]] if hg else []
+    if flows:
+        out["heat"] = float(sum(x for x in flows if x > 0))     # W entering the body through held faces
+    def table(header, col):
+        """Numeric rows after `header` (first field an integer mode number) until the next section."""
+        i = txt.find(header)
+        if i < 0:
+            return None
+        vals = []
+        for line in txt[i + len(header):].splitlines():
+            v = re.findall(_NUM, line)
+            if v and v[0].isdigit() and len(v) > col:
+                vals.append(float(v[col]))
+            elif vals and line.strip() and not v:
+                break                                  # next section title
+        return np.array(vals)
+    f = table("E I G E N V A L U E   O U T P U T", 3)
+    if f is not None:
+        out["freqs"] = f
+    b = table("B U C K L I N G   F A C T O R   O U T P U T", 1)
+    if b is not None:
+        out["factors"] = b
+    return out
+
+
+def parse_dat_temp_history(path, n_nodes):
+    """Every 'temperatures for set NALL and time t' block of the .dat file -> (frames (K, N), times (K,))."""
+    txt = open(path, encoding="latin-1").read()
+    frames, times = [], []
+    for mt in re.finditer(r"temperatures for set NALL and time\s+(" + _NUM + r")\s*\n\s*\n(.*?)(?:\n\s*\n|\Z)", txt, re.S):
+        T = np.zeros(n_nodes)
+        for line in mt.group(2).splitlines():
+            v = re.findall(_NUM, line)
+            if len(v) >= 2:
+                T[int(v[0]) - 1] = float(v[1])
+        frames.append(T)
+        times.append(float(mt.group(1)))
+    return np.array(frames), np.array(times)
+
+
+def parse_dat_probe_history(path):
+    """Every 'displacements (vx,vy,vz) for set PROBE and time t' block (one node) -> (times (K,), u (K,3))."""
+    txt = open(path, encoding="latin-1").read()
+    ts, us = [], []
+    for mt in re.finditer(r"displacements \(vx,vy,vz\) for set PROBE and time\s+(" + _NUM + r")\s*\n\s*\n\s*\d+\s+(" +
+                          _NUM + r")\s+(" + _NUM + r")\s+(" + _NUM + ")", txt):
+        ts.append(float(mt.group(1)))
+        us.append([float(mt.group(k)) for k in (2, 3, 4)])
+    return np.array(ts), np.array(us).reshape(-1, 3)
+
+
+def parse_frd_history(path, n_nodes):
+    """Every DISP block of the .frd file with its time -> (frames (K, n_nodes, 3), times (K,))."""
+    frames, times, cur, t = [], [], None, 0.0
+    with open(path, encoding="latin-1") as fh:
+        for line in fh:
+            if line.startswith("  100CL"):
+                t = float(line[12:24])
+            elif line.startswith(" -4  "):
+                cur = np.zeros((n_nodes, 3)) if line[5:13].strip() == "DISP" else None
+            elif cur is not None and line.startswith(" -1"):
+                cur[int(line[3:13]) - 1] = [float(line[13 + 12 * k: 25 + 12 * k]) for k in range(3)]
+            elif cur is not None and line.startswith(" -3"):
+                frames.append(cur)
+                times.append(t)
+                cur = None
+    return np.array(frames), np.array(times)
+
+
+def parse_frd_last(path, n_nodes, name, ncomp):
+    """Last nodal block called `name` (e.g. STRESS, PE) from the .frd file -> (n_nodes, ncomp)."""
+    out, cur = None, None
+    with open(path, encoding="latin-1") as fh:
+        for line in fh:
+            if line.startswith(" -4  "):
+                cur = np.zeros((n_nodes, ncomp)) if line[5:13].strip() == name else None
+            elif cur is not None and line.startswith(" -1"):
+                nid = int(line[3:13])
+                cur[nid - 1] = [float(line[13 + 12 * k: 25 + 12 * k]) for k in range(ncomp)]
+            elif cur is not None and line.startswith(" -3"):
+                out, cur = cur, None
+    return out
+
+
+def parse_frd_modes(path, n_nodes):
+    """Mode shapes (DISP blocks) from the .frd result file."""
+    modes, cur = [], None
+    with open(path, encoding="latin-1") as fh:
+        for line in fh:
+            if line.startswith(" -4  DISP"):
+                cur = np.zeros((n_nodes, 3))
+            elif cur is not None and line.startswith(" -1"):
+                nid = int(line[3:13])
+                vals = [float(line[13 + 12 * k: 25 + 12 * k]) for k in range(3)]
+                cur[nid - 1] = vals
+            elif cur is not None and line.startswith(" -3"):
+                modes.append(cur / (np.abs(cur).max() or 1))
+                cur = None
+    return modes
+
+
+def main(job_path):
+    st, mesh, out = load_job(job_path)
+    if getattr(mesh, "is_hex", False):
+        from .calculix_hex import run as run_hex
+        run_hex(st, mesh, out)
+        return
+    write_inp(st, mesh, "job.inp")
+    distro = wsl.distro_for("ccx")
+    if not distro:
+        raise SystemExit("CalculiX (ccx) not found in WSL")
+    here = wsl.path(os.getcwd())
+    # Single-threaded on purpose: CalculiX 2.21 (Ubuntu package) with OMP/stiffness/SPOOLES all at 8 threads
+    # returned silently wrong displacements in 2 of 10 identical runs (0.1176 and 0.2055 mm instead of
+    # 0.2006, found by the cross-check 2026-12-05); 1 thread was correct in every repeat.
+    n = 1
+    thin = ""
+    if st.type == "dynamic":                     # keep every k-th displacement block (and the last) of job.frd
+        nst = max(int(st.n_steps), 1)
+        thin = ("awk -v e=%d -v n=%d '/^    1PSTEP/{k++; keep=(k%%e==0||k==n)} k==0||keep||/^ 9999/' job.frd "
+                "> job.thin && mv job.thin job.frd; " % (max(nst // 60, 1), nst))
+    r = wsl.native_run(distro, here, f"export OMP_NUM_THREADS={n} CCX_NPROC_STIFFNESS={n} "
+                       f"CCX_NPROC_EQUATION_SOLVER={n}; ccx -i job > ccx.log 2>&1; rc=$?; {thin}echo rc=$rc")
+    log = open("ccx.log", encoding="latin-1").read() if os.path.exists("ccx.log") else r.stdout
+    if "rc=0" not in r.stdout or "*ERROR" in log:
+        err = [l for l in log.splitlines() if "ERROR" in l][:10]
+        raise SystemExit("CalculiX failed:\n" + "\n".join(err or log.splitlines()[-15:]))
+    res = parse_dat("job.dat", len(mesh.nodes), HELD.get("mask"))
+    if st.type == "thermal" and st.transient:
+        fr, tm = parse_dat_temp_history("job.dat", len(mesh.nodes))
+        nst = max(int(st.n_steps), 1)
+        keep = [i for i in range(len(tm)) if (i + 1) % max(nst // 60, 1) == 0 or i == len(tm) - 1]
+        res["frames"] = np.vstack([np.full((1, len(mesh.nodes)), st.t_init), fr[keep]])
+        res["times"] = np.concatenate([[0.0], tm[keep]])
+        res["temp"] = fr[-1]
+    if st.type == "dynamic":
+        from .model import dyn_times
+        tt = dyn_times(st)
+        ht, hu = parse_dat_probe_history("job.dat")
+        if len(ht) != len(tt) - 1 or np.abs(ht - tt[1:]).max() > 1e-6 * tt[-1]:
+            raise SystemExit(f"CalculiX did not keep the fixed time step ({len(ht)} of {len(tt) - 1} increments)")
+        fr, ft = parse_frd_history("job.frd", len(mesh.nodes))
+        if not len(fr):
+            raise SystemExit("CalculiX wrote no displacement frames")
+        z3 = np.zeros((1, len(mesh.nodes), 3))
+        if ft[0] > 1e-9 * tt[-1]:                        # no frame for t = 0 in the file: the model starts at rest
+            fr, ft = np.concatenate([z3, fr]), np.concatenate([[0.0], ft])
+        res.update(disp=fr[-1], frames=fr, times=ft, hist_t=tt, hist_u=np.vstack([np.zeros((1, 3)), hu]))
+    res["solver"] = "CalculiX " + ("C3D10" if mesh.quadratic else "C3D4") + " (" + \
+        (re.search(r"Version\s+(\S+)", log).group(1) if re.search(r"Version\s+(\S+)", log) else "2.x") + ")"
+    res["nodes"] = mesh.nodes
+    if st.type == "contact":
+        res["notes"] = np.array(["CalculiX surface-to-surface penalty contact (linear pressure-overclosure)."])
+    if st.type == "static":
+        corr = HELD.get("load")
+        if corr is not None and "reaction" in res and np.abs(corr).sum() > 0:
+            res["reaction"] = np.asarray(res["reaction"], float) - corr
+            res["notes"] = np.array(["CalculiX reaction = sum of RF over the held directions of the fixture nodes, "
+                                     "plus the part of the loads applied directly on held nodes (which CalculiX's "
+                                     f"RF leaves out: {np.linalg.norm(corr):.4g} N here)."])
+        else:
+            res["notes"] = np.array(["CalculiX reaction = sum of RF over the held directions of the fixture nodes."])
+    if st.type == "creep":
+        fr, ft = parse_frd_history("job.frd", len(mesh.nodes))
+        if not len(fr):
+            raise SystemExit("CalculiX wrote no creep frames")
+        res.update(disp=fr[-1], frames=fr, times=ft)
+        S = parse_frd_last("job.frd", len(mesh.nodes), "STRESS", 6)
+        if S is not None:
+            sx, sy_, sz, txy, tyz, tzx = S.T
+            res["vm"] = np.sqrt(0.5 * ((sx - sy_) ** 2 + (sy_ - sz) ** 2 + (sz - sx) ** 2) + 3 * (txy ** 2 + tyz ** 2 + tzx ** 2))
+        pe = parse_frd_last("job.frd", len(mesh.nodes), "PE", 1)     # CalculiX writes the creep strain as PEEQ
+        if pe is not None:
+            res["ceeq"] = pe[:, 0]
+    if st.type == "nonlinear" and os.path.exists("job.frd"):
+        S = parse_frd_last("job.frd", len(mesh.nodes), "STRESS", 6)
+        if S is not None:
+            sx, sy_, sz, txy, tyz, tzx = S.T
+            res["vm"] = np.sqrt(0.5 * ((sx - sy_) ** 2 + (sy_ - sz) ** 2 + (sz - sx) ** 2) + 3 * (txy ** 2 + tyz ** 2 + tzx ** 2))
+        pe = parse_frd_last("job.frd", len(mesh.nodes), "PE", 1)
+        if pe is not None:
+            res["peeq"] = pe[:, 0]
+    if st.type in ("frequency", "buckling") and os.path.exists("job.frd"):
+        modes = parse_frd_modes("job.frd", len(mesh.nodes))
+        if modes:
+            res["modes"] = np.array(modes)
+    np.savez_compressed(out, **res)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

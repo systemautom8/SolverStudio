@@ -1,0 +1,346 @@
+"""Read FlowStudio results: VTK from foamToVTK and postProcessing data.
+
+foamToVTK writes legacy VTK in SI with CELL data; the incompressible solver's p is
+kinematic (m^2/s^2), so pressures are multiplied by density here. Coordinates are
+converted back to mm so results line up with the CAD and the picking tessellation.
+"""
+from __future__ import annotations
+
+import glob
+import os
+import re
+
+import numpy as np
+
+FIELDS = {   # key: (label, unit, source field, component or None)
+    "p": ("Pressure (gauge)", "Pa", "p", None),
+    "U": ("Velocity", "m/s", "U", "mag"),
+    "Ux": ("Velocity X", "m/s", "U", 0),
+    "Uy": ("Velocity Y", "m/s", "U", 1),
+    "Uz": ("Velocity Z", "m/s", "U", 2),
+    "p_total": ("Total pressure", "Pa", "p", "total"),
+    "nut": ("Turbulent viscosity", "m²/s", "nut", None),
+    "k": ("Turbulent kinetic energy", "m²/s²", "k", None),
+    "Ma": ("Mach number", "", "Ma", None),
+    "T": ("Temperature", "K", "T", None),
+    "rho": ("Density", "kg/m³", "rho", None),
+}
+
+
+def surface_size(study) -> float:
+    """Triangle size (mm) for the STL handed to snappyHexMesh: fine enough to keep curved
+    faces round, independent of the volume mesh level. 0 for CAD files (caller decides)."""
+    g = study.geometry
+    d = g.dims or {}
+    if g.kind == "cylinder":
+        return max(min(float(d.get("r", 25)) / 10, float(d.get("h", 50)) / 40), 0.05)
+    if g.kind == "sphere":
+        return max(float(d.get("r", 25)) / 12, 0.05)
+    if g.kind == "box":
+        return max(min(float(d.get(k, 50)) for k in "xyz") / 6, 0.05)
+    return 0.0
+
+
+def _last_numbers(path):
+    """Rows of a postProcessing .dat file as lists of floats (vectors flattened)."""
+    rows = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("#") or not line.strip():
+                    continue
+                nums = re.findall(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?|N/A", line)
+                rows.append([float("nan") if x == "N/A" else float(x) for x in nums])
+    except OSError:
+        pass
+    return rows
+
+
+class Results:
+    def __init__(self, workdir: str, study):
+        import pyvista as pv
+        self.workdir, self.study = workdir, study
+        self.rho = study.fluid_obj().density
+        self.gas = None
+        if getattr(study, "gas", None) is not None and study.gas.enabled:
+            from . import gas as _gas
+            self.gas = _gas.state(study)
+            self.rho = self.gas["rho"]                # reference (free-stream / inlet) density
+        vtk = [f for f in glob.glob(os.path.join(workdir, "VTK", "*.vtk"))]
+        if not vtk:
+            raise FileNotFoundError("No results (VTK folder is empty) - run the study first.")
+        vtk.sort(key=lambda f: float(re.search(r"_([0-9.eE+-]+)\.vtk$", f).group(1)))
+        self.internal_file = vtk[-1]
+        self.time = re.search(r"_([0-9.eE+-]+)\.vtk$", vtk[-1]).group(1)
+        m = pv.read(self.internal_file)
+        self.mesh = self._prep(m)
+        self.patches = {}
+        for d in glob.glob(os.path.join(workdir, "VTK", "*", "")):
+            name = os.path.basename(os.path.dirname(d))
+            fs = sorted(glob.glob(os.path.join(d, f"{name}_*.vtk")))
+            if fs:
+                self.patches[name] = self._prep(pv.read(fs[-1]))
+        self.n_cells = self.mesh.n_cells
+        try:   # OpenFOAM's own count (foamToVTK splits polyhedra, so the VTK count is higher)
+            with open(os.path.join(workdir, "log.check"), errors="replace") as fh:
+                m = re.search(r"^\s*cells:\s+(\d+)", fh.read(), re.M)
+            if m:
+                self.n_cells = int(m.group(1))
+        except OSError:
+            pass
+        self.residuals = self._residuals()
+        self.iterations = int(self.residuals["Time"][-1]) if self.residuals.get("Time") is not None and len(
+            self.residuals["Time"]) else 0
+
+    def _prep(self, m):
+        m = m.scale(1000.0)                          # m -> mm
+        if self.gas:                                 # compressible: p is already absolute Pa
+            g, Rg = self.gas["gamma"], self.gas["R"]
+            if "U" in m.cell_data and "T" in m.cell_data:
+                U = np.asarray(m.cell_data["U"])
+                T = np.maximum(np.asarray(m.cell_data["T"]), 1e-9)
+                Ma = np.linalg.norm(U, axis=1) / np.sqrt(g * Rg * T)
+                m.cell_data["Ma"] = Ma
+                if "p" in m.cell_data:
+                    m.cell_data["p_total"] = np.asarray(m.cell_data["p"]) * (1 + 0.5 * (g - 1) * Ma ** 2) ** (g / (g - 1))
+            return m
+        if "p" in m.cell_data:
+            m.cell_data["p"] = np.asarray(m.cell_data["p"]) * self.rho
+        if "U" in m.cell_data and "p" in m.cell_data:
+            U = np.asarray(m.cell_data["U"])
+            m.cell_data["p_total"] = m.cell_data["p"] + 0.5 * self.rho * (U ** 2).sum(1)
+        return m
+
+    # ------------------------------------------------------------------ fields
+    def values(self, key, mesh=None):
+        mesh = self.mesh if mesh is None else mesh
+        _, _, src, comp = FIELDS[key]
+        if comp == "total":
+            src = "p_total"
+            comp = None
+        if src not in mesh.cell_data:
+            return None
+        a = np.asarray(mesh.cell_data[src])
+        if comp == "mag":
+            return np.linalg.norm(a, axis=1)
+        if isinstance(comp, int):
+            return a[:, comp]
+        return a
+
+    def label(self, key):
+        """(label, unit) of a field; the pressure of a compressible gas is absolute."""
+        lab, unit, _, _ = FIELDS[key]
+        if self.gas and key == "p":
+            lab = "Pressure (absolute)"
+        return lab, unit
+
+    def available(self):
+        return [k for k in FIELDS if self.values(k) is not None]
+
+    def range(self, key):
+        v = self.values(key)
+        return (float(np.nanmin(v)), float(np.nanmax(v))) if v is not None and len(v) else (0.0, 1.0)
+
+    def section(self, point, normal):
+        return self.mesh.slice(normal=normal, origin=point)
+
+    def section_average(self, key, point, normal):
+        """Area-weighted average of a field over the cross-section through point (mm), SI value."""
+        s = self.section(point, normal).compute_cell_sizes(length=False, volume=False)
+        v = self.values(key, s)
+        a = np.asarray(s.cell_data["Area"])
+        return float((v * a).sum() / a.sum())
+
+    def probe(self, src, point_mm):
+        import pyvista as pv
+        pt = pv.PolyData(np.asarray([point_mm], float))
+        cid = self.mesh.find_containing_cell(point_mm)
+        if cid < 0:
+            return None
+        return np.asarray(self.mesh.cell_data[src])[cid]
+
+    # ------------------------------------------------------------------ trajectories
+    def point_mesh(self):
+        if getattr(self, "_pm", None) is None:
+            self._pm = self.mesh.cell_data_to_point_data()
+        return self._pm
+
+    def seeds(self, n=60, plan=None):
+        """Seed points: on the inlets (internal flow) or a rake upstream of the part (external)."""
+        st = self.study
+        if st.type == "internal":
+            pts = []
+            for i, b in enumerate(st.boundaries):
+                if b.kind.startswith("inlet") and f"bc{i}" in self.patches:
+                    pts.append(np.asarray(self.patches[f"bc{i}"].cell_centers().points))
+            pts = np.vstack(pts) if pts else np.zeros((0, 3))
+            if len(pts) > n:
+                pts = pts[np.linspace(0, len(pts) - 1, n).astype(int)]
+            # nudge the seeds just inside the fluid
+            c = np.asarray(self.mesh.center)
+            return pts + (c - pts) * 0.01
+        body = self.patches.get("body")
+        if body is None:
+            return np.zeros((0, 3))
+        lo, hi = np.array(body.bounds).reshape(3, 2).T
+        d = np.asarray(st.external.direction, float)
+        ax = int(np.argmax(np.abs(d)))
+        others = [i for i in range(3) if i != ax]
+        k = int(np.sqrt(n))
+        g = np.zeros((k * k, 3))
+        a = np.linspace(lo[others[0]] - 0.25 * (hi - lo)[others[0]], hi[others[0]] + 0.25 * (hi - lo)[others[0]], k)
+        b = np.linspace(lo[others[1]] - 0.25 * (hi - lo)[others[1]], hi[others[1]] + 0.25 * (hi - lo)[others[1]], k)
+        A, B = np.meshgrid(a, b)
+        g[:, others[0]], g[:, others[1]] = A.ravel(), B.ravel()
+        span = (hi - lo)[ax]
+        g[:, ax] = (lo[ax] - 0.6 * span) if d[ax] > 0 else (hi[ax] + 0.6 * span)
+        return g
+
+    def streamlines(self, seeds):
+        import pyvista as pv
+        if not len(seeds):
+            return None
+        pm = self.point_mesh()
+        L = float(np.linalg.norm(np.ptp(np.array(pm.bounds).reshape(3, 2), axis=1)))
+        sl = pm.streamlines_from_source(pv.PolyData(np.asarray(seeds, float)), vectors="U",
+                                        integration_direction="forward", max_length=3 * L,
+                                        initial_step_length=0.5, max_steps=20000)
+        if sl.n_points == 0:
+            return None
+        sl.cell_data.clear()
+        return sl
+
+    # ------------------------------------------------------------------ goals
+    def _dat(self, name):
+        fs = sorted(glob.glob(os.path.join(self.workdir, "postProcessing", name, "*", "*.dat")))
+        return _last_numbers(fs[-1]) if fs else []
+
+    def flow_rate(self, patch):
+        rows = self._dat(f"flow_{patch}")
+        return rows[-1][1] if rows else float("nan")
+
+    def patch_pressure(self, patch):
+        rows = self._dat(f"avg_{patch}")
+        return rows[-1][1] * (1.0 if self.gas else self.rho) if rows else float("nan")
+
+    def patch_average(self, patch, key):
+        """Area-weighted average of a field over a boundary patch (from the patch VTK)."""
+        pm = self.patches.get(patch)
+        if pm is None:
+            return float("nan")
+        v = self.values(key, pm)
+        if v is None or not len(v):
+            return float("nan")
+        a = np.asarray(pm.compute_cell_sizes(length=False, volume=False).cell_data["Area"])
+        return float((v * a).sum() / a.sum())
+
+    def forces(self):
+        """Total (pressure + viscous) force on the walls in N, and its split, from the last iteration."""
+        esi = sorted(glob.glob(os.path.join(self.workdir, "postProcessing", "forces_walls", "*", "force.dat")))
+        if esi:                                   # OpenFOAM v2412: Time, total(3), pressure(3), viscous(3)
+            rows = [r for r in _last_numbers(esi[-1]) if len(r) >= 10]
+            if not rows:
+                return None
+            r = rows[-1]
+            return {"total": np.array(r[1:4]), "pressure": np.array(r[4:7]), "viscous": np.array(r[7:10])}
+        rows = self._dat("forces_walls")
+        if not rows:
+            return None
+        r = rows[-1]
+        fp, fv = np.array(r[1:4]), np.array(r[4:7])
+        return {"total": fp + fv, "pressure": fp, "viscous": fv}
+
+    def _residuals_from_log(self):
+        """Residual history from the solver log (v2412 run: no residuals.dat): the first 'Solving for X, Initial
+        residual' of every iteration."""
+        try:
+            with open(os.path.join(self.workdir, "log.solve"), encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()
+        except OSError:
+            return {}
+        t_re = re.compile(r"^Time = ([0-9.eE+-]+)s?\s*$")
+        r_re = re.compile(r"Solving for (\w+), Initial residual = ([0-9.eE+-]+)")
+        rows, cur, t = [], None, None
+        for line in lines:
+            m = t_re.match(line)
+            if m:
+                if cur:
+                    rows.append((t, cur))
+                t, cur = float(m.group(1)), {}
+                continue
+            if cur is None:
+                continue
+            m = r_re.search(line)
+            if m and m.group(1) not in cur:
+                cur[m.group(1)] = float(m.group(2))
+        if cur:
+            rows.append((t, cur))
+        if not rows:
+            return {}
+        names = [k for k in rows[0][1]]
+        rows = [(t, c) for t, c in rows if all(k in c for k in names)]
+        out = {"Time": np.array([t for t, _ in rows])}
+        for k in names:
+            v = np.array([c[k] for _, c in rows])
+            if np.any(v > 0):                         # explicit (diagonal) solves report 0: nothing to plot
+                out[k] = v
+        return out
+
+    def _residuals(self):
+        fs = sorted(glob.glob(os.path.join(self.workdir, "postProcessing", "residuals", "*", "residuals.dat")))
+        if not fs:
+            return self._residuals_from_log()
+        with open(fs[-1], encoding="utf-8") as fh:
+            head = [l for l in fh.readlines()[:3] if l.startswith("# Time")]
+        names = head[0][1:].split() if head else []
+        rows = [r for r in _last_numbers(fs[-1]) if len(r) == len(names)]
+        if not rows:
+            return {}
+        a = np.array(rows)
+        return {n: a[:, i] for i, n in enumerate(names)}
+
+    def goal_table(self, plan=None):
+        """[(name, value, unit)] in the order the GUI shows them."""
+        st = self.study
+        out = []
+        labels = {f"bc{i}": (b.name or f"BC {i + 1}", b.kind) for i, b in enumerate(st.boundaries)}
+        ps, inlets, outlets = {}, [], []
+        for patch, (label, kind) in labels.items():
+            if kind == "slip_wall":
+                continue
+            q = self.flow_rate(patch)
+            p = self.patch_pressure(patch)
+            ps[patch] = p
+            (inlets if kind.startswith("inlet") else outlets).append(patch)
+            if self.gas:                             # phi is the mass flux; pressures are absolute
+                out.append((f"{label}: average static pressure", p, "Pa abs"))
+                out.append((f"{label}: mass flow", abs(q), "kg/s"))
+                out.append((f"{label}: average Mach number", self.patch_average(patch, "Ma"), ""))
+                continue
+            out.append((f"{label}: average static pressure", p, "Pa"))
+            out.append((f"{label}: volume flow", abs(q) * 60000.0, "L/min"))
+            out.append((f"{label}: mass flow", abs(q) * self.rho, "kg/s"))
+        if inlets and outlets:
+            dp = np.mean([ps[i] for i in inlets]) - np.mean([ps[o] for o in outlets])
+            out.insert(0, ("Pressure drop (inlets - outlets, static)", dp, "Pa"))
+        f = self.forces()
+        if f is not None:
+            tot = f["total"]
+            if st.type == "external":
+                ext = st.external
+                d = np.asarray(ext.direction, float)
+                d /= np.linalg.norm(d)
+                drag = float(np.dot(tot, d))
+                out.insert(0, ("Drag force", drag, "N"))
+                lift_dir = np.asarray(ext.lift_direction, float)
+                lift_dir = lift_dir - np.dot(lift_dir, d) * d
+                if np.linalg.norm(lift_dir) > 0:
+                    out.insert(1, ("Lift force", float(np.dot(tot, lift_dir / np.linalg.norm(lift_dir))), "N"))
+                if plan and plan.get("Aref_mm2"):
+                    q = 0.5 * self.rho * ext.speed ** 2 * plan["Aref_mm2"] * 1e-6
+                    out.insert(1, ("Drag coefficient Cd (frontal area)", drag / q, ""))
+            else:
+                out.append(("Force on walls X", float(tot[0]), "N"))
+                out.append(("Force on walls Y", float(tot[1]), "N"))
+                out.append(("Force on walls Z", float(tot[2]), "N"))
+        return out

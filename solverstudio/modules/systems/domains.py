@@ -1,0 +1,750 @@
+"""System-level domains (no CAD): each DOMAIN has parameters, solvers (independent where possible), outputs,
+tolerances and an analytic/reference check used by the benchmarks.
+
+Every solver returns {"name": str, <output key>: value, ..., optional "_plot": (x, y, label)}.
+"""
+from __future__ import annotations
+
+import math
+import os
+
+import numpy as np
+
+
+# ======================================================================= rotor dynamics
+def _beam_fe(L, d, E, rho, n_el, disk=None, pinned=True, modes=False):
+    """Independent Euler-Bernoulli beam FE (one bending plane), pinned ends; optional disk (node, m, Id).
+    modes=True also returns the mode shapes: lateral deflection at the n_el + 1 nodes, one row per mode."""
+    A = math.pi * d ** 2 / 4
+    I = math.pi * d ** 4 / 64
+    le = L / n_el
+    k = E * I / le ** 3 * np.array([[12, 6 * le, -12, 6 * le], [6 * le, 4 * le ** 2, -6 * le, 2 * le ** 2],
+                                    [-12, -6 * le, 12, -6 * le], [6 * le, 2 * le ** 2, -6 * le, 4 * le ** 2]])
+    m = rho * A * le / 420 * np.array([[156, 22 * le, 54, -13 * le], [22 * le, 4 * le ** 2, 13 * le, -3 * le ** 2],
+                                       [54, 13 * le, 156, -22 * le], [-13 * le, -3 * le ** 2, -22 * le, 4 * le ** 2]])
+    N = 2 * (n_el + 1)
+    K, M = np.zeros((N, N)), np.zeros((N, N))
+    for e in range(n_el):
+        idx = np.arange(2 * e, 2 * e + 4)
+        K[np.ix_(idx, idx)] += k
+        M[np.ix_(idx, idx)] += m
+    if disk:
+        node, md, Id = disk
+        M[2 * node, 2 * node] += md
+        M[2 * node + 1, 2 * node + 1] += Id
+    free = [i for i in range(N) if i not in (0, N - 2)]      # pinned: lateral DOF fixed at both ends
+    from scipy.linalg import eigh
+    if not modes:
+        w2 = eigh(K[np.ix_(free, free)], M[np.ix_(free, free)], eigvals_only=True)
+        return np.sqrt(np.maximum(w2, 0)) / (2 * math.pi)
+    w2, vec = eigh(K[np.ix_(free, free)], M[np.ix_(free, free)])
+    full = np.zeros((N, vec.shape[1]))
+    full[free] = vec
+    shapes = full[0::2].T                                   # lateral DOF of each node, one row per mode
+    shapes = shapes / np.abs(shapes).max(axis=1, keepdims=True)
+    return np.sqrt(np.maximum(w2, 0)) / (2 * math.pi), shapes
+
+
+def rotor_ross(p):
+    from . import rotor as R
+    return R.ross_in_child({k: (float(v) if isinstance(v, (int, float)) else v) for k, v in p.items()})
+
+
+def rotor_beam(p):
+    from . import rotor as R
+    from scipy.linalg import eigh
+    ly = R.layout(p)
+    mats = R.fe_matrices(ly)
+    out = R.sweep("Beam FE (own)", p, lambda s: R.fe_whirl(ly, s, mats=mats))
+    # mode shapes at rest for the views: the two bending planes are uncoupled at rest, so solve the x-y plane alone
+    # (a degenerate pair's eigenvectors could otherwise lie in either plane)
+    M, _G, K, keep = mats
+    pl = np.nonzero(np.isin(keep % 4, (0, 1)))[0]
+    w2, vec = eigh(K[np.ix_(pl, pl)], M[np.ix_(pl, pl)])
+    full = np.zeros((4 * (len(ly["lens"]) + 1), vec.shape[1]))
+    full[keep[pl]] = vec
+    shapes = full[0::4].T[:2]                            # v of every node, lowest two modes
+    shapes = shapes / np.maximum(np.abs(shapes).max(axis=1, keepdims=True), 1e-300)
+    x = np.r_[0.0, np.cumsum(ly["lens"])]
+    out["_modes"] = {"x_m": x, "shapes": shapes, "f": np.sqrt(np.maximum(w2[:2], 0)) / (2 * math.pi)}
+    return out
+
+
+def rotor_exact(p):
+    if p["disk_kg"] > 0 or float(p.get("bearing_kN_mm", 0.0)) > 0 or float(p.get("overhang_mm", 0.0)) > 0:
+        return None
+    L, d = p["L_m"], p["d_mm"] / 1000
+    A, I, E = math.pi * d ** 2 / 4, math.pi * d ** 4 / 64, p["E_GPa"] * 1e9
+    f = [(k * math.pi) ** 2 / (2 * math.pi * L ** 2) * math.sqrt(E * I / (p["rho"] * A)) for k in (1, 2)]
+    return {"f1": f[0], "f2": f[1]}
+
+
+# ======================================================================= combustion
+def _gas(p, mech="gri30.yaml"):
+    import cantera as ct
+    g = ct.Solution(mech)
+    g.set_equivalence_ratio(p["phi"], p["fuel"], {"O2": 1.0, "N2": 3.76})
+    g.TP = p["T0_K"], p["P_atm"] * ct.one_atm
+    return g
+
+
+def comb_gibbs(p):
+    g = _gas(p)
+    g.equilibrate("HP", solver="gibbs")
+    return {"name": "Cantera equilibrium (gibbs)", "Tad": float(g.T)}
+
+
+def comb_vcs(p):
+    g = _gas(p)
+    g.equilibrate("HP", solver="vcs")
+    out = {"name": "Cantera equilibrium (vcs)", "Tad": float(g.T)}
+    if p.get("flame_speed", 1):
+        import cantera as ct
+        f = ct.FreeFlame(_gas(p), width=0.03)
+        f.set_refine_criteria(ratio=3, slope=0.07, curve=0.14)
+        f.solve(loglevel=0, auto=True)
+        out["SL"] = float(f.velocity[0])
+        out["_plot"] = (f.grid * 1000, f.T, "Flame temperature [K] vs x [mm]")
+        prof = {"x_mm": np.asarray(f.grid) * 1000, "T": np.asarray(f.T), "u": np.asarray(f.velocity),
+                "hrr": np.asarray(f.heat_release_rate)}
+        for sp in (p["fuel"], "O2", "CO2", "H2O", "CO", "NO"):
+            if sp in f.gas.species_names:
+                prof["X_" + sp] = np.asarray(f.X[f.gas.species_index(sp)])
+        out["_profile"] = prof
+    return out
+
+
+def comb_cea(p):
+    """NASA CEA (Chemical Equilibrium with Applications, the modernised open-source release, pip `cea`): an
+    independent equilibrium code with NASA's own thermodynamic data and every product species the elements allow.
+    Same problem as the Cantera solvers: fuel + O2 + 3.76 N2 (by moles) at the equivalence ratio, reactants at T0,
+    constant enthalpy and pressure (HP)."""
+    import cea
+    fuel = p["fuel"]
+    reac = cea.Mixture([fuel, "O2", "N2"])
+    prod = cea.Mixture([fuel, "O2", "N2"], products_from_reactants=True)
+    fu_w = reac.moles_to_weights(np.array([1.0, 0.0, 0.0]))
+    ox_w = reac.moles_to_weights(np.array([0.0, 1.0, 3.76]))
+    w = reac.of_ratio_to_weights(ox_w, fu_w, reac.weight_eq_ratio_to_of_ratio(ox_w, fu_w, float(p["phi"])))
+    h0 = reac.calc_property(cea.ENTHALPY, w, float(p["T0_K"])) / cea.R
+    solver = cea.EqSolver(prod, reactants=reac)
+    sol = cea.EqSolution(solver)
+    solver.solve(sol, cea.HP, h0, cea.units.atm_to_bar(float(p["P_atm"])), w)
+    if not sol.converged:
+        raise RuntimeError("CEA equilibrium did not converge")
+    return {"name": f"NASA CEA {cea.__version__} equilibrium", "Tad": float(sol.T)}
+
+
+def comb_exact(p):
+    # reference values for stoichiometric methane/air at 300 K, 1 atm (GRI-Mech 3.0 literature values)
+    if p["fuel"] == "CH4" and abs(p["phi"] - 1) < 1e-9 and abs(p["T0_K"] - 300) < 1 and abs(p["P_atm"] - 1) < 1e-9:
+        return {"Tad": 2225.5, "SL": 0.38}
+    return None
+
+
+# ======================================================================= batteries
+def _pybamm(p, model_name):
+    import pybamm
+    model = {"DFN": pybamm.lithium_ion.DFN, "SPMe": pybamm.lithium_ion.SPMe, "SPM": pybamm.lithium_ion.SPM}[model_name]()
+    pv = pybamm.ParameterValues("Chen2020")
+    exp = pybamm.Experiment([f"Discharge at {p['C_rate']}C until {p['V_cut']} V"])
+    sim = pybamm.Simulation(model, parameter_values=pv, experiment=exp)
+    # the initial state of charge sets the starting electrode concentrations (PyBaMM, from the cell's OCV data)
+    sol = sim.solve(initial_soc=float(p.get("SOC0", 100.0)) / 100.0)
+    t = sol["Time [h]"].entries
+    V = sol["Voltage [V]"].entries
+    Q = sol["Discharge capacity [A.h]"].entries
+    return {"name": f"PyBaMM {model_name}", "capacity_Ah": float(Q[-1]), "time_h": float(t[-1]),
+            "_plot": (Q, V, "Voltage [V] vs discharged capacity [Ah]"),
+            "_series": {"t_h": np.asarray(t), "V": np.asarray(V), "Q_Ah": np.asarray(Q),
+                        "nominal_Ah": float(pv["Nominal cell capacity [A.h]"])}}
+
+
+def batt_dfn(p):
+    return _pybamm(p, "DFN")
+
+
+def batt_spme(p):
+    return _pybamm(p, "SPMe")
+
+
+def batt_exact(p):
+    # LG M50 (Chen2020): nominal 5 Ah; at C/20 the delivered capacity approaches the nominal one
+    return None
+
+
+# ======================================================================= multibody
+def _pend_exact(L, th0, g=9.81):
+    from scipy.special import ellipk
+    return 4 * math.sqrt(L / g) * ellipk(math.sin(th0 / 2) ** 2)
+
+
+def mb_scipy(p):
+    from scipy.integrate import solve_ivp
+    L, th0, g = p["L_m"], math.radians(p["theta0_deg"]), 9.81
+
+    def rhs(t, y):
+        return [y[1], -g / L * math.sin(y[0])]
+    ev = lambda t, y: y[1]
+    ev.direction = 1
+    sol = solve_ivp(rhs, [0, 10 * _pend_exact(L, th0)], [th0, 0.0], rtol=1e-11, atol=1e-12, events=ev,
+                    dense_output=True)
+    te = sol.t_events[0]          # omega crosses zero upward once per period (at the far swing)
+    T = float(te[1] - te[0]) if len(te) >= 2 else float("nan")
+    tt = np.linspace(0, 3 * T, 600)
+    return {"name": "SciPy ODE (angle form)", "period": T, "_plot": (tt, np.degrees(sol.sol(tt)[0]),
+                                                                       "Angle [deg] vs time [s]")}
+
+
+def mb_exudyn(p):
+    import exudyn as exu
+    from exudyn.utilities import (MassPoint, NodePoint, MarkerNodePosition, ObjectGround, MarkerBodyPosition,
+                                  DistanceConstraint, LoadCoordinate, MarkerNodeCoordinate)
+    L, th0, g = p["L_m"], math.radians(p["theta0_deg"]), 9.81
+    SC = exu.SystemContainer()
+    mbs = SC.AddSystem()
+    x0, y0 = L * math.sin(th0), -L * math.cos(th0)
+    n = mbs.AddNode(NodePoint(referenceCoordinates=[x0, y0, 0]))
+    mbs.AddObject(MassPoint(physicsMass=1.0, nodeNumber=n))
+    gnd = mbs.AddObject(ObjectGround(referencePosition=[0, 0, 0]))
+    mG = mbs.AddMarker(MarkerBodyPosition(bodyNumber=gnd, localPosition=[0, 0, 0]))
+    mN = mbs.AddMarker(MarkerNodePosition(nodeNumber=n))
+    mbs.AddObject(DistanceConstraint(markerNumbers=[mG, mN], distance=L))
+    mc = mbs.AddMarker(MarkerNodeCoordinate(nodeNumber=n, coordinate=1))
+    mbs.AddLoad(LoadCoordinate(markerNumber=mc, load=-g))
+    mcz = mbs.AddMarker(MarkerNodeCoordinate(nodeNumber=n, coordinate=2))
+    mbs.Assemble()
+    Tex = _pend_exact(L, th0)
+    sim = exu.SimulationSettings()
+    steps = 20000
+    sim.timeIntegration.numberOfSteps = steps
+    sim.timeIntegration.endTime = 2.4 * Tex
+    sim.timeIntegration.verboseMode = 0
+    sim.solutionSettings.writeSolutionToFile = False
+    sim.timeIntegration.generalizedAlpha.spectralRadius = 1.0
+    sim.timeIntegration.newton.relativeTolerance = 1e-12
+    sim.displayStatistics = False
+    ths, ts = [], []
+
+    def pre(mbs_, t):
+        q = mbs_.GetNodeOutput(n, exu.OutputVariableType.Position)
+        ths.append(math.atan2(q[0], -q[1]))           # swing angle from the vertical
+        ts.append(t)
+        return True
+    mbs.SetPreStepUserFunction(pre)
+    exu.SolveDynamic(mbs, sim)
+    th, ts = np.array(ths), np.array(ts)
+    # downward zero crossings of the angle (once per period), linearly interpolated
+    idx = np.nonzero((th[:-1] > 0) & (th[1:] <= 0))[0]
+    if len(idx) < 2:
+        return {"name": "Exudyn", "period": float("nan")}
+    tc = [ts[i] + th[i] / (th[i] - th[i + 1]) * (ts[i + 1] - ts[i]) for i in idx[:2]]
+    tp = tc[1] - tc[0]
+    keep = ts <= 2.4 * Tex
+    step = max(1, int(keep.sum()) // 600)
+    return {"name": "Exudyn (constrained mass point)", "period": float(tp),
+            "_plot": (ts[keep][::step], np.degrees(th[keep][::step]), "Angle [deg] vs time [s]")}
+
+
+def mb_exact(p):
+    return {"period": _pend_exact(p["L_m"], math.radians(p["theta0_deg"]))}
+
+
+# ======================================================================= optimisation
+def _cant_problem(p):
+    """Minimise the mass of a solid rectangular cantilever (width b, height h) with a tip load F:
+    stress 6 F L / (b h^2) <= S, deflection 4 F L^3 / (E b h^3) <= dmax, bounds on b and h."""
+    F, L, E, S, dmax = p["F_N"], p["L_mm"], p["E_GPa"] * 1000, p["S_MPa"], p["dmax_mm"]
+    lo, hi = np.array([p["bmin"], p["hmin"]]), np.array([p["bmax"], p["hmax"]])
+
+    def mass(x):
+        return x[0] * x[1]
+
+    def g1(x):
+        return S - 6 * F * L / (x[0] * x[1] ** 2)
+
+    def g2(x):
+        return dmax - 4 * F * L ** 3 / (E * x[0] * x[1] ** 3)
+    return mass, [g1, g2], lo, hi
+
+
+def opt_scipy(p):
+    from scipy.optimize import minimize
+    mass, gs, lo, hi = _cant_problem(p)
+    best = None
+    for x0 in ([hi[0], hi[1]], [0.5 * (lo[0] + hi[0]), hi[1]], [hi[0], 0.5 * (lo[1] + hi[1])]):
+        r = minimize(mass, x0, method="SLSQP", bounds=list(zip(lo, hi)),
+                     constraints=[{"type": "ineq", "fun": g} for g in gs], options={"ftol": 1e-12, "maxiter": 500})
+        if r.success and all(g(r.x) >= -1e-6 for g in gs) and (best is None or r.fun < best.fun):
+            best = r
+    return {"name": "SciPy SLSQP", "area": float(best.fun), "b": float(best.x[0]), "h": float(best.x[1])}
+
+
+def opt_pymoo(p):
+    from pymoo.core.problem import ElementwiseProblem
+    from pymoo.algorithms.soo.nonconvex.ga import GA
+    from pymoo.optimize import minimize as pmin
+    mass, gs, lo, hi = _cant_problem(p)
+
+    class Prob(ElementwiseProblem):
+        def __init__(self):
+            super().__init__(n_var=2, n_obj=1, n_ieq_constr=2, xl=lo, xu=hi)
+
+        def _evaluate(self, x, out, *a, **k):
+            out["F"] = mass(x)
+            out["G"] = [-g(x) for g in gs]
+    res = pmin(Prob(), GA(pop_size=80), ("n_gen", 300), seed=1, verbose=False)
+    # polish the GA optimum with a local search (common practice) - still a different global method
+    from scipy.optimize import minimize
+    r = minimize(mass, res.X, method="COBYLA", constraints=[{"type": "ineq", "fun": g} for g in gs] +
+                 [{"type": "ineq", "fun": (lambda x, i=i: x[i] - lo[i])} for i in range(2)] +
+                 [{"type": "ineq", "fun": (lambda x, i=i: hi[i] - x[i])} for i in range(2)], options={"tol": 1e-10})
+    x = r.x if r.success else res.X
+    return {"name": "pymoo GA (+COBYLA polish)", "area": float(mass(x)), "b": float(x[0]), "h": float(x[1])}
+
+
+def opt_exact(p):
+    """Closed form when b hits its lower bound: h from the active constraint."""
+    F, L, E, S, dmax = p["F_N"], p["L_mm"], p["E_GPa"] * 1000, p["S_MPa"], p["dmax_mm"]
+    b = p["bmin"]
+    h_s = math.sqrt(6 * F * L / (b * S))
+    h_d = (4 * F * L ** 3 / (E * b * dmax)) ** (1 / 3)
+    h = max(h_s, h_d, p["hmin"])
+    if h > p["hmax"]:
+        return None
+    return {"area": b * h, "b": b, "h": h}
+
+
+# ======================================================================= WSL helpers (antenna, radiation)
+def _wsl_job(python, script_rel, job, tag, timeout=6 * 3600):
+    """Run a self-contained script inside WSL: python <script> job.json out.json. Returns the out dict."""
+    import json
+    import os
+    import uuid
+    from ...core import wsl
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))          # .../solverstudio/modules
+    wd = os.path.join(os.path.expanduser("~"), ".solverstudio_runs", f"{tag}_{uuid.uuid4().hex[:8]}")
+    os.makedirs(wd, exist_ok=True)
+    jp, op = os.path.join(wd, "job.json"), os.path.join(wd, "out.json")
+    json.dump(job, open(jp, "w"))
+    distro = wsl.distro_for("ccx") or "Ubuntu"
+    cmd = (f"cd '{wsl.path(wd)}' && {python} '{wsl.path(os.path.join(here, script_rel))}' job.json out.json "
+           f"> run.log 2>&1")
+    r = wsl.run(distro, cmd, timeout=timeout)
+    if r.returncode != 0 or not os.path.exists(op):
+        lp = os.path.join(wd, "run.log")
+        tail = "".join(open(lp, errors="replace").readlines()[-12:]) if os.path.exists(lp) else (r.stderr or "")
+        raise RuntimeError(f"{os.path.basename(script_rel)} failed (rc {r.returncode}): {tail[-900:]}")
+    return json.load(open(op))
+
+
+# ======================================================================= antennas (centre-fed dipole)
+C_LIGHT = 299792458.0
+
+
+def _ant_job(p):
+    return {"length": p["L_m"], "radius": p["radius_mm"] / 1000.0, "f_start": p["f_start_MHz"] * 1e6,
+            "f_end": p["f_end_MHz"] * 1e6, "n_freq": 101}
+
+
+def _ant_result(name, d):
+    f, Rr, X = (np.array(d[k]) for k in ("f", "R", "X"))
+    out = {"name": name, "_plot": (f / 1e6, Rr, "Input resistance R [ohm] vs f [MHz]"),
+           "_curves": {"f_MHz": f / 1e6, "R": Rr, "X": X}}
+    idx = np.nonzero((X[:-1] < 0) & (X[1:] >= 0))[0]
+    if len(idx):
+        i = idx[0]
+        fr = f[i] - X[i] * (f[i + 1] - f[i]) / (X[i + 1] - X[i])
+        out["f_res"] = float(fr / 1e6)
+        out["R_res"] = float(np.interp(fr, f, Rr))
+    fm = 0.5 * (f[0] + f[-1])
+    out["R_mid"] = float(np.interp(fm, f, Rr))
+    return out
+
+
+def ant_nec(p):
+    return _ant_result("NEC-2 (method of moments)",
+                       _wsl_job("~/miniconda3/envs/em/bin/python", os.path.join("antenna", "nec_dipole.py"),
+                                _ant_job(p), "nec"))
+
+
+def ant_meep(p):
+    return _ant_result("Meep (FDTD, cylindrical)",
+                       _wsl_job("python3", os.path.join("antenna", "meep_dipole.py"), _ant_job(p), "meep"))
+
+
+def ant_openems(p):
+    return _ant_result("openEMS (FDTD, Cartesian)",
+                       _wsl_job("~/miniconda3/envs/oems/bin/python", os.path.join("antenna", "openems_dipole.py"),
+                                _ant_job(p), "oems"))
+
+
+# openEMS is run and shown, but it is not counted in the verdict. On the default fat dipole (radius 10 mm,
+# L 0.5 m), its resonance agrees with NEC-2 within 0.2 % (272.2 vs 272.6 MHz, 0.625 mm cells, 40 cells per
+# wavelength). Its resistance above resonance, however, is 24 % high (R at mid-sweep 132 vs NEC 107 / Meep 100 ohm)
+# and does not converge to NEC with mesh refinement (mesh study 2026-12-08). The lumped port on a Cartesian grid
+# does not model the feed gap of a fat cylinder the way the thin-wire (NEC) and cylindrical (Meep) models do.
+# With the app's default grid (2026-12-09 systems benchmark) its resonance is also 4 % low (261.6 MHz vs 272.6).
+ant_openems.advisory = ("shown for reference only, not counted in the verdict: with its lumped feed port on a "
+                        "Cartesian grid it reads the resonance about 4 % low and the resistance above resonance "
+                        "about 25 % high on fat wires")
+
+
+def ant_exact(p):
+    return None
+
+
+# ======================================================================= radiation (photon slab shielding)
+RAD_MATERIALS = {      # name: (elements by atom fraction, density g/cm3, Geant4 NIST material)
+    "iron": ({"Fe": 1.0}, 7.874, "G4_Fe"),
+    "lead": ({"Pb": 1.0}, 11.35, "G4_Pb"),
+    "aluminium": ({"Al": 1.0}, 2.699, "G4_Al"),
+    "water": ({"H": 2.0, "O": 1.0}, 1.0, "G4_WATER"),
+}
+# NIST XCOM / Hubbell & Seltzer mass attenuation coefficients mu/rho (cm2/g), read from the NIST tables 2026-12-06
+NIST_MU = {"iron": {0.5: 8.414e-2, 1.0: 5.995e-2, 2.0: 4.265e-2}, "lead": {0.5: 1.614e-1, 1.0: 7.102e-2, 2.0: 4.606e-2},
+           "aluminium": {0.5: 8.445e-2, 1.0: 6.146e-2, 2.0: 4.324e-2}, "water": {0.5: 9.687e-2, 1.0: 7.072e-2, 2.0: 4.942e-2}}
+ENDF = "~/nucdata/endfb80/endf-b8.0-hdf5/endfb-viii.0-hdf5/cross_sections.xml"
+
+
+def _rad_job(p):
+    el, rho, g4 = RAD_MATERIALS[p["material"]]
+    return {"energy_mev": p["energy_MeV"], "thickness_cm": p["thickness_cm"], "half_width_cm": 100.0,
+            "material": p["material"], "elements": el, "density": rho, "g4_material": g4,
+            "particles": int(p["particles"]), "cut_kev": 10.0, "seed": 1, "threads": 8, "cross_sections": ENDF,
+            "workdir": "~/ss_runs/openmc_slab"}
+
+
+def _rad_result(name, d, p=None):
+    tot = d["uncollided"] + d["scattered"]
+    out = {"name": name, "uncollided": d["uncollided"], "total": tot,
+           "_sd": {"uncollided": d["uncollided_sd"], "total": math.hypot(d["uncollided_sd"], d["scattered_sd"])}}
+    if "path_cm" in d:                         # computed by both codes (track-length estimates)
+        out["path_cm"] = d["path_cm"]
+        out["_sd"]["path_cm"] = d.get("path_cm_sd", 0.0)
+    for k in ("map", "tracks", "tracks_n"):   # the actual view: computed fluence map and real photon histories
+        if k in d:
+            out["_" + k] = d[k]
+    m = d.get("map")
+    if m and p is not None:                    # the map's beam-axis cell just behind the slab, compared too
+        x = np.asarray(m["x"], float)
+        zc = len(m["mean"]) // 2               # odd row count: the beam runs through this row's middle
+        i = int(np.searchsorted(x, float(p["thickness_cm"]) - 1e-9))
+        if 0 <= i < len(x) - 1:
+            out["behind"] = float(m["mean"][zc][i])
+            out["_sd"]["behind"] = float(m["sd"][zc][i])
+    return out
+
+
+def rad_openmc(p):
+    return _rad_result("OpenMC 0.15 (ENDF/B-VIII.0)",
+                       _wsl_job("~/miniconda3/envs/rad/bin/python", os.path.join("radiation", "openmc_slab.py"),
+                                _rad_job(p), "openmc"), p)
+
+
+def rad_geant4(p):
+    return _rad_result("Geant4 (Livermore EM)",
+                       _wsl_job("~/miniconda3/envs/rad/bin/python", os.path.join("radiation", "geant4_slab.py"),
+                                _rad_job(p), "geant4"), p)
+
+
+def rad_exact(p):
+    mu = NIST_MU.get(p["material"], {}).get(round(float(p["energy_MeV"]), 6))
+    if mu is None:
+        return None
+    return {"uncollided": math.exp(-mu * RAD_MATERIALS[p["material"]][1] * p["thickness_cm"])}
+
+
+# ======================================================================= radio through a wall (plane wave, normal incidence)
+EPS0 = 8.8541878128e-12
+# ITU-R P.2040 building materials: relative permittivity a f^b and conductivity c f^d (S/m), f in GHz, with the
+# frequency range each fit holds for - filled from docs/research_rf_brittle.md (each row quoted there)
+_P2040 = "ITU-R P.2040-4 (09/2025) Table 3"
+RF_MATERIALS: dict = {               # a, b, c, d, valid from, to (GHz), source; metal and ground rows left out
+    "Concrete": (5.24, 0.0, 0.0462, 0.7822, 1.0, 100.0, _P2040),
+    "Brick": (3.91, 0.0, 0.0238, 0.16, 1.0, 40.0, _P2040),
+    "Plasterboard": (2.73, 0.0, 0.0085, 0.9395, 1.0, 100.0, _P2040),
+    "Wood": (1.99, 0.0, 0.0047, 1.0718, 0.001, 100.0, _P2040),
+    "Glass": (6.31, 0.0, 0.0036, 1.3394, 0.1, 100.0, _P2040),
+    "Ceiling board": (1.48, 0.0, 0.0011, 1.0750, 1.0, 100.0, _P2040),
+    "Chipboard": (2.58, 0.0, 0.0217, 0.7800, 1.0, 100.0, _P2040),
+    "Plywood": (2.71, 0.0, 0.33, 0.0, 1.0, 40.0, _P2040),
+    "Marble": (7.074, 0.0, 0.0055, 0.9262, 1.0, 60.0, _P2040),
+    "Floorboard": (3.66, 0.0, 0.0044, 1.3515, 50.0, 100.0, _P2040),
+}
+
+
+def rf_props(material, f_hz):
+    """(relative permittivity, conductivity S/m) of a wall material at f (ITU-R P.2040 fits)."""
+    a, b, c, d = RF_MATERIALS[material][:4]
+    fg = f_hz / 1e9
+    return a * fg ** b, c * fg ** d
+
+
+def rf_slab(f_hz, eps_r, sigma, d_m):
+    """Exact transmitted and reflected power fractions of a uniform wall (eps_r, sigma, thickness d) in air at
+    normal incidence: the wall's characteristic (transfer) matrix, n = sqrt(eps_r - j sigma / (w eps0))."""
+    w = 2 * math.pi * np.asarray(f_hz, float)
+    n = np.sqrt(eps_r - 1j * sigma / (w * EPS0))
+    dl = w / 299792458.0 * n * d_m
+    m11, m12, m21, m22 = np.cos(dl), 1j * np.sin(dl) / n, 1j * n * np.sin(dl), np.cos(dl)
+    den = m11 + m12 + m21 + m22
+    return np.abs(2 / den) ** 2, np.abs((m11 + m12 - m21 - m22) / den) ** 2
+
+
+RF_BAND = 0.15               # the solvers run f +- 15 % with the properties held at f (both FDTD codes and the exact)
+
+
+def _rf_job(p):
+    f = float(p["freq_GHz"]) * 1e9
+    eps_r, sig = rf_props(p["material"], f)
+    return {"f_start": f * (1 - RF_BAND), "f_end": f * (1 + RF_BAND), "thickness": p["thickness_cm"] / 100.0,
+            "eps_r": eps_r, "sigma": sig, "n_freq": 61, "f0": f}
+
+
+def _rf_result(name, d, p):
+    f = float(p["freq_GHz"]) * 1e9
+    fr, T, R = (np.asarray(d[k], float) for k in ("freq", "T", "R"))
+    t, r = float(np.interp(f, fr, T)), float(np.interp(f, fr, R))
+    out = {"name": name, "T": 100.0 * t, "R": 100.0 * r, "loss": -10.0 * math.log10(max(t, 1e-30)),
+           "_band": {"freq": fr.tolist(), "T": T.tolist(), "R": R.tolist()}}
+    if "Ex" in d:                                  # the actual view: the solver's own field along the wave's path
+        out["_field"] = {"z": d["z"], "phase_deg": d["phase_deg"], "Ex": d["Ex"]}
+    return out
+
+
+def rf_meep(p):
+    return _rf_result("Meep (FDTD, 1-D)", _wsl_job("python3", os.path.join("antenna", "meep_wall.py"), _rf_job(p),
+                                                   "meep_wall"), p)
+
+
+def rf_openems(p):
+    return _rf_result("openEMS (FDTD, TEM cell)", _wsl_job("~/miniconda3/envs/oems/bin/python",
+                                                           os.path.join("antenna", "openems_wall.py"), _rf_job(p),
+                                                           "oems_wall"), p)
+
+
+def rf_exact(p):
+    f = float(p["freq_GHz"]) * 1e9
+    eps_r, sig = rf_props(p["material"], f)
+    t, r = rf_slab(f, eps_r, sig, p["thickness_cm"] / 100.0)
+    return {"T": 100.0 * float(t), "R": 100.0 * float(r), "loss": -10.0 * math.log10(max(float(t), 1e-30))}
+
+
+# ======================================================================= magnetics (axisymmetric coil + core in air)
+def _mag_job(p):
+    return {"r1": p["r1_mm"] / 1000, "r2": p["r2_mm"] / 1000, "h": p["h_mm"] / 1000, "NI": p["NI"],
+            "core_r": p["core_r_mm"] / 1000, "core_h": p["core_h_mm"] / 1000, "mu_r": p["mu_r"],
+            "z_probe": p["z_probe_mm"] / 1000}
+
+
+def _mag_dir(p):
+    """Mesh the coil once per parameter set (Gmsh, on Windows); both solvers read that same mesh."""
+    import hashlib
+    import json
+    import subprocess
+    import sys
+    job = _mag_job(p)
+    if not (0 < job["r1"] < job["r2"]) or job["h"] <= 0:
+        raise ValueError("The coil needs 0 < inner radius < outer radius and a positive height")
+    if job["core_r"] > 0 and job["core_h"] > 0 and job["core_r"] >= job["r1"]:
+        raise ValueError("The core radius must be smaller than the coil's inner radius")
+    key = hashlib.sha1(json.dumps(job, sort_keys=True).encode()).hexdigest()[:12]
+    wd = os.path.join(os.path.expanduser("~"), ".solverstudio_runs", f"mag_{key}")
+    if not (os.path.exists(os.path.join(wd, "mesh.npz")) and os.path.exists(os.path.join(wd, "mesh.msh"))):
+        os.makedirs(wd, exist_ok=True)
+        json.dump(job, open(os.path.join(wd, "job.json"), "w"))
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        r = subprocess.run([sys.executable, "-m", "solverstudio.modules.magnetics.mesh",
+                            os.path.join(wd, "job.json"), wd], capture_output=True, text=True, cwd=root,
+                           creationflags=flags)
+        if r.returncode != 0:
+            raise RuntimeError("magnetics mesh failed: " + (r.stderr or r.stdout)[-600:])
+    return wd
+
+
+def _mag_run(p, script, out_name):
+    import json
+    from ...core import wsl
+    wd = _mag_dir(p)
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    distro = wsl.distro_for("ccx") or "Ubuntu"
+    op = os.path.join(wd, out_name)
+    if os.path.exists(op):
+        os.remove(op)
+    r = wsl.run(distro, f"cd '{wsl.path(wd)}' && python3 '{wsl.path(os.path.join(here, 'magnetics', script))}' "
+                        f"job.json {out_name} > {out_name}.log 2>&1", timeout=3600)
+    if r.returncode != 0 or not os.path.exists(op):
+        lp = op + ".log"
+        tail = "".join(open(lp, errors="replace").readlines()[-10:]) if os.path.exists(lp) else ""
+        raise RuntimeError(f"{script} failed: {tail[-800:]}")
+    return json.load(open(op))
+
+
+def mag_getdp(p):
+    d = _mag_run(p, "getdp_axi.py", "getdp.json")
+    return {"name": "GetDP 3.5 (1-form, 1st order)", "B0": d["B0"] * 1000, "Bz": d["Bz"] * 1000, "W": d["W"]}
+
+
+def mag_fenicsx(p):
+    d = _mag_run(p, "fenicsx_axi.py", "fenicsx.json")
+    return {"name": "FEniCSx (A_phi, P2)", "B0": d["B0"] * 1000, "Bz": d["Bz"] * 1000, "W": d["W"]}
+
+
+def mag_exact(p):
+    """On-axis field of a thick air-core solenoid (uniform current density), exact."""
+    j = _mag_job(p)
+    if j["core_r"] > 0 and j["core_h"] > 0 and j["mu_r"] != 1.0:
+        return None
+    mu0 = 4e-7 * math.pi
+    r1, r2, h = j["r1"], j["r2"], j["h"]
+    J = j["NI"] / ((r2 - r1) * h)
+
+    def B(z):
+        t = 0.0
+        for a in (h / 2 - z, h / 2 + z):
+            t += a * math.log((r2 + math.hypot(r2, a)) / (r1 + math.hypot(r1, a)))
+        return mu0 * J / 2 * t
+    return {"B0": B(0.0) * 1000, "Bz": B(j["z_probe"]) * 1000}
+
+
+DOMAINS = {
+    "rotor": {
+        "title": "Rotor dynamics (bearings, speed: Campbell diagram and critical speeds)",
+        "params": [("L_m", "Shaft length", 1.0, "m"), ("d_mm", "Shaft diameter", 20.0, "mm"),
+                   ("E_GPa", "Young's modulus", 200.0, "GPa"), ("rho", "Density", 7850.0, "kg/m³"),
+                   ("disk_kg", "Disk mass (0 = none)", 0.0, "kg"),
+                   ("disk_d_mm", "Disk diameter", 100.0, "mm"),
+                   ("overhang_mm", "Disk overhang beyond the second bearing (0 = disk at mid-span)", 0.0, "mm"),
+                   ("bearing_kN_mm", "Bearing stiffness (0 = rigid)", 0.0, "kN/mm"),
+                   ("speed_max_rpm", "Highest speed of the sweep", 20000.0, "rpm"),
+                   ("elements", "Shaft elements", 20, "")],
+        "solvers": [rotor_ross, rotor_beam], "exact": rotor_exact,
+        "outputs": {"f1": ("First bending frequency at rest", "Hz", 0.005),
+                    "f2": ("Second bending frequency at rest", "Hz", 0.005),
+                    "Nc1": ("First critical speed (forward whirl)", "rpm", 0.01)},
+    },
+    "combustion": {
+        "title": "Combustion (premixed fuel/air: Cantera GRI-Mech 3.0 + NASA CEA)",
+        "params": [("phi", "Equivalence ratio", 1.0, ""), ("T0_K", "Initial temperature", 300.0, "K"),
+                   ("P_atm", "Pressure", 1.0, "atm"), ("flame_speed", "Also compute the laminar flame speed (1/0)", 1, "")],
+        "choices": {"fuel": ["CH4", "H2", "C3H8", "C2H6"]},
+        # the flame temperature is checked by two independent codes (Cantera and NASA CEA); the flame speed is
+        # Cantera's alone (CEA has no flame model) and is shown as information, never as verified
+        "solvers": [comb_gibbs, comb_vcs, comb_cea], "exact": comb_exact,
+        "outputs": {"Tad": ("Adiabatic flame temperature", "K", 0.001),
+                    "SL": ("Laminar flame speed (Cantera only - not cross-checked)", "m/s", None)},
+    },
+    "battery": {
+        "title": "Battery discharge (PyBaMM, LG M50 / Chen 2020 parameters)",
+        "params": [("SOC0", "Initial state of charge", 100.0, "%"), ("C_rate", "Discharge rate", 1.0, "C"),
+                   ("V_cut", "Cut-off voltage", 2.5, "V")],
+        "solvers": [batt_dfn, batt_spme], "exact": batt_exact, "same_package": True,
+        "outputs": {"capacity_Ah": ("Delivered capacity", "Ah", 0.03), "time_h": ("Discharge time", "h", 0.03)},
+    },
+    "multibody": {
+        "title": "Mechanism (pendulum, large amplitude)",
+        "params": [("L_m", "Length", 1.0, "m"), ("theta0_deg", "Release angle", 60.0, "°")],
+        "solvers": [mb_exudyn, mb_scipy], "exact": mb_exact,
+        "outputs": {"period": ("Period", "s", 0.001)},
+    },
+    "optimise": {
+        "title": "Design optimisation (minimum-mass rectangular cantilever)",
+        "params": [("F_N", "Tip load", 1000.0, "N"), ("L_mm", "Length", 500.0, "mm"), ("E_GPa", "Young's modulus", 70.0, "GPa"),
+                   ("S_MPa", "Allowable stress", 150.0, "MPa"), ("dmax_mm", "Allowable tip deflection", 10.0, "mm"),
+                   ("bmin", "Width min", 10.0, "mm"), ("bmax", "Width max", 60.0, "mm"),
+                   ("hmin", "Height min", 10.0, "mm"), ("hmax", "Height max", 120.0, "mm")],
+        "solvers": [opt_scipy, opt_pymoo], "exact": opt_exact,
+        "outputs": {"area": ("Minimum section area (mass per length)", "mm²", 0.002), "b": ("Width", "mm", None),
+                    "h": ("Height", "mm", None)},
+    },
+    "antenna": {
+        "title": "Antenna: centre-fed straight dipole (input impedance, resonance)",
+        "params": [("L_m", "Dipole length (tip to tip)", 0.5, "m"), ("radius_mm", "Wire radius", 10.0, "mm"),
+                   ("f_start_MHz", "Sweep start", 200.0, "MHz"), ("f_end_MHz", "Sweep end", 400.0, "MHz")],
+        "solvers": [ant_nec, ant_meep, ant_openems], "exact": ant_exact,
+        "outputs": {"f_res": ("First resonance (X = 0)", "MHz", 0.03), "R_res": ("Resistance at resonance", "ohm", 0.10),
+                    "R_mid": ("Resistance at mid-sweep", "ohm", 0.10)},
+    },
+    "rf_wall": {
+        "title": "Radio through a wall: a plane wave straight onto a uniform wall",
+        "params": [("freq_GHz", "Frequency", 2.4, "GHz"), ("thickness_cm", "Wall thickness", 20.0, "cm")],
+        "choices": {"material": list(RF_MATERIALS)},
+        "solvers": [rf_meep, rf_openems], "exact": rf_exact,
+        # compared: the power fractions (linear); the loss in dB is shown, not scored (its relative difference
+        # blows up as a thin wall's loss goes to 0 dB)
+        "outputs": {"T": ("Power that gets through", "%", 0.02),
+                    "R": ("Power reflected", "%", 0.03),
+                    "loss": ("Loss through the wall", "dB", 0)},
+    },
+    "radiation": {
+        "title": "Radiation shielding: gamma-ray pencil beam through a slab",
+        "params": [("energy_MeV", "Photon energy", 1.0, "MeV"), ("thickness_cm", "Slab thickness", 5.0, "cm"),
+                   ("particles", "Source photons", 400000, "")],
+        "choices": {"material": list(RAD_MATERIALS)},
+        "solvers": [rad_openmc, rad_geant4], "exact": rad_exact,
+        "outputs": {"uncollided": ("Uncollided transmission (per source photon)", "", 0.02),
+                    "total": ("Photons leaving the back face > 10 keV (per source photon)", "", 0.03),
+                    "path_cm": ("Mean photon path inside the slab (per source photon)", "cm", 0.03),
+                    "behind": ("Photon fluence on the beam axis just behind the slab (per source photon)", "1/cm²",
+                               0.03)},
+    },
+    "magnetics": {
+        "title": "Magnetics: coil / solenoid with optional iron core, in air (axisymmetric)",
+        "params": [("r1_mm", "Coil inner radius", 20.0, "mm"), ("r2_mm", "Coil outer radius", 30.0, "mm"),
+                   ("h_mm", "Coil height", 40.0, "mm"), ("NI", "Ampere-turns", 1000.0, "A"),
+                   ("core_r_mm", "Core radius (0 = air core)", 0.0, "mm"), ("core_h_mm", "Core length", 0.0, "mm"),
+                   ("mu_r", "Core relative permeability (linear)", 1000.0, ""),
+                   ("z_probe_mm", "Second probe: distance along the axis", 30.0, "mm")],
+        "solvers": [mag_getdp, mag_fenicsx], "exact": mag_exact,
+        "outputs": {"B0": ("Flux density at the centre", "mT", 0.01),
+                    "Bz": ("Flux density on the axis at the probe", "mT", 0.02),
+                    "W": ("Stored magnetic energy", "J", 0.02)},
+    },
+}
+
+
+def defaults(key):
+    d = {k: v for k, _, v, _ in DOMAINS[key]["params"]}
+    for k, opts in DOMAINS[key].get("choices", {}).items():
+        d[k] = opts[0]
+    return d
+
+
+def run(key, p, skip=()):
+    """Run the domain's solvers (all but those named in skip: function names) and compare them."""
+    dom = DOMAINS[key]
+    res = []
+    for f in dom["solvers"]:
+        if f.__name__ in skip:
+            continue
+        try:
+            r = f(p)
+        except Exception as e:  # noqa: BLE001
+            r = {"name": f.__name__, "error": f"{type(e).__name__}: {e}"}
+        if getattr(f, "advisory", None):     # shown, but never counted in the verdict
+            r["_advisory"] = f.advisory
+            r["name"] = r["name"] + " [reference only]"
+        res.append(r)
+    exact = dom["exact"](p)
+    rows, worst = [], 0.0
+    ok = [r for r in res if "error" not in r and "_advisory" not in r]
+    for k, (lab, unit, tol) in dom["outputs"].items():
+        vals = [r.get(k) for r in res]
+        v = [r.get(k) for r in res if "_advisory" not in r and r.get(k) is not None]
+        sp = (max(v) - min(v)) / (max(abs(x) for x in v) or 1) if len(v) >= 2 else None
+        sds = [r["_sd"][k] for r in res if "_sd" in r and k in r["_sd"]]
+        if tol and len(sds) >= 2 and v:      # Monte Carlo: never tighter than 3 combined standard deviations
+            tol = max(tol, 3.0 * math.sqrt(sum(x * x for x in sds)) / (max(abs(x) for x in v) or 1))
+        if sp is not None and tol:
+            worst = max(worst, sp / tol)
+        ex = exact.get(k) if exact else None
+        rows.append((f"{lab} [{unit}]" if unit else lab, vals, sp, tol, ex))
+    if len(ok) < 2:
+        status = "single"
+    elif worst <= 1:
+        status = "same_package" if dom.get("same_package") else "verified"
+    else:
+        status = "disagree"
+    return status, res, rows

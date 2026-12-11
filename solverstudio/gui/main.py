@@ -1,0 +1,1000 @@
+"""SolverStudio main window: SOLIDWORKS-Simulation-style study tabs, one per study, each run on
+several independent solvers where available."""
+from __future__ import annotations
+
+import os
+import sys
+import time
+import traceback
+
+from PySide6.QtCore import Qt, QSize, QTimer, QThread, Signal
+from PySide6.QtGui import QFont, QAction
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QTabWidget, QWidget, QVBoxLayout, QLabel, QDialog, QGridLayout, QToolButton,
+    QGroupBox, QHBoxLayout, QMessageBox, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
+    QPushButton, QProgressDialog,
+)
+
+from .. import __version__
+from impactstudio.gui.icons import icon
+
+APP = "SolverStudio"
+BASE = os.path.join(os.path.expanduser("~"), "Documents", "SolverStudio Projects")
+
+# (group, key, label, icon, status) - status None = available, else why not
+CATALOG = [
+    ("Structural", "static", "Static", "load", None),
+    ("Structural", "frequency", "Frequency", "graph", None),
+    ("Structural", "dynamic", "Dynamics over time (transient response)", "graph", None),
+    ("Structural", "buckling", "Buckling", "pressure", None),
+    ("Structural", "thermal", "Thermal", "settings", None),
+    ("Impact / Explicit", "impact", "Drop Test / Impact / Crush", "drop", None),
+    ("Fluid Flow", "flow", "Flow Simulation (internal / external)", "velocity", None),
+    ("Nonlinear", "nonlinear", "Nonlinear (plasticity, large deflection)", "contact", None),
+    ("Nonlinear", "contact", "Contact between parts", "contact", None),
+    ("Nonlinear", "fatigue", "Fatigue (S-N)", "graph", None),
+    ("Nonlinear", "creep", "Creep over time (Norton, high temperature)", "graph", None),
+    ("Nonlinear", "composite", "Composites (orthotropic)", "material", None),
+    ("Particles", "dem", "Granular (DEM)", "body", None),
+    ("Particles", "sph", "Free surface / dam break (SPH, 2-D)", "velocity", None),
+    ("Electromagnetics", "magnet", "Permanent magnets (NdFeB, SmCo, ferrite, AlNiCo): field and gauss", "magnet", None),
+    ("Electromagnetics", "magnetics", "Magnetics: coil / solenoid, iron core", "settings", None),
+    ("Electromagnetics", "electric", "Electric current / electrostatics", "settings", None),
+    ("Electromagnetics", "em_cavity", "RF cavity resonances", "settings", None),
+    ("Electromagnetics", "piezo", "Piezoelectric / pyroelectric", "settings", None),
+    ("Electromagnetics", "antenna", "Antennas (dipole impedance)", "settings", None),
+    ("Electromagnetics", "rf_wall", "Radio through a wall (Wi-Fi / phone signal loss)", "settings", None),
+    ("Waves", "acoustic", "Acoustic modes (rooms, ducts)", "graph", None),
+    ("Waves", "acoustic_harm", "Acoustic response (driven sweep)", "graph", None),
+    ("Waves", "optics", "Optics / lens ray tracing", "probe", None),
+    ("Waves", "illumination", "Illumination: lamps (lumens), mirrors, lenses -> lux", "light", None),
+    ("Systems", "combustion", "Combustion", "warning", None),
+    ("Systems", "multibody", "Mechanisms (multibody)", "settings", None),
+    ("Systems", "rotor", "Rotor dynamics", "settings", None),
+    ("Systems", "battery", "Batteries", "settings", None),
+    ("Systems", "radiation", "Radiation shielding (gamma, slab)", "warning", None),
+    ("Systems", "corrosion", "Corrosion over the years (ISO 9223 / 9224)", "warning", None),
+    ("Systems", "optimise", "Design optimisation", "graph", None),
+]
+
+
+# Coupled (multiphysics) studies: the physics a user can tick, and the chains that exist.
+# COUPLINGS: selection -> (study key or None if not built yet, description shown in the chooser)
+COUPLED_PHYSICS = [("thermal", "Thermal"), ("stress", "Stress (static)"), ("electric", "Electric current"),
+                   ("flow", "Fluid flow"), ("frequency", "Frequency")]
+COUPLINGS = {
+    frozenset({"thermal", "stress"}): ("thermal_stress", "Thermal -> stress: the temperature field drives thermal "
+                                                         "expansion. 3 solvers, each runs both stages."),
+    frozenset({"electric", "thermal", "stress"}): ("thermal_stress", "Electric -> thermal -> stress (Joule heating): "
+                                                                     "add Voltage / Current loads; the current's heat "
+                                                                     "drives the temperature, then the stress. 3 solvers."),
+    frozenset({"flow", "stress"}): ("flow_structure", "Flow -> structure: run a Flow study first, then this static "
+                                                      "study reads its wall pressure (Flow Pressure). 3 solvers."),
+    frozenset({"stress", "frequency"}): ("prestress_frequency", "Static -> frequency: natural frequencies of the "
+                                                                "loaded part (stress stiffening). 2 solvers."),
+}
+
+
+class NewStudyDialog(QDialog):
+    """Study-type chooser. The list is in a scroll area and the dialog is sized to the screen it opens on,
+    so every entry is reachable on any display size / scaling (it used to run off the bottom of the screen)."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("New Study")
+        self.setWindowIcon(icon("study"))
+        self.setSizeGripEnabled(True)
+        outer = QVBoxLayout(self)
+        outer.addWidget(QLabel("<b>Choose a study type.</b> Each study runs on every installed solver for its type "
+                               "and the answers are compared."))
+        from PySide6.QtWidgets import QScrollArea, QFrame, QSizePolicy, QDialogButtonBox
+        body = QWidget()
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(4, 4, 4, 4)
+        groups = {}
+        for grp, key, label, ic, status in CATALOG:
+            if grp not in groups:
+                g = QGroupBox(grp)
+                gl_ = QGridLayout(g)
+                gl_.setContentsMargins(8, 6, 8, 8)
+                gl_.setSpacing(6)
+                for c in range(3):
+                    gl_.setColumnStretch(c, 1)
+                groups[grp] = gl_
+                lay.addWidget(g)
+            gl = groups[grp]
+            b = QToolButton()
+            b.setIcon(icon(ic))
+            b.setIconSize(QSize(28, 28))
+            b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+            b.setText(label + ("" if status is None else chr(10) + "(not available)"))
+            b.setToolTip(label if status is None else label + chr(10) + chr(10) + "Not available: " + status)
+            b.setEnabled(status is None)
+            b.setMinimumWidth(240)
+            b.setMinimumHeight(44)
+            b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            b.clicked.connect(lambda _=False, k=key: self._pick(k))
+            n = gl.count()
+            gl.addWidget(b, n // 3, n % 3)
+        # ---- coupled (multiphysics) studies: tick the physics, the app offers the chains it can solve and check
+        from PySide6.QtWidgets import QCheckBox
+        cg = QGroupBox("Coupled study (multiphysics) - tick the physics to combine")
+        cl = QVBoxLayout(cg)
+        row = QHBoxLayout()
+        self._phys = {}
+        for key, lab in COUPLED_PHYSICS:
+            c = QCheckBox(lab)
+            c.toggled.connect(self._coupled_changed)
+            row.addWidget(c)
+            self._phys[key] = c
+        row.addStretch(1)
+        cl.addLayout(row)
+        row2 = QHBoxLayout()
+        self._coupled_lab = QLabel("")
+        self._coupled_lab.setWordWrap(True)
+        self._coupled_btn = QPushButton("Create coupled study")
+        self._coupled_btn.clicked.connect(self._pick_coupled)
+        row2.addWidget(self._coupled_lab, 1)
+        row2.addWidget(self._coupled_btn)
+        cl.addLayout(row2)
+        lay.addWidget(cg)
+        self._coupled_changed()
+        lay.addStretch(1)
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setFrameShape(QFrame.NoFrame)
+        sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        sc.setWidget(body)
+        outer.addWidget(sc, 1)
+        bb = QDialogButtonBox(QDialogButtonBox.Cancel)
+        bb.rejected.connect(self.reject)
+        outer.addWidget(bb)
+        self.choice = None
+        # size: as large as the content needs, but never beyond 90 % of the screen the parent is on
+        scr = (parent.screen() if parent is not None else None) or QApplication.primaryScreen()
+        av = scr.availableGeometry()
+        want = body.sizeHint()
+        w = min(max(want.width() + 60, 960), int(av.width() * 0.9))
+        h = min(want.height() + 120, int(av.height() * 0.9))
+        self.resize(w, h)
+        self.move(av.x() + (av.width() - w) // 2, av.y() + (av.height() - h) // 2)
+
+    def _pick(self, k):
+        self.choice = k
+        self.accept()
+
+    def _coupled_key(self):
+        sel = frozenset(k for k, c in self._phys.items() if c.isChecked())
+        return sel, COUPLINGS.get(sel)
+
+    def _coupled_changed(self, *_):
+        sel, hit = self._coupled_key()
+        if not sel:
+            self._coupled_lab.setText("<span style='color:#555'>Available chains: " + "; ".join(
+                " + ".join(dict(COUPLED_PHYSICS)[k] for k, _ in COUPLED_PHYSICS if k in s) for s, v in COUPLINGS.items()
+                if v[0]) + ".</span>")
+            self._coupled_btn.setEnabled(False)
+        elif hit is None:
+            self._coupled_lab.setText("<span style='color:#b26a00'>This combination is not a supported chain.</span>")
+            self._coupled_btn.setEnabled(False)
+        else:
+            key, text = hit
+            self._coupled_lab.setText(("<b>" + text + "</b>") if key else
+                                      f"<span style='color:#b26a00'>{text}</span>")
+            self._coupled_btn.setEnabled(bool(key))
+
+    def _pick_coupled(self):
+        sel, hit = self._coupled_key()
+        if hit and hit[0]:
+            self._pick(hit[0])
+
+
+class Banner(QWidget):
+    """Wraps a workspace with a status line about cross-checking."""
+
+    def __init__(self, inner, text, color):
+        super().__init__()
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        lab = QLabel(text)
+        lab.setWordWrap(True)
+        lab.setStyleSheet(f"background:{color};color:white;padding:4px 10px;font-weight:bold;")
+        lay.addWidget(lab)
+        lay.addWidget(inner, 1)
+        self.inner = inner
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(APP)
+        av = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(1600, int(av.width() * 0.92)), min(960, int(av.height() * 0.9)))
+        self.tabs = QTabWidget()
+        self.tabs.setTabPosition(QTabWidget.South)
+        self.tabs.setTabsClosable(True)
+        self.tabs.tabCloseRequested.connect(self.close_tab)
+        self.setCentralWidget(self.tabs)
+        m = self.menuBar().addMenu("&File")
+        a = QAction(icon("study"), "New Study...", self)
+        a.setShortcut("Ctrl+N")
+        a.triggered.connect(self.new_study)
+        m.addAction(a)
+        m.addAction(QAction("Exit", self, triggered=self.close))
+        s = self.menuBar().addMenu("&Study")
+        a = QAction(icon("run"), "Run All Studies (one after another)", self)
+        a.setShortcut("Ctrl+Shift+R")
+        a.setToolTip("Runs every open study in turn (structural types, Flow, Impact, Granular, Free surface), unattended, "
+                     "and lists the outcome of each")
+        a.triggered.connect(lambda: self.run_all())
+        s.addAction(a)
+        self._queue = None
+        self.queue_rows = []                      # outcome of the last Run All: (study, status, detail, seconds)
+        t = self.menuBar().addMenu("&Tools")
+        a = QAction(icon("measure"), "Measure...", self)
+        a.setShortcut("Ctrl+Shift+M")
+        a.setToolTip("Distances between points and faces, face areas (the current study's 3-D view)")
+        a.triggered.connect(lambda: self.measure())
+        t.addAction(a)
+        a = QAction(icon("mass"), "Mass Properties...", self)
+        a.setToolTip("Mass, volume, centre of mass and moments of inertia with the materials applied")
+        a.triggered.connect(lambda: self.mass_properties())
+        t.addAction(a)
+        h = self.menuBar().addMenu("&Help")
+        h.addAction(QAction("Solvers and verification status", self, triggered=self.solver_status))
+        h.addAction(QAction("Install the solver pack (Linux solvers)...", self,
+                            triggered=lambda: self.solver_pack(ask=True)))
+        h.addAction(QAction("About", self, triggered=lambda: QMessageBox.about(
+            self, APP, f"<h3>SolverStudio {__version__}</h3>One SOLIDWORKS-Simulation-style interface over "
+                       "open-source solvers. Every study type is checked against published benchmarks, and "
+                       "results are cross-checked by independent solvers where more than one is installed.")))
+        self._welcome()
+        self.statusBar().showMessage("Ready - File > New Study")
+        self._pack_thread = None
+        if os.environ.get("SOLVERSTUDIO_BUNDLE") and not os.environ.get("SOLVERSTUDIO_NO_PACK_PROMPT"):
+            QTimer.singleShot(2500, self._pack_check)
+
+    def _welcome(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.addStretch(1)
+        t = QLabel("<h1>SolverStudio</h1><p>Structures, impact and fluid flow - more domains as solvers are "
+                   "installed.<br>Every result is cross-checked by independent solvers where possible.</p>")
+        t.setAlignment(Qt.AlignCenter)
+        v.addWidget(t)
+        b = QPushButton(icon("study"), "  New Study")
+        b.setIconSize(QSize(40, 40))
+        b.setFixedWidth(260)
+        b.clicked.connect(self.new_study)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        row.addWidget(b)
+        row.addStretch(1)
+        v.addLayout(row)
+        v.addStretch(2)
+        self.tabs.addTab(w, icon("study"), "Start")
+
+    # ------------------------------------------------------------------ studies
+    def new_study(self):
+        d = NewStudyDialog(self)
+        if d.exec() != QDialog.Accepted or not d.choice:
+            return
+        k = d.choice
+        try:
+            if k in ("static", "frequency", "buckling", "thermal", "nonlinear", "fatigue", "acoustic", "em_cavity",
+                     "electric", "acoustic_harm", "contact", "thermal_stress", "piezo", "dynamic", "creep"):
+                self._new_structural(k)
+            elif k == "composite":
+                self._new_structural("static")
+            elif k == "prestress_frequency":
+                self._new_structural("frequency", prestress=True)
+            elif k == "flow_structure":
+                self._new_structural("static")
+            elif k == "impact":
+                self._new_impact()
+            elif k == "flow":
+                self._new_flow()
+            elif k == "dem":
+                self._new_dem()
+            elif k == "illumination":
+                self._new_illum()
+            elif k in ("rotor", "combustion", "battery", "multibody", "optimise", "antenna", "radiation", "magnetics",
+                       "optics", "sph", "magnet", "rf_wall", "corrosion"):
+                self._new_param(k)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, APP, f"Could not create the study:\n{e}\n\n{traceback.format_exc()[-800:]}")
+
+    def _new_param(self, k):
+        """A parametric study (systems domains, optics, free surface): one tab with its own 3-D model."""
+        from . import param_domains
+        spec = param_domains.spec(k)
+        stem = spec.study_name.rsplit(" ", 1)[0]
+        n = 1
+        names = {self.tabs.tabText(i) for i in range(self.tabs.count())}
+        while f"{stem} {n}" in names:
+            n += 1
+        name = f"{stem} {n}"
+        wd = self._unique_workdir(name)
+        if k == "sph":
+            from .sph_ws import SphWorkspace
+            ws = SphWorkspace(wd, name=name)
+        elif k == "optics":
+            from .optics_ws import OpticsWorkspace
+            ws = OpticsWorkspace(workdir=wd, name=name)
+        else:
+            from .systems_ws import SystemsWorkspace
+            ws = SystemsWorkspace(k, workdir=wd, name=name)
+        self._add(ws, name, spec.icon)
+        return ws
+
+    def _current_ws(self):
+        w = self.tabs.currentWidget()
+        return getattr(w, "inner", w)
+
+    def measure(self):
+        """Tools > Measure on the current study's 3-D view."""
+        v = getattr(self._current_ws(), "viewer", None)
+        if v is None:
+            QMessageBox.information(self, APP, "Open a study first: Measure works on its 3-D view.")
+            return None
+        from .tools import MeasureDialog
+        d = MeasureDialog(self, v)
+        d.show()
+        return d
+
+    def mass_properties(self):
+        """Tools > Mass Properties of the current study's parts, with their materials."""
+        f = getattr(self._current_ws(), "mass_bodies", None)
+        if f is None:
+            QMessageBox.information(self, APP, "Mass properties are for parts with materials: open a structural "
+                                               "or a drop test / impact study.")
+            return None
+        bodies = f()
+        if not bodies:
+            QMessageBox.information(self, APP, "The geometry is still loading.")
+            return None
+        from .tools import MassPropertiesDialog
+        d = MassPropertiesDialog(self, bodies)
+        d.show()
+        return d
+
+    def _unique_workdir(self, name):
+        """Work folder for a new study: never one that an open study is using (two studies with the same name used
+        to share - and fight over - one folder)."""
+        base = os.path.join(BASE, "".join(c if c.isalnum() or c in "-_" else "_" for c in name) or "Study")
+        used = set()
+        for i in range(self.tabs.count()):
+            w_ = self.tabs.widget(i)
+            w_ = getattr(w_, "inner", w_)
+            wdir = getattr(w_, "workdir", None)
+            if isinstance(wdir, str):
+                used.add(os.path.normcase(os.path.abspath(wdir)))
+        wd, k = base, 2
+        while os.path.normcase(os.path.abspath(wd)) in used:
+            wd = f"{base}_{k}"
+            k += 1
+        return wd
+
+    def _add(self, widget, title, ic):
+        i = self.tabs.addTab(widget, icon(ic), title)
+        self.tabs.setCurrentIndex(i)
+        sig = getattr(getattr(widget, "inner", widget), "title_changed", None)
+        if sig is not None:                       # Rename in the study tree renames the tab
+            sig.connect(lambda t, w=widget: self.tabs.setTabText(self.tabs.indexOf(w), t)
+                        if self.tabs.indexOf(w) >= 0 else None)
+        if self.tabs.count() > 1 and self.tabs.tabText(0) == "Start":
+            self.tabs.removeTab(0)
+
+    def _new_structural(self, k, prestress=False):
+        from .structural_ws import NewStructDialog, StructuralWorkspace
+        d = NewStructDialog(self, k)
+        if d.exec() != QDialog.Accepted:
+            return
+        if prestress and d.study is not None:
+            d.study.prestress = True
+        if k == "dynamic":                       # sensible start values (the thermal default of 60 s is far too long)
+            d.study.t_end, d.study.n_steps = 0.01, 200
+        wd = self._unique_workdir(d.study.name)
+        ws = StructuralWorkspace(d.study, d.geometry, wd)
+        ws.setWindowFlags(Qt.Widget)
+        self._add(ws, d.study.name, "load")
+
+    def _discard_window(self, w):
+        """A workspace that was never shown as a study (its New Study dialog was cancelled): shut its 3-D views down and
+        delete it."""
+        self._close_views(w)
+        w.deleteLater()
+
+    @staticmethod
+    def _close_views(w):
+        """Finalize every 3-D view (VTK render window) inside a workspace before it is deleted - a render window that is
+        only garbage-collected can leave its native window behind."""
+        try:
+            from pyvistaqt import QtInteractor
+            views = ([w] if isinstance(w, QtInteractor) else []) + list(w.findChildren(QtInteractor))
+        except Exception:  # noqa: BLE001
+            views = []
+        for v in views:
+            try:
+                v.close()
+            except Exception:  # noqa: BLE001 - one view failing to close must not keep the others open
+                pass
+
+    def _new_impact(self):
+        from impactstudio.gui import main as im
+        im.MainWindow._welcome = lambda self: None
+        w = im.MainWindow()
+        w.setWindowFlags(Qt.Widget)
+        # the study is chosen BEFORE the tab exists: cancelling the dialog used to leave an empty, black tab behind (and
+        # the Start page, with its New Study button, was already gone)
+        w.new_study()
+        if getattr(w, "study", None) is None:
+            self._discard_window(w)
+            return
+        wrap = Banner(w, "Drop / impact: OpenRadioss (OpenCourant). One part hitting the rigid floor is cross-checked "
+                         "automatically by an independent explicit solver (verdict in Results). Studies with fixtures, "
+                         "loads, contact between parts or element erosion are OpenRadioss only.", "#b26a00")
+        self._add(wrap, "Impact", "drop")
+
+    def _new_flow(self):
+        from flowstudio.gui import main as fm
+        w = fm.MainWindow()
+        w.setWindowFlags(Qt.Widget)
+        w.new_study()                       # chosen before the tab exists (see _new_impact)
+        if getattr(w, "study", None) is None:
+            self._discard_window(w)
+            return
+        from flowstudio import foam as _foam
+        if _foam.esi_env(_foam.find_install()):
+            wrap = Banner(w, "Flow: solved by OpenFOAM v2412 (mesh by OpenFOAM 13 snappyHexMesh) + SU2 cross-check. "
+                             "Benchmarks on this solver: pipe -0.2 %, power-law pipe -0.3 %, sphere drag Re 100 +3 %, "
+                             "lid-driven cavity Re 100 within 0.005 of Ghia. Trust results marked VERIFIED.", "#2e7d32")
+        else:
+            wrap = Banner(w, "Flow: OpenFOAM 13 + SU2 cross-check. Warning: this OpenFOAM build is inaccurate for "
+                             "convection-dominated flows (cavity Re 100 -7 %, sphere drag +13 %); pipe pressure drops "
+                             "are exact. Install OpenFOAM v2412 (Help > Solvers) to fix this. Every result is "
+                             "compared with SU2 - trust only results marked VERIFIED.", "#c62828")
+        self._add(wrap, "Flow", "velocity")
+
+    def _new_dem(self):
+        from .dem_ws import NewDemDialog, DemWorkspace
+        d = NewDemDialog(self)
+        if d.exec() != QDialog.Accepted:
+            return
+        wd = self._unique_workdir(d.study.name)
+        ws = DemWorkspace(d.study, wd)
+        ws.setWindowFlags(Qt.Widget)
+        self._add(ws, d.study.name, "body")
+
+    def _new_illum(self):
+        from .illum_ws import NewIllumDialog, IllumWorkspace
+        d = NewIllumDialog(self)
+        if d.exec() != QDialog.Accepted or d.study is None:
+            return None
+        wd = self._unique_workdir(d.study.name)
+        ws = IllumWorkspace(d.study, wd)
+        ws.setWindowFlags(Qt.Widget)
+        self._add(ws, d.study.name, "light")
+        return ws
+
+    # ------------------------------------------------------------------ run all (job queue)
+    def run_all(self, show_summary=True):
+        """Run every open study, one after another (each study already uses several solvers and all processor
+        cores, so they are not run at the same time): structural types, Flow, Impact, Granular (DEM) and Free surface
+        (SPH), and the parametric studies (magnetics, optics, combustion, rotor, battery, mechanism, optimisation,
+        antenna, radiation). A study that is not ready is listed, not run."""
+        if self._queue is not None:
+            QMessageBox.information(self, APP, "Run All is already in progress.")
+            return
+        jobs = []
+        for i in range(self.tabs.count()):
+            w_ = self.tabs.widget(i)
+            w_ = getattr(w_, "inner", w_)
+            kind = self._queue_kind(w_)
+            if kind == "struct":
+                jobs.append(w_)
+            elif kind:
+                w_._queue_name = (getattr(getattr(w_, "study", None), "name", "") or self.tabs.tabText(i)) \
+                    if kind != "sph" else self.tabs.tabText(i)
+                jobs.append(w_)
+        if not jobs:
+            QMessageBox.information(self, APP, "No study that Run All can run is open.")
+            return
+        self._queue = dict(jobs=jobs, k=0, rows=[], show=show_summary)
+        self.queue_rows = []
+        self._queue_next()
+
+    @staticmethod
+    def _queue_kind(w_):
+        """Which kind of study a tab holds, for Run All ('' = not queued)."""
+        mod = type(w_).__module__
+        cls = type(w_).__name__
+        from .param_ws import ParamWorkspace
+        if isinstance(w_, ParamWorkspace):
+            return "param"
+        if cls == "StructuralWorkspace":
+            return "struct"
+        if cls == "DemWorkspace":
+            return "dem"
+        if cls == "IllumWorkspace":
+            return "illum"
+        if cls == "SphWorkspace":
+            return "sph"
+        if cls == "MainWindow" and mod.startswith("flowstudio"):
+            return "flow"
+        if cls == "MainWindow" and mod.startswith("impactstudio"):
+            return "impact"
+        return ""
+
+    WORDS = {"verified": "VERIFIED", "disagree": "UNVERIFIED - solvers disagree",
+             "single": "not cross-checked (one solver)", "unsupported": "not cross-checked (not supported)",
+             "failed": "not cross-checked (second solver failed)", "error": "failed",
+             "noisy": "UNVERIFIED - too few rays to check"}
+
+    def _queue_issues_other(self, ws, kind):
+        """Why a Flow / Impact / DEM / parametric / illumination study cannot run now ([] = ready). No pop-ups."""
+        if kind in ("param", "illum"):
+            return list(ws.issues())
+        if kind == "sph":
+            try:
+                ws.read()
+            except ValueError as e:
+                return [str(e)]
+            from ..modules.sph import core as sph_core
+            return [] if sph_core.available() else ["neither DualSPHysics nor PySPH is installed in WSL"]
+        if getattr(ws, "study", None) is None:
+            return ["no study in this tab"]
+        if kind == "dem":
+            from .dem_ws import engines_available
+            if ws.tess is None:
+                return ["the geometry is still loading"]
+            return [] if engines_available() else ["neither LIGGGHTS nor Yade is installed in WSL"]
+        if kind == "flow":
+            if ws.tess is None:
+                return ["the geometry is still loading"]
+            if not ws._check_openfoam(quiet=True, refresh=True):
+                return ["OpenFOAM was not found in WSL"]
+            return list(ws._preflight())
+        if kind == "impact":
+            if ws.mesh_for_picking() is None:
+                return ["the geometry is still loading"]
+            if ws._check_solver(quiet=True) is None:
+                return ["OpenRadioss was not found"]
+            return list(ws._preflight())
+        return ["unknown study kind"]
+
+    def _queue_start_other(self, ws, kind, finish):
+        """Start a Flow / Impact / DEM / SPH study; finish(status, detail) is called once when it has ended
+        (for Flow and Impact: when the second solver's comparison has ended too)."""
+        if kind in ("flow", "impact"):
+            def cb(status, detail):
+                ws._queue_cb = None
+                QTimer.singleShot(0, lambda: finish(status, detail))
+            ws._queue_cb = cb
+            try:
+                ws.run_study()
+            except Exception:
+                ws._queue_cb = None
+                raise
+            return
+        ws._quiet = True
+
+        def done(*a):
+            try:
+                ws.bridge.done.disconnect(done)
+            except (RuntimeError, TypeError):
+                pass
+
+            def later():                           # after the workspace's own handler
+                ws._quiet = False
+                if kind == "dem":
+                    res, err = a
+                    if res is None:
+                        return finish("error", (err or "unknown error").strip().splitlines()[0])
+                    status, names, rows = ws.verdict
+                    ratios = [sp / tol for _k, _v, sp, tol in rows if sp is not None and tol]
+                    return finish(status, f"{len(names)} engine(s)" +
+                                  (f", largest difference / tolerance {max(ratios):.2g}" if ratios else ""))
+                status, detail = getattr(ws, "outcome", None) or ("error", "no result")
+                finish("error" if status == "failed" else status, detail)
+            QTimer.singleShot(0, later)
+        ws.bridge.done.connect(done)
+        try:
+            ws.run()
+        except Exception:
+            ws._quiet = False
+            ws.bridge.done.disconnect(done)
+            raise
+
+    def _queue_next(self):
+        q = self._queue
+        while q["k"] < len(q["jobs"]):
+            ws = q["jobs"][q["k"]]
+            kind = self._queue_kind(ws)
+            if kind != "struct":
+                name = ws._queue_name
+                try:
+                    issues = self._queue_issues_other(ws, kind)
+                except Exception as e:  # noqa: BLE001
+                    issues = [f"could not be checked: {e}"]
+                if issues:
+                    q["rows"].append((name, "not run", "; ".join(issues), 0.0))
+                    q["k"] += 1
+                    continue
+                idx = next((i for i in range(self.tabs.count())
+                            if getattr(self.tabs.widget(i), "inner", self.tabs.widget(i)) is ws), -1)
+                if idx >= 0:
+                    self.tabs.setCurrentIndex(idx)
+                self.statusBar().showMessage(f"Run All: study {q['k'] + 1} of {len(q['jobs'])} - {name}")
+                t0 = time.time()
+
+                def finish(status, detail, name=name, t0=t0):
+                    qq = self._queue
+                    if qq is None:
+                        return
+                    qq["rows"].append((name, self.WORDS.get(status, status), detail, time.time() - t0))
+                    qq["k"] += 1
+                    self._queue_next()
+                try:
+                    self._queue_start_other(ws, kind, finish)
+                except Exception as e:  # noqa: BLE001
+                    q["rows"].append((name, "failed", str(e), 0.0))
+                    q["k"] += 1
+                    continue
+                return
+            name = ws.study.name
+            try:
+                if ws.tess is None:
+                    issues = ["the geometry is still loading"]
+                else:
+                    issues, _names = ws.preflight()
+            except Exception as e:  # noqa: BLE001
+                issues = [f"could not be checked: {e}"]
+            if issues:
+                q["rows"].append((name, "not run", "; ".join(issues), 0.0))
+                q["k"] += 1
+                continue
+            idx = next((i for i in range(self.tabs.count())
+                        if getattr(self.tabs.widget(i), "inner", self.tabs.widget(i)) is ws), -1)
+            if idx >= 0:
+                self.tabs.setCurrentIndex(idx)
+            self.statusBar().showMessage(f"Run All: study {q['k'] + 1} of {len(q['jobs'])} - {name}")
+            t0 = time.time()
+
+            def done(payload, err, ws=ws, t0=t0):
+                try:
+                    ws.bridge.done.disconnect(done)
+                except (RuntimeError, TypeError):
+                    pass
+                # the workspace's own handler (verdict, results) is connected first; record after it has run
+                QTimer.singleShot(0, lambda: self._queue_record(ws, payload is not None, err, time.time() - t0))
+            ws.bridge.done.connect(done)
+            ws._quiet = True                      # a failed run is listed in the summary, not shown as a pop-up
+            try:
+                ws.run()
+            except Exception as e:  # noqa: BLE001
+                ws._quiet = False
+                try:
+                    ws.bridge.done.disconnect(done)
+                except (RuntimeError, TypeError):
+                    pass
+                q["rows"].append((name, "failed", str(e), 0.0))
+                q["k"] += 1
+                continue
+            return
+        self._queue_done()
+
+    def _queue_record(self, ws, ok, err, seconds):
+        q = self._queue
+        if q is None:
+            return
+        ws._quiet = False
+        name = ws.study.name
+        if not ok:
+            first = (err or "").strip().splitlines()[0] if (err or "").strip() else "unknown error"
+            q["rows"].append((name, "failed", first, seconds))
+        else:
+            status, names, _rows, worst = ws.verdict
+            word = {"verified": "VERIFIED", "disagree": "UNVERIFIED - solvers disagree",
+                    "single": "not cross-checked (one solver)"}.get(status, status)
+            detail = f"{len(names)} solver(s)" + (f", largest difference {worst * 100:.2g} %" if len(names) > 1 else "")
+            ad = getattr(ws, "adapt_info", None)
+            if ad:
+                detail += f"; adaptive mesh: {ad['history'][-1]['error'] * 100:.2f} % estimated error" + \
+                          ("" if ad["status"] == "reached" else " (target not reached)")
+            q["rows"].append((name, word, detail, seconds))
+        q["k"] += 1
+        self._queue_next()
+
+    def _queue_done(self):
+        q, self._queue = self._queue, None
+        self.queue_rows = list(q["rows"])
+        n_ok = sum(1 for r in q["rows"] if r[1] == "VERIFIED")
+        self.statusBar().showMessage(f"Run All finished: {n_ok} of {len(q['rows'])} verified")
+        if not q["show"]:
+            return
+        d = QDialog(self)
+        d.setWindowTitle("Run All - summary")
+        d.resize(900, 320)
+        v = QVBoxLayout(d)
+        t = QTableWidget(len(q["rows"]), 4)
+        t.setHorizontalHeaderLabels(["Study", "Outcome", "Detail", "Time"])
+        col = {"VERIFIED": "#1e7d32", "failed": "#c62828", "UNVERIFIED - solvers disagree": "#c62828"}
+        for i, (name, status, detail, sec) in enumerate(q["rows"]):
+            items = [QTableWidgetItem(name), QTableWidgetItem(status), QTableWidgetItem(detail),
+                     QTableWidgetItem(f"{sec:.0f} s" if sec else "")]
+            items[1].setForeground(Qt.white)
+            from PySide6.QtGui import QColor
+            items[1].setBackground(QColor(col.get(status, "#b26a00")))
+            for j, it in enumerate(items):
+                it.setToolTip(it.text())
+                t.setItem(i, j, it)
+        t.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        t.resizeColumnToContents(0)
+        t.resizeColumnToContents(1)
+        t.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        v.addWidget(t)
+        self._queue_dialog = d
+        d.show()
+
+    def close_tab(self, i):
+        if self._queue is not None:
+            QMessageBox.information(self, APP, "Run All is in progress - close studies when it has finished.")
+            return
+        w = self.tabs.widget(i)
+        inner = getattr(w, "inner", w)
+        if getattr(inner, "_job", None) is not None:
+            QMessageBox.information(self, APP, "This study is still running - stop the run (or let it finish), then "
+                                               "close the study.")
+            return
+        if hasattr(inner, "_maybe_save") and not inner._maybe_save():
+            return
+        if self.tabs.count() > 1:                 # show another study first, then take this one away
+            self.tabs.setCurrentIndex(i - 1 if i > 0 else 1)
+        self.tabs.removeTab(self.tabs.indexOf(w))
+        self._close_views(w)                      # finalize its 3-D views before the widget is deleted
+        w.deleteLater()
+        if self.tabs.count() == 0:
+            self._welcome()
+
+    def closeEvent(self, ev):
+        if getattr(self, "_pack_thread", None) is not None:
+            QMessageBox.information(self, APP, "The solver pack is being installed - wait until it has finished, "
+                                               "or press Cancel in its window first.")
+            ev.ignore()
+            return
+        super().closeEvent(ev)
+
+    # ------------------------------------------------------------------ solver pack (Linux solvers through WSL)
+    def _pack_check(self):
+        """All-in-one program on a PC without the Linux solvers: say so once per start, and offer the pack."""
+        class Probe(QThread):
+            found = Signal(bool)
+
+            def run(self):
+                try:
+                    from ..core import wsl
+                    self.found.emit(bool(wsl.has("ccx")))
+                except Exception:  # noqa: BLE001
+                    self.found.emit(True)                      # never nag because the check itself failed
+        self._pack_probe = Probe(self)
+        self._pack_probe.found.connect(lambda ok: None if ok else self.solver_pack(ask=False))
+        self._pack_probe.start()
+
+    def solver_pack(self, ask=True, pack=None, name=None, done=None):
+        """Install the solver pack. ask=False: called at start-up, so stay quiet unless there is something to offer.
+        `pack`, `name` and `done` are for the tests (no dialogs when `done` is given)."""
+        from ..core import solverpack as sp
+        quiet = done is not None
+        name = name or sp.NAME
+        if self._pack_thread is not None:
+            return
+        ok, why = sp.wsl_ready()
+        if not quiet and ok and sp.installed(name):
+            if not ask:
+                return
+            try:
+                sp.verify(name)
+                QMessageBox.information(self, APP, "The solver pack is already installed.\n\nHelp > Solvers and "
+                                                   "verification status lists what was found.")
+                return
+            except sp.PackError as e:
+                if QMessageBox.question(self, APP, f"The installed solver pack is damaged:\n{e}\n\nRemove it and "
+                                                   "install it again?") != QMessageBox.Yes:
+                    return
+                sp.remove(name)
+        pack = pack or sp.find_pack()
+        if not quiet and not ok:
+            m = QMessageBox(QMessageBox.Information, APP,
+                            "Flow, Granular, Free surface, Nonlinear and the extra cross-checks use Linux solvers. "
+                            "They run through a Windows feature (WSL) that is not switched on yet on this PC.",
+                            parent=self)
+            m.setInformativeText("Switching it on needs an administrator and one restart of Windows. After the "
+                                 "restart, start SolverStudio again and it will offer to install the solver pack.\n\n"
+                                 + (why[:300] if why else ""))
+            b = m.addButton("Switch it on", QMessageBox.AcceptRole)
+            m.addButton("Not now", QMessageBox.RejectRole)
+            m.exec()
+            if m.clickedButton() is b and not sp.enable_wsl():
+                QMessageBox.warning(self, APP, "Windows did not start the installation (the administrator prompt "
+                                               "was refused). You can also run this yourself in an administrator "
+                                               "terminal:\n\nwsl --install --no-distribution")
+            return
+        if pack is None:
+            if ask:
+                from PySide6.QtWidgets import QFileDialog
+                pack, _ = QFileDialog.getOpenFileName(self, "Solver pack", os.path.expanduser("~"),
+                                                      f"Solver pack ({sp.PACK_FILE} *.tar.xz)")
+            else:
+                self.statusBar().showMessage(f"Linux solvers are not installed - put {sp.PACK_FILE} next to the "
+                                             "program, then Help > Install the solver pack", 30000)
+            if not pack:
+                return
+        if not quiet:
+            need = sp.space_needed(pack) / 1024 ** 3
+            if QMessageBox.question(
+                    self, APP, f"Install the Linux solvers from\n{pack}?\n\nThis takes about 10 minutes and "
+                               f"{need:.0f} GB of disk space. Nothing is downloaded. Until it is installed, only "
+                               "the Windows solvers are used.") != QMessageBox.Yes:
+                return
+
+        class Job(QThread):
+            step = Signal(int, str)
+            ended = Signal(str)
+
+            def run(self):
+                try:
+                    sp.install(pack, name=name, progress=lambda f, t: self.step.emit(int(f * 1000), t),
+                               cancelled=self.isInterruptionRequested)
+                    self.ended.emit("")
+                except sp.PackError as e:
+                    self.ended.emit(str(e))
+                except Exception as e:  # noqa: BLE001
+                    self.ended.emit(f"{type(e).__name__}: {e}")
+
+        dlg = QProgressDialog("Starting", "Cancel", 0, 1000, self)
+        dlg.setWindowTitle("Installing the solver pack")
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.setAutoClose(False)
+        dlg.setAutoReset(False)
+        dlg.setMinimumWidth(460)
+        job = Job(self)
+        self._pack_thread = job
+
+        def step(v, t):
+            dlg.setValue(min(v, 999))
+            dlg.setLabelText(t)
+
+        def ended(err):
+            self._pack_thread = None
+            dlg.reset()
+            dlg.deleteLater()
+            if quiet:
+                done(err)
+            elif err:
+                QMessageBox.warning(self, APP, "The solver pack was not installed.\n\n" + err)
+            else:
+                QMessageBox.information(self, APP, "The solver pack is installed. Flow, Granular, Free surface, "
+                                                   "Nonlinear and the extra cross-checks are now available.")
+            self.statusBar().showMessage("Solver pack: " + (err.splitlines()[0] if err else "installed"), 15000)
+        job.step.connect(step)
+        job.ended.connect(ended)
+        dlg.canceled.connect(job.requestInterruption)
+        job.start()
+        dlg.show()
+
+    def solver_status(self):
+        from ..modules.structural import solvers as ss
+        rows = []
+        for name, (_, types, check) in ss.ADAPTERS.items():
+            try:
+                ok = check()
+            except Exception:  # noqa: BLE001
+                ok = False
+            rows.append((name, "Structural: " + ", ".join(types), "installed" if ok else "not installed"))
+        try:
+            from impactstudio import solver as isol
+            rows.append(("OpenRadioss (OpenCourant)", "Drop / impact", "installed" if isol.find_install() else
+                         "not installed"))
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from flowstudio import foam
+            inst = foam.find_install()
+            rows.append(("OpenFOAM", "Flow (meshing)", f"installed ({inst['version']})" if inst else "not installed"))
+            rows.append(("OpenFOAM v2412 (ESI)", "Flow (solving)", "installed" if foam.esi_env(inst) else
+                         "not installed - flow is solved by OpenFOAM 13, which is inaccurate here. In WSL: "
+                         "conda create -n of2412 -c conda-forge openfoam=2412"))
+        except Exception:  # noqa: BLE001
+            pass
+        d = QDialog(self)
+        d.setWindowTitle("Solvers")
+        d.resize(760, 360)
+        v = QVBoxLayout(d)
+        t = QTableWidget(len(rows), 3)
+        t.setHorizontalHeaderLabels(["Solver", "Used for", "Status"])
+        for i, r in enumerate(rows):
+            for j, x in enumerate(r):
+                t.setItem(i, j, QTableWidgetItem(x))
+        t.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        t.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        v.addWidget(t)
+        d.exec()
+
+
+def main():
+    QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP)
+    from impactstudio.gui.main import apply_light_theme
+    apply_light_theme(app)
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("SolverStudio.App")
+        except Exception:  # noqa: BLE001
+            pass
+    w = MainWindow()
+    w.show()
+
+    def to_front():
+        """Windows often opens a newly started program's window BEHIND the one in use (focus-stealing
+        protection) - which looks like 'it did not launch'. Put the window on top of the z-order."""
+        w.raise_()
+        w.activateWindow()
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                h = int(w.winId())
+                u = ctypes.windll.user32
+                hw, vp = ctypes.c_void_p(h), ctypes.c_void_p                      # 64-bit handles
+                u.SetWindowPos(hw, vp(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)   # topmost
+                u.SetWindowPos(hw, vp(-2), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)   # not topmost: stays in front
+            except Exception:  # noqa: BLE001
+                pass
+    from PySide6.QtCore import QTimer
+    QTimer.singleShot(200, to_front)
+    QTimer.singleShot(1500, to_front)
+
+    def _log_error(text):
+        """Every unexpected error is appended to %LOCALAPPDATA%/SolverStudio/errors.log (never raises)."""
+        try:
+            d = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "SolverStudio")
+            os.makedirs(d, exist_ok=True)
+            import datetime
+            with open(os.path.join(d, "errors.log"), "a", encoding="utf-8") as fh:
+                fh.write(f"--- {datetime.datetime.now():%Y-%m-%d %H:%M:%S}\n{text}\n")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def hook(t, v, tb):
+        # an error in one action must never close the program: log it, report it, keep running
+        txt = "".join(traceback.format_exception(t, v, tb))
+        _log_error(txt)
+        try:
+            QMessageBox.critical(w, APP, f"Unexpected error (the program keeps running):\n\n{v}\n\n{txt[-1200:]}")
+        except Exception:  # noqa: BLE001
+            pass
+    sys.excepthook = hook
+    # a crash inside a native library (Qt, VTK, a solver binding) cannot be caught - but its Python call stack is
+    # written to %LOCALAPPDATA%/SolverStudio/crash.log, so it can be found and fixed
+    try:
+        import faulthandler
+        d = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "SolverStudio")
+        os.makedirs(d, exist_ok=True)
+        app._crash_log = open(os.path.join(d, "crash.log"), "a", encoding="utf-8")
+        faulthandler.enable(app._crash_log)
+    except Exception:  # noqa: BLE001
+        pass
+    import threading
+    # errors in background threads (solver runs) are logged; message boxes may only be shown from the GUI thread
+    threading.excepthook = lambda a: _log_error(
+        f"thread {a.thread.name if a.thread else '?'}\n"
+        + "".join(traceback.format_exception(a.exc_type, a.exc_value, a.exc_traceback)))
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

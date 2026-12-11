@@ -1,0 +1,301 @@
+"""Free-surface flow (2-D, vertical plane) with two SPH engines: DualSPHysics 5.4 (CPU build) and PySPH (WCSPH).
+
+Study: rectangular tank (length x height, m) with a block of water released from rest at t = 0 (dam break /
+column collapse / sloshing start). Both engines get the same geometry, particle spacing and end time.
+Outputs compared: surge-front position history (front = farthest fluid particle that has at least two
+neighbours within 1.5 dp, so a lone splash droplet does not count), time the front reaches the far wall.
+Reference (tests/bench_sph.py): Martin & Moyce (1952) Table 2, n^2 = 2.
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+from dataclasses import dataclass, asdict
+
+import numpy as np
+
+from ...core import wsl
+
+DSPH = "~/DualSPHysics/bin/linux"
+PYSPH_PY = "~/miniconda3/envs/sph/bin/python"
+
+
+def _distro():
+    return wsl.distro_for("ccx") or "Ubuntu"
+
+
+def _sh(cmd, timeout):
+    r = wsl.run(_distro(), cmd, timeout=timeout)
+    return r.returncode, (r.stdout or "") + (r.stderr or "")
+
+
+def _nproc():
+    return wsl.nproc(_distro())
+
+
+@dataclass
+class SphStudy:
+    name: str = "Dam break"
+    tank_l: float = 4.0         # m
+    tank_h: float = 4.0
+    block_x0: float = 0.0       # left edge of the water block (m)
+    block_w: float = 1.0
+    block_h: float = 2.0
+    dx: float = 0.02            # particle spacing (m)
+    tf: float = 0.8             # end time (s)
+    out_dt: float = 0.01        # output interval (s)
+
+    def to_dict(self):
+        return asdict(self)
+
+
+# ------------------------------------------------------------------------------ DualSPHysics
+_XML = """<?xml version="1.0" encoding="UTF-8" ?>
+<case>
+  <casedef>
+    <constantsdef>
+      <gravity x="0" y="0" z="-9.81" />
+      <rhop0 value="1000" />
+      <rhopgradient value="2" />
+      <hswl value="0" auto="true" />
+      <gamma value="7" />
+      <speedsystem value="0" auto="true" />
+      <coefsound value="20" />
+      <speedsound value="0" auto="true" />
+      <coefh value="1.0" />
+      <cflnumber value="0.2" />
+    </constantsdef>
+    <mkconfig boundcount="240" fluidcount="9" />
+    <geometry>
+      <definition dp="{dx}">
+        <pointref x="0" y="0" z="0" />
+        <pointmin x="-1" y="0" z="-1" />
+        <pointmax x="{pmx}" y="0" z="{pmz}" />
+      </definition>
+      <commands>
+        <mainlist>
+          <setdrawmode mode="full" />
+          <setmkfluid mk="0" />
+          <drawbox>
+            <boxfill>solid</boxfill>
+            <point x="{bx}" y="-1" z="0" />
+            <size x="{bw}" y="2" z="{bh}" />
+          </drawbox>
+          <setmkbound mk="0" />
+          <drawbox>
+            <boxfill>bottom | left | right | front | back</boxfill>
+            <point x="0" y="-1" z="0" />
+            <size x="{tl}" y="2" z="{th}" />
+          </drawbox>
+        </mainlist>
+      </commands>
+    </geometry>
+  </casedef>
+  <execution>
+    <parameters>
+      <parameter key="StepAlgorithm" value="1" />
+      <parameter key="VerletSteps" value="40" />
+      <parameter key="Kernel" value="2" />
+      <parameter key="ViscoTreatment" value="1" />
+      <parameter key="Visco" value="0.02" />
+      <parameter key="ViscoBoundFactor" value="1" />
+      <parameter key="DensityDT" value="2" />
+      <parameter key="DensityDTvalue" value="0.1" />
+      <parameter key="Shifting" value="0" />
+      <parameter key="CoefDtMin" value="0.05" />
+      <parameter key="DtIni" value="0" />
+      <parameter key="DtMin" value="0" />
+      <parameter key="DtAllParticles" value="0" />
+      <parameter key="TimeMax" value="{tf}" />
+      <parameter key="TimeOut" value="{out_dt}" />
+      <parameter key="PartsOutMax" value="1" />
+      <parameter key="RhopOutMin" value="700" />
+      <parameter key="RhopOutMax" value="1300" />
+      <simulationdomain>
+        <posmin x="default" y="default" z="default" />
+        <posmax x="default" y="default" z="default + 50%" />
+      </simulationdomain>
+    </parameters>
+  </execution>
+</case>
+"""
+
+
+PACK_PY = r"""import glob
+import re
+import numpy as np
+fs = sorted(f for f in glob.glob('out/csv/Fluid_*.csv') if re.search(r'Fluid_[0-9]+[.]csv$', f))
+X, Z, T = [], [], []
+for f in fs:
+    L = open(f).read().splitlines()
+    h = [i for i, l in enumerate(L) if l.lower().startswith('pos.x')]
+    if not h:
+        raise SystemExit('no particle table in ' + f)
+    T.append(float(L[1].split(';')[0]))
+    a = np.array([[float(v) for v in l.split(';')[:3]] for l in L[h[0] + 1:] if l.count(';') >= 2])
+    X.append(a[:, 0])
+    Z.append(a[:, 2])
+o = np.empty(len(X), object)
+o[:] = X
+q = np.empty(len(Z), object)
+q[:] = Z
+np.savez('frames.npz', x=o, z=q, t=np.array(T))
+"""
+
+
+def run_dualsphysics(st: SphStudy, workdir, log=None, threads=0):
+    os.makedirs(workdir, exist_ok=True)
+    xml = _XML.format(dx=st.dx, pmx=st.tank_l + 0.5, pmz=st.tank_h + 0.5, bx=st.block_x0, bw=st.block_w,
+                      bh=st.block_h, tl=st.tank_l, th=st.tank_h, tf=st.tf, out_dt=st.out_dt)
+    open(os.path.join(workdir, "Case_Def.xml"), "w").write(xml)
+    w = wsl.path(workdir)
+    # run in the Linux file system (output through /mnt/c is very slow), pack the fluid frames into one npz
+    run = "~/ss_runs/" + "".join(c if c.isalnum() else "_" for c in os.path.abspath(workdir))[-80:]
+    omp = f"export OMP_NUM_THREADS={threads or max(_nproc() - 2, 1)}; "
+    pack = PACK_PY
+    open(os.path.join(workdir, "pack.py"), "w").write(pack)
+    # a finished simulation with the identical case file is reused (only the conversion is redone)
+    cmd = (f"set -e; {omp} mkdir -p {run}; "
+           f"if ! (cmp -s '{w}/Case_Def.xml' {run}/Case_Def.xml && grep -q 'Finished execution' {run}/dsph.log); then "
+           f"rm -rf {run}; mkdir -p {run}; cp '{w}/Case_Def.xml' {run}/; cd {run}; "
+           f"export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:{DSPH}; "
+           f"{DSPH}/GenCase_linux64 Case_Def out/Case -save:all > gencase.log 2>&1; "
+           f"{DSPH}/DualSPHysics5.4CPU_linux64 out/Case out -svres > dsph.log 2>&1; fi; "
+           f"cp '{w}/pack.py' {run}/; cd {run}; export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:{DSPH}; rm -rf out/csv; "
+           f"{DSPH}/PartVTK_linux64 -dirdata out/data -savecsv out/csv/Fluid -onlytype:-all,+fluid -vars:-all "
+           f"> partvtk.log 2>&1; python3 pack.py; cp frames.npz *.log '{w}/'")
+    t0 = time.time()
+    rc, out = _sh(cmd, 24 * 3600)
+    if rc != 0:
+        tail = out[-1500:]
+        for f in ("dsph.log", "gencase.log", "partvtk.log"):
+            p_ = os.path.join(workdir, f)
+            if os.path.exists(p_):
+                tail += f"--- {f}" + chr(10) + "".join(open(p_, errors="replace").readlines()[-15:])
+        raise RuntimeError(f"DualSPHysics failed (rc {rc}): " + tail)
+    z = np.load(os.path.join(workdir, "frames.npz"), allow_pickle=True)
+    xs, zs = list(z["x"]), list(z["z"])
+    ts = list(z["t"])                       # each frame's own time from DualSPHysics
+    return {"solver": "DualSPHysics 5.4 (CPU)", "t": np.array(ts), "x": xs, "z": zs, "seconds": time.time() - t0}
+
+
+def _read_csv(path):
+    rows = []
+    with open(path, errors="replace") as fh:
+        lines = fh.read().splitlines()
+    hdr = next(i for i, l in enumerate(lines) if l.lower().startswith("pos.x"))
+    for l in lines[hdr + 1:]:
+        p = l.split(";")
+        if len(p) >= 3:
+            try:
+                rows.append([float(p[0]), float(p[1]), float(p[2])])
+            except ValueError:
+                pass
+    return np.array(rows)
+
+
+# ------------------------------------------------------------------------------ PySPH
+def run_pysph(st: SphStudy, workdir, log=None, threads=0):
+    os.makedirs(workdir, exist_ok=True)
+    # the case-script hash is part of the job, so a changed runner never reuses old results
+    import hashlib
+    code = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "pysph_case.py"), "rb").read()
+    job = dict(st.to_dict(), outdir=wsl.path(workdir), code=hashlib.sha1(code).hexdigest()[:12])
+    jp = os.path.join(workdir, "job.json")
+    fr = os.path.join(workdir, "frames.npz")
+    old = json.load(open(jp)) if os.path.exists(jp) else None
+    if old == job and os.path.exists(fr):           # identical finished run: reuse
+        z = np.load(fr, allow_pickle=True)
+        return {"solver": "PySPH 1.0b2 (WCSPH)", "t": z["t"], "x": list(z["x"]), "z": list(z["y"]), "seconds": 0.0}
+    if os.path.exists(fr):
+        os.remove(fr)
+    json.dump(job, open(jp, "w"))
+    script = wsl.path(os.path.join(os.path.dirname(os.path.abspath(__file__)), "pysph_case.py"))
+    omp = f"export OMP_NUM_THREADS={threads or max(_nproc() - 2, 1)}; "
+    cmd = (f"set -e; {omp} cd '{wsl.path(workdir)}'; rm -rf pysph_db; "
+           f"{PYSPH_PY} '{script}' '{wsl.path(jp)}' > pysph.log 2>&1")
+    t0 = time.time()
+    rc, out = _sh(cmd, 24 * 3600)
+    if rc != 0:
+        p = os.path.join(workdir, "pysph.log")
+        tail = "".join(open(p, errors="replace").readlines()[-20:]) if os.path.exists(p) else out
+        raise RuntimeError(f"PySPH failed (rc {rc}):\n{tail}")
+    z = np.load(os.path.join(workdir, "frames.npz"), allow_pickle=True)
+    return {"solver": "PySPH 1.0b2 (WCSPH)", "t": z["t"], "x": list(z["x"]), "z": list(z["y"]),
+            "seconds": time.time() - t0}
+
+
+SOLVERS = {"DualSPHysics": run_dualsphysics, "PySPH": run_pysph}
+
+
+def available():
+    out = []
+    try:
+        if _sh(f"test -x {DSPH}/DualSPHysics5.4CPU_linux64 && test -x {DSPH}/GenCase_linux64", 60)[0] == 0:
+            out.append("DualSPHysics")
+        if _sh(f"{PYSPH_PY} -c 'import pysph'", 120)[0] == 0:
+            out.append("PySPH")
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+# ------------------------------------------------------------------------------ post-processing
+def front(x, z, dx, x0=0.0):
+    """Surge-front position: farthest particle (in +x) with >= 2 neighbours within 1.5 dx."""
+    from scipy.spatial import cKDTree
+    P = np.c_[x, z]
+    tr = cKDTree(P)
+    cnt = np.array([len(c) for c in tr.query_ball_point(P, 1.5 * dx)]) - 1
+    ok = cnt >= 2
+    return float(x[ok].max() - x0) if np.any(ok) else float("nan")
+
+
+def front_history(r, st: SphStudy, relative=True):
+    """Front position measured from the block's left edge, as block width + distance travelled since t = 0
+    (removes the engines' different initial particle layouts - they differ by one spacing at the block edge)."""
+    fr = np.array([front(x, z, st.dx, st.block_x0) for x, z in zip(r["x"], r["z"])])
+    return fr - fr[0] + st.block_w if relative else fr
+
+
+def wall_time(t, fr, st: SphStudy):
+    """First time the front reaches the far wall (within 2 dx)."""
+    reach = st.tank_l - st.block_x0 - 2 * st.dx
+    hit = np.nonzero(fr >= reach)[0]
+    if not len(hit):
+        return float("nan")
+    i = hit[0]
+    if i == 0:
+        return float(t[0])
+    return float(np.interp(reach, [fr[i - 1], fr[i]], [t[i - 1], t[i]]))
+
+
+TOL = {"front": 0.05, "wall": 0.05}
+
+
+def compare(results, st: SphStudy):
+    """Front positions at common times (t > 0.05 s) and wall-arrival time. Returns (status, rows, histories)."""
+    hist = {r["solver"]: (np.asarray(r["t"]), front_history(r, st)) for r in results}
+    absol = {r["solver"]: front_history(r, st, relative=False) for r in results}
+    rows, worst = [], 0.0
+    if len(hist) >= 2:
+        (na, (ta, fa)), (nb, (tb, fb)) = list(hist.items())[:2]
+        tt = np.arange(0.05, min(ta[-1], tb[-1]) + 1e-9, st.out_dt)
+        A, B = np.interp(tt, ta, fa), np.interp(tt, tb, fb)
+        reach = st.tank_l - st.block_x0 - 2 * st.dx
+        sel = (A < reach) & (B < reach)
+        if np.any(sel):
+            sp = float(np.max(np.abs(A[sel] - B[sel]) / np.maximum(A[sel], B[sel])))
+            worst = max(worst, sp / TOL["front"])
+            rows.append(("Surge front, largest difference before the wall (m)", float(A[sel][-1]), float(B[sel][-1]),
+                         sp, TOL["front"]))
+        wa, wb = wall_time(ta, absol[na], st), wall_time(tb, absol[nb], st)   # true positions at the wall
+        if np.isfinite(wa) and np.isfinite(wb):
+            sp = abs(wa - wb) / max(wa, wb)
+            worst = max(worst, sp / TOL["wall"])
+            rows.append(("Front reaches the far wall (s)", wa, wb, sp, TOL["wall"]))
+        status = "verified" if worst <= 1 else "disagree"
+    else:
+        status = "single"
+    return status, rows, hist

@@ -1,0 +1,3779 @@
+"""Structural workspace: Static / Frequency / Buckling / Thermal, every run on all available solvers,
+results cross-checked (verdict banner)."""
+from __future__ import annotations
+
+import math
+import os
+import threading
+import traceback
+from dataclasses import asdict
+
+import numpy as np
+from PySide6.QtCore import Qt, Signal, QObject, QSize
+from PySide6.QtGui import QAction, QFont
+from PySide6.QtWidgets import QApplication  # noqa: E402,F811
+from PySide6.QtWidgets import (
+    QMainWindow, QToolBar, QToolButton, QMenu, QTreeWidget, QTreeWidgetItem, QSplitter, QStackedWidget,
+    QMessageBox, QDialog, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QDialogButtonBox, QFormLayout,
+    QLineEdit, QPushButton, QFileDialog, QGroupBox, QCheckBox, QWidget, QTableWidget, QTableWidgetItem,
+    QHeaderView, QSlider, QProgressBar, QPlainTextEdit, QAbstractItemView, QDoubleSpinBox,
+)
+
+from impactstudio.gui.icons import icon
+from impactstudio.gui.panels import Panel, DirectionPicker, dspin, MaterialDialog, MeshControls
+from impactstudio.gui.viewer import Viewer
+from ..core import mesher, materials
+from ..modules.structural import model as sm, solvers, stress
+from ..modules.structural.model import has_body_materials
+
+TYPE_ICON = {"static": "load", "frequency": "graph", "buckling": "pressure", "thermal": "settings",
+             "nonlinear": "contact", "fatigue": "graph", "acoustic": "velocity", "em_cavity": "settings",
+             "electric": "settings", "acoustic_harm": "velocity", "contact": "contact",
+             "thermal_stress": "load", "piezo": "settings", "dynamic": "graph", "creep": "graph"}
+
+
+def _load_types(st):
+    if st.type == "thermal_stress":                 # coupled: mechanical, thermal and electrical loads in one menu
+        return dict(sm.LOADS, **sm.THERMAL, voltage="Voltage (V) - Joule heating",
+                    current="Current into the face (A) - Joule heating")
+    if st.type == "piezo":
+        return {"voltage": "Voltage on an electrode face (V)", "force": sm.LOADS["force"], "pressure": sm.LOADS["pressure"]}
+    return {"thermal": sm.THERMAL, "electric": sm.ELECTRIC, "acoustic_harm": sm.ACOUSTIC_LOADS}.get(st.type, sm.LOADS)
+
+
+LOAD_UNITS = {"force": "N", "pressure": "MPa", "gravity": "m/s²", "temperature": "°C", "heat_flux": "W",
+              "convection": "W/m²K", "voltage": "V", "current": "A", "velocity": "m/s"}
+
+
+def _load_title(st):
+    return {"thermal": "Thermal Loads", "electric": "Electrical Loads",
+            "acoustic_harm": "Sound Sources", "thermal_stress": "Loads (mechanical, thermal, electrical)",
+            "piezo": "Loads and Electrodes"}.get(
+        st.type, "External Loads")
+
+
+class _Bridge(QObject):
+    tess = Signal(object, str)
+    line = Signal(str)
+    done = Signal(object, str)
+
+
+class _Body:        # adapter so ImpactStudio's MaterialDialog can edit the study's or one body's material
+    def __init__(self, st, tag=None, name="Part"):
+        self.st, self.name = st, name
+        self.tag = tag if tag is not None else 1
+        self.own = tag is not None                  # one body of several: it may have its own material
+
+    @property
+    def material(self):
+        return sm.body_material(self.st, self.tag) if self.own else self.st.material
+
+    @material.setter
+    def material(self, v):
+        if self.own:
+            self.st.body_materials[str(self.tag)] = v
+        else:
+            self.st.material = v
+
+
+class _MatStudy:
+    """The bodies the material dialog lists: one (the study's material) for a single part, every body of an
+    assembly (each may get its own material, as in SOLIDWORKS)."""
+
+    def __init__(self, st, tess=None):
+        if tess is not None and len(tess.bodies) > 1:
+            self.bodies = [_Body(st, t, n) for t, n in zip(tess.bodies, tess.body_names)]
+        else:
+            self.bodies = [_Body(st)]
+
+
+def _complete_material(m):
+    """Thermal conductivity and expansion of a material picked in the shared dialog (it does not carry them), looked
+    up by name in SolverStudio's library; left as they are for unknown / custom materials."""
+    try:
+        from ..core import materials as cm
+        lib = cm.get(m.get("name", ""))
+    except Exception:  # noqa: BLE001
+        return m
+    for k in ("k_wmk", "alpha", "cp"):
+        if not m.get(k):
+            v = float(getattr(lib, k, 0) or 0)
+            if v > 0:
+                m[k] = v
+    return m
+
+
+# ---------------------------------------------------------------------------- panels
+class FixturePanel(Panel):
+    wants_faces = True
+
+    def __init__(self, ws, index=None):
+        super().__init__("Fixture", "fixture", ws)
+        fx = ws.study.fixtures[index] if index is not None else sm.Fixture("fixed", [])
+        self.index = index
+        f = self.group("Type")
+        self.kind = QComboBox()
+        allowed = {"acoustic": ("open",), "acoustic_harm": ("open", "absorbing")}.get(
+            ws.study.type, tuple(k for k in sm.FIXTURES if k not in ("open", "absorbing")))
+        for k, v in sm.FIXTURES.items():
+            if k in allowed:
+                self.kind.addItem(icon("fixture"), v, k)
+        self.kind.setCurrentIndex(max(self.kind.findData(fx.kind), 0))
+        f.addRow(self.kind)
+        self.add_faces(fx.faces, "Faces (all other faces are rigid walls)"
+                       if ws.study.type in ("acoustic", "acoustic_harm") else "Faces to fix")
+
+    def apply(self):
+        if not self.faces.faces:
+            raise ValueError("Select at least one face.")
+        fx = sm.Fixture(self.kind.currentData(), list(self.faces.faces), self.kind.currentText())
+        if self.index is None:
+            self.main.study.fixtures.append(fx)
+        else:
+            self.main.study.fixtures[self.index] = fx
+
+
+class LoadPanel(Panel):
+    wants_faces = True
+
+    def __init__(self, ws, index=None, kind="force"):
+        st = ws.study
+        ld = st.loads[index] if index is not None else sm.Load(kind, [], 100.0 if kind == "force" else 1.0)
+        super().__init__(_load_title(st)[:-1], "load", ws)
+        self.index = index
+        f = self.group("Type")
+        self.kind = QComboBox()
+        for k, v in _load_types(st).items():
+            self.kind.addItem(v, k)
+        self.kind.setCurrentIndex(max(self.kind.findData(ld.kind), 0))
+        f.addRow(self.kind)
+        self.add_faces(ld.faces, "Faces")
+        g = self.group("Value")
+        self.value = dspin(ld.value, -1e12, 1e12, 4)
+        g.addRow("Value", self.value)
+        self.value2 = dspin(ld.value2, -1e6, 1e6, 3, "°C")
+        self.v2lab = QLabel("Ambient temperature")
+        g.addRow(self.v2lab, self.value2)
+        self.dir = DirectionPicker(ld.direction)
+        self.dlab = QLabel("Direction")
+        g.addRow(self.dlab, self.dir)
+        self.kind.currentIndexChanged.connect(self._vis)
+        self._vis()
+
+    def _vis(self):
+        k = self.kind.currentData()
+        self.dir.setVisible(k in ("force", "gravity"))
+        self.dlab.setVisible(k in ("force", "gravity"))
+        self.v2lab.setVisible(k == "convection")
+        self.value2.setVisible(k == "convection")
+        if self.faces:
+            self.faces.setVisible(k != "gravity")
+
+    def apply(self):
+        k = self.kind.currentData()
+        faces = list(self.faces.faces) if self.faces else []
+        if k != "gravity" and not faces:
+            raise ValueError("Select at least one face.")
+        ld = sm.Load(k, faces, self.value.value(), self.dir.get(), self.kind.currentText(), self.value2.value())
+        if self.index is None:
+            self.main.study.loads.append(ld)
+        else:
+            self.main.study.loads[self.index] = ld
+
+
+class MeshPanel(Panel):
+    def __init__(self, ws):
+        super().__init__("Mesh", "mesh", ws)
+        st = ws.study
+        auto = ws.auto_mesh_size()
+        size0 = st.mesh_size or auto
+        self.mc = MeshControls(self, auto, size0, getattr(st, "mesher", "blended"),
+                               getattr(st, "mesh_min", 0.0) or 0.4 * size0, getattr(st, "mesh_circle", 12), min_ratio=0.4)
+        f = self.group("Element quality")
+        self.quad = QCheckBox("High quality: 10-node tetrahedra (recommended); off = draft, 4-node")
+        self.quad.setChecked(st.quadratic)
+        f.addRow(self.quad)
+        g = self.group("Element type")
+        self.etype = QComboBox()
+        self.etype.addItem("Tetrahedra (any shape, all solvers) - default", "tet")
+        self.etype.addItem("Hexahedra / bricks (27-node)", "hex")
+        hex_ok = st.type in solvers.HEX_TYPES
+        if not hex_ok:
+            self.etype.model().item(1).setEnabled(False)
+        self.etype.setCurrentIndex(1 if (st.element == "hex" and hex_ok) else 0)
+        g.addRow(self.etype)
+        hl = QLabel("<span style='color:#555'>Hexahedra: boxes and other six-faced blocks get a structured (mapped) "
+                    "brick mesh; any other shape is split into bricks automatically (more distorted). Solved by "
+                    "CalculiX (20-node bricks) and FEniCSx (Q2). Available for Static, Frequency and Thermal studies"
+                    + ("." if hex_ok else " - not for this study type.") + "</span>")
+        hl.setWordWrap(True)
+        self.body.addWidget(hl)
+        self.ad_ok = st.type in ("static", "fatigue")
+        a = self.group("Adaptive refinement")
+        self.adapt = QCheckBox("Refine the mesh automatically where the stress error is large")
+        self.adapt.setChecked(bool(st.adaptive) and self.ad_ok)
+        a.addRow(self.adapt)
+        self.ad_target = dspin(st.adapt_target, 0.5, 50, 1, "%", 1)
+        self.ad_passes = dspin(st.adapt_passes, 1, 8, 0, "", 1)
+        a.addRow("Target estimated error", self.ad_target)
+        a.addRow("Most refinements", self.ad_passes)
+        al = QLabel("<span style='color:#555'>The study is solved, the stress error of every element is estimated "
+                    "(smoothed stress against the element's own, Zienkiewicz-Zhu), the mesh is rebuilt finer where "
+                    "it is large, and this repeats until the target is met. The element size above is the starting "
+                    "(and largest) size. All solvers then run on the final mesh. A sharp inside corner or the edge "
+                    "of a rigid fixture has an infinite exact stress: the target is then never met and the run says "
+                    "so. Tetrahedra, Static and Fatigue studies"
+                    + ("." if self.ad_ok else " - not for this study type.") + "</span>")
+        al.setWordWrap(True)
+        self.body.addWidget(al)
+
+        def sync(*_):
+            tet = self.etype.currentData() == "tet"
+            for w_ in (self.mc.kind, self.mc.min, self.mc.circle):        # bricks: one size, no curvature rule
+                w_.setEnabled(tet)
+            self.quad.setEnabled(tet and st.type != "contact")
+            self.adapt.setEnabled(tet and self.ad_ok)
+            on = self.adapt.isEnabled() and self.adapt.isChecked()
+            self.ad_target.setEnabled(on)
+            self.ad_passes.setEnabled(on)
+        self.etype.currentIndexChanged.connect(sync)
+        self.adapt.toggled.connect(sync)
+        sync()
+        if st.type == "contact":
+            self.quad.setChecked(False)
+            self.quad.setEnabled(False)
+            lab = QLabel("<span style='color:#555'>Contact studies use 4-node elements (Kratos' mortar contact needs "
+                         "flat element faces). Use a fine mesh near the contact.</span>")
+            lab.setWordWrap(True)
+            self.body.addWidget(lab)
+
+    def apply(self):
+        v = self.mc.values()
+        st = self.main.study
+        if self.mc.is_default():                     # Automatic: the size follows the geometry
+            st.mesh_size, st.mesh_min = 0.0, 0.0
+        else:
+            st.mesh_size = v["size"]
+            st.mesh_min = v["min_size"] if v["mesher"] != "standard" else 0.0
+        st.mesher, st.mesh_circle = v["mesher"], int(v["circle"])
+        self.main.study.quadratic = self.quad.isChecked() and self.main.study.type != "contact"
+        self.main.study.element = self.etype.currentData()
+        self.main.study.adaptive = bool(self.adapt.isEnabled() and self.adapt.isChecked())
+        self.main.study.adapt_target = self.ad_target.value()
+        self.main.study.adapt_passes = int(self.ad_passes.value())
+
+
+class SolverPanel(Panel):
+    def __init__(self, ws):
+        super().__init__("Solvers (cross-check)", "settings", ws)
+        st = ws.study
+        f = self.group(f"Solvers for {sm.STUDY_TYPES[st.type]}")
+        self.checks = {}
+        avail = solvers.available(st.type)
+        for name, (_, types, _) in solvers.ADAPTERS.items():
+            if st.type not in types:
+                continue
+            c = QCheckBox(name + ("" if name in avail else "  (not installed)"))
+            c.setEnabled(name in avail)
+            c.setChecked(name in avail and name not in ws.disabled)
+            f.addRow(c)
+            self.checks[name] = c
+        lab = QLabel("<span style='color:#555'>Every selected solver solves the same mesh independently. "
+                     "If their answers differ by more than the tolerance the result is marked "
+                     "UNVERIFIED.</span>")
+        lab.setWordWrap(True)
+        self.body.addWidget(lab)
+        if st.type in ("frequency", "buckling"):
+            g = self.group("Modes")
+            self.n = dspin(st.n_modes if st.type == "frequency" else st.n_buckling, 1, 50, 0, "", 1)
+            g.addRow("Number", self.n)
+
+    def apply(self):
+        self.main.disabled = {n for n, c in self.checks.items() if not c.isChecked()}
+        if hasattr(self, "n"):
+            if self.main.study.type == "frequency":
+                self.main.study.n_modes = int(self.n.value())
+            else:
+                self.main.study.n_buckling = int(self.n.value())
+
+
+class NonlinearPanel(Panel):
+    def __init__(self, ws):
+        super().__init__("Nonlinear settings", "contact", ws)
+        st = ws.study
+        E = st.material["E"] * 1000.0
+        sy, et, H = sm.plastic_params(st, E)
+        f = self.group("Material")
+        self.plastic = QCheckBox("Elastic-plastic (bilinear, isotropic hardening)")
+        self.plastic.setChecked(st.plastic)
+        f.addRow(self.plastic)
+        self.sy = dspin(st.yield_mpa or sy, 0, 1e5, 2, "MPa", 10)
+        self.et = dspin(st.tangent_mpa or et, 0, 1e6, 1, "MPa", 100)
+        f.addRow("Yield strength", self.sy)
+        f.addRow("Tangent modulus after yield", self.et)
+        h = self.group("Rubber-like material (hyperelastic)")
+        hd = dict(sm.hyper_defaults(st.material), **(st.hyper or {}))
+        self.hmodel = QComboBox()
+        self.hmodel.addItem("Off (metal-like: elastic / elastic-plastic)", "")
+        for k, v in sm.HYPER_MODELS.items():
+            self.hmodel.addItem(v, k)
+        self.hmodel.setCurrentIndex(max(self.hmodel.findData(st.hyper.get("model", "") if st.hyper else ""), 0))
+        h.addRow("Model", self.hmodel)
+        self.c10 = dspin(hd["C10"], 0, 1e6, 5, "MPa", 0.1)
+        self.c01 = dspin(hd.get("C01", 0.0), 0, 1e6, 5, "MPa", 0.1)
+        self.d1 = dspin(hd["D1"], 1e-9, 1e3, 7, "1/MPa", 0.01)
+        h.addRow("C10", self.c10)
+        h.addRow("C01 (Mooney-Rivlin)", self.c01)
+        h.addRow("D1 (compressibility)", self.d1)
+        self.hinfo = QLabel("")
+        self.hinfo.setWordWrap(True)
+        h.addRow(self.hinfo)
+        for wdg in (self.c10, self.c01, self.d1):
+            wdg.valueChanged.connect(self._hyper_info)
+        self.hmodel.currentIndexChanged.connect(self._hyper_info)
+        g = self.group("Geometry")
+        self.nlgeom = QCheckBox("Large deflection / rotation")
+        self.nlgeom.setChecked(st.nlgeom)
+        g.addRow(self.nlgeom)
+        self.inc = dspin(st.increments, 1, 1000, 0, "", 5)
+        g.addRow("Load increments", self.inc)
+        lab = QLabel("<span style='color:#555'>Defaults come from the material (yield, and a straight line to the "
+                     "true tensile strength at the uniform elongation). Solvers used: plasticity - CalculiX, "
+                     "FEniCSx; large deflection - CalculiX, Kratos, FEniCSx; plasticity together with large "
+                     "deflection - CalculiX only (not cross-checked); rubber-like - CalculiX, FEniCSx, strain "
+                     "energy C10 (I1 - 3) + C01 (I2 - 3) + (J - 1)² / D1 on the volume-preserving invariants, "
+                     "large deflection always on, forces keep their direction and size (dead loads).</span>")
+        lab.setWordWrap(True)
+        self.body.addWidget(lab)
+        self._hyper_info()
+
+    def _hyper_info(self, *_):
+        on = bool(self.hmodel.currentData())
+        mr = self.hmodel.currentData() == "mooney_rivlin"
+        self.c10.setEnabled(on)
+        self.d1.setEnabled(on)
+        self.c01.setEnabled(on and mr)
+        for wdg in (self.plastic, self.sy, self.et, self.nlgeom):
+            wdg.setEnabled(not on)
+        if not on:
+            self.hinfo.setText("")
+            return
+        mu = 2 * (self.c10.value() + (self.c01.value() if mr else 0.0))
+        K = 2 / max(self.d1.value(), 1e-30)
+        if mu <= 0:
+            self.hinfo.setText("<span style='color:#b00'>C10 + C01 must be positive.</span>")
+            return
+        nu = (3 * K - 2 * mu) / (2 * (3 * K + mu))
+        E = 9 * K * mu / (3 * K + mu)
+        warn = ("" if K / mu <= 500 else " <span style='color:#b26a00'>Nearly incompressible (bulk / shear above 500): "
+                "tetrahedra become too stiff - use a larger D1 unless the part is confined.</span>")
+        self.hinfo.setText(f"<span style='color:#555'>Small-strain equivalent: shear modulus {mu:.4g} MPa, bulk modulus "
+                           f"{K:.4g} MPa, Young's modulus {E:.4g} MPa, Poisson ratio {nu:.4f}.</span>{warn}")
+
+    def apply(self):
+        st = self.main.study
+        model = self.hmodel.currentData()
+        if model:
+            mr = model == "mooney_rivlin"
+            if self.c10.value() + (self.c01.value() if mr else 0.0) <= 0 or self.d1.value() <= 0:
+                raise ValueError("Rubber-like material: C10 + C01 and D1 must be positive.")
+            st.hyper = {"model": model, "C10": self.c10.value(), "C01": self.c01.value() if mr else 0.0,
+                        "D1": self.d1.value()}
+            st.plastic, st.nlgeom = False, True
+            st.increments = int(self.inc.value())
+            return
+        st.hyper = {}
+        st.plastic, st.nlgeom = self.plastic.isChecked(), self.nlgeom.isChecked()
+        st.yield_mpa, st.tangent_mpa, st.increments = self.sy.value(), self.et.value(), int(self.inc.value())
+        if st.plastic and st.tangent_mpa >= st.material["E"] * 1000.0:
+            raise ValueError("The tangent modulus must be below Young's modulus.")
+
+
+class FatiguePanel(Panel):
+    def __init__(self, ws):
+        super().__init__("Fatigue (S-N)", "graph", ws)
+        from ..modules.structural import fatigue
+        st = ws.study
+        f = self.group("Loading")
+        self.R = dspin(st.load_ratio, -1e3, 1.0, 3, "", 0.5)
+        f.addRow("Load ratio R = min/max", self.R)
+        self.n = dspin(st.cycles, 1, 1e12, 0, "", 1e5)
+        f.addRow("Design life (cycles or blocks)", self.n)
+        self.method = QComboBox()
+        for k, v in fatigue.METHODS.items():
+            self.method.addItem(v, k)
+        self.method.setCurrentIndex(max(self.method.findData(st.fat_method), 0))
+        f.addRow("Mean-stress correction", self.method)
+        h = self.group("Variable amplitude (optional)")
+        self.hist = QPlainTextEdit()
+        self.hist.setPlaceholderText("Load history of one repeating block, as multiples of the applied load, "
+                                     "e.g.  1  -0.5  0.8  0.2  0.6  -1\nEmpty = constant amplitude with R.")
+        self.hist.setPlainText(" ".join(f"{v:g}" for v in st.fat_history))
+        self.hist.setFixedHeight(80)
+        h.addRow(self.hist)
+        bl = QPushButton("Load from a text / CSV file...")
+        bl.clicked.connect(self._load_history)
+        h.addRow(bl)
+        self.hinfo = QLabel("")
+        self.hinfo.setWordWrap(True)
+        h.addRow(self.hinfo)
+        self.hist.textChanged.connect(self._hist_info)
+        self._hist_info()
+        try:
+            c = dict(fatigue.default_curve(st.material), **(st.sn_custom or {}))
+        except ValueError:
+            c = {"N1": 1e3, "S1": 0.0, "N2": 1e6, "S2": 0.0, "endurance": True}
+        g = self.group("S-N curve (Basquin)")
+        self.N1, self.S1 = dspin(c["N1"], 1, 1e12, 0, "cycles", 1e3), dspin(c["S1"], 0, 1e5, 1, "MPa", 10)
+        self.N2, self.S2 = dspin(c["N2"], 1, 1e12, 0, "cycles", 1e5), dspin(c["S2"], 0, 1e5, 1, "MPa", 10)
+        self.endu = QCheckBox("Endurance limit below S2 (infinite life)")
+        self.endu.setChecked(bool(c["endurance"]))
+        g.addRow("Point 1: cycles", self.N1)
+        g.addRow("Point 1: stress amplitude", self.S1)
+        g.addRow("Point 2: cycles", self.N2)
+        g.addRow("Point 2: stress amplitude", self.S2)
+        g.addRow(self.endu)
+        lab = QLabel("<span style='color:#555'>Default curve estimated from the tensile strength (0.9 S<sub>ut</sub> "
+                     "at 10<sup>3</sup>, 0.5 S<sub>ut</sub> for steel/Ti or 0.35 S<sub>ut</sub> otherwise at "
+                     "10<sup>6</sup>). Stress = von Mises of the static solution times the load multiplier. A load "
+                     "history is rainflow-counted (ASTM E1049, repeating block) and summed with Miner's rule; the "
+                     "life is then in blocks and R is not used. With an endurance limit, cycles below it do no "
+                     "damage. Enter your material's measured curve for design decisions.</span>")
+        lab.setWordWrap(True)
+        self.body.addWidget(lab)
+
+    def _load_history(self):
+        p, _ = QFileDialog.getOpenFileName(self, "Load history", os.path.expanduser("~"),
+                                           "Text / CSV (*.txt *.csv *.dat);;All files (*)")
+        if not p:
+            return
+        try:
+            with open(p, "r", encoding="utf-8", errors="replace") as fh:
+                vals = self._fat.parse_history(fh.read())
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, "SolverStudio", f"Could not read the load history:\n{e}")
+            return
+        self.hist.setPlainText(" ".join(f"{v:g}" for v in vals))
+
+    def _hist_info(self):
+        from ..modules.structural import fatigue
+        self._fat = fatigue
+        txt = self.hist.toPlainText().strip()
+        self.R.setEnabled(not txt)
+        if not txt:
+            self.hinfo.setText("")
+            return
+        try:
+            vals = fatigue.parse_history(txt)
+            cyc = fatigue.block_cycles(history=vals)
+        except ValueError as e:
+            self.hinfo.setText(f"<span style='color:#b00'>{e}</span>")
+            return
+        n = sum(c[2] for c in cyc)
+        self.hinfo.setText(f"<span style='color:#555'>{len(vals)} points, {n:g} cycles per block, largest range "
+                           f"{max(c[0] for c in cyc):g} x the applied load.</span>")
+
+    def apply(self):
+        st = self.main.study
+        from ..modules.structural import fatigue
+        hist = fatigue.parse_history(self.hist.toPlainText())
+        if hist:
+            fatigue.block_cycles(history=hist)          # raises when there is no cycle
+        method = self.method.currentData()
+        if method == "soderberg" and not float(st.material.get("yield_mpa") or 0.0):
+            raise ValueError("Soderberg needs the yield strength of the material.")
+        st.fat_history, st.fat_method = hist, method
+        st.load_ratio, st.cycles = self.R.value(), self.n.value()
+        if self.S1.value() <= self.S2.value() or self.N1.value() >= self.N2.value():
+            raise ValueError("Point 1 must have fewer cycles and a higher stress than point 2.")
+        st.sn_custom = {"N1": self.N1.value(), "S1": self.S1.value(), "N2": self.N2.value(), "S2": self.S2.value(),
+                        "endurance": self.endu.isChecked()}
+
+
+class AcousticPanel(Panel):
+    def __init__(self, ws):
+        super().__init__("Fluid (acoustics)", "velocity", ws)
+        st = ws.study
+        f = self.group("Fluid in the volume")
+        self.c = dspin(st.sound_speed, 1, 1e5, 2, "m/s", 1)
+        self.rho = dspin(st.fluid_density, 1e-4, 1e5, 4, "kg/m³", 0.1)
+        f.addRow("Speed of sound", self.c)
+        f.addRow("Density", self.rho)
+        self.harm = st.type == "acoustic_harm"
+        if self.harm:
+            g = self.group("Frequency sweep")
+            self.f0 = dspin(st.f_start, 0.01, 1e7, 2, "Hz", 10)
+            self.f1 = dspin(st.f_end, 0.01, 1e7, 2, "Hz", 10)
+            self.n = dspin(st.n_freq, 1, 400, 0, "", 1)
+            g.addRow("Start", self.f0)
+            g.addRow("End", self.f1)
+            g.addRow("Number of frequencies", self.n)
+            h = self.group("Probe point (microphone), mm")
+            self.pr = [dspin(x, -1e6, 1e6, 3, "mm", 1) for x in st.probe]
+            for lab_, w in zip("XYZ", self.pr):
+                h.addRow(lab_, w)
+        else:
+            g = self.group("Modes")
+            self.n = dspin(st.n_modes, 1, 100, 0, "", 1)
+            g.addRow("Number of modes", self.n)
+        lab = QLabel("<span style='color:#555'>The solid is the air (or liquid) volume. Faces are rigid walls unless "
+                     "marked open (p = 0) or anechoic (absorbs normally incident waves). "
+                     "Air at 20 °C: 343 m/s, 1.204 kg/m³; water: 1481 m/s, 998 kg/m³. Keep the mesh size below "
+                     "1/6 of the shortest wavelength (c / f).</span>")
+        lab.setWordWrap(True)
+        self.body.addWidget(lab)
+
+    def apply(self):
+        st = self.main.study
+        st.sound_speed, st.fluid_density = self.c.value(), self.rho.value()
+        if self.harm:
+            if self.f1.value() < self.f0.value():
+                raise ValueError("The end frequency must not be below the start frequency.")
+            st.f_start, st.f_end, st.n_freq = self.f0.value(), self.f1.value(), int(self.n.value())
+            st.probe = [w.value() for w in self.pr]
+        else:
+            st.n_modes = int(self.n.value())
+
+
+class CavityPanel(Panel):
+    def __init__(self, ws):
+        super().__init__("RF cavity", "settings", ws)
+        st = ws.study
+        f = self.group("Filling material")
+        self.er = dspin(st.eps_r, 1.0, 1e4, 4, "", 0.1)
+        self.mr = dspin(st.mu_r, 1.0, 1e5, 4, "", 0.1)
+        f.addRow("Relative permittivity", self.er)
+        f.addRow("Relative permeability", self.mr)
+        g = self.group("Modes")
+        self.n = dspin(st.n_modes, 1, 50, 0, "", 1)
+        g.addRow("Number of modes", self.n)
+        lab = QLabel("<span style='color:#555'>The solid is the inside of the cavity; every face is a perfect "
+                     "conductor (lossless). Results: resonant frequencies and the electric-field pattern.</span>")
+        lab.setWordWrap(True)
+        self.body.addWidget(lab)
+
+    def apply(self):
+        st = self.main.study
+        st.eps_r, st.mu_r, st.n_modes = self.er.value(), self.mr.value(), int(self.n.value())
+
+
+class CompositePanel(Panel):
+    def __init__(self, ws):
+        super().__init__("Composite (orthotropic) material", "material", ws)
+        from ..modules.structural import ortho
+        st = ws.study
+        o = dict(st.ortho) if st.ortho else dict(ortho.PRESETS["CFRP UD (T300/epoxy-like)"], dir1=[0, 0, 1], dir2=[1, 0, 0])
+        self.on = QCheckBox("Part is orthotropic (composite / wood)")
+        self.on.setChecked(bool(st.ortho))
+        self.body.addWidget(self.on)
+        f = self.group("Preset")
+        self.preset = QComboBox()
+        self.preset.addItem("(keep values below)")
+        for k in ortho.PRESETS:
+            self.preset.addItem(k)
+        f.addRow(self.preset)
+        g = self.group("Engineering constants (material axes 1 = fibre)")
+        self.w = {}
+        for k, lab, unit, dec in (("E1", "E1", "GPa", 3), ("E2", "E2", "GPa", 3), ("E3", "E3", "GPa", 3),
+                                  ("nu12", "ν12", "", 4), ("nu13", "ν13", "", 4), ("nu23", "ν23", "", 4),
+                                  ("G12", "G12", "GPa", 3), ("G13", "G13", "GPa", 3), ("G23", "G23", "GPa", 3)):
+            self.w[k] = dspin(o[k], 0, 1e5, dec, unit, 0.1)
+            g.addRow(lab, self.w[k])
+        d = self.group("Orientation (global axes)")
+        self.d1 = [dspin(x, -1e3, 1e3, 4) for x in o["dir1"]]
+        self.d2 = [dspin(x, -1e3, 1e3, 4) for x in o["dir2"]]
+        for lab, ws_ in (("Fibre direction (1)", self.d1), ("In-plane direction (2)", self.d2)):
+            row = QHBoxLayout()
+            for x in ws_:
+                row.addWidget(x)
+            w = QWidget()
+            w.setLayout(row)
+            d.addRow(lab, w)
+        ly = self.group("Layup (optional): plies stacked along axis 3 = 1 × 2")
+        self.layup = QPlainTextEdit()
+        self.layup.setPlaceholderText("one ply per line, first ply at the low side of axis 3:\n"
+                                      "thickness in mm, then the fibre angle in degrees\n0.25  0\n0.25  45\n0.25  -45\n0.25  90")
+        self.layup.setFixedHeight(110)
+        self.layup.setPlainText("\n".join(f"{t:g}  {a:g}" for t, a in (o.get("layup") or [])))
+        ly.addRow(self.layup)
+        self.lkind = QComboBox()
+        self.lkind.addItem("Flat: stacked along axis 3, angles about axis 3 from direction 1", "flat")
+        self.lkind.addItem("Wound on a cylinder: stacked radially, angles from the cylinder axis", "cylinder")
+        self.lkind.addItem("Laid on a sphere (dome): stacked radially from the centre, angles from the meridian",
+                           "sphere")
+        self.lkind.setCurrentIndex({"cylinder": 1, "sphere": 2}.get(o.get("layup_kind"), 0))
+        ly.addRow(self.lkind)
+        self.ax_p = [dspin(x, -1e6, 1e6, 4, "mm") for x in o.get("axis_point", [0.0, 0.0, 0.0])]
+        self.ax_d = [dspin(x, -1e3, 1e3, 4) for x in o.get("axis_dir", [0.0, 0.0, 1.0])]
+        for lab_, ws_ in (("Cylinder axis point / sphere centre", self.ax_p),
+                          ("Cylinder axis / sphere pole direction", self.ax_d)):
+            row = QHBoxLayout()
+            for x in ws_:
+                row.addWidget(x)
+            w = QWidget()
+            w.setLayout(row)
+            ly.addRow(lab_, w)
+        for x in self.ax_p + self.ax_d:
+            x.valueChanged.connect(self._layup_info)
+        self.lkind.currentIndexChanged.connect(self._layup_info)
+        self.layup_info = QLabel("")
+        self.layup_info.setWordWrap(True)
+        ly.addRow(self.layup_info)
+        self.layup.textChanged.connect(self._layup_info)
+        for x in self.d1 + self.d2:
+            x.valueChanged.connect(self._layup_info)
+        self._layup_info()
+        from ..modules.structural import composite_failure as cf
+        s = self.group("Strengths for the first-failure check (optional)")
+        self.crit = QComboBox()
+        for k, v in cf.CRITERIA.items():
+            self.crit.addItem(v, k)
+        self.crit.setCurrentIndex(max(self.crit.findData(o.get("criterion", "tsai_wu")), 0))
+        s.addRow("Criterion", self.crit)
+        self.sw = {}
+        for k, lab in (("Xt", "Fibre direction, tension Xt"), ("Xc", "Fibre direction, compression Xc"),
+                       ("Yt", "Across the fibre, tension Yt"), ("Yc", "Across the fibre, compression Yc"),
+                       ("S12", "Shear along the fibre S12"), ("S23", "Transverse shear S23 (0 = S12)")):
+            self.sw[k] = dspin(float(o.get(k, 0) or 0), 0, 1e6, 2, "MPa", 10)
+            s.addRow(lab, self.sw[k])
+        lab = QLabel("<span style='color:#555'>Orthotropic solid. Without a layup the whole part has one fibre "
+                     "direction; with a layup the part is cut into plies along axis 3 and each ply's fibre is turned "
+                     "by its angle about axis 3 (from direction 1 towards 2). The plies must add up to the part's "
+                     "thickness along axis 3; they are perfectly bonded (no delamination); Static and Frequency "
+                     "studies, tetrahedra. Solvers: CalculiX, FEniCSx, scikit-fem. With all five "
+                     "strengths entered, a static study also reports the strength ratio (the factor by which the "
+                     "loads can grow before first failure) and plots the failure index = 1 / strength ratio. No "
+                     "strength values are built in: enter the supplier's or measured values (leave 0 to skip). "
+                     "First failure only - no progressive damage or delamination.</span>")
+        lab.setWordWrap(True)
+        self.body.addWidget(lab)
+        self.preset.currentTextChanged.connect(self._preset)
+
+    def _preset(self, name):
+        from ..modules.structural import ortho
+        if name in ortho.PRESETS:
+            for k, v in ortho.PRESETS[name].items():
+                self.w[k].setValue(v)
+
+    def _read_layup(self):
+        """[[thickness mm, angle deg], ...] from the text box (raises ValueError with the offending line)."""
+        rows = []
+        for n, line in enumerate(self.layup.toPlainText().splitlines(), 1):
+            parts = line.replace(",", " ").replace(";", " ").replace("/", " ").split()
+            if not parts:
+                continue
+            try:
+                t, a = (float(parts[0]), float(parts[1])) if len(parts) == 2 else (None, None)
+            except ValueError:
+                t = None
+            if t is None or t <= 0:
+                raise ValueError(f"Layup, line {n} ('{line.strip()}'): give a positive thickness in mm and an angle "
+                                 "in degrees, e.g. 0.25 45")
+            rows.append([t, a])
+        return rows
+
+    def _layup_dict(self, rows):
+        o = {"dir1": [x.value() for x in self.d1], "dir2": [x.value() for x in self.d2], "layup": rows}
+        if self.lkind.currentData() in ("cylinder", "sphere"):
+            o.update(layup_kind=self.lkind.currentData(), axis_point=[x.value() for x in self.ax_p],
+                     axis_dir=[x.value() for x in self.ax_d])
+        return o
+
+    def _layup_info(self, *_):
+        from ..modules.structural import ortho, laminate
+        if not hasattr(self, "layup_info"):
+            return
+        cyl = self.lkind.currentData() in ("cylinder", "sphere")
+        for x in self.ax_p + self.ax_d:
+            x.setEnabled(cyl)
+        try:
+            rows = self._read_layup()
+            if not rows:
+                self.layup_info.setText("<span style='color:#555'>No layup: one fibre direction for the whole part.</span>")
+                return
+            o = self._layup_dict(rows)
+            tess = self.main.tess
+            if cyl:
+                _p, n = laminate.cyl_axis(o)
+                txt = (f"{laminate.describe(o)}; {'pole' if laminate.is_sphere(o) else 'axis'} direction "
+                       f"({n[0]:.3g}, {n[1]:.3g}, {n[2]:.3g})")
+                if tess is not None:
+                    _n, b = laminate.stack(o, tess.nodes)
+                    txt += f"; the wall runs from radius {b[0]:.4g} to {b[-1]:.4g} mm"
+            else:
+                n = ortho.axes(o)[2]
+                txt = f"{laminate.describe(o)}; stacked along ({n[0]:.3g}, {n[1]:.3g}, {n[2]:.3g})"
+                if tess is not None:
+                    z = tess.nodes @ n
+                    txt += f"; the part is {z.max() - z.min():.4g} mm thick in that direction"
+                    laminate.stack(o, tess.nodes)
+            self.layup_info.setText(f"<span style='color:#1e7d32'>{txt}</span>")
+        except ValueError as e:
+            self.layup_info.setText(f"<span style='color:#c62828'>{e}</span>")
+
+    def apply(self):
+        from ..modules.structural import ortho, laminate
+        st = self.main.study
+        if not self.on.isChecked():
+            st.ortho = {}
+            return
+        o = {k: w.value() for k, w in self.w.items()}
+        o["dir1"] = [x.value() for x in self.d1]
+        o["dir2"] = [x.value() for x in self.d2]
+        ortho.local_C(o)
+        ortho.axes(o)
+        rows = self._read_layup()
+        if rows:
+            o["layup"] = rows
+            if self.lkind.currentData() in ("cylinder", "sphere"):
+                o.update(layup_kind=self.lkind.currentData(), axis_point=[x.value() for x in self.ax_p],
+                         axis_dir=[x.value() for x in self.ax_d])
+                laminate.cyl_axis(o)
+            if self.main.tess is not None:
+                laminate.stack(o, self.main.tess.nodes)       # the plies must fill the part
+        sv = {k: w.value() for k, w in self.sw.items()}
+        given = [k for k in ("Xt", "Xc", "Yt", "Yc", "S12") if sv[k] > 0]
+        if given and len(given) < 5:
+            raise ValueError("Strengths: enter all of Xt, Xc, Yt, Yc and S12 (or leave all at 0 to skip the "
+                             "first-failure check).")
+        if given:
+            o.update(sv, criterion=self.crit.currentData())
+        st.ortho = o
+
+
+class ContactPanel(Panel):
+    """One contact pair: two face sets (A = slave, B = master) picked in the viewer, and the friction."""
+    wants_faces = True
+
+    def __init__(self, ws, index=None):
+        super().__init__("Contact between parts", "contact", ws)
+        st = ws.study
+        self.index = index
+        pr = st.contact_pairs[index] if index is not None else {"slave": [], "master": []}
+        self.sets = {"slave": list(pr["slave"]), "master": list(pr["master"])}
+        self.active = "slave"
+        g = self.group("Pick faces for")
+        self.which = QComboBox()
+        self.which.addItem("Set A - faces of the first part (finer mesh / softer part)", "slave")
+        self.which.addItem("Set B - faces of the second part", "master")
+        g.addRow(self.which)
+        self.add_faces(self.sets["slave"], "Faces of the selected set")
+        self.count = QLabel("")
+        self.body.addWidget(self.count)
+        f = self.group("Friction (applies to all contacts of the study)")
+        self.mu = dspin(st.friction, 0.0, 5.0, 3, "", 0.05)
+        self.mu.setSpecialValueText("Frictionless")
+        f.addRow("Coefficient", self.mu)
+        lab = QLabel("<span style='color:#555'>The two sets may touch or have a gap; they can separate and slide. "
+                     "Solvers: CalculiX (penalty, surface to surface) and Kratos (mortar, Lagrange multipliers). "
+                     "Every part must be held against rigid-body motion by fixtures (contact alone does not hold a "
+                     "frictionless part sideways).</span>")
+        lab.setWordWrap(True)
+        self.body.addWidget(lab)
+        self.which.currentIndexChanged.connect(self._switch)
+        self.faces.changed.connect(self._count)
+        self._count()
+
+    def _count(self, *_):
+        self.sets[self.active] = list(self.faces.faces)
+        self.count.setText(f"Set A: {len(self.sets['slave'])} faces, Set B: {len(self.sets['master'])} faces")
+
+    def _switch(self, *_):
+        self.sets[self.active] = list(self.faces.faces)
+        self.active = self.which.currentData()
+        self.faces.set_faces(self.sets[self.active])
+        self.main.viewer.set_selection(self.sets[self.active])
+        self._count()
+
+    def apply(self):
+        self.sets[self.active] = list(self.faces.faces)
+        a, b = self.sets["slave"], self.sets["master"]
+        if not a or not b:
+            raise ValueError("Pick at least one face for Set A and one for Set B.")
+        if set(a) & set(b):
+            raise ValueError("A face cannot be in both sets.")
+        t = self.main.tess
+        if {t.body_of_face(f) for f in a} & {t.body_of_face(f) for f in b}:
+            raise ValueError("Set A and Set B must be on different parts.")
+        st = self.main.study
+        st.friction = self.mu.value()
+        pr = {"slave": a, "master": b}
+        if self.index is None:
+            st.contact_pairs.append(pr)
+        else:
+            st.contact_pairs[self.index] = pr
+
+    def delete(self):
+        if self.index is not None:
+            del self.main.study.contact_pairs[self.index]
+
+
+def _point_tri_dist(p, T):
+    """Distance from point p (3,) to the triangle T (3, 3)."""
+    a, b, c = (np.asarray(x, float) for x in T)
+    ab, ac, ap = b - a, c - a, np.asarray(p, float) - a
+    n = np.cross(ab, ac)
+    nn = float(n @ n)
+    if nn <= 0:
+        return float(np.linalg.norm(ap))
+    # projection onto the plane, barycentric test; else the nearest edge
+    q = p - (ap @ n) / nn * n
+    v0, v1, v2 = ab, ac, q - a
+    d00, d01, d11, d20, d21 = v0 @ v0, v0 @ v1, v1 @ v1, v2 @ v0, v2 @ v1
+    den = d00 * d11 - d01 * d01
+    v = (d11 * d20 - d01 * d21) / den
+    w = (d00 * d21 - d01 * d20) / den
+    if v >= 0 and w >= 0 and v + w <= 1:
+        return float(np.linalg.norm(p - q))
+
+    def seg(x, y):
+        t = np.clip(((p - x) @ (y - x)) / max(float((y - x) @ (y - x)), 1e-300), 0.0, 1.0)
+        return float(np.linalg.norm(p - (x + t * (y - x))))
+    return min(seg(a, b), seg(b, c), seg(c, a))
+
+
+def _full_crack_text(ws, frs) -> str:
+    """Results of a full-model crack (it may turn): K at every tip per solver, kink angles, growth path, cycles."""
+    import math as _m
+    from ..modules.structural.mixed import MPA_SQRT_M
+    c = ws.study.crack
+    fulls = [(n, f["full"]) for n, f in frs if f.get("full")]
+    if not fulls:
+        return "<b>Crack (full model):</b> not evaluated."
+    rows, agree = "", []
+    n_tips = len(fulls[0][1]["steps"][0]["K"])
+    for i in range(n_tips):
+        ks = []
+        for n, g in fulls:
+            k = g["steps"][0]["K"][i]
+            ks.append((k["KI"], k["KII"]))
+            rows += (f"<tr><td>{n}</td><td>tip {i + 1}</td><td align='right'>{k['KI'] * MPA_SQRT_M:.4g}</td>"
+                     f"<td align='right'>{k['KII'] * MPA_SQRT_M:+.4g}</td><td align='right'>{k['KIII'] * MPA_SQRT_M:+.3g}</td>"
+                     f"<td align='right'>{_m.degrees(k['theta']):+.1f}&deg;</td>"
+                     f"<td align='right'>{k['KI_jump'] * MPA_SQRT_M:.4g} / {k['KII_jump'] * MPA_SQRT_M:+.4g}</td>"
+                     f"<td align='right'>{k['ring_spread'] * 100:.2f} %</td></tr>")
+        if len(ks) >= 2:
+            ks = np.array(ks)
+            ref = max(float(np.abs(ks).max()), 1e-30)
+            agree.append(float(np.ptp(ks, axis=0).max()) / ref)
+    worst = max(agree) if agree else None
+    if worst is None:
+        verdict = "<span style='color:#b26a00'><b>One solver only - not cross-checked.</b></span>"
+    elif worst <= 0.02:
+        verdict = (f"<span style='color:#1e7d32'><b>VERIFIED: the {len(fulls)} solvers agree on K_I and K_II within "
+                   f"{worst * 100:.2f} %.</b></span>")
+    else:
+        verdict = (f"<span style='color:#c62828'><b>UNVERIFIED: the solvers differ by {worst * 100:.1f} % on K - do "
+                   "not use these values.</b></span>")
+    out = (f"<b>Crack (full model, {c['kind']} crack, {c['length']:g} mm)</b> - stress intensity factors from the "
+           "interaction integral (K from the crack-face jump as a check), kink angle by the maximum tangential "
+           f"stress, {'plane strain' if c.get('state', 'plane_strain') == 'plane_strain' else 'plane stress'}. "
+           f"{verdict}<table cellspacing='6'><tr><th>Solver</th><th>Tip</th><th>K_I (MPa&radic;m)</th><th>K_II</th>"
+           "<th>K_III</th><th>kink</th><th>K_I / K_II from the jump</th><th>inner / outer ring</th></tr>"
+           f"{rows}</table>")
+    if any(k["closing"] for _n, g in fulls for k in g["steps"][0]["K"]):
+        out += ("<br><span style='color:#c62828'><b>A tip has K_I below zero: the crack faces close there - the "
+                "model has no contact between them, so the result is not valid.</b></span>")
+    g0 = fulls[0][1]
+    if len(g0["steps"]) > 1:
+        head = "".join(f"<th>{n}: length (mm)</th><th>K_eq (MPa&radic;m)</th><th>kink</th>"
+                       + ("<th>cycles</th>" if g["cycles"] else "") for n, g in fulls)
+        body = ""
+        for j in range(max(len(g["steps"]) for _n, g in fulls)):
+            body += f"<tr><td align='right'>{j}</td>"
+            for _n, g in fulls:
+                if j < len(g["steps"]):
+                    s = g["steps"][j]
+                    lead = g.get("lead", 0)
+                    k = s["K"][lead]
+                    body += (f"<td align='right'>{s['lengths'][lead]:.4g}</td><td align='right'>{k['Keq'] * MPA_SQRT_M:.4g}</td>"
+                             f"<td align='right'>{_m.degrees(k['theta']):+.1f}&deg;</td>"
+                             + (f"<td align='right'>{g['cycles'][j]:,.0f}</td>" if g["cycles"] else ""))
+                else:
+                    body += "<td></td><td></td><td></td>" + ("<td></td>" if g["cycles"] else "")
+            body += "</tr>"
+        tips = "; ".join(f"{n}: " + ", ".join(f"tip {i + 1} at ({', '.join(f'{x:.3g}' for x in p[-1])})"
+                                              for i, p in enumerate(g["paths"])) for n, g in fulls)
+        spread = ""
+        if len(fulls) >= 2:
+            P = [np.array([p[-1] for p in g["paths"]], float) for _n, g in fulls]
+            if all(len(p) == len(P[0]) for p in P):
+                d = max(float(np.linalg.norm(p - P[0], axis=1).max()) for p in P[1:])
+                spread = f" The solvers' crack tips end within {d:.3g} mm of each other."
+        why = {"closing": " Stopped: a tip closes (K_I below zero).",
+               "toughness": " Stopped: K_eq reached the fracture toughness."}.get(g0.get("reason"), "")
+        out += (f"<br><b>Crack growth</b> (leading tip; every step: new mesh, solve, kink, advance):"
+                f"<table cellspacing='6'><tr><th>step</th>{head}</tr>{body}</table>End of the path - {tips}.{spread}{why}")
+    return out
+
+
+def crack_text(ws) -> str:
+    """Crack results of the finished run as rich text (Results panel and report)."""
+    frs = [(r.solver.split(" ")[0], r.fracture) for r in (ws.results or []) if getattr(r, "fracture", None)]
+    if frs and frs[0][1].get("full"):
+        return _full_crack_text(ws, frs)
+    if not frs:
+        return "<b>Crack:</b> not evaluated. " + str(getattr(ws, "log_note", "") or "")
+    f0 = frs[0][1]
+    state = "plane strain" if f0["state"] == "plane_strain" else "plane stress"
+    rows = "".join(
+        f"<tr><td>{n}</td><td align='right'>{f['J_mean']:.5g}</td><td align='right'>{f['K_mean']:.4g}</td>"
+        f"<td align='right'>{f['K'].min():.4g} .. {f['K'].max():.4g}</td><td align='right'>{f['K_opening']:.4g}</td>"
+        f"<td align='right'>{f['path_spread'] * 100:.2f} %</td></tr>" for n, f in frs)
+    warn = ""
+    worst = max(f["path_spread"] for _n, f in frs)
+    if worst > 0.03 or min(f["n_ring"] for _n, f in frs) < 30:
+        warn = ("<br><span style='color:#c62828'><b>The two integration rings differ by "
+                f"{worst * 100:.1f} % - the mesh at the crack front is too coarse for a reliable value: use a smaller "
+                "element size, or a larger J-integral radius.</b></span>")
+    return (f"<b>Crack</b> - front {f0['front_length']:.4g} mm, depth about {f0['depth']:.4g} mm, J-integral radius "
+            f"{f0['r_out']:.3g} mm, K from J for {state}; mode I."
+            "<table cellspacing='6'><tr><th>Solver</th><th>J mean (N/mm)</th><th>K_I mean (MPa&radic;m)</th>"
+            "<th>K_I along the front</th><th>K_I from crack opening</th><th>inner / outer ring</th></tr>"
+            f"{rows}</table>{warn}" + _growth_text(frs))
+
+
+def _growth_text(frs) -> str:
+    """Crack-growth table (one row per crack length, one K / cycles column pair per solver)."""
+    gs = [(n, f["growth"]) for n, f in frs if f.get("growth")]
+    if not gs:
+        return ""
+    g0 = gs[0][1]
+    s = g0["settings"]
+    has_n = g0["cycles"] is not None
+    head = "".join(f"<th>K_I {n}</th>" + (f"<th>cycles {n}</th>" if has_n else "") for n, _g in gs)
+    body = ""
+    for i, d in enumerate(g0["depth"]):
+        body += f"<tr><td align='right'>{d:.4g}</td>" + "".join(
+            f"<td align='right'>{g['K'][i]:.4g}</td>" + (f"<td align='right'>{g['cycles'][i]:,.0f}</td>" if has_n else "")
+            for _n, g in gs) + "</tr>"
+    end = ""
+    if g0["reason"] == "toughness":
+        end = (f"<br><b>K_I reaches the fracture toughness {s['Kc']:g} MPa&radic;m at a crack depth of "
+               f"{g0['end_depth']:.4g} mm" + (f" after {g0['cycles'][-1]:,.0f} cycles" if has_n else "") + ".</b>")
+    elif has_n:
+        end = (f"<br><b>{g0['cycles'][-1]:,.0f} cycles to grow the crack from {g0['depth'][0]:.4g} to "
+               f"{g0['depth'][-1]:.4g} mm</b> (not a life to failure: growth was computed up to this length only).")
+    law = (f"Paris law C = {s['C']:g}, m = {s['m']:g}, R = {s['R']:g}" if has_n else "no Paris constants given")
+    return (f"<br><b>Crack growth</b> - {s['steps']} steps of {s['da']:g} mm; {law}."
+            f"<table cellspacing='6'><tr><th>crack depth (mm)</th>{head}</tr>{body}</table>{end}")
+
+
+class CrackPanel(Panel):
+    """Fracture mechanics: a crack in a symmetry plane (crack face + ligament), J-integral and K_I."""
+    wants_faces = True
+
+    def __init__(self, ws):
+        super().__init__("Crack (fracture mechanics)", "contact", ws)
+        c = ws.study.crack or {}
+        self.sets = {"faces": list(c.get("faces", [])), "ligament": list(c.get("ligament", []))}
+        self.active = "faces"
+        mg = self.group("Crack model")
+        self.cmodel = QComboBox()
+        self.cmodel.addItem("Half model - crack in a symmetry plane (mode I, grows straight)", "half")
+        self.cmodel.addItem("Full model - the crack may turn (mixed mode, through the thickness)", "full")
+        self.cmodel.setCurrentIndex(1 if c.get("model") == "full" else 0)
+        mg.addRow(self.cmodel)
+        self._full_box = self._build_full(c)
+        g = self.group("Pick faces for")
+        self._half_widgets = [g.parentWidget()]
+        self.which = QComboBox()
+        self.which.addItem("Crack face - the free crack surface", "faces")
+        self.which.addItem("Ligament - unbroken material in the crack plane", "ligament")
+        g.addRow(self.which)
+        self.add_faces(self.sets["faces"], "Faces of the selected set")
+        self.count = QLabel("")
+        self.count.setWordWrap(True)
+        self.body.addWidget(self.count)
+        self._half_widgets += [self.faces, self.count]
+        f = self.group("Evaluation")
+        self._eval_form = f
+        self.radius = dspin(float(c.get("radius", 0) or 0), 0.0, 1e4, 4, "mm", 0.1)
+        self.radius.setSpecialValueText("Automatic (0.3 x crack depth)")
+        f.addRow("J-integral radius", self.radius)
+        self.state = QComboBox()
+        self.state.addItem("Plane strain (thick part, inside)", "plane_strain")
+        self.state.addItem("Plane stress (thin sheet)", "plane_stress")
+        self.state.setCurrentIndex(max(self.state.findData(c.get("state", "plane_strain")), 0))
+        f.addRow("K from J", self.state)
+        gr = c.get("growth") or {}
+        gg = self.group("Fatigue crack growth (optional)")
+        self.g_steps = dspin(float(gr.get("steps", 0) or 0), 0, 40, 0, "", 1)
+        self.g_steps.setSpecialValueText("Off")
+        self.g_da = dspin(float(gr.get("da", 1.0) or 1.0), 0.0, 1e4, 4, "mm", 0.5)
+        self.g_C = QLineEdit(f"{float(gr.get('C', 0) or 0):g}")
+        self.g_m = dspin(float(gr.get("m", 0) or 0), 0.0, 20.0, 3, "", 0.1)
+        self.g_R = dspin(float(gr.get("R", 0) or 0), -10.0, 0.99, 3, "", 0.1)
+        self.g_Kc = dspin(float(gr.get("Kc", 0) or 0), 0.0, 1e5, 3, "MPa√m", 5)
+        self.g_Kc.setSpecialValueText("Not given")
+        gg.addRow("Growth steps", self.g_steps)
+        gg.addRow("Growth per step", self.g_da)
+        gg.addRow("Paris C  [mm/cycle per (MPa√m)^m]", self.g_C)
+        gg.addRow("Paris exponent m", self.g_m)
+        gg.addRow("Load ratio R = min / max load", self.g_R)
+        gg.addRow("Fracture toughness K_c", self.g_Kc)
+        gl = QLabel("<span style='color:#555'>The crack is moved forward step by step in its own plane (new mesh and "
+                    "solve at every step, on every solver) and K_I is computed at each length. With C and m the "
+                    "cycles follow from the Paris law da/dN = C ΔK^m, ΔK = (1 − R) K_I at the study's loads (ΔK = "
+                    "K_I for R &lt; 0); with K_c growth ends where K_I reaches it. Leave C and m at 0 for K_I "
+                    "against crack length only. No C, m or K_c is built in - they are material test data. A straight "
+                    "front moves parallel to itself; a curved front (penny, corner, surface crack) is followed point "
+                    "by point - the point with the largest K advances by the step, the others by step × (ΔK / "
+                    "ΔK_max)^m, so the shape can change. The crack stays in its plane; no threshold, no "
+                    "retardation.</span>")
+        gl.setWordWrap(True)
+        self.body.addWidget(gl)
+        gl_full = QLabel("<span style='color:#555'>Full model: at every step the crack turns by the maximum "
+                         "tangential stress angle (Erdogan &amp; Sih) computed from K_I and K_II at each tip, and "
+                         "grows by the step length (the tip with the largest equivalent K; the others by step × "
+                         "(K_eq / K_eq,max)^m). New mesh and solve at every step, on every solver; cycles from the "
+                         "Paris law with the equivalent K of the leading tip. The front stays straight through the "
+                         "thickness (no twisting); the crack faces do not touch (a closing tip stops the run).</span>")
+        gl_full.setWordWrap(True)
+        self.body.addWidget(gl_full)
+        self._half_widgets.append(gl)
+        self._full_widgets = [self._full_box, gl_full]
+        lab = QLabel("<span style='color:#555'>Model the half of the part on one side of the crack plane. In that "
+                     "plane the CAD needs two faces: the crack face (left free) and the ligament (give it a "
+                     "Roller/Slider fixture - the symmetry condition). Their common edge is the crack front; the "
+                     "mesh is refined along it automatically. A static study then reports the J-integral and the "
+                     "mode-I stress intensity factor K_I along the front, from every solver, plus an independent "
+                     "K_I from the crack opening. Mode I only (geometry and loads symmetric about the crack plane), "
+                     "isotropic linear elastic, no crack-face pressure, no crack growth. Compare K_I with the "
+                     "material's fracture toughness yourself - none is built in.</span>")
+        lab.setWordWrap(True)
+        self.body.addWidget(lab)
+        self._half_widgets.append(lab)
+        self.which.currentIndexChanged.connect(self._switch)
+        self.faces.changed.connect(self._count)
+        self.cmodel.currentIndexChanged.connect(self._model_switch)
+        self._count()
+        self._model_switch()
+
+    def _build_full(self, c):
+        """Inputs of a full-model crack (it may turn): kind, start point, direction, length, thickness axis."""
+        f = self.group("Crack in the full part (it may turn)")
+        self.f_kind = QComboBox()
+        self.f_kind.addItem("Edge crack - from a point on the part's surface", "edge")
+        self.f_kind.addItem("Centre crack - inside the part, two tips", "centre")
+        self.f_kind.setCurrentIndex(1 if c.get("kind") == "centre" else 0)
+        f.addRow("Kind", self.f_kind)
+        s = c.get("start") or [0.0, 0.0, 0.0]
+        d = c.get("dir") or [1.0, 0.0, 0.0]
+        self.f_start = [dspin(float(v), -1e6, 1e6, 4, "mm", 1.0) for v in s]
+        self.f_dir = [dspin(float(v), -1e6, 1e6, 4, "", 0.1) for v in d]
+        for lab_, w3 in (("Start point (mouth / centre) x, y, z", self.f_start), ("Direction in the part", self.f_dir)):
+            row = QWidget()
+            hl = QHBoxLayout(row)
+            hl.setContentsMargins(0, 0, 0, 0)
+            for w in w3:
+                hl.addWidget(w)
+            f.addRow(lab_, row)
+        self.f_len = dspin(float(c.get("length", 10.0) or 10.0), 0.0, 1e6, 4, "mm", 1.0)
+        f.addRow("Length (edge: depth a; centre: total 2a)", self.f_len)
+        self.f_axis = QComboBox()
+        for nm, v in (("x", [1, 0, 0]), ("y", [0, 1, 0]), ("z", [0, 0, 1])):
+            self.f_axis.addItem(f"Along {nm} - the crack runs through the whole part in this direction", v)
+        ax = c.get("axis") or [0, 0, 1]
+        self.f_axis.setCurrentIndex(int(np.argmax(np.abs(ax))))
+        f.addRow("Through-thickness axis", self.f_axis)
+        self.f_htip = dspin(float(c.get("h_tip", 0) or 0), 0.0, 1e4, 4, "mm", 0.1)
+        self.f_htip.setSpecialValueText("Automatic (crack length / 20)")
+        f.addRow("Element size at the tips", self.f_htip)
+        return f.parentWidget()
+
+    def _model_switch(self, *_):
+        full = self.cmodel.currentData() == "full"
+        for w in self._half_widgets:
+            w.setVisible(not full)
+        for w in self._full_widgets:
+            w.setVisible(full)
+        if hasattr(self._eval_form, "setRowVisible"):
+            self._eval_form.setRowVisible(self.radius, not full)
+
+    def _count(self, *_):
+        from ..modules.structural import fracture
+        self.sets[self.active] = list(self.faces.faces)
+        txt = f"Crack face: {len(self.sets['faces'])} faces, ligament: {len(self.sets['ligament'])} faces"
+        col = "#555"
+        if self.sets["faces"] and self.sets["ligament"] and self.main.tess is not None:
+            try:
+                g = fracture.geometry(self.main.tess, self.sets)
+                txt += (f". Crack front {g['length']:.4g} mm long ({'closed loop' if g['closed'] else 'open line'}), "
+                        f"crack depth about {g['depth']:.4g} mm")
+                col = "#1e7d32"
+            except ValueError as e:
+                txt, col = str(e), "#c62828"
+        self.count.setText(f"<span style='color:{col}'>{txt}</span>")
+
+    def _switch(self, *_):
+        self.sets[self.active] = list(self.faces.faces)
+        self.active = self.which.currentData()
+        self.faces.set_faces(self.sets[self.active])
+        self.main.viewer.set_selection(self.sets[self.active])
+        self._count()
+
+    def _growth_from_inputs(self):
+        if int(self.g_steps.value()) <= 0:
+            return None
+        try:
+            cc = float(self.g_C.text().strip().replace(",", ".") or 0)
+        except ValueError:
+            raise ValueError("Paris C: enter a number, e.g. 1e-8 (or 0 for K against crack length only).") from None
+        if cc < 0 or not np.isfinite(cc):
+            raise ValueError("Paris C must be zero or positive.")
+        return {"steps": int(self.g_steps.value()), "da": self.g_da.value(), "C": cc,
+                "m": self.g_m.value(), "R": self.g_R.value(), "Kc": self.g_Kc.value()}
+
+    def _apply_full(self):
+        from ..modules.structural import fracture, crack_path
+        st = self.main.study
+        start = np.array([w.value() for w in self.f_start])
+        d = np.array([w.value() for w in self.f_dir])
+        ax = np.asarray(self.f_axis.currentData(), float)
+        length = self.f_len.value()
+        if length <= 0:
+            raise ValueError("Crack length: enter a length above 0.")
+        d_in = d - (d @ ax) * ax
+        if np.linalg.norm(d_in) < 1e-9 * max(np.linalg.norm(d), 1e-300):
+            raise ValueError("Crack direction: it must not be along the through-thickness axis (the crack runs "
+                             "through the thickness and grows across it).")
+        c = {"model": "full", "kind": self.f_kind.currentData(), "start": [float(x) for x in start],
+             "dir": [float(x) for x in d_in / np.linalg.norm(d_in)], "length": float(length),
+             "axis": [float(x) for x in ax], "h_tip": self.f_htip.value(), "state": self.state.currentData()}
+        tess = self.main.tess
+        if tess is not None:
+            lo, hi = tess.nodes.min(0), tess.nodes.max(0)
+            ends = [p for path in crack_path.initial_paths(c["kind"], start, d_in, length, ax) for p in path[1:]]
+            span = hi - lo
+            for p in ends:
+                if np.any(np.asarray(p) < lo - 1e-6 * span.max()) or np.any(np.asarray(p) > hi + 1e-6 * span.max()):
+                    raise ValueError("The crack tip lies outside the part - check the start point, direction and "
+                                     "length.")
+            if c["kind"] == "edge":
+                # the mouth must lie ON the surface: distance of the start point to the nearest surface triangles
+                tri, P = tess.tris, tess.nodes
+                near = np.argsort(np.linalg.norm(P[tri].mean(1) - start, axis=1))[:50]
+                best = min(_point_tri_dist(start, P[tri[i]]) for i in near)
+                if best > 1e-3 * span.max() + 1e-6:
+                    raise ValueError(f"Edge crack: the start point is {best:.4g} mm from the part's surface - put "
+                                     "it on the surface (the crack mouth).")
+        gr = self._growth_from_inputs()
+        if gr:
+            c["growth"] = gr
+            fracture.growth_settings({"growth": gr})          # the same checks of the numbers as the half model
+        st.crack = c
+
+    def apply(self):
+        from ..modules.structural import fracture
+        if self.cmodel.currentData() == "full":
+            self._apply_full()
+            return
+        self.sets[self.active] = list(self.faces.faces)
+        a, b = self.sets["faces"], self.sets["ligament"]
+        st = self.main.study
+        if not a and not b:
+            st.crack = {}
+            return
+        if not a or not b:
+            raise ValueError("Pick at least one crack face and one ligament face (or clear both to remove the crack).")
+        if set(a) & set(b):
+            raise ValueError("A face cannot be both crack face and ligament.")
+        c = {"faces": [int(x) for x in a], "ligament": [int(x) for x in b], "radius": self.radius.value(),
+             "state": self.state.currentData()}
+        g = fracture.geometry(self.main.tess, c)              # raises when there is no single front
+        if c["radius"] and c["radius"] > 0.9 * g["depth"]:
+            raise ValueError(f"The J-integral radius is too large for a crack about {g['depth']:.3g} mm deep: use at "
+                             f"most {0.9 * g['depth']:.3g} mm, or 0 for automatic.")
+        if int(self.g_steps.value()) > 0:
+            try:
+                cc = float(self.g_C.text().strip().replace(",", ".") or 0)
+            except ValueError:
+                raise ValueError("Paris C: enter a number, e.g. 1e-8 (or 0 for K against crack length only).") from None
+            if cc < 0 or not np.isfinite(cc):
+                raise ValueError("Paris C must be zero or positive.")
+            c["growth"] = {"steps": int(self.g_steps.value()), "da": self.g_da.value(), "C": cc,
+                           "m": self.g_m.value(), "R": self.g_R.value(), "Kc": self.g_Kc.value()}
+            fracture.growth_settings(c)                       # raises on an inconsistent set of numbers
+            ahead = fracture.ahead_of_front(self.main.tess, c)
+            rr = c["radius"] or fracture.default_radius(g)
+            if c["growth"]["steps"] * c["growth"]["da"] > ahead - 1.5 * rr:
+                raise ValueError(f"Crack growth: only {ahead:.4g} mm of ligament is ahead of the front and "
+                                 f"{1.5 * rr:.3g} mm of it is needed for the J-integral - grow by at most "
+                                 f"{max(ahead - 1.5 * rr, 0):.3g} mm in total.")
+        st.crack = c
+
+    def delete(self):
+        self.main.study.crack = {}
+
+
+class ExpansionPanel(Panel):
+    """Thermal properties of a coupled thermal -> stress study."""
+
+    def __init__(self, ws):
+        super().__init__("Thermal properties", "settings", ws)
+        st = ws.study
+        f = self.group("Material")
+        self.k = dspin(st.conductivity, 1e-6, 1e5, 4, "W/m·K", 1.0)
+        self.a = dspin(st.alpha * 1e6, 0.0, 1e4, 4, "x 1e-6 /K", 0.5)
+        self.sig = dspin(st.sigma, 1e-12, 1e12, 6, "S/m", 1e6)
+        f.addRow("Thermal conductivity", self.k)
+        f.addRow("Thermal expansion", self.a)
+        f.addRow("Electrical conductivity (Joule heating)", self.sig)
+        g = self.group("Temperatures")
+        self.tref = dspin(st.t_ref, -273.15, 1e5, 2, "°C", 5)
+        self.tuni = dspin(st.t_uniform, -273.15, 1e5, 2, "°C", 5)
+        g.addRow("Stress-free (reference) temperature", self.tref)
+        g.addRow("Uniform part temperature", self.tuni)
+        m = st.material
+        bits = []
+        if float(m.get("k_wmk", 0) or 0) > 0:
+            bits.append(f"conductivity {float(m['k_wmk']):g} W/m·K")
+        if float(m.get("alpha", 0) or 0) > 0:
+            bits.append(f"expansion {float(m['alpha']) * 1e6:g} x 1e-6 /K")
+        note = ("The selected material lists " + " and ".join(bits) + "." if bits else
+                "The selected material lists no thermal data - enter the values.")
+        lab = QLabel(f"<span style='color:#555'>{note} If the study has thermal loads (temperatures, heat power, "
+                     "convection) the temperature field is solved first and used for the expansion; without thermal "
+                     "loads the whole part is at the uniform temperature. Stage 1 (thermal) and stage 2 (stress) "
+                     "run on the same solver, for every solver, and the final results are compared.</span>")
+        lab.setWordWrap(True)
+        self.body.addWidget(lab)
+
+    def apply(self):
+        st = self.main.study
+        st.conductivity, st.alpha = self.k.value(), self.a.value() * 1e-6
+        st.t_ref, st.t_uniform = self.tref.value(), self.tuni.value()
+        st.sigma = self.sig.value()
+
+
+class ConnectionsPanel(Panel):
+    """How the parts of an assembly interact: one row per interface (faces where two parts touch)."""
+
+    def __init__(self, ws):
+        super().__init__("Connections", "contact", ws)
+        st, t = ws.study, ws.tess
+        sm.sync_connections(st, t.interfaces if t is not None else [])
+        names = dict(zip([int(b) for b in t.bodies], t.body_names)) if t is not None else {}
+        self.tbl = QTableWidget(len(st.connections), 2)
+        self.tbl.setHorizontalHeaderLabels(["Between", "Connection"])
+        self.tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.combos = []
+        types = sm.connection_types(st.type)            # only what this study type solves (SOLIDWORKS lists)
+        for i, c in enumerate(st.connections):
+            it = QTableWidgetItem(f"{names.get(c['a'], 'Part ' + str(c['a']))}  -  {names.get(c['b'], 'Part ' + str(c['b']))}")
+            it.setFlags(it.flags() & ~Qt.ItemIsEditable)
+            self.tbl.setItem(i, 0, it)
+            cb = QComboBox()
+            for k, v in types.items():
+                cb.addItem(v.split(" (")[0], k)
+                cb.setItemData(cb.count() - 1, v, Qt.ToolTipRole)
+            cb.setCurrentIndex(max(cb.findData(c.get("type", "bonded")), 0))
+            self.tbl.setCellWidget(i, 1, cb)
+            self.combos.append(cb)
+        self.tbl.resizeColumnToContents(1)
+        self.tbl.itemSelectionChanged.connect(self._show)
+        self.body.addWidget(self.tbl, 1)
+        row = QHBoxLayout()
+        free = types["free"].split(" (")[0]
+        for text, k in (("All bonded", "bonded"), ("All contact", "contact"), (f"All {free.lower()}", "free")):
+            if k not in types or (k == "free" and "contact" in types):
+                continue
+            b = QPushButton(text)
+            b.clicked.connect(lambda _=False, kk=k: [c.setCurrentIndex(c.findData(kk)) for c in self.combos])
+            row.addWidget(b)
+        wdg = QWidget()
+        wdg.setLayout(row)
+        self.body.addWidget(wdg)
+        self.mu = dspin(st.friction, 0.0, 5.0, 3, "", 0.05)
+        self.mu.setSpecialValueText("Frictionless")
+        if "contact" in types:
+            f = self.group("Contact friction (all contact connections)")
+            f.addRow("Coefficient", self.mu)
+        if not st.connections:
+            txt = "This model is a single part - there are no connections to define."
+        elif st.type == "thermal":
+            txt = ("Each row is a face where two parts touch. <b>Bonded</b> (default): heat flows across freely. "
+                   "<b>Insulated</b>: no heat flows across. Select a row to see the face.")
+        elif "contact" in types:
+            txt = ("Each row is a face where two parts touch. <b>Bonded</b> (default): the parts move together there. "
+                   "<b>Contact</b>: they may separate and slide but not pass through each other - a static study is "
+                   "then solved by the two contact solvers with 4-node elements. <b>Free</b>: no interaction. Select a "
+                   "row to see the face. Parts that do not touch are not connected.")
+        else:
+            txt = ("Each row is a face where two parts touch. <b>Bonded</b> (default): the parts move together there. "
+                   "<b>Free</b>: no interaction. Contact is solved in Static studies only (as in SOLIDWORKS, a "
+                   f"{sm.STUDY_TYPES[st.type].split(' (')[0]} study takes Bonded and Free). Select a row to see the "
+                   "face.")
+        lab = QLabel(f"<span style='color:#555'>{txt}</span>")
+        lab.setWordWrap(True)
+        self.body.addWidget(lab)
+
+    def _show(self):
+        r = self.tbl.currentRow()
+        st = self.main.study
+        if 0 <= r < len(st.connections):
+            self.main.viewer.set_selection([int(st.connections[r]["face"])])
+
+    def apply(self):
+        st = self.main.study
+        for c, cb in zip(st.connections, self.combos):
+            c["type"] = cb.currentData()
+        st.friction = self.mu.value()
+        if st.type not in ("static", "contact") and any(c["type"] == "contact" for c in st.connections):
+            raise ValueError("Contact connections are solved in Static studies only. In this study type set each "
+                             "connection to Bonded or Free.")
+
+
+class PiezoPanel(Panel):
+    """Piezoelectric / pyroelectric material: constants, poling direction, temperature change."""
+    KEYS = (("c11", "c11 (E)", "GPa"), ("c12", "c12 (E)", "GPa"), ("c13", "c13 (E)", "GPa"), ("c33", "c33 (E)", "GPa"),
+            ("c44", "c44 (E)", "GPa"), ("e31", "e31", "C/m²"), ("e33", "e33", "C/m²"), ("e15", "e15", "C/m²"),
+            ("eps11", "ε11 / ε0 (S)", ""), ("eps33", "ε33 / ε0 (S)", ""), ("pyro", "Pyroelectric p (total)", "µC/m²K"),
+            ("alpha", "Thermal expansion", "x 1e-6 /K"))
+
+    def __init__(self, ws):
+        super().__init__("Piezoelectric material", "material", ws)
+        from ..modules.structural import piezo
+        st = ws.study
+        pz = dict(piezo.PRESETS[piezo.DEFAULT], **(st.piezo or {}))
+        f = self.group("Preset (typical published values)")
+        self.preset = QComboBox()
+        self.preset.addItem("(keep values below)")
+        for k in piezo.PRESETS:
+            self.preset.addItem(k)
+        f.addRow(self.preset)
+        g = self.group("Constants (axis 3 = poling direction)")
+        self.w = {}
+        for k, lab, unit in self.KEYS:
+            self.w[k] = dspin(pz.get(k, 0.0), -1e6, 1e6, 4, unit, 0.1)
+            g.addRow(lab, self.w[k])
+        h = self.group("Poling direction and temperature")
+        self.dir = [dspin(x, -1e3, 1e3, 4) for x in st.pz_dir]
+        row = QHBoxLayout()
+        for x in self.dir:
+            row.addWidget(x)
+        wd = QWidget()
+        wd.setLayout(row)
+        h.addRow("Poling direction (global X, Y, Z)", wd)
+        self.dT = dspin(st.pz_dT, -1e4, 1e4, 3, "K", 1.0)
+        h.addRow("Uniform temperature change", self.dT)
+        self.info = QLabel("")
+        self.info.setWordWrap(True)
+        self.body.addWidget(self.info)
+        lab = QLabel("<span style='color:#555'>Electrodes are the faces you give a voltage to (Loads > Voltage); use "
+                     "0 V on both for a short-circuited sensor - the result then lists the charge collected on each "
+                     "electrode. A temperature change produces pyroelectric charge and thermal strain. Solvers: "
+                     "scikit-fem and FEniCSx (coupled displacement + potential). Check the constants against the "
+                     "datasheet of your material.</span>")
+        lab.setWordWrap(True)
+        self.body.addWidget(lab)
+        self.preset.currentTextChanged.connect(self._preset)
+        for w_ in self.w.values():
+            w_.valueChanged.connect(self._info)
+        self._info()
+
+    def _values(self):
+        return {k: w_.value() for k, w_ in self.w.items()}
+
+    def _preset(self, name):
+        from ..modules.structural import piezo
+        if name in piezo.PRESETS:
+            for k, v in piezo.PRESETS[name].items():
+                if k in self.w:
+                    self.w[k].setValue(v)
+
+    def _info(self, *_):
+        from ..modules.structural import piezo
+        try:
+            d = piezo.d_matrix(self._values()) * 1e12
+            self.info.setText(f"<b>Derived:</b> d33 = {d[2, 2]:.0f} pC/N, d31 = {d[2, 0]:.0f} pC/N, d15 = {d[0, 4]:.0f} pC/N")
+        except Exception as e:  # noqa: BLE001
+            self.info.setText(f"<span style='color:#c62828'>{e}</span>")
+
+    def apply(self):
+        from ..modules.structural import piezo
+        v = self._values()
+        piezo.local_matrices(v)                              # raises ValueError if not admissible
+        d = [x.value() for x in self.dir]
+        if sum(x * x for x in d) < 1e-12:
+            raise ValueError("The poling direction must not be zero.")
+        st = self.main.study
+        st.piezo, st.pz_dir, st.pz_dT = v, d, self.dT.value()
+
+
+class DynamicsPanel(Panel):
+    """Dynamics over time: how the loads vary in time, how long to simulate, damping."""
+
+    def __init__(self, ws):
+        super().__init__("Dynamics over time", "graph", ws)
+        st = ws.study
+        f = self.group("Loads over time (every External Load follows this)")
+        self.func = QComboBox()
+        for k, v in sm.DYN_FUNCS.items():
+            self.func.addItem(v, k)
+        self.func.setCurrentIndex(max(self.func.findData(st.dyn_func), 0))
+        f.addRow(self.func)
+        self.t1 = dspin(st.dyn_t1 * 1e3, 1e-6, 1e9, 4, "ms", 0.1)
+        self.freq = dspin(st.dyn_freq, 1e-6, 1e9, 3, "Hz", 10)
+        f.addRow("Rise time / pulse duration", self.t1)
+        f.addRow("Frequency (harmonic)", self.freq)
+        g = self.group("Time")
+        self.tend = dspin(st.t_end * 1e3, 1e-6, 1e12, 4, "ms", 1)
+        self.nst = dspin(st.n_steps, 2, 100000, 0, "", 50)
+        g.addRow("Duration", self.tend)
+        g.addRow("Time steps", self.nst)
+        self.info = QLabel("")
+        self.info.setWordWrap(True)
+        self.body.addWidget(self.info)
+        d = self.group("Damping (Rayleigh)")
+        w = math.sqrt(st.damp_alpha / st.damp_beta) if st.damp_alpha > 0 and st.damp_beta > 0 else 0.0
+        self.zeta = dspin(math.sqrt(st.damp_alpha * st.damp_beta) * 100 if w else 0.0, 0, 100, 3, "%", 0.5)
+        self.zf = dspin(w / (2 * math.pi) if w else 100.0, 1e-6, 1e9, 3, "Hz", 10)
+        d.addRow("Damping ratio", self.zeta)
+        d.addRow("at frequency", self.zf)
+        lab = QLabel("<span style='color:#555'>The part starts at rest. Run a <b>Frequency</b> study first: simulate "
+                     "a few periods of the first natural frequency and use at least 100 steps per period of the "
+                     "highest frequency that matters (the step is implicit and stable at any size, but a coarse step "
+                     "smooths fast vibration). Damping: typical 0.2-2 % for metal parts, 2-7 % for bolted or "
+                     "polymer assemblies; 0 = undamped. Solvers: scikit-fem, CalculiX, FEniCSx (all Newmark average "
+                     "acceleration). The displacement history is recorded at the point farthest from the fixtures."
+                     "</span>")
+        lab.setWordWrap(True)
+        self.body.addWidget(lab)
+        for w_ in (self.tend, self.nst, self.freq, self.t1):
+            w_.valueChanged.connect(self._info)
+        self.func.currentIndexChanged.connect(self._info)
+        self._info()
+
+    def _info(self, *_):
+        k = self.func.currentData()
+        self.t1.setEnabled(k in ("ramp", "pulse"))
+        self.freq.setEnabled(k == "harmonic")
+        dt = self.tend.value() / max(self.nst.value(), 1)
+        if dt <= 0:
+            self.info.setText("<span style='color:#c62828'>Enter a duration above zero.</span>")
+            return
+        txt = f"<b>Time step</b> {dt:.4g} ms: vibration up to about {1000.0 / (dt * 20):.4g} Hz is followed accurately " \
+              f"(20 steps per period)."
+        if k == "harmonic" and self.freq.value() > 1000.0 / (dt * 20):
+            txt += " <span style='color:#c62828'>The load frequency is above that: use more time steps.</span>"
+        if k in ("ramp", "pulse") and self.t1.value() < 5 * dt:
+            txt += " <span style='color:#c62828'>The rise time / pulse is shorter than 5 time steps: use more steps.</span>"
+        self.info.setText(txt)
+
+    def apply(self):
+        st = self.main.study
+        if self.tend.value() <= 0 or self.nst.value() < 2:
+            raise ValueError("Dynamics: the duration must be above zero and at least 2 time steps are needed.")
+        z, w = self.zeta.value() / 100.0, 2 * math.pi * self.zf.value()
+        if z > 0 and w <= 0:
+            raise ValueError("Damping: give the frequency at which the damping ratio applies (above 0 Hz), or set "
+                             "the damping ratio to 0.")
+        st.dyn_func, st.dyn_t1, st.dyn_freq = self.func.currentData(), self.t1.value() * 1e-3, self.freq.value()
+        st.t_end, st.n_steps = self.tend.value() * 1e-3, int(self.nst.value())
+        # zeta(w) = alpha / (2 w) + beta w / 2: half of the requested ratio from each term at the chosen frequency
+        st.damp_alpha, st.damp_beta = (z * w, z / w) if z > 0 else (0.0, 0.0)
+
+
+class HistoryPlot(QWidget):
+    """Small line plot of the probe displacement over time, with a marker at the time shown in the 3-D view."""
+
+    def __init__(self, t, curves, unit="mm"):
+        super().__init__()
+        self.t, self.curves, self.unit, self.mark = np.asarray(t, float), curves, unit, None
+        self.setMinimumHeight(150)
+
+    def set_mark(self, t):
+        self.mark = t
+        self.update()
+
+    def paintEvent(self, _):
+        from PySide6.QtGui import QPainter, QPen, QColor, QPolygonF
+        from PySide6.QtCore import QPointF
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        l, r, tp, b = 58, 10, 18, 22
+        p.fillRect(0, 0, w, h, QColor("white"))
+        lo = min(float(np.min(c)) for _, c, _ in self.curves)
+        hi = max(float(np.max(c)) for _, c, _ in self.curves)
+        if hi - lo < 1e-30:
+            hi = lo + 1.0
+        t0, t1 = float(self.t[0]), float(self.t[-1]) or 1.0
+
+        def X(t):
+            return l + (t - t0) / (t1 - t0) * (w - l - r)
+
+        def Y(v):
+            return h - b - (v - lo) / (hi - lo) * (h - tp - b)
+        p.setPen(QPen(QColor("#999"), 1))
+        p.drawRect(l, tp, w - l - r, h - tp - b)
+        if lo < 0 < hi:
+            p.drawLine(l, int(Y(0)), w - r, int(Y(0)))
+        p.setPen(QColor("#333"))
+        p.drawText(2, tp + 10, f"{hi:.3g}")
+        p.drawText(2, h - b, f"{lo:.3g}")
+        p.drawText(l, h - 6, f"0")
+        p.drawText(w - r - 90, h - 6, f"{t1 * 1e3:.4g} ms")
+        x = l + 4
+        for name, c, col in self.curves:
+            p.setPen(QPen(QColor(col), 1.6))
+            p.drawPolyline(QPolygonF([QPointF(X(tt), Y(v)) for tt, v in zip(self.t, c)]))
+            p.drawText(x, tp - 5, name)
+            x += 12 + p.fontMetrics().horizontalAdvance(name)
+        p.setPen(QColor("#333"))
+        p.drawText(x + 6, tp - 5, f"[{self.unit}]")
+        if self.mark is not None:
+            p.setPen(QPen(QColor("#c62828"), 1, Qt.DashLine))
+            p.drawLine(int(X(self.mark)), tp, int(X(self.mark)), h - b)
+        p.end()
+
+
+class PrestressPanel(Panel):
+    """Frequency study: include the stiffening / softening effect of the applied loads."""
+
+    def __init__(self, ws):
+        super().__init__("Pre-stress (loaded part)", "load", ws)
+        st = ws.study
+        self.on = QCheckBox("Include the effect of the loads on the natural frequencies")
+        self.on.setChecked(bool(st.prestress))
+        self.body.addWidget(self.on)
+        lab = QLabel("<span style='color:#555'>A loaded part vibrates differently: tension raises the frequencies "
+                     "(a tightened string), compression lowers them (zero at the buckling load). With this on, the "
+                     "study first solves the static case under the External Loads and adds the resulting stress "
+                     "stiffness before computing the modes. Solvers: scikit-fem and FEniCSx.</span>")
+        lab.setWordWrap(True)
+        self.body.addWidget(lab)
+
+    def apply(self):
+        self.main.study.prestress = self.on.isChecked()
+
+
+class FlowPressurePanel(Panel):
+    """Fluid pressure from a finished Flow study, applied to chosen faces of the part (one-way flow -> structure)."""
+    wants_faces = True
+
+    def __init__(self, ws):
+        super().__init__("Pressure from a Flow study", "velocity", ws)
+        st = ws.study
+        old = next((l for l in st.loads if l.kind == "pressure_field"), None)
+        src = st.pfield_src if st.pfield_src.get("kind") == "flow" else {}
+        f = self.group("Flow result")
+        self.dir = QLineEdit(src.get("dir", ""))
+        b = QPushButton("Browse...")
+        b.clicked.connect(self._browse)
+        row = QHBoxLayout()
+        row.addWidget(self.dir, 1)
+        row.addWidget(b)
+        wd = QWidget()
+        wd.setLayout(row)
+        f.addRow("Flow study folder", wd)
+        self.rho = dspin(src.get("rho", 998.0), 1e-6, 1e6, 3, "kg/m³", 1.0)
+        f.addRow("Fluid density", self.rho)
+        self.scale = dspin(old.value if old else 1.0, -1e6, 1e6, 4, "x", 0.1)
+        f.addRow("Scale factor", self.scale)
+        self.add_faces(old.faces if old else [], "Wetted faces (where the fluid presses on the part)")
+        fs = st.fsi or {}
+        tw = self.group("Two-way coupling (optional): the deflection changes the flow")
+        self.two = QCheckBox("Re-run the flow on the deformed wall until it stops changing")
+        self.two.setChecked(bool(fs.get("flow_project")))
+        tw.addRow(self.two)
+        self.proj = QLineEdit(fs.get("flow_project", ""))
+        bp = QPushButton("Browse...")
+        bp.clicked.connect(self._browse_proj)
+        rowp = QHBoxLayout()
+        rowp.addWidget(self.proj, 1)
+        rowp.addWidget(bp)
+        wp = QWidget()
+        wp.setLayout(rowp)
+        tw.addRow("Flow study file (.flow)", wp)
+        self.it = dspin(float(fs.get("iterations", 8)), 1, 40, 0, "", 1)
+        self.relax = dspin(float(fs.get("relax", 0.7)), 0.05, 1.0, 2, "", 0.05)
+        self.ctol = dspin(float(fs.get("tol", 0.01)) * 100, 0.001, 50, 3, "%", 0.5)
+        tw.addRow("Most iterations", self.it)
+        tw.addRow("Relaxation factor", self.relax)
+        tw.addRow("Stop when the wall moves less than", self.ctol)
+        self.hist = QPlainTextEdit()
+        self.hist.setPlaceholderText("optional - coupling over time: one line per instant, time in s and the "
+                                     "inlet factor, e.g.  10  1.5")
+        self.hist.setFixedHeight(80)
+        self.hist.setPlainText(chr(10).join(f"{t:g}  {x:g}" for t, x in (fs.get("history") or [])))
+        tw.addRow("Inlet history over time", self.hist)
+        tl = QLabel("<span style='color:#555'>Each iteration is a complete flow run on the moved wall plus a "
+                    "structural run. Lower the relaxation factor if the iterations swing back and forth. The flow "
+                    "on the final deformed wall is solved again by SU2 on its own mesh moved onto the same wall, "
+                    "and the two flow solvers are compared; the structure is cross-checked as usual. With a history "
+                    "over time every inlet value is multiplied by the factor and the coupled state is solved at "
+                    "each instant, starting from the previous one (quasi-steady). That is checked before the run: "
+                    "the time steps must be 10 x longer than the flow's diffusion and transit times and the wall's "
+                    "own vibration period, else the run is refused - pulsating flows with inertia effects, pressure "
+                    "waves, vibration or flutter need a time-accurate solution, which is not built in. With two-way "
+                    "coupling the folder above is not needed (the flow is run from the file).</span>")
+        tl.setWordWrap(True)
+        self.body.addWidget(tl)
+        lab = QLabel("<span style='color:#555'>Choose the work folder of a Flow study that has been run (it contains a "
+                     "VTK folder). The pressure of its last saved time is read at the nodes of the selected faces "
+                     "and applied as a load, positive pressure pushing into the face. The part must be in the same "
+                     "position and units as in the Flow study. Solvers: scikit-fem, CalculiX, FEniCSx. Remember that "
+                     "the Flow result itself must be VERIFIED (see the Flow tab).</span>")
+        lab.setWordWrap(True)
+        self.body.addWidget(lab)
+
+    def _browse(self):
+        from PySide6.QtWidgets import QFileDialog
+        d = QFileDialog.getExistingDirectory(self, "Flow study folder", self.dir.text() or os.path.expanduser("~"))
+        if d:
+            self.dir.setText(d)
+
+    def _browse_proj(self):
+        from PySide6.QtWidgets import QFileDialog
+        p, _ = QFileDialog.getOpenFileName(self, "Flow study file", self.proj.text() or os.path.expanduser("~"),
+                                           "FlowStudio (*.flow)")
+        if p:
+            self.proj.setText(p)
+
+    def apply(self):
+        from ..modules.structural import pfield, fsi
+        faces = list(self.faces.faces) if self.faces else []
+        if not faces:
+            raise ValueError("Select at least one wetted face.")
+        st = self.main.study
+        if self.two.isChecked():
+            if st.type != "static":
+                raise ValueError("Two-way coupling is available in Static studies.")
+            new = {"flow_project": self.proj.text().strip(), "iterations": int(self.it.value()),
+                   "relax": self.relax.value(), "tol": self.ctol.value() / 100.0, "rho": self.rho.value()}
+            hist = []
+            for n_, line in enumerate(self.hist.toPlainText().splitlines(), 1):
+                parts = line.replace(",", " ").replace(";", " ").split()
+                if not parts:
+                    continue
+                try:
+                    t_, x_ = float(parts[0]), float(parts[1])
+                except (ValueError, IndexError):
+                    raise ValueError(f"Inlet history, line {n_} ('{line.strip()}'): give a time in s and a factor, "
+                                     "e.g. 10  1.5") from None
+                hist.append([t_, x_])
+            if hist:
+                new["history"] = hist
+            if not new["flow_project"]:
+                raise ValueError("Two-way coupling: choose the Flow study file (.flow).")
+
+            class _S:
+                pass
+            probe = _S()
+            probe.fsi = new
+            fsi.settings(probe)                                # raises with the reason when something is wrong
+            st.fsi = new
+            st.pfield_src = {"kind": "flow", "dir": self.dir.text(), "rho": self.rho.value()}
+            st.loads = [l for l in st.loads if l.kind != "pressure_field"]
+            st.loads.append(sm.Load("pressure_field", faces, self.scale.value(), [0, 0, -1], "Pressure from Flow study"))
+            return
+        st.fsi = {}
+        try:
+            pfield.flow_volume_file(self.dir.text())
+        except RuntimeError as e:
+            raise ValueError(str(e))
+        st.pfield_src = {"kind": "flow", "dir": self.dir.text(), "rho": self.rho.value()}
+        st.loads = [l for l in st.loads if l.kind != "pressure_field"]
+        st.loads.append(sm.Load("pressure_field", faces, self.scale.value(), [0, 0, -1], "Pressure from Flow study"))
+
+
+class CreepPanel(Panel):
+    """Creep study: the loads go on at t = 0 and stay; the part creeps by Norton's law at one temperature."""
+
+    def __init__(self, ws):
+        super().__init__("Creep (Norton)", "graph", ws)
+        st = ws.study
+        g = self.group("Time and temperature")
+        self.hours = dspin(st.creep_hours, 1e-6, 1e7, 4, "h", 10)
+        self.temp = dspin(st.creep_T, -273.15, 3000, 1, "°C", 10)
+        g.addRow("Hold the loads for", self.hours)
+        g.addRow("Temperature (whole part)", self.temp)
+        m = self.group("Creep law: rate = A q^n t^m per hour (q = von Mises stress in MPa, t in hours)")
+        self.A = QLineEdit(f"{st.creep_A:.6g}")
+        self.n = dspin(st.creep_n, 0.5, 30, 3, "", 0.1)
+        self.m = dspin(st.creep_m, -0.99, 5, 3, "", 0.05)
+        m.addRow("A", self.A)
+        m.addRow("n (stress exponent)", self.n)
+        m.addRow("m (time exponent, 0 = steady creep)", self.m)
+        self.lib = QPushButton(icon("material"), "  Use the material's published creep law at this temperature")
+        self.lib.clicked.connect(self._library)
+        m.addRow(self.lib)
+        self.src = QLabel("")
+        self.src.setWordWrap(True)
+        m.addRow(self.src)
+        lab = QLabel("<span style='color:#555'>Solvers: scikit-fem (implicit Norton update at every integration point) "
+                     "and CalculiX (*CREEP + *VISCO), both small-strain. Published laws exist in the library for 316 "
+                     "stainless (550 °C), 6061-T6 (200-400 °C) and, as a proxy, 1018/1020 steel (A36 in fire, "
+                     "350-650 °C, up to 4 h); for other materials enter A, n, m from a test or a data sheet.</span>")
+        lab.setWordWrap(True)
+        self.body.addWidget(lab)
+        self._show_src(st.creep_src)
+
+    def _show_src(self, src, warn=""):
+        self.src.setText(("<span style='color:#333'>Source: " + src + "</span>" if src else "") +
+                         (f"<br><span style='color:#b26a00'>{warn}</span>" if warn else ""))
+
+    def _library(self):
+        from ..core import materials as cm
+        st = self.main.study
+        c = cm.creep_constants(st.material.get("name", ""), self.temp.value())
+        if c is None:
+            self._show_src("", f"No published creep law for {st.material.get('name', '?')} in the library - "
+                               "enter A, n and m.")
+            return
+        A, n, m, src, inside, rng = c
+        self.A.setText(f"{A:.6g}")
+        self.n.setValue(n)
+        self.m.setValue(m)
+        self._src = src
+        self._show_src(src, "" if inside else f"Outside the range the law was fitted for ({rng}).")
+
+    def apply(self):
+        st = self.main.study
+        try:
+            A = float(self.A.text())
+        except ValueError:
+            raise ValueError("A must be a number (for example 3.125e-14).")
+        if A <= 0:
+            raise ValueError("A must be positive.")
+        if (A, self.n.value(), self.m.value()) != (st.creep_A, st.creep_n, st.creep_m) and \
+                not getattr(self, "_src", None):
+            st.creep_src = "entered by the user"
+        elif getattr(self, "_src", None):
+            st.creep_src = self._src
+        st.creep_A, st.creep_n, st.creep_m = A, self.n.value(), self.m.value()
+        st.creep_hours, st.creep_T = self.hours.value(), self.temp.value()
+
+
+class TransientPanel(Panel):
+    """Thermal study over time: heating / cooling from a uniform initial temperature."""
+
+    def __init__(self, ws):
+        super().__init__("Transient (temperature over time)", "graph", ws)
+        st = ws.study
+        self.on = QCheckBox("Solve the temperature over time (otherwise: final steady state)")
+        self.on.setChecked(bool(st.transient))
+        self.body.addWidget(self.on)
+        f = self.group("Time")
+        self.tend = dspin(st.t_end, 1e-6, 1e9, 3, "s", 10)
+        self.nst = dspin(st.n_steps, 1, 100000, 0, "", 10)
+        f.addRow("Duration", self.tend)
+        f.addRow("Time steps", self.nst)
+        g = self.group("Start and material")
+        self.t0 = dspin(st.t_init, -273.15, 1e5, 2, "°C", 5)
+        self.cp = dspin(st.cp, 1e-3, 1e6, 2, "J/kg·K", 10)
+        g.addRow("Initial temperature (whole part)", self.t0)
+        g.addRow("Specific heat", self.cp)
+        m = self.group("Melting and solidification")
+        self.pc = QCheckBox("Include the latent heat (computes how much melts or freezes)")
+        self.pc.setChecked(bool(getattr(st, "phase_change", False)))
+        self.pc.setToolTip("Enthalpy method: between the solidus and the liquidus the material takes (or gives back) "
+                           "its latent heat of fusion, so melting takes the time it really takes and the liquid "
+                           "fraction is computed. Solved by scikit-fem and FEniCSx (CalculiX has no latent heat).")
+        m.addRow(self.pc)
+        self.pc_lab = QLabel("")
+        self.pc_lab.setWordWrap(True)
+        m.addRow(self.pc_lab)
+        self.info = QLabel("")
+        self.info.setWordWrap(True)
+        self.body.addWidget(self.info)
+        cps = materials.CP.get(st.material.get("name", ""))
+        own = (f"{st.material.get('name')}: {cps[0]:g} J/kg·K ({cps[1]}), set when the material was applied. "
+               if cps else "")
+        lab = QLabel(f"<span style='color:#555'>{own}Typical specific heat: steel 460-500, aluminium 900, copper 385, "
+                     "plastics 1200-2000, water 4180 J/kg·K. It is held constant (real metals need more heat per "
+                     "degree when hot). Bodies with their own material use that material's value. The density "
+                     "comes from the material. Thermal loads act from t = 0. Solvers: scikit-fem, CalculiX, FEniCSx "
+                     "(all backward Euler); with latent heat scikit-fem and FEniCSx. More time steps = more accurate "
+                     "history.</span>")
+        lab.setWordWrap(True)
+        self.body.addWidget(lab)
+        for w_ in (self.tend, self.nst, self.cp):
+            w_.valueChanged.connect(self._info)
+        self.pc.toggled.connect(lambda *_a: self._pc_info())
+        self._info()
+        self._pc_info()
+
+    def _bodies(self):
+        t = self.main.tess
+        return [int(b) for b in t.bodies] if t is not None and len(t.bodies) else [0]
+
+    def _pc_info(self):
+        """The melting data each body would use, with its source - or why it cannot melt."""
+        st = self.main.study
+        rows = []
+        for b in self._bodies():
+            mat = sm.body_material(st, b)
+            pd = sm.phase_data(st, mat)
+            nm = mat.get("name", "?")
+            if pd:
+                rows.append(f"<b>{nm}</b>: melts {pd[0]:g} - {pd[1]:g} °C, latent heat {pd[2] / 1000:g} kJ/kg "
+                            f"({pd[3]})")
+            else:
+                rows.append(f"<b>{nm}</b>: no melting data (amorphous plastics and glass soften rather than melt; "
+                            "other materials need a solidus, liquidus and latent heat)")
+        self.pc_lab.setText("<span style='color:#333'>" + "<br>".join(dict.fromkeys(rows)) + "</span>")
+        self.pc_lab.setVisible(self.pc.isChecked())
+
+    def _info(self, *_):
+        st = self.main.study
+        try:
+            alpha = st.conductivity / (st.material["density"] * self.cp.value())          # m^2/s
+            bb = self.main.tess.nodes.max(0) - self.main.tess.nodes.min(0)
+            Lc = float(sorted(bb)[1]) / 1000.0
+            tau = Lc ** 2 / (alpha * 9.87)
+            self.info.setText(f"<b>Diffusivity</b> {alpha * 1e6:.3g} mm²/s. A {Lc * 1000:.3g} mm section equalises in "
+                              f"roughly {tau:.3g} s (thermal time constant); step = {self.tend.value() / max(self.nst.value(), 1):.3g} s.")
+        except Exception:  # noqa: BLE001
+            self.info.setText("")
+
+    def apply(self):
+        st = self.main.study
+        if self.pc.isChecked():
+            if not self.on.isChecked():
+                raise ValueError("Melting needs the temperature over time: tick 'Solve the temperature over time'.")
+            bad = sm.unknown_phase(st, self._bodies())
+            if bad:
+                raise ValueError("No melting data for " + ", ".join(sorted({n for _b, n in bad})) + ". Give the body a "
+                                 "material that melts (a metal or a semi-crystalline plastic from the library), or "
+                                 "switch the latent heat off.")
+        st.transient, st.t_end, st.n_steps = self.on.isChecked(), self.tend.value(), int(self.nst.value())
+        st.t_init, st.cp = self.t0.value(), self.cp.value()
+        st.phase_change = self.pc.isChecked()
+
+
+class ConductionPanel(Panel):
+    def __init__(self, ws):
+        st = ws.study
+        super().__init__("Thermal conductivity" if st.type == "thermal" else "Electrical properties", "settings", ws)
+        f = self.group("Material property")
+        if st.type == "thermal":
+            self.k = dspin(st.conductivity, 1e-6, 1e5, 4, "W/m·K", 1.0)
+            f.addRow("Conductivity", self.k)
+            kk = float(st.material.get("k_wmk", 0) or 0)
+            note = (f"The selected material lists {kk:g} W/m·K." if kk > 0 else
+                    "The selected material has no conductivity in its source - enter one.")
+            lab = QLabel(f"<span style='color:#555'>{note}</span>")
+            lab.setWordWrap(True)
+            self.body.addWidget(lab)
+        else:
+            self.mode = QComboBox()
+            self.mode.addItem("DC current flow (resistance)", "dc")
+            self.mode.addItem("Electrostatics (capacitance)", "electrostatic")
+            self.mode.addItem("Magnetic circuit (reluctance; flux stays in the core)", "magnetic")
+            self.mode.setCurrentIndex(max(self.mode.findData(st.elec_mode), 0))
+            f.addRow("Analysis", self.mode)
+            self.sig = dspin(st.sigma, 1e-12, 1e12, 6, "S/m", 1e6)
+            f.addRow("Electrical conductivity", self.sig)
+            self.eps = dspin(st.eps_r, 1.0, 1e6, 4, "", 0.5)
+            f.addRow("Relative permittivity", self.eps)
+            self.mu = dspin(st.mu_part, 1.0, 1e7, 2, "", 100)
+            f.addRow("Relative permeability (core)", self.mu)
+            self._form = f
+            self.mode.currentIndexChanged.connect(lambda *_a: self._mode_rows())
+            self._mode_rows()
+            lab = QLabel("<span style='color:#555'>Copper 5.8e7 S/m, aluminium 3.5e7, stainless 1.4e6, "
+                         "graphite ~1e5. Electrostatics: the part is the dielectric between electrode faces "
+                         "(other faces: no flux leaves). Magnetic circuit: 'Voltage' = magnetomotive force (A-turns) on "
+                         "the pole faces, 'Current' = flux / mu0; no leakage into the air is modelled (valid when "
+                         "mu_r >> 1 and there is no air gap). Solved by every thermal solver (same equation).</span>")
+            lab.setWordWrap(True)
+            self.body.addWidget(lab)
+
+    def _mode_rows(self):
+        """Only the property the chosen analysis uses (COMSOL / Ansys: electrostatics never asks for a conductivity,
+        current flow never for a permittivity)."""
+        mode = self.mode.currentData()
+        for w, on in ((self.sig, mode == "dc"), (self.eps, mode == "electrostatic"), (self.mu, mode == "magnetic")):
+            w.setVisible(on)
+            lab = self._form.labelForField(w)
+            if lab is not None:
+                lab.setVisible(on)
+
+    def apply(self):
+        st = self.main.study
+        if st.type == "thermal":
+            st.conductivity = self.k.value()
+        else:
+            st.elec_mode, st.sigma, st.eps_r = self.mode.currentData(), self.sig.value(), self.eps.value()
+            st.mu_part = self.mu.value()
+
+
+class NewStructDialog(QDialog):
+    def __init__(self, parent, stype="static"):
+        super().__init__(parent)
+        self.setWindowTitle("New Structural Study")
+        lay = QFormLayout(self)
+        self.name = QLineEdit(sm.STUDY_TYPES[stype].split(" ")[0] + " 1")
+        lay.addRow("Name", self.name)
+        self.type = QComboBox()
+        for k, v in sm.STUDY_TYPES.items():
+            self.type.addItem(icon(TYPE_ICON[k]), v, k)
+        self.type.setCurrentIndex(self.type.findData(stype))
+        lay.addRow("Type", self.type)
+        self.src = QComboBox()
+        for k, v in (("file", "CAD file (STEP, IGES, BREP, STL)"), ("box", "Box"), ("cylinder", "Cylinder"),
+                     ("tube", "Tube")):
+            self.src.addItem(v, k)
+        lay.addRow("Geometry", self.src)
+        row = QHBoxLayout()
+        self.path = QLineEdit()
+        b = QPushButton("Browse...")
+        b.clicked.connect(self._browse)
+        row.addWidget(self.path, 1)
+        row.addWidget(b)
+        w = QWidget()
+        w.setLayout(row)
+        lay.addRow("File", w)
+        self.dims = QLineEdit("100, 20, 10")
+        lay.addRow("Dimensions (mm)", self.dims)
+        lay.addRow(QLabel("<span style='color:#555'>Box: X, Y, Z. Cylinder: radius, height. "
+                          "Tube: outer radius, inner radius, height.</span>"))
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self._ok)
+        bb.rejected.connect(self.reject)
+        lay.addRow(bb)
+        self.study = None
+
+    def _browse(self):
+        p, _ = QFileDialog.getOpenFileName(self, "Geometry", os.path.expanduser("~"),
+                                           "CAD (*.step *.stp *.iges *.igs *.brep *.stl);;STEP (*.step *.stp);;IGES (*.iges *.igs);;BREP (*.brep);;STL (*.stl)")
+        if p:
+            self.path.setText(p)
+            self.src.setCurrentIndex(0)
+
+    def _ok(self):
+        k = self.src.currentData()
+        try:
+            vals = [float(x) for x in self.dims.text().replace(";", ",").split(",") if x.strip()]
+        except ValueError:
+            vals = []
+        if k == "file":
+            if not os.path.isfile(self.path.text()):
+                QMessageBox.warning(self, "New study", "Choose a geometry file.")
+                return
+            cad = self.path.text()
+            if cad.lower().endswith((".sldprt", ".sldasm")):
+                QMessageBox.warning(self, "SOLIDWORKS file", "SOLIDWORKS part and assembly files cannot be opened directly. In SOLIDWORKS use File > Save As and choose STEP AP214 (*.step), then open that STEP file here.")
+                return
+            geo = {"kind": "file", "path": cad, "dims": {}, "scale_to_mm": 1.0, "source": self.path.text(),
+                   "fragment": True}
+        else:
+            need = {"box": ("x", "y", "z"), "cylinder": ("r", "h"), "tube": ("ro", "ri", "h")}[k]
+            if len(vals) < len(need):
+                QMessageBox.warning(self, "New study", f"Enter {len(need)} dimensions.")
+                return
+            geo = {"kind": k, "path": "", "dims": dict(zip(need, vals)), "scale_to_mm": 1.0}
+        st = sm.StructStudy(name=self.name.text().strip() or "Study", type=self.type.currentData(),
+                            material=materials.get(materials.DEFAULT).to_dict())
+        # the study's conductivity, expansion and specific heat are those of its material (sourced in the library)
+        if float(st.material.get("k_wmk") or 0) > 0:
+            st.conductivity = float(st.material["k_wmk"])
+        if float(st.material.get("alpha") or 0) > 0:
+            st.alpha = float(st.material["alpha"])
+        if float(st.material.get("cp") or 0) > 0:
+            st.cp = float(st.material["cp"])
+        self.study, self.geometry = st, geo
+        self.accept()
+
+
+# ---------------------------------------------------------------------------- workspace
+class StructuralWorkspace(QMainWindow):
+    """One structural study (one tab of the SolverStudio window)."""
+    title_changed = Signal(str)
+
+    def __init__(self, study: sm.StructStudy, geometry: dict, workdir: str):
+        super().__init__()
+        self.study, self.geometry, self.workdir = study, geometry, workdir
+        self.tess = None
+        self.results = []           # list[StructResult]
+        self.verdict = None
+        self.convergence = None                  # result of the last mesh convergence check
+        self.adapt_info = None                   # history of the last adaptive-refinement run
+        self.mesh = None
+        self.disabled = set()
+        self.panel = None
+        self.results_panel = None
+        self.bridge = _Bridge()
+        self.bridge.tess.connect(self._tess_done)
+        self.bridge.done.connect(self._run_done)
+        self.viewer = Viewer(self)
+        self.viewer.sig.face_clicked.connect(self._face)
+        self.tree = QTreeWidget()
+        self.tree.setHeaderHidden(True)
+        self.tree.setIconSize(QSize(20, 20))
+        self.tree.itemDoubleClicked.connect(self._edit_item)
+        self.tree.itemClicked.connect(self._tree_click)
+        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._tree_menu)
+        self.left = QStackedWidget()
+        self.left.addWidget(self.tree)
+        sp = QSplitter()
+        sp.addWidget(self.left)
+        sp.addWidget(self.viewer.make_pane())
+        sp.setSizes([380, 1100])
+        self.setCentralWidget(sp)
+        self._toolbar()
+        self._tree()
+        os.makedirs(workdir, exist_ok=True)
+        threading.Thread(target=self._load_geo, daemon=True).start()
+
+    # ------------------------------------------------------------------ ui
+    def _toolbar(self):
+        tb = QToolBar()
+        tb.setIconSize(QSize(32, 32))
+        tb.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+        tb.setMovable(False)
+        self.addToolBar(tb)
+
+        def act(text, ic, slot):
+            a = QAction(icon(ic), text, self)
+            a.triggered.connect(slot)
+            tb.addAction(a)
+            return a
+        if self.study.type == "em_cavity":
+            act("Cavity", "settings", lambda: self.show_panel(CavityPanel(self)))
+        elif self.study.type in ("acoustic", "acoustic_harm"):
+            act("Fluid", "velocity", lambda: self.show_panel(AcousticPanel(self)))
+            act("Open Faces" if self.study.type == "acoustic" else "Open / Anechoic", "fixture",
+                lambda: self.show_panel(FixturePanel(self)))
+        else:
+            act("Apply Material", "material", self.edit_material)
+        if self.study.type not in ("thermal", "acoustic", "acoustic_harm", "em_cavity", "electric"):
+            act("Fixtures", "fixture", lambda: self.show_panel(FixturePanel(self)))
+        if self.study.type == "thermal_stress":
+            act("Thermal Properties", "settings", lambda: self.show_panel(ExpansionPanel(self)))
+        if self.study.type == "piezo":
+            act("Piezo Material", "material", lambda: self.show_panel(PiezoPanel(self)))
+        if self.study.type == "frequency":
+            act("Pre-stress", "load", lambda: self.show_panel(PrestressPanel(self)))
+        if self.study.type == "thermal":
+            act("Transient", "graph", lambda: self.show_panel(TransientPanel(self)))
+        if self.study.type == "dynamic":
+            act("Dynamics", "graph", lambda: self.show_panel(DynamicsPanel(self)))
+        if self.study.type == "creep":
+            act("Creep", "graph", lambda: self.show_panel(CreepPanel(self)))
+        if self.study.type in ("static", "thermal_stress"):
+            act("Flow Pressure", "velocity", lambda: self.show_panel(FlowPressurePanel(self)))
+        if self.study.type in ("thermal", "electric"):
+            act("Conductivity" if self.study.type == "thermal" else "Electrical", "settings",
+                lambda: self.show_panel(ConductionPanel(self)))
+        lb = QToolButton()
+        lb.setVisible(self.study.type not in ("acoustic", "em_cavity"))
+        lb.setText(_load_title(self.study))
+        lb.setIcon(icon("load"))
+        lb.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+        lb.setPopupMode(QToolButton.InstantPopup)
+        m = QMenu(lb)
+        for k, v in _load_types(self.study).items():
+            m.addAction(v, lambda _=False, kk=k: self.show_panel(LoadPanel(self, None, kk)))
+        lb.setMenu(m)
+        if self.study.type not in ("acoustic", "em_cavity"):
+            tb.addWidget(lb)
+        if self.study.type in ("static", "frequency", "fatigue"):
+            act("Composite", "material", lambda: self.show_panel(CompositePanel(self)))
+        if self.study.type in ("static", "frequency", "buckling", "thermal", "thermal_stress", "nonlinear", "fatigue",
+                               "contact"):
+            act("Connections", "contact", lambda: self.show_panel(ConnectionsPanel(self)))
+        if self.study.type == "contact":
+            act("Contact Pair", "contact", lambda: self.show_panel(ContactPanel(self)))
+        if self.study.type == "static":
+            act("Crack", "contact", lambda: self.show_panel(CrackPanel(self)))
+        if self.study.type == "nonlinear":
+            act("Nonlinear", "contact", lambda: self.show_panel(NonlinearPanel(self)))
+        if self.study.type == "fatigue":
+            act("Fatigue", "graph", lambda: self.show_panel(FatiguePanel(self)))
+        act("Mesh", "mesh", lambda: self.show_panel(MeshPanel(self)))
+        act("Solvers", "settings", lambda: self.show_panel(SolverPanel(self)))
+        tb.addSeparator()
+        act("Run", "run", self.run)
+        act("Results", "results", self.show_results)
+        tb.addSeparator()
+        tb.addAction(self.viewer.section_action(self))
+
+    def _tree(self):
+        t = self.tree
+        t.clear()
+        st = self.study
+        root = QTreeWidgetItem(t, [f"{st.name} ({sm.STUDY_TYPES[st.type]})"])
+        root.setIcon(0, icon(TYPE_ICON[st.type]))
+        root.setData(0, Qt.UserRole, ("study", None))
+        f = QFont()
+        f.setBold(True)
+        root.setFont(0, f)
+        if self.tess is not None and len(self.tess.bodies) > 1:
+            # an assembly: every body with its material (its own, or the study's)
+            parts = QTreeWidgetItem(root, ["Parts"])
+            parts.setIcon(0, icon("material"))
+            parts.setData(0, Qt.UserRole, ("material", None))
+            for t_, n_ in zip(self.tess.bodies, self.tess.body_names):
+                mb = sm.body_material(st, t_)
+                own = str(int(t_)) in st.body_materials and mb != st.material
+                bi = QTreeWidgetItem(parts, [f"{n_} ({mb.get('name', '?')})" + ("" if own else "")])
+                bi.setIcon(0, icon("body"))
+                bi.setData(0, Qt.UserRole, ("body", int(t_)))
+                bi.setToolTip(0, "Double-click (or right-click > Apply / Edit Material) to give this body its own "
+                                 "material")
+        else:
+            it = QTreeWidgetItem(root, [f"Part ({st.material.get('name', '?')})"])
+            it.setIcon(0, icon("material"))
+            it.setData(0, Qt.UserRole, ("material", None))
+        if st.type == "dynamic":
+            zt = math.sqrt(st.damp_alpha * st.damp_beta) * 100
+            it = QTreeWidgetItem(root, [f"Dynamics: {st.dyn_func} load, {st.t_end * 1e3:g} ms in {st.n_steps} steps, "
+                                        + (f"damping {zt:.3g} %" if zt else "undamped")])
+            it.setIcon(0, icon("graph"))
+            it.setData(0, Qt.UserRole, ("dynamics", None))
+        if st.type == "creep":
+            it = QTreeWidgetItem(root, [f"Creep: {st.creep_hours:g} h at {st.creep_T:g} °C, rate {st.creep_A:.3g} "
+                                        f"q^{st.creep_n:g}" + (f" t^{st.creep_m:g}" if st.creep_m else "")])
+            it.setIcon(0, icon("graph"))
+            it.setData(0, Qt.UserRole, ("creep", None))
+        if st.type == "thermal" and st.transient:
+            it = QTreeWidgetItem(root, [f"Transient: {st.t_end:g} s in {st.n_steps} steps from {st.t_init:g} °C, "
+                                        f"cp {st.cp:g} J/kg·K" + (", with latent heat (melting)"
+                                                                  if getattr(st, "phase_change", False) else "")])
+            it.setIcon(0, icon("graph"))
+            it.setData(0, Qt.UserRole, ("transient", None))
+        if st.type == "frequency" and st.prestress:
+            it = QTreeWidgetItem(root, ["Pre-stress: the loads' stress stiffening is included"])
+            it.setIcon(0, icon("load"))
+            it.setData(0, Qt.UserRole, ("prestress", None))
+        if st.type == "piezo":
+            from ..modules.structural import piezo as _pz
+            d33 = _pz.d_matrix(dict(_pz.PRESETS[_pz.DEFAULT], **(st.piezo or {})))[2, 2] * 1e12
+            it = QTreeWidgetItem(root, [f"Piezo material: d33 {d33:.0f} pC/N, poling {[round(x, 3) for x in st.pz_dir]}, "
+                                        f"temperature change {st.pz_dT:g} K"])
+            it.setIcon(0, icon("material"))
+            it.setData(0, Qt.UserRole, ("piezo", None))
+        if st.type == "thermal_stress":
+            it = QTreeWidgetItem(root, [f"Thermal: k {st.conductivity:g} W/m·K, expansion {st.alpha * 1e6:g}e-6 /K, "
+                                        f"reference {st.t_ref:g} °C"])
+            it.setIcon(0, icon("settings"))
+            it.setData(0, Qt.UserRole, ("expansion", None))
+        if st.type in ("thermal", "electric"):
+            txt = (f"Thermal conductivity: {st.conductivity:g} W/m·K" if st.type == "thermal" else
+                   f"Electrical conductivity: {st.sigma:g} S/m" if st.elec_mode == "dc" else
+                   f"Relative permeability: {st.mu_part:g} (magnetic circuit)" if st.elec_mode == "magnetic" else
+                   f"Relative permittivity: {st.eps_r:g}")
+            it = QTreeWidgetItem(root, [txt])
+            it.setIcon(0, icon("settings"))
+            it.setData(0, Qt.UserRole, ("conduction", None))
+        else:
+            fx = QTreeWidgetItem(root, ["Fixtures"])
+            fx.setIcon(0, icon("fixture"))
+            fx.setData(0, Qt.UserRole, ("fixtures", None))
+            for i, x in enumerate(st.fixtures):
+                c = QTreeWidgetItem(fx, [f"{x.name or sm.FIXTURES[x.kind]} ({len(x.faces)} faces)"])
+                c.setIcon(0, icon("fixture"))
+                c.setData(0, Qt.UserRole, ("fixture", i))
+        ld = QTreeWidgetItem(root, [_load_title(st)])
+        ld.setIcon(0, icon("load"))
+        ld.setData(0, Qt.UserRole, ("loads", None))
+        for i, x in enumerate(st.loads):
+            u = LOAD_UNITS.get(x.kind, "")
+            nm = (x.name or x.kind).split(" (")[0]          # "Force (total, N)" -> "Force": the unit follows the value
+            c = QTreeWidgetItem(ld, [f"{nm} ({x.value:g}{' ' + u if u else ''}, {len(x.faces)} faces)"
+                                     if x.faces else f"{nm} ({x.value:g}{' ' + u if u else ''})"])
+            c.setIcon(0, icon("load"))
+            c.setData(0, Qt.UserRole, ("load", i))
+        if st.connections:
+            nb = sum(1 for c in st.connections if c.get("type") == "bonded")
+            nc = sum(1 for c in st.connections if c.get("type") == "contact")
+            nf = len(st.connections) - nb - nc
+            cn = QTreeWidgetItem(root, [f"Connections ({nb} bonded, {nc} contact, {nf} free)"])
+            cn.setIcon(0, icon("contact"))
+            cn.setData(0, Qt.UserRole, ("connections", None))
+        if st.type == "contact":
+            cp = QTreeWidgetItem(root, [f"Contact ({'frictionless' if st.friction <= 0 else f'friction {st.friction:g}'})"])
+            cp.setIcon(0, icon("contact"))
+            for i, x in enumerate(st.contact_pairs):
+                c = QTreeWidgetItem(cp, [f"Pair {i + 1} ({len(x['slave'])} + {len(x['master'])} faces)"])
+                c.setIcon(0, icon("contact"))
+                c.setData(0, Qt.UserRole, ("contact", i))
+        if st.type == "static" and st.crack:
+            if st.crack.get("model") == "full":
+                gsteps = (st.crack.get("growth") or {}).get("steps", 0)
+                label = (f"Crack (full model, {st.crack.get('kind')} crack {st.crack.get('length', 0):g} mm"
+                         + (f", {gsteps} growth steps" if gsteps else "") + ")")
+            else:
+                label = (f"Crack ({len(st.crack.get('faces', []))} crack + "
+                         f"{len(st.crack.get('ligament', []))} ligament faces)")
+            ck = QTreeWidgetItem(root, [label])
+            ck.setIcon(0, icon("contact"))
+            ck.setData(0, Qt.UserRole, ("crack", None))
+        mesher_name = {"blended": "Blended curvature-based", "curvature": "Curvature-based", "standard": "Standard"}.get(
+            getattr(st, "mesher", "blended"), "Blended curvature-based")
+        it = QTreeWidgetItem(root, ["Mesh" + (f" ({self.mesh.summary()})" if self.mesh else
+                                              f" ({mesher_name}, " + (f"{st.mesh_size:g} mm" if st.mesh_size else
+                                                                      "automatic size") + ")")])
+        it.setIcon(0, icon("mesh"))
+        it.setData(0, Qt.UserRole, ("mesh", None))
+        avail =[n for n in solvers.available_for(st) if n not in self.disabled]
+        it = QTreeWidgetItem(root, [f"Solvers: {', '.join(avail) or 'none installed'}"])
+        it.setIcon(0, icon("settings"))
+        it.setData(0, Qt.UserRole, ("solvers", None))
+        r = QTreeWidgetItem(root, ["Results" + ({"verified": " - VERIFIED", "disagree": " - UNVERIFIED (solvers disagree)",
+                                                 "single": " - single solver (not cross-checked)"}.get(
+                                                     self.verdict[0], "") if self.verdict else " (not run)")])
+        r.setIcon(0, icon("results"))
+        r.setData(0, Qt.UserRole, ("results", None))
+        t.expandAll()
+
+    def _edit_item(self, item, _c=0):
+        d = item.data(0, Qt.UserRole)
+        if not d:
+            return
+        k, i = d
+        if k == "material":
+            self.edit_material()
+        elif k == "body":
+            self.edit_material(i)
+        elif k == "conduction":
+            self.show_panel(ConductionPanel(self))
+        elif k == "expansion":
+            self.show_panel(ExpansionPanel(self))
+        elif k == "connections":
+            self.show_panel(ConnectionsPanel(self))
+        elif k == "piezo":
+            self.show_panel(PiezoPanel(self))
+        elif k == "prestress":
+            self.show_panel(PrestressPanel(self))
+        elif k == "transient":
+            self.show_panel(TransientPanel(self))
+        elif k == "creep":
+            self.show_panel(CreepPanel(self))
+        elif k == "dynamics":
+            self.show_panel(DynamicsPanel(self))
+        elif k == "contact":
+            self.show_panel(ContactPanel(self, i))
+        elif k == "crack":
+            self.show_panel(CrackPanel(self))
+        elif k == "fixture":
+            self.show_panel(FixturePanel(self, i))
+        elif k == "load" and self.study.loads[i].kind == "pressure_field":
+            self.show_panel(FlowPressurePanel(self))
+        elif k == "load":
+            self.show_panel(LoadPanel(self, i))
+        elif k == "results":
+            self.show_results()
+        elif k == "mesh":
+            self.show_panel(MeshPanel(self))
+        elif k == "solvers":
+            self.show_panel(SolverPanel(self))
+        elif k == "fixtures":
+            self.show_panel(FixturePanel(self))
+        elif k == "loads":
+            self.show_panel(LoadPanel(self, None, next(iter(_load_types(self.study)))))
+
+    def _tree_click(self, item, _c=0):
+        """One click on a fixture or load shows its faces in the 3-D view (as SOLIDWORKS highlights them)."""
+        if self.panel is not None or self.results_panel is not None or self.tess is None:
+            return
+        d = item.data(0, Qt.UserRole) or (None, None)
+        k, i = d
+        faces = (self.study.fixtures[i].faces if k == "fixture" else
+                 self.study.loads[i].faces if k == "load" else [])
+        self.viewer.set_selection(faces)
+
+    def _tree_menu(self, pos):
+        item = self.tree.itemAt(pos)
+        m = self.tree_menu_for(item) if item is not None else None
+        if m is not None and not m.isEmpty():
+            m.exec(self.tree.viewport().mapToGlobal(pos))
+
+    def tree_menu_for(self, item):
+        """The right-click menu of a tree item (as SOLIDWORKS Simulation): add from a folder, Edit Definition,
+        Delete, Rename, Run. None if the item has none."""
+        d = item.data(0, Qt.UserRole)
+        if not d:
+            return None
+        k, i = d
+        st = self.study
+        m = QMenu(self)
+        edit = lambda: self._edit_item(item)      # noqa: E731
+        if k == "study":
+            m.addAction(icon("run"), "Run", self.run)
+            m.addAction("Rename...", self.rename)
+            if self.results:
+                m.addAction(icon("results"), "Show Results", self.show_results)
+        elif k == "material":
+            m.addAction(icon("material"), "Apply Material to All Bodies..." if self.tess is not None
+                        and len(self.tess.bodies) > 1 else "Apply / Edit Material...", self.edit_material)
+        elif k == "body":
+            m.addAction(icon("material"), "Apply / Edit Material...", lambda: self.edit_material(i))
+            if str(i) in st.body_materials:
+                m.addAction("Use the Study's Material", lambda: self.use_study_material(i))
+        elif k == "fixtures":
+            allowed = {"acoustic": ("open",), "acoustic_harm": ("open", "absorbing")}.get(
+                st.type, tuple(x for x in sm.FIXTURES if x not in ("open", "absorbing")))
+            for kk in allowed:
+                m.addAction(icon("fixture"), sm.FIXTURES[kk], lambda _=False, kk=kk: self.add_fixture(kk))
+        elif k == "fixture":
+            m.addAction(icon("fixture"), "Edit Definition...", edit)
+            m.addAction(icon("cancel"), "Delete", lambda: self._delete("fixture", i))
+        elif k == "loads":
+            for kk, lab in _load_types(st).items():
+                m.addAction(icon("load"), lab, lambda _=False, kk=kk: self.show_panel(LoadPanel(self, None, kk)))
+        elif k == "load":
+            m.addAction(icon("load"), "Edit Definition...", edit)
+            m.addAction(icon("cancel"), "Delete", lambda: self._delete("load", i))
+        elif k == "contact":
+            m.addAction(icon("contact"), "Edit Definition...", edit)
+            m.addAction(icon("cancel"), "Delete", lambda: self._delete("contact", i))
+        elif k == "crack":
+            m.addAction(icon("contact"), "Edit Definition...", edit)
+            m.addAction(icon("cancel"), "Delete", lambda: self._delete("crack", None))
+        elif k == "mesh":
+            m.addAction(icon("mesh"), "Mesh Settings...", edit)
+        elif k == "solvers":
+            m.addAction(icon("settings"), "Choose Solvers...", edit)
+        elif k == "results":
+            m.addAction(icon("results"), "Show Results", self.show_results)
+        else:
+            m.addAction(icon("settings"), "Edit Definition...", edit)
+        return m
+
+    def add_fixture(self, kind):
+        p = FixturePanel(self)
+        p.kind.setCurrentIndex(max(p.kind.findData(kind), 0))
+        self.show_panel(p)
+
+    def _delete(self, kind, i):
+        st = self.study
+        if kind == "fixture":
+            st.fixtures.pop(i)
+        elif kind == "load":
+            st.loads.pop(i)
+        elif kind == "contact":
+            st.contact_pairs.pop(i)
+        elif kind == "crack":
+            st.crack = None
+        self.close_panel()
+        self._changed()
+
+    def rename(self, name=None):
+        if name is None:
+            from PySide6.QtWidgets import QInputDialog
+            name, ok = QInputDialog.getText(self, "Rename study", "Name", text=self.study.name)
+            if not ok:
+                return
+        if str(name).strip():
+            self.study.name = str(name).strip()
+            self._tree()
+            self.title_changed.emit(self.study.name)
+
+    def edit_material(self, tag=None):
+        """Apply Material: to every body (toolbar, the Parts folder) or to one body of an assembly (that body in the
+        tree) - as SOLIDWORKS Simulation."""
+        if isinstance(tag, bool):                         # a toolbar / menu action's "checked" flag, not a body
+            tag = None
+        st = self.study
+        ms = _MatStudy(st, self.tess)
+        old_study_mat = dict(st.material)
+        if MaterialDialog(self, ms, preselect=[tag] if tag is not None else None).exec() != QDialog.Accepted:
+            return
+        multi = len(ms.bodies) > 1
+        if multi:
+            # every body the same material: that is the study's material again (no per-body entries)
+            mats = [b.material for b in ms.bodies]
+            if all(m_ == mats[0] for m_ in mats):
+                st.material = dict(mats[0])
+                st.body_materials = {}
+            else:
+                st.body_materials = {k: v for k, v in st.body_materials.items() if v != st.material}
+            for v in st.body_materials.values():
+                _complete_material(v)
+        _complete_material(st.material)
+        if st.material != old_study_mat:                  # the study's own material changed: its thermal values
+            k = float(st.material.get("k_wmk", 0) or 0)
+            if k > 0:
+                st.conductivity = k
+            al = float(st.material.get("alpha", 0) or 0)
+            if al > 0:
+                st.alpha = al
+            c = float(st.material.get("cp", 0) or 0)
+            if c > 0:
+                st.cp = c
+        self._changed()
+
+    def use_study_material(self, tag):
+        """A body goes back to the study's material."""
+        self.study.body_materials.pop(str(tag), None)
+        self._changed()
+
+    def show_panel(self, p):
+        if self.tess is None:
+            QMessageBox.information(self, "SolverStudio", "The geometry is still loading.")
+            return
+        self.close_results()
+        self.close_panel()
+        self.panel = p
+        self.left.addWidget(p)
+        self.left.setCurrentWidget(p)
+        self.viewer.selectable = p.wants_faces
+        p.done.connect(self._panel_done)
+
+    def close_panel(self):
+        if self.panel is not None:
+            self.left.removeWidget(self.panel)
+            self.panel.deleteLater()
+            self.panel = None
+        self.left.setCurrentWidget(self.tree)
+        self.viewer.selectable = False
+        self.viewer.set_selection([])
+
+    def _panel_done(self, ok):
+        self.close_panel()
+        if ok:
+            self._changed()
+        else:
+            self.redraw()
+
+    def _changed(self):
+        self.results, self.verdict = [], None
+        self._tree()
+        self.redraw()
+
+    def _face(self, f, ctrl):
+        if self.panel is not None and self.panel.faces is not None:
+            self.panel.faces.toggle(f)
+
+    def mesh_for_picking(self):
+        return self.tess
+
+    def mass_bodies(self):
+        """Every body with its material, for Mass Properties: [(name, material, density kg/m3, volume mm3, centre,
+        inertia at the centre for unit density, area mm2)]."""
+        from .tools import body_props
+        if self.tess is None:
+            return []
+        out = []
+        for tag, name, V, c, I, A in body_props(self.tess):
+            m = self.body_material(tag)
+            out.append((name, m.get("name", "?"), float(m.get("density", 0.0) or 0.0), V, c, I, A))
+        return out
+
+    def body_material(self, tag):
+        """The material of one body (the study's material; a body's own, if it has one)."""
+        return (getattr(self.study, "body_materials", None) or {}).get(str(tag)) or self.study.material
+
+    def auto_mesh_size(self):
+        """The Automatic element size: a quarter of the smallest overall dimension or 1/60 of the diagonal, whichever
+        is larger (what a run uses when no size is set). A driven acoustic study also keeps 6 elements per wavelength
+        of its highest frequency (COMSOL's default is 5)."""
+        if self.tess is None or not len(self.tess.nodes):
+            return 1.0
+        bb = self.tess.nodes.max(0) - self.tess.nodes.min(0)
+        h = max(float(np.sort(bb)[0]) / 4, float(np.linalg.norm(bb)) / 60)
+        st = self.study
+        if st.type == "acoustic_harm" and st.f_end > 0 and st.sound_speed > 0:
+            h = min(h, st.sound_speed / st.f_end * 1000.0 / 6.0)
+        return h
+
+    # ------------------------------------------------------------------ geometry
+    def _load_geo(self):
+        try:
+            t = mesher.run_mesher(self.geometry, "tess", 1.0, 0.3, os.path.join(self.workdir, "geometry"))
+            self.bridge.tess.emit(t, "")
+        except Exception as e:  # noqa: BLE001
+            self.bridge.tess.emit(None, str(e))
+
+    def _tess_done(self, t, err):
+        if t is None:
+            QMessageBox.warning(self, "SolverStudio", f"Could not load the geometry:\n{err}")
+            return
+        self.tess = t
+        if t is not None and len(getattr(t, "interfaces", [])):
+            sm.sync_connections(self.study, t.interfaces)
+        self._tree()                                     # the bodies (Parts) are known now
+        self.redraw(reset=True)
+
+    def redraw(self, reset=False):
+        if self.tess is None or self.results_panel is not None:
+            return
+        t = self.tess
+        self.viewer.show_surface(t.nodes, t.tris, t.tri_face, reset=reset, face_body=getattr(t, "face_body", None))
+        self.viewer.clear_glyphs()
+        for fx in self.study.fixtures:
+            self.viewer.add_fixture_glyph(t.nodes[t.face_nodes(fx.faces)])
+        for ld in self.study.loads:
+            if ld.kind == "gravity" or not ld.faces:
+                continue
+            pts = t.nodes[t.face_nodes(ld.faces)]
+            if ld.kind == "force":
+                self.viewer.add_arrow_glyph(pts, ld.direction)
+            else:
+                tri = t.face_tris(ld.faces)
+                c = t.nodes[tri].mean(1)
+                n = np.cross(t.nodes[tri[:, 1]] - t.nodes[tri[:, 0]], t.nodes[tri[:, 2]] - t.nodes[tri[:, 0]])
+                n /= np.linalg.norm(n, axis=1)[:, None]
+                self.viewer.add_pressure_glyph(c, n)
+        self.viewer.render()
+
+    # ------------------------------------------------------------------ run
+    def preflight(self):
+        st = self.study
+        issues = []
+        if has_body_materials(st):
+            if st.type not in sm.BODY_MATERIAL_TYPES:
+                issues.append(f"Different materials per body are solved in Static, Fatigue, Frequency, Buckling, Thermal, "
+                              f"Dynamics, Thermal stress and Contact studies - not in a {sm.STUDY_TYPES[st.type]} study. "
+                              "Apply one material to all bodies (right-click Parts > Apply Material to All Bodies).")
+            if st.element == "hex":
+                issues.append("Different materials per body need tetrahedral elements (Mesh > Element type).")
+            if st.ortho:
+                issues.append("Different materials per body cannot be combined with a composite (orthotropic) "
+                              "material.")
+            for b, name, what in sm.unknown_thermal(st):
+                issues.append(f"The {'thermal conductivity' if what == 'conductivity' else 'thermal expansion'} of "
+                              f"{name} (body {b}) is not known. Give that body a library material that has it "
+                              "(most library materials do), or use one material for all bodies and set it in "
+                              "the study.")
+        if st.type == "thermal" and getattr(st, "phase_change", False):
+            if not st.transient:
+                issues.append("Melting (latent heat) needs the temperature over time: Transient > Solve the "
+                              "temperature over time.")
+            tags = [int(b) for b in self.tess.bodies] if self.tess is not None and len(self.tess.bodies) else [0]
+            bad = sm.unknown_phase(st, tags)
+            if bad:
+                issues.append("No melting data (solidus, liquidus, latent heat) for " +
+                              ", ".join(sorted({n for _b, n in bad})) + ": give the body a material that melts, or "
+                              "switch the latent heat off (Transient).")
+        if st.type == "creep":
+            if st.creep_A <= 0:
+                issues.append("Enter the creep law (Creep > A, n, m - or use the material's published law).")
+            if not st.loads:
+                issues.append("Apply the load that is held during the creep.")
+        if st.type == "electric" and sum(1 for l in st.loads if l.kind == "voltage") < 1:
+            issues.append("Apply a voltage to at least one face (and a second voltage or a current elsewhere).")
+        if st.type == "electric" and len(st.loads) < 2:
+            issues.append("An electric study needs two terminals: two voltages, or a voltage and a current.")
+        if st.type == "acoustic_harm":
+            if not any(l.kind == "velocity" for l in st.loads):
+                issues.append("Add a sound source (a vibrating face).")
+            lo, hi = self.tess.nodes.min(0), self.tess.nodes.max(0)
+            if any(not (lo[i] <= st.probe[i] <= hi[i]) for i in range(3)):
+                issues.append("The probe point is outside the part's bounding box (set it in Fluid).")
+            if st.f_end < st.f_start:
+                issues.append("The end frequency is below the start frequency.")
+        if st.type not in ("thermal", "acoustic", "acoustic_harm", "em_cavity", "electric") and not st.fixtures:
+            issues.append("Add at least one fixture.")
+        if st.type == "contact":
+            if not st.contact_pairs:
+                issues.append("Add a contact pair (Contact Pair in the toolbar).")
+            if st.quadratic:
+                st.quadratic = False
+            bodies = sorted({int(b) for b in self.tess.face_body[:, 1]})
+            held = {self.tess.body_of_face(f) for fx in st.fixtures for f in fx.faces}
+            free = [b for b in bodies if b not in held]
+            if free:
+                issues.append(f"{len(free)} part(s) have no fixture at all: every part needs fixtures that stop "
+                              "rigid-body motion (e.g. Fixed X / Fixed Y on a side face of the pressed part).")
+        if st.type == "dynamic" and (st.t_end <= 0 or st.n_steps < 2):
+            issues.append("Dynamics: set a duration and at least 2 time steps (Dynamics in the toolbar).")
+        if st.type in ("static", "buckling", "contact", "dynamic") and not st.loads:
+            issues.append("Add at least one external load.")
+        if st.element == "hex":
+            if st.type not in solvers.HEX_TYPES:
+                issues.append("Hexahedral elements are available for Static, Frequency and Thermal studies: choose "
+                              "Tetrahedra in Mesh.")
+            elif any(c.get("type") != "bonded" for c in st.connections) or st.ortho or st.prestress or \
+                    any(l.kind in ("convection", "pressure_field") for l in st.loads):
+                issues.append("With hexahedral elements use bonded connections, isotropic material and force / "
+                              "pressure / gravity / temperature / heat-power loads (or choose Tetrahedra in Mesh).")
+        if st.fsi and st.fsi.get("flow_project"):
+            from ..modules.structural import fsi as _fsi
+            try:
+                _fsi.settings(st)
+                if st.type != "static" or not any(l.kind == "pressure_field" for l in st.loads):
+                    raise ValueError("Two-way coupling needs a Static study with the wetted faces set (Flow Pressure).")
+                if st.adaptive or st.element == "hex" or st.crack or (st.ortho or {}).get("layup"):
+                    raise ValueError("Two-way coupling runs on a plain tetrahedral mesh: switch off adaptive "
+                                     "refinement, hexahedra, crack and layup for this study.")
+                from flowstudio import foam as _foam
+                if not _foam.find_install():
+                    raise ValueError("Two-way coupling needs OpenFOAM (in WSL) to re-run the flow.")
+            except ValueError as e:
+                issues.append(str(e))
+        if st.mesh_size and st.mesh_size > 0:
+            n_est = mesher.estimate_tets(self.tess, st.mesh_size)
+            if n_est > mesher.MAX_TETS:
+                issues.append(f"Mesh: an element size of {st.mesh_size:g} mm means about {n_est:,.0f} elements - more "
+                              f"than this program will mesh and solve ({mesher.MAX_TETS:,}). Use "
+                              f"{mesher.size_for(self.tess) * 1.05:.3g} mm or larger (Mesh), or 0 for automatic.")
+        if st.type == "static" and st.crack:
+            from ..modules.structural import fracture
+            try:
+                if st.crack.get("model") == "full":
+                    if st.contact_pairs or st.connections or len(getattr(self.tess, "bodies", [1])) > 1:
+                        raise ValueError("Full-model crack: one solid part without contact or connections.")
+                else:
+                    fracture.check(st, self.tess)
+                if st.ortho or st.element == "hex" or st.adaptive or st.temp_field:
+                    raise ValueError("Crack: isotropic material and plain tetrahedra are needed (no composite, no "
+                                     "hexahedra, no adaptive refinement - the mesh is refined along the front "
+                                     "automatically).")
+            except ValueError as e:
+                issues.append(str(e))
+        if (st.ortho or {}).get("layup"):
+            from ..modules.structural import laminate
+            if st.type not in solvers.LAYUP_TYPES or st.prestress:
+                issues.append("A layup (Composite) is available in Static and Frequency studies (without pre-stress): "
+                              "remove the layup or use one of those study types.")
+            elif st.element == "hex" or st.adaptive:
+                issues.append("A layup needs plain tetrahedra: choose Tetrahedra and switch adaptive refinement off "
+                              "(Mesh).")
+            elif len({int(b) for b in self.tess.face_body[:, 1]}) > 1:
+                issues.append("A layup needs a part that is one solid body.")
+            else:
+                try:
+                    laminate.stack(st.ortho, self.tess.nodes)
+                except ValueError as e:
+                    issues.append(str(e))
+        if st.type == "frequency" and st.prestress and not any(l.kind in sm.MECH_LOADS for l in st.loads):
+            issues.append("Pre-stress is on but the study has no loads: add External Loads or switch Pre-stress off.")
+        if st.type == "piezo" and not any(l.kind == "voltage" for l in st.loads):
+            issues.append("Give a voltage to at least one electrode face (0 V on both electrodes = shorted sensor).")
+        if st.type == "thermal_stress":
+            th = [l for l in st.loads if l.kind in sm.THERMAL_LOADS]
+            if th and not any(l.kind in ("temperature", "convection") for l in th):
+                issues.append("The thermal loads need at least one temperature or convection condition.")
+            el = [l for l in st.loads if l.kind in sm.ELECTRIC_LOADS]
+            if el and not any(l.kind == "voltage" for l in el):
+                issues.append("Joule heating: give a voltage to at least one face (the electrical reference).")
+            if el and not any(l.kind in ("temperature", "convection") for l in th):
+                issues.append("Joule heating needs a temperature or convection condition that carries the heat away.")
+            if not th and abs(st.t_uniform - st.t_ref) < 1e-9 and not any(l.kind in sm.MECH_LOADS for l in st.loads):
+                issues.append("Nothing to solve: add loads, or set a part temperature different from the reference "
+                              "temperature (Thermal Properties).")
+        if st.type == "thermal" and not any(l.kind == "temperature" for l in st.loads) and \
+                not any(l.kind == "convection" for l in st.loads):
+            issues.append("A thermal study needs a temperature or a convection condition.")
+        if st.type not in sm.CONTACT_TYPES and any(c.get("type") == "contact" for c in st.connections):
+            issues.append("Contact connections are solved in Static studies only: set them to Bonded or Free "
+                          "(Connections).")
+        try:
+            st_eff, _geo = sm.effective_study(st, self.geometry)
+        except ValueError:                  # contact in another study type: the issue above says what to do
+            st_eff = st
+        names = [n for n in solvers.available_for(st_eff) if n not in self.disabled]
+        if not names:
+            issues.append("No solver installed for this study type.")
+        return issues, names
+
+    def run(self):
+        if self.tess is None:
+            return
+        issues, names = self.preflight()
+        if issues:
+            QMessageBox.warning(self, "SolverStudio", "Fix these before running:\n\n- " + "\n- ".join(issues))
+            return
+        self.close_panel()
+        self.close_results()
+        self.convergence = None                  # belongs to the previous run
+        self.adapt_info = None
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Running {self.study.name}")
+        dlg.resize(760, 420)
+        v = QVBoxLayout(dlg)
+        self._msg = QLabel("Meshing...")
+        v.addWidget(self._msg)
+        bar = QProgressBar()
+        bar.setRange(0, 0)
+        v.addWidget(bar)
+        log = QPlainTextEdit()
+        log.setReadOnly(True)
+        v.addWidget(log, 1)
+        self.bridge.line.connect(log.appendPlainText)
+        self._dlg = dlg
+        st, geo_run = sm.effective_study(self.study, self.geometry)      # connections applied
+        self._st_run = st
+
+        def work():
+            try:
+                size = st.mesh_size or self.auto_mesh_size()
+                mr, curv = MeshControls.gmsh_args(getattr(st, "mesher", "blended"), size,
+                                                  getattr(st, "mesh_min", 0.0), getattr(st, "mesh_circle", 12), 0.4)
+                full_crack = bool(st.type == "static" and st.crack and st.crack.get("model") == "full")
+                cf = None
+                if st.element == "hex":
+                    from ..core import hexmesh
+                    self.bridge.line.emit(f"Meshing (element size {size:.3g} mm, 27-node hexahedra)...")
+                    m = hexmesh.run_hexmesher(geo_run, size, 0.4, os.path.join(self.workdir, "mesh"))
+                elif self.study.adaptive and self.study.type in ("static", "fatigue") and st.type == self.study.type:
+                    from ..modules.structural import adapt
+                    self.bridge.line.emit(f"Adaptive meshing (starting element size {size:.3g} mm, target "
+                                          f"{self.study.adapt_target:g} % estimated error, at most "
+                                          f"{self.study.adapt_passes} refinements)...")
+                    from ..modules.structural.convergence import PREFERRED
+                    a = adapt.refine(self.study, self.geometry, os.path.join(self.workdir, "adaptive"), size,
+                                     solver=next((n for n in PREFERRED if n in names), names[0]),
+                                     target=self.study.adapt_target / 100.0, passes=self.study.adapt_passes,
+                                     log=self.bridge.line.emit)
+                    m = a.pop("mesh")
+                    self.adapt_info = a
+                    self.bridge.line.emit(a["text"])
+                else:
+                    geo_m = geo_run
+                    if (st.ortho or {}).get("layup"):
+                        from ..modules.structural import laminate
+                        geo_m = laminate.geometry_with_layup(geo_run, st.ortho, self.tess.nodes)
+                        thin = min(t for t, _a in laminate.plies(st.ortho))
+                        if not st.mesh_size:
+                            size = min(size, 2.0 * thin)      # automatic size: at most two ply thicknesses
+                        self.bridge.line.emit(f"Layup {laminate.describe(st.ortho)}: the part is cut at the ply "
+                                              "interfaces.")
+                    if full_crack:
+                        from ..modules.structural import crack_path
+                        cf = crack_path.setup(st.crack, self.tess)
+                        geo_m = dict(geo_m, crack_surface={"polys": cf["polys"]},
+                                     refine=list(geo_m.get("refine") or []) + cf["refine"])
+                        self.bridge.line.emit(f"Crack (full model, {st.crack['kind']}): embedded in the part, mesh "
+                                              f"refined to {cf['h_tip']:.3g} mm at the tips.")
+                    elif st.type == "static" and st.crack:
+                        from ..modules.structural import fracture
+                        ref = fracture.refinement(self.tess, st.crack)
+                        geo_m = dict(geo_m, refine=list(geo_m.get("refine") or []) + ref)
+                        self.bridge.line.emit(f"Crack: mesh refined along the front to {ref[0]['size']:.3g} mm "
+                                              f"(J-integral radius {ref[0]['radius'] / 1.5:.3g} mm).")
+                    quad = st.quadratic or full_crack
+                    self.bridge.line.emit(f"Meshing (element size {size:.3g} mm, "
+                                          f"{'10' if quad else '4'}-node tetrahedra)...")
+                    m = mesher.run_mesher(geo_m, "mesh2" if quad else "mesh", size,
+                                          min(mr, cf["h_tip"] / size) if full_crack else mr,
+                                          os.path.join(self.workdir, "mesh"), curvature=curv)
+                self.bridge.line.emit(m.summary())
+                self.fsi_info = None
+                if st.type == "static" and st.fsi and st.fsi.get("flow_project"):
+                    # two-way coupling: flow <-> structure iterations with one solver; then every solver solves the
+                    # structure under the converged wall pressure (the usual cross-check)
+                    import copy
+                    from ..modules.structural import fsi
+                    from ..modules.structural.convergence import PREFERRED
+                    solver1 = next((n for n in PREFERRED if n in names), names[0])
+                    series = None
+                    if st.fsi.get("history"):
+                        series = fsi.couple_series(st, m, os.path.join(self.workdir, "coupling"), solver1,
+                                                   log=self.bridge.line.emit)
+                        c = series["last"]
+                        self.bridge.line.emit(series["text"])
+                    else:
+                        c = fsi.couple(st, m, os.path.join(self.workdir, "coupling"), solver1,
+                                       log=self.bridge.line.emit)
+                    self.bridge.line.emit(c["text"])
+                    self.fsi_info = {k: c[k] for k in ("history", "converged", "flow_dir", "solver", "text", "settings")}
+                    if series is not None:
+                        self.fsi_info["series"] = {"text": series["text"], "points": [
+                            {k: v for k, v in pt.items() if k != "pfield"} for pt in series["points"]]}
+                        self.fsi_info["converged"] = all(pt["converged"] for pt in series["points"])
+                    try:
+                        self.fsi_info["flow_cross"] = fsi.cross_check(c, os.path.join(self.workdir, "coupling"),
+                                                                      log=self.bridge.line.emit)
+                    except Exception as e:  # noqa: BLE001 - the coupled result stands; the check is reported
+                        self.fsi_info["flow_cross"] = ("failed", [], 0.0, f"SU2 cross-check failed: {e}")
+                    fcs = self.fsi_info["flow_cross"]
+                    self.bridge.line.emit(f"Flow on the deformed wall, OpenFOAM vs SU2: {fcs[0]} "
+                                          f"(largest difference {fcs[2] * 100:.2f} %) - {fcs[3]}")
+                    st_s = copy.deepcopy(st)
+                    st_s.pfield_src, st_s.fsi, st_s.pfield = {}, {}, [float(v) for v in c["pfield"]]
+                    self._st_run = st_s
+                else:
+                    st_s = st
+                res = []
+                for n in names:
+                    self.bridge.line.emit(f"Solving with {n}...")
+                    r = solvers.run(n, st_s, m, os.path.join(self.workdir, n.replace(" ", "_")))
+                    self.bridge.line.emit(f"  {n}: done in {r.seconds:.1f} s")
+                    res.append(r)
+                if full_crack and cf is not None:
+                    # full-model crack: K_I, K_II, K_III at every tip; with growth steps every solver turns and
+                    # advances the crack itself (new mesh and solve per step)
+                    from ..modules.structural import fracture, crack_path
+                    gcfg = fracture.growth_settings(st.crack)
+                    E_, nu_ = st.material["E"] * 1000.0, st.material["nu"]
+                    for n, r in zip(names, res):
+                        if gcfg:
+                            self.bridge.line.emit(f"Crack growth with {n}: turning and advancing the crack...")
+                            paris = gcfg if gcfg["C"] > 0 else None
+                            r.crackfull = crack_path.grow(
+                                st, geo_run, cf["paths"], cf["axis"], st.crack["kind"], n, size, cf["h_tip"],
+                                gcfg["steps"], gcfg["da"], os.path.join(self.workdir, "growth", n.replace(" ", "_")),
+                                paris=paris if paris else ({"m": gcfg["m"]} if gcfg["m"] > 0 else None),
+                                log=self.bridge.line.emit)
+                        else:
+                            frs = crack_path.fronts(m, cf["paths"], cf["axis"])
+                            ks = crack_path.evaluate(m, r.disp, frs, E_, nu_, cf["h_tip"],
+                                                     st.crack.get("state", "plane_strain"))
+                            r.crackfull = dict(steps=[dict(step=0, paths=cf["paths"], K=ks,
+                                                           lengths=[crack_path.path_length(p, st.crack["kind"] == "edge")
+                                                                    for p in cf["paths"]])],
+                                               paths=cf["paths"], cycles=None, reason="steps")
+                elif st.type == "static" and st.crack:
+                    from ..modules.structural import fracture
+                    if fracture.growth_settings(st.crack):
+                        # crack growth: every solver advances the crack itself (new mesh and solve per step)
+                        self.bridge.line.emit("Crack growth: re-meshing and solving at every crack length...")
+                        for n, r in zip(names, res):
+                            first = fracture.evaluate(m, r.disp, st)
+                            first["nodes"] = len(m.nodes)
+                            r.growth = fracture.grow(st, geo_run, self.tess, os.path.join(self.workdir, "growth",
+                                                                                          n.replace(" ", "_")),
+                                                     n, size, first=first, log=self.bridge.line.emit)
+                self.bridge.done.emit((m, res), "")
+            except Exception as e:  # noqa: BLE001
+                self.bridge.done.emit(None, f"{e}\n\n{traceback.format_exc()[-1500:]}")
+        threading.Thread(target=work, daemon=True).start()
+        dlg.show()
+
+    def _run_done(self, payload, err):
+        try:
+            self.bridge.line.disconnect()
+        except (RuntimeError, TypeError):
+            pass
+        if payload is None:
+            self._dlg.close()
+            if not getattr(self, "_quiet", False):         # Run All lists failures in its summary instead
+                QMessageBox.warning(self, "SolverStudio", f"Run failed:\n{err}")
+            return
+        self.mesh, self.results = payload
+        if self.study.type == "fatigue":
+            for r in self.results:
+                Ct = None
+                if self.study.ortho:
+                    from ..modules.structural.ortho import C_tensor
+                    Ct = C_tensor(self.study.ortho)
+                r.vm, _sy = stress.study_stress(self.study, self.mesh, r.disp, C=Ct)     # each body its own material
+        if self.study.type == "static" and not getattr(self.mesh, "is_hex", False):
+            from ..modules.structural import composite_failure as cf
+            if cf.has_strengths(self.study.ortho):
+                for r in self.results:
+                    if r.disp is not None and self.study.ortho.get("layup"):
+                        from ..modules.structural import laminate      # each ply in its own fibre axes
+                        r.fidx = laminate.failure_index(self.mesh, r.disp, self.study.ortho)
+                    elif r.disp is not None:
+                        r.fidx = cf.failure_index(self.mesh.nodes, self.mesh.tets, r.disp, self.study.ortho)
+        if self.study.type == "static" and (self.study.crack or {}).get("model") == "full":
+            for r in self.results:
+                r.fracture = {"full": getattr(r, "crackfull", None)} if getattr(r, "crackfull", None) else None
+        elif self.study.type == "static" and self.study.crack and not getattr(self.mesh, "is_hex", False):
+            from ..modules.structural import fracture
+            for r in self.results:
+                if r.disp is not None:
+                    try:
+                        r.fracture = fracture.evaluate(self.mesh, r.disp, self.study)
+                        if getattr(r, "growth", None):
+                            r.fracture["growth"] = r.growth
+                    except Exception as e:  # noqa: BLE001 - shown in Results, the run itself is valid
+                        r.fracture = None
+                        self.log_note = f"Crack evaluation failed: {e}"
+        self.verdict = solvers.verdict(getattr(self, "_st_run", None) or self.study, self.results)
+        self._dlg.accept()
+        self._tree()
+        self.show_results()
+
+    # ------------------------------------------------------------------ results
+    def show_results(self):
+        if not self.results:
+            QMessageBox.information(self, "SolverStudio", "Run the study first.")
+            return
+        self.close_panel()
+        if self.results_panel is None:
+            self.results_panel = StructResultsPanel(self)
+            self.left.addWidget(self.results_panel)
+        self.left.setCurrentWidget(self.results_panel)
+
+    def close_results(self):
+        if self.results_panel is not None:
+            self.viewer.probe_mode = False
+            for sig, slot in ((self.viewer.sig.point_clicked, self.results_panel._probe_click),
+                              (self.viewer.sig.section_changed, self.results_panel._section_follow)):
+                try:
+                    sig.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
+            self.left.removeWidget(self.results_panel)
+            self.results_panel.deleteLater()
+            self.results_panel = None
+            self.left.setCurrentWidget(self.tree)
+            self.redraw()
+
+
+class ConvergenceDialog(QDialog):
+    """Result of the mesh convergence check: values on three meshes, extrapolated value, error band."""
+
+    def __init__(self, parent, res):
+        super().__init__(parent)
+        from ..modules.structural import convergence as cv
+        self.setWindowTitle("Mesh convergence check")
+        self.resize(980, 420)
+        lay = QVBoxLayout(self)
+        status, text = cv.summary(res)
+        ban = QLabel(f"<b>{text}</b>")
+        ban.setWordWrap(True)
+        ban.setStyleSheet(f"color:white;background:{'#1e7d32' if status == 'converged' else '#b26a00'};padding:8px;"
+                          "border-radius:4px;")
+        lay.addWidget(ban)
+        heads = ["Result"] + [f"{h:.3g} mm\n{c:,} cells" for h, c in zip(res["sizes"], res["cells"])] + \
+            ["Extrapolated\n(zero element size)", "Est. error of\nthe finest mesh", "Behaviour"]
+        self.table = tbl = QTableWidget(len(res["rows"]), len(heads))
+        tbl.setHorizontalHeaderLabels(heads)
+        for i, (k, vals, r) in enumerate(res["rows"]):
+            tbl.setItem(i, 0, QTableWidgetItem(k))
+            for j, v in enumerate(vals):
+                tbl.setItem(i, j + 1, QTableWidgetItem(f"{v:.6g}"))
+            n = len(vals)
+            tbl.setItem(i, n + 1, QTableWidgetItem("-" if r["extrapolated"] is None else f"{r['extrapolated']:.6g}"))
+            tbl.setItem(i, n + 2, QTableWidgetItem(f"± {r['gci'] * 100:.2g} %"))
+            tbl.setItem(i, n + 3, QTableWidgetItem(cv.describe(r)))
+        tbl.resizeColumnsToContents()
+        tbl.horizontalHeader().setStretchLastSection(True)
+        tbl.verticalHeader().setVisible(False)
+        tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        lay.addWidget(tbl, 1)
+        note = QLabel(f"<span style='color:#555'>Solver: {res['solver']}, {res['seconds']:.0f} s. The estimated error is "
+                      "the grid convergence index (Richardson extrapolation over the three meshes, safety factor "
+                      "1.25); for a sequence that oscillates or does not settle it is 3 x the last change and no "
+                      "extrapolated value is given. It measures the mesh error only - not the accuracy of the loads, "
+                      "material data or idealisation. The check is added to the analysis report.</span>")
+        note.setWordWrap(True)
+        lay.addWidget(note)
+        b = QPushButton("Close")
+        b.clicked.connect(self.accept)
+        lay.addWidget(b)
+
+
+class StructResultsPanel(QWidget):
+    def __init__(self, ws: StructuralWorkspace):
+        super().__init__()
+        self.ws = ws
+        st = ws.study
+        lay = QVBoxLayout(self)
+        status, names, rows, worst = ws.verdict
+        tol = solvers.TOL.get(st.type, 0.02)
+        txt = {"verified": f"VERIFIED by {len(names)} independent solvers (largest difference {worst * 100:.2g} %, "
+                           f"tolerance {tol * 100:g} %)",
+               "disagree": f"UNVERIFIED: the solvers disagree by {worst * 100:.3g} % (tolerance {tol * 100:g} %). "
+                           f"Do not use these numbers until the cause is found.",
+               "single": "NOT CROSS-CHECKED: only one solver is installed for this study type."}[status]
+        col = {"verified": "#1e7d32", "disagree": "#c62828", "single": "#b26a00"}[status]
+        ban = QLabel(f"<b>{txt}</b>")
+        ban.setWordWrap(True)
+        ban.setStyleSheet(f"color:white;background:{col};padding:8px;border-radius:4px;")
+        lay.addWidget(ban)
+        ad = getattr(ws, "adapt_info", None)
+        self.adapt_lab = None
+        if ad:
+            self.adapt_lab = QLabel(ad["text"] + ".")
+            self.adapt_lab.setWordWrap(True)
+            self.adapt_lab.setStyleSheet(f"color:white;background:{'#1e7d32' if ad['status'] == 'reached' else '#b26a00'};"
+                                         "padding:6px;border-radius:4px;")
+            lay.addWidget(self.adapt_lab)
+        self.fsi_lab = None
+        fi = getattr(ws, "fsi_info", None)
+        if fi:
+            hrows = "".join(f"<tr><td align='right'>{h['iteration']}</td><td align='right'>{h['max_disp']:.5g}</td>"
+                            f"<td align='right'>{h['change']:.3g}</td></tr>" for h in fi["history"])
+            fc = fi.get("flow_cross") or ("not run", [], 0.0, "")
+            crows = "".join(f"<tr><td>{k}</td><td align='right'>{'-' if a is None else f'{a:.5g}'}</td>"
+                            f"<td align='right'>{'-' if b is None else f'{b:.5g}'}</td>"
+                            f"<td align='right'>{'-' if sp is None else f'{sp * 100:.2f} %'}</td></tr>"
+                            for k, a, b, sp in fc[1])
+            word = {"verified": "VERIFIED - OpenFOAM and SU2 agree", "disagree": "UNVERIFIED - OpenFOAM and SU2 disagree",
+                    "unsupported": "not cross-checked", "failed": "not cross-checked (SU2 failed)",
+                    "unconverged": "not cross-checked (SU2 did not converge)"}.get(fc[0], fc[0])
+            ser = fi.get("series")
+            srows = ""
+            if ser:
+                srows = (f"<br>{ser['text']}<table cellspacing='6'><tr><th>time (s)</th><th>inlet factor</th>"
+                         "<th>largest wall displacement (mm)</th><th>iterations</th><th>converged</th></tr>" +
+                         "".join(f"<tr><td align='right'>{q['t']:g}</td><td align='right'>{q['factor']:g}</td>"
+                                 f"<td align='right'>{q['max_disp']:.5g}</td><td align='right'>{q['iterations']}</td>"
+                                 f"<td>{'yes' if q['converged'] else 'NO'}</td></tr>" for q in ser["points"]) +
+                         "</table>The rest of this page shows the last instant.<br>")
+            self.fsi_lab = QLabel(fi["text"] + srows + "<table cellspacing='6'><tr><th>iteration</th><th>largest wall "
+                                  "displacement (mm)</th><th>change (mm)</th></tr>" + hrows + "</table>"
+                                  f"<b>Flow on the deformed wall: {word}</b> ({fc[3]})"
+                                  + ("<table cellspacing='6'><tr><th>goal</th><th>OpenFOAM</th><th>SU2</th>"
+                                     "<th>difference</th></tr>" + crows + "</table>" if crows else ""))
+            self.fsi_lab.setWordWrap(True)
+            col = "#c62828" if not fi["converged"] else ("#1e7d32" if fc[0] == "verified" else "#b26a00")
+            self.fsi_lab.setStyleSheet(f"color:white;background:{col};padding:6px;border-radius:4px;")
+            lay.addWidget(self.fsi_lab)
+        self.crack_lab = None
+        if ws.study.type == "static" and ws.study.crack:
+            self.crack_lab = QLabel(crack_text(ws))
+            self.crack_lab.setWordWrap(True)
+            self.crack_lab.setStyleSheet("color:#1d2733;background:#eef3f8;padding:6px;border-radius:4px;")
+            lay.addWidget(self.crack_lab)
+        tbl = QTableWidget(len(rows), len(names) + 2)
+        tbl.setHorizontalHeaderLabels(["Result"] + [n.split(" ")[0] for n in names] + ["Difference"])
+        for i, (k, vals, spread) in enumerate(rows):
+            tbl.setItem(i, 0, QTableWidgetItem(k))
+            for j, v in enumerate(vals):
+                tbl.setItem(i, j + 1, QTableWidgetItem("-" if v is None else f"{v:.6g}"))
+            tbl.setItem(i, len(names) + 1, QTableWidgetItem("" if spread is None else f"{spread * 100:.3g} %"))
+        for i in range(tbl.rowCount()):
+            tbl.item(i, 0).setToolTip(tbl.item(i, 0).text())
+        tbl.resizeColumnsToContents()
+        tbl.horizontalHeader().setStretchLastSection(True)
+        tbl.verticalHeader().setVisible(False)
+        tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        lay.addWidget(tbl, 1)
+        g = QGroupBox("Plot")
+        f = QFormLayout(g)
+        self.view = None
+        if st.type in ("thermal", "thermal_stress"):
+            self.view = QComboBox()
+            self.view.addItem(icon("results"), "Simulation view (colour plot)", "sim")
+            self.view.addItem(icon("body"), "Actual view (how the part looks: glow, softening, melting)", "actual")
+            self.view.setToolTip("Actual view: the part in its material's look, glowing like a black body above "
+                                 "525 °C (the Draper point), glossy where it is softened or molten, with the melting "
+                                 "and softening temperatures drawn as lines. The section view shows the inside.")
+            f.addRow("View", self.view)
+        elif st.type == "creep":
+            self.view = QComboBox()
+            self.view.addItem(icon("results"), "Simulation view (colour plot)", "sim")
+            self.view.addItem(icon("body"), "Actual view (the part as it creeps, true scale)", "actual")
+            self.view.setToolTip("Actual view: the part at its true (unscaled) deformation at the slider's time, in "
+                                 "its material's look, with its shape before loading as an outline")
+            f.addRow("View", self.view)
+        self.solver = QComboBox()
+        for r in ws.results:
+            self.solver.addItem(r.solver)
+        f.addRow("Solver", self.solver)
+        self.field = QComboBox()
+        if st.type in ("static", "contact", "thermal_stress"):
+            self.field.addItem("von Mises stress [MPa]", "vm")
+            self.field.addItem("Displacement [mm]", "disp")
+            if ws.results and ws.results[0].fidx is not None:
+                from ..modules.structural import composite_failure as cf
+                self.field.addItem(f"Composite failure index ({cf.CRITERIA.get(st.ortho.get('criterion', 'tsai_wu'))})",
+                                   "cf_idx")
+            if st.type == "thermal_stress":
+                self.field.addItem("Temperature [°C]", "temp")
+                if ws.results and ws.results[0].volt is not None:
+                    self.field.addItem("Electric potential [V]", "volt")
+        elif st.type == "fatigue":
+            self.field.addItem("Life [log10 blocks]" if st.fat_history else "Life [log10 cycles]", "f_life")
+            self.field.addItem("Damage at the design life", "f_dmg")
+            self.field.addItem("Load factor of safety (for the design life)", "f_fos")
+            self.field.addItem("von Mises stress at peak load [MPa]", "vm")
+        elif st.type == "nonlinear":
+            self.field.addItem("von Mises stress (solver) [MPa]", "nl_vm")
+            if st.plastic:
+                self.field.addItem("Equivalent plastic strain", "nl_peeq")
+            self.field.addItem("Displacement [mm]", "disp")
+        elif st.type in ("frequency", "buckling", "acoustic", "em_cavity"):
+            n = len(ws.results[0].freqs or ws.results[0].factors or [])
+            for i in range(n):
+                self.field.addItem(f"Mode {i + 1}", ("mode", i))
+        elif st.type == "piezo":
+            self.field.addItem("Displacement [mm]", "disp")
+            self.field.addItem("Electric potential [V]", "temp")
+        elif st.type == "dynamic":
+            self.field.addItem("Displacement over time [mm]", "dyn_u")
+            self.field.addItem("von Mises stress over time [MPa]", "dyn_vm")
+        elif st.type == "creep":
+            self.field.addItem("Displacement over time [mm]", "creep_u")
+            self.field.addItem("von Mises stress at the end [MPa] (after the creep)", "creep_vm")
+            self.field.addItem("Creep strain at the end", "creep_e")
+        elif st.type == "electric":
+            self.field.addItem("Electric potential [V]", "temp")
+        elif st.type == "acoustic_harm":
+            from ..modules.structural.model import spl_db, spl_ref
+            r0 = ws.results[0]
+            pref = spl_ref(st)                  # 20 uPa in a gas, 1 uPa in a liquid
+            for i, fq in enumerate(r0.freqs or []):
+                spl = float(spl_db([r0.pprobe[i]], pref)[0]) if r0.pprobe is not None else float("nan")
+                self.field.addItem(f"|p| at {fq:g} Hz [Pa]  (probe {spl:.1f} dB re {pref * 1e6:g} µPa)", ("hp", i))
+        else:
+            self.field.addItem("Temperature [°C]", "temp")
+            if ws.results and ws.results[0].liquid_frames is not None:
+                self.field.addItem("Liquid fraction (melting, latent heat included)", "liquid")
+        f.addRow("Result", self.field)
+        self.scale = QSlider(Qt.Horizontal)
+        self.scale.setRange(0, 100)
+        self.scale.setValue(50)
+        f.addRow("Deformation scale", self.scale)
+        # transient results: a time slider over the saved frames
+        self.time = QSlider(Qt.Horizontal)
+        self.time_lab = QLabel("")
+        r0 = ws.results[0] if ws.results else None
+        self.has_time = bool(r0 is not None and r0.frames is not None and len(r0.frames) > 1)
+        if self.has_time:
+            self.time.setRange(0, len(r0.frames) - 1)
+            self.time.setValue(len(r0.frames) - 1)
+            f.addRow("Time", self.time)
+            f.addRow("", self.time_lab)
+            self.time.valueChanged.connect(self.redraw)
+        self.hist = None
+        if st.type == "dynamic" and r0 is not None and r0.hist_u is not None:
+            hu = np.asarray(r0.hist_u)
+            self.hist = HistoryPlot(r0.hist_t, [("X", hu[:, 0], "#c62828"), ("Y", hu[:, 1], "#2e7d32"),
+                                                ("Z", hu[:, 2], "#1565c0")])
+            pn = ws.mesh.nodes[sm.dyn_probe_node(st, ws.mesh)]
+            f.addRow(QLabel(f"Displacement of the point ({pn[0]:.4g}, {pn[1]:.4g}, {pn[2]:.4g}) mm over time:"))
+            f.addRow(self.hist)
+        if st.type in ("thermal", "electric", "acoustic", "acoustic_harm", "em_cavity"):
+            self.scale.setVisible(False)
+            f.labelForField(self.scale).setVisible(False)
+        lay.addWidget(g)
+        self.actual_lab = QLabel("")
+        self.actual_lab.setWordWrap(True)
+        self.actual_lab.setStyleSheet("color:#1d2733;background:#eef3f8;padding:6px;border-radius:4px;")
+        self.actual_lab.setVisible(False)
+        lay.addWidget(self.actual_lab)
+        if self.view is not None:
+            self.view.currentIndexChanged.connect(lambda *_a: self._view_mode())
+        # ---- result tools: section view, min / max markers, probe
+        tg = QGroupBox("Tools")
+        tf = QFormLayout(tg)
+        self.section = QCheckBox("Section view (cut the model to see inside)")
+        self.section.setToolTip("The plane, its position and the side shown are set in the bar above the 3-D view")
+        self.section.setChecked(ws.viewer.section is not None)
+        tf.addRow(self.section)
+        self.minmax = QCheckBox("Mark the minimum and the maximum")
+        tf.addRow(self.minmax)
+        self.probe_btn = QPushButton(icon("results"), "  Probe: click points on the model")
+        self.probe_btn.setCheckable(True)
+        self.probe_btn.setToolTip("While this is on, a click on the model reads the plotted result at the nearest node")
+        bclr = QPushButton("Clear")
+        bclr.clicked.connect(self.clear_probes)
+        rowp = QHBoxLayout()
+        rowp.addWidget(self.probe_btn, 1)
+        rowp.addWidget(bclr)
+        wp = QWidget()
+        wp.setLayout(rowp)
+        tf.addRow(wp)
+        self.probe_text = QPlainTextEdit()
+        self.probe_text.setReadOnly(True)
+        self.probe_text.setFixedHeight(70)
+        self.probe_text.setPlaceholderText("Probed values appear here")
+        tf.addRow(self.probe_text)
+        lay.addWidget(tg)
+        self.probes = []                        # node indices; values follow the plotted result and solver
+        self._plot = None
+        self._tree_cache = None
+        self.probe_btn.toggled.connect(self._probe_toggle)
+        ws.viewer.sig.point_clicked.connect(self._probe_click)
+        self.minmax.toggled.connect(self.redraw)
+        self.section.toggled.connect(self._section_toggled)
+        ws.viewer.sig.section_changed.connect(self._section_follow)
+        self._anim = None                       # animation factor while a video is recorded (None = final state)
+        ex = QGroupBox("Export")
+        el = QHBoxLayout(ex)
+        bv = QPushButton(icon("run"), "  Export Video...")
+        bv.setToolTip("Save an animation of this plot as an .mp4 video (or .gif)")
+        bv.setMinimumHeight(36)
+        bv.clicked.connect(lambda: self.export_video())
+        br = QPushButton(icon("results"), "  Export Report...")
+        br.setToolTip("Save a one-page analysis report (PDF and HTML): set-up, verdict, results table, plots")
+        br.setMinimumHeight(36)
+        br.clicked.connect(lambda: self.export_report())
+        bx = QPushButton(icon("graph"), "  Values (CSV)...")
+        bx.setToolTip("Save the plotted result at every node (coordinates, displacement, value) as a CSV table")
+        bx.setMinimumHeight(36)
+        bx.clicked.connect(lambda: self.export_csv())
+        bg = QPushButton(icon("body"), "  3-D Model (glTF)...")
+        bg.setToolTip("Save the 3-D view as shown (shape, colours, deformation) as a glTF file for other viewers, "
+                      "browsers and slides")
+        bg.setMinimumHeight(36)
+        bg.clicked.connect(lambda: self.export_gltf())
+        el.addWidget(bv)
+        el.addWidget(br)
+        el.addWidget(bx)
+        el.addWidget(bg)
+        lay.addWidget(ex)
+        bc = QPushButton(icon("mesh"), "  Mesh Convergence Check...")
+        bc.setToolTip("Solve again on two finer meshes and estimate how much the results still depend on the mesh")
+        bc.setMinimumHeight(32)
+        bc.clicked.connect(lambda: self.convergence_check())
+        lay.addWidget(bc)
+        close = QPushButton(icon("ok"), "Close results")
+        close.clicked.connect(ws.close_results)
+        lay.addWidget(close)
+        for s in (self.solver.currentIndexChanged, self.field.currentIndexChanged, self.scale.valueChanged):
+            s.connect(self.redraw)
+        self.redraw(reset=True)
+
+    def _view_mode(self):
+        actual = self.view is not None and self.view.currentData() == "actual"
+        self.field.setEnabled(not actual)
+        self.scale.setEnabled(not actual)
+        self.actual_lab.setVisible(actual)
+        self.redraw()
+
+    def _redraw_actual_creep(self, reset=False):
+        """Actual view of a creep result: the part at its true (unscaled) deformation at the slider's time, in its
+        material's look, with its shape before loading as a thin outline."""
+        import pyvista as pv
+        from impactstudio.gui.viewer import material_look
+        from .param_domains import solid
+        ws, st = self.ws, self.ws.study
+        r = ws.results[self.solver.currentIndex()]
+        m = ws.mesh
+        P = np.asarray(m.nodes, float)
+        fr = np.asarray(r.frames) if r.frames is not None else np.asarray([r.disp])
+        i = min(self.time.value(), len(fr) - 1) if getattr(self, "has_time", False) else len(fr) - 1
+        tt = r.times or [0.0] * len(fr)
+        self.time_lab.setText(f"t = {tt[i]:.4g} h of {tt[-1]:.4g} h")
+        ctype = 24 if m.quadratic else 10
+        cells = np.hstack([np.full((len(m.tets), 1), m.tets.shape[1]), m.tets]).ravel()
+        now = pv.UnstructuredGrid(cells, np.full(len(m.tets), ctype, np.uint8), P + fr[i]).extract_surface()
+        before = pv.UnstructuredGrid(cells, np.full(len(m.tets), ctype, np.uint8), P.copy()).extract_surface()
+        look = material_look(st.material)
+        shapes = [solid("part", now, look.get("color", "#b9c3cd"),
+                        **{k: v for k, v in look.items() if k not in ("color", "smooth_shading")}),
+                  {"name": "before", "mesh": before.extract_feature_edges(30), "style": dict(color="#3c4450",
+                   line_width=1.5), "cap": None, "in_bounds": False}]
+        umax = float(np.linalg.norm(fr[i], axis=1).max())
+        el = float(np.linalg.norm(fr[0], axis=1).max()) if len(fr) > 1 else umax
+        self.actual_lab.setText(
+            f"<b>Computed by {r.solver}:</b> the part after {tt[i]:.4g} h under its loads at {st.creep_T:g} °C, at "
+            f"true scale (the dark outline is its shape before loading). Largest movement {umax:.4g} mm (when the "
+            f"load went on: {el:.4g} mm). Creep rate {st.creep_A:.3g} q<sup>{st.creep_n:g}</sup>"
+            + (f" t<sup>{st.creep_m:g}</sup>" if st.creep_m else "") + f" per hour, q in MPa ({st.creep_src or 'entered'}). "
+            "Not modelled: the last (tertiary) creep stage and rupture, oxidation, large-rotation geometry.")
+        ws.viewer.show_shapes(shapes, reset=reset)
+
+    def _redraw_actual(self, reset=False):
+        """Actual view of a thermal result: the part as it would look at these temperatures - its material's colour,
+        glowing like a black body above the Draper point, glossy where it is softened or (partly) molten, with the
+        softening / melting temperatures drawn as lines; the section shows the inside. Not modelled: latent heat,
+        the flow of the melt."""
+        import pyvista as pv
+        from impactstudio.gui.viewer import material_look, glow_colors, is_plastic, DRAPER_C
+        from ..core import materials as cm
+        ws, st = self.ws, self.ws.study
+        r = ws.results[self.solver.currentIndex()]
+        m = ws.mesh
+        P = np.asarray(m.nodes, float)
+        when = ""
+        LF = None                                   # liquid fraction the solver computed (latent heat on)
+        if getattr(self, "has_time", False) and r.frames is not None:
+            i = min(self.time.value(), len(r.frames) - 1)
+            T = np.asarray(r.frames[i], float)
+            self.time_lab.setText(f"t = {r.times[i]:.4g} s of {r.times[-1]:.4g} s")
+            when = f" at t = {r.times[i]:.4g} s"
+            if r.liquid_frames is not None and len(r.liquid_frames) == len(r.frames):
+                LF = np.asarray(r.liquid_frames[i], float)
+        else:
+            T = np.asarray(r.temp, float)
+            if r.liquid is not None:
+                LF = np.asarray(r.liquid, float)
+        Pd = P
+        if st.type == "thermal_stress" and r.disp is not None and np.shape(r.disp) == np.shape(P):
+            Pd = P + np.asarray(r.disp, float)                               # true scale
+        if getattr(m, "is_hex", False):
+            cells, cbody, ctype = np.asarray(m.hexes)[:, :8], np.asarray(m.hex_body), 12
+        else:
+            cells, cbody, ctype = np.asarray(m.tets)[:, :4], np.asarray(m.tet_body), 10
+        grid = pv.UnstructuredGrid(np.hstack([np.full((len(cells), 1), cells.shape[1]), cells]).ravel(),
+                                   np.full(len(cells), ctype, np.uint8), Pd)
+        grid.point_data["T"] = T
+        Te = T[cells].mean(axis=1)
+        if LF is not None:
+            grid.point_data["LF"] = LF
+            LFe = LF[cells].mean(axis=1)
+        vol = np.abs(np.asarray(grid.compute_cell_sizes(length=False, area=False, volume=True).cell_data["Volume"]))
+        finish = {"soft": (0.85, 60), "partial": (0.9, 70), "molten": (1.0, 100)}
+        iso_col = {"liquidus": "#fff176", "solidus": "#ffb300", "soften": "#4fc3f7"}
+        shapes, text = [], []
+        for b in sorted(set(int(x) for x in cbody)):
+            mat = ws.body_material(b) or {}
+            look = material_look(mat)
+            melt = cm.melting(mat)
+            sel = cbody == b
+            zone = np.where(sel, "solid", "").astype(object)
+            computed = LF is not None and melt is not None and melt.get("solidus") is not None
+            if computed:                                    # the solver's liquid fraction (latent heat on)
+                zone[sel & (LFe > 0.01)] = "partial"
+                zone[sel & (LFe >= 0.99)] = "molten"
+            elif melt:
+                if melt.get("soften") is not None:
+                    zone[sel & (Te >= melt["soften"])] = "soft"
+                if melt.get("solidus") is not None:
+                    zone[sel & (Te >= melt["solidus"])] = "partial"
+                    zone[sel & (Te >= melt["liquidus"])] = "molten"
+            ids = np.nonzero(sel)[0]
+            sub = grid.extract_cells(ids)
+            plastic = is_plastic(mat)                       # a plastic chars long before it could glow: no glow
+
+            def colours(t):
+                return glow_colors(look["color"], np.minimum(t, DRAPER_C) if plastic else t)
+            sub.point_data["RGB"] = colours(np.asarray(sub.point_data["T"]))
+            # the zone temperatures, rising: the outer surface is split ALONG these isotherms (smooth zone edges,
+            # no inner faces in the shading); the volume only fills the section's cut face
+            steps = []
+            key_s = "T"
+            if computed:                                    # computed liquid fraction: 1 % and 99 % liquid lines
+                steps, key_s = [(0.01, "partial", "solidus"), (0.99, "molten", "liquidus")], "LF"
+            elif melt:
+                if melt.get("soften") is not None:
+                    steps.append((melt["soften"], "soft", "soften"))
+                if melt.get("solidus") is not None:
+                    if melt["liquidus"] > melt["solidus"]:
+                        steps.append((melt["solidus"], "partial", "solidus"))
+                    steps.append((melt["liquidus"], "molten", "liquidus"))
+            steps.sort(key=lambda s: s[0])
+            shapes.append({"name": f"actual_{b}_volume", "mesh": sub, "draw": False, "cap": "field",
+                           "style": dict(scalars="RGB", rgb=True, pickable=True),
+                           "cap_iso": [(tv, iso_col[key]) for tv, _z, key in steps], "cap_iso_scalars": key_s})
+            surf = sub.extract_surface()
+            pieces, rest, cur = [], surf, "solid"
+            for tv, z, _key in steps:
+                if not rest.n_points:
+                    break
+                tr = np.asarray(rest.point_data[key_s])
+                if tr.max() <= tv:
+                    break
+                if tr.min() < tv:
+                    pieces.append((cur, rest.clip_scalar(scalars=key_s, value=tv, invert=True)))
+                    rest = rest.clip_scalar(scalars=key_s, value=tv, invert=False)
+                cur = z
+            pieces.append((cur, rest))
+            for z, pc_mesh in pieces:
+                if not pc_mesh.n_points:
+                    continue
+                pc_mesh.point_data["RGB"] = colours(np.asarray(pc_mesh.point_data["T"]))
+                style = dict(scalars="RGB", rgb=True, smooth_shading=True, split_sharp_edges=True, pickable=True,
+                             specular=look.get("specular", 0.5), specular_power=40)
+                if z in finish:
+                    style["specular"], style["specular_power"] = finish[z]
+                elif look.get("opacity"):
+                    style["opacity"] = look["opacity"]
+                shapes.append({"name": f"actual_{b}_{z}", "mesh": pc_mesh, "style": style})
+            ts = np.asarray(surf.point_data[key_s]) if surf.n_points else np.zeros(1)
+            for tv, _z, key in steps:                       # melting / softening temperatures as lines
+                if ts.min() < tv < ts.max():
+                    iso = surf.contour([tv], scalars=key_s)
+                    if iso.n_points:
+                        shapes.append({"name": f"iso_{b}_{key}", "mesh": iso, "in_bounds": False,
+                                       "style": dict(color=iso_col[key], line_width=3, pickable=False)})
+            vb = float(vol[sel].sum()) or 1.0
+            pc = {z: 100.0 * float(vol[sel & (zone == z)].sum()) / vb for z in ("soft", "partial", "molten")}
+            glow = 100.0 * float(vol[sel & (Te >= DRAPER_C)].sum()) / vb
+            nm = mat.get("name", "Material")
+            if not melt:
+                text.append(f"<b>{nm}</b>: no melting or softening data - only the glow is shown.")
+                continue
+            rule = []
+            if computed:
+                rule.append("liquid computed with its latent heat")
+            if melt.get("solidus") is not None:
+                rule.append(f"melts at {melt['liquidus']:g} °C" if melt["liquidus"] == melt["solidus"] else
+                            f"molten above {melt['liquidus']:g} °C (liquidus), partly molten from "
+                            f"{melt['solidus']:g} °C (solidus)")
+            if melt.get("soften") is not None:
+                rule.insert(0, f"softens at {melt['soften']:g} °C")
+            now = [f"{lab} {pc[z]:.3g} % of its volume" for z, lab in (("molten", "molten"), ("partial", "partly molten"),
+                                                                        ("soft", "softened")) if pc[z] > 0]
+            if glow > 0 and not plastic:
+                now.append(f"glowing {glow:.3g} %")
+            text.append(f"<b>{nm}</b> ({melt.get('src', '')}): {', '.join(rule)}. " +
+                        ("Now: " + ", ".join(now) + "." if now else "Nothing has softened or melted.") +
+                        (" A plastic is not drawn glowing: well above its softening or melting range it chars and "
+                         "decomposes, which is not modelled." if plastic and glow > 0 else ""))
+        hot = int(np.argmax(T))
+        drawn = {s["name"].rsplit("_", 1)[-1] for s in shapes if s["name"].startswith("iso_")}
+        legend = [f"<span style='color:{c}'>{lab}</span>" for key, lab, c in
+                  ((("liquidus", "fully liquid (99 %)", "#b8860b"), ("solidus", "melting starts (1 %)", "#e69500"))
+                   if LF is not None else
+                   (("liquidus", "liquidus / melting", "#b8860b"), ("solidus", "solidus", "#e69500")))
+                  + (("soften", "softening", "#0288d1"),) if key in drawn]
+        text.append(f"Hottest point {T[hot]:.4g} °C{when}." + (f" Lines: {', '.join(legend)}." if legend else "") +
+                    (" The liquid is the solvers' own (latent heat included). Not modelled: the flow of the melt."
+                     if LF is not None else
+                     " Not modelled: the latent heat of melting (switch it on in Transient: a transient then reaches "
+                     "melting when it really would) and the flow of the melt."))
+        self.actual_lab.setText("<br>".join(text))
+        ws.viewer.show_shapes(shapes, reset=reset)
+        self._plot = dict(P=P, Pd=Pd, vals=T, label="Temperature", unit="°C", solver=r.solver, disp=None)
+        self._tree_cache = None
+        self._overlays()
+
+    def redraw(self, *_, reset=False):
+        import pyvista as pv
+        if getattr(self, "view", None) is not None and self.view.currentData() == "actual":
+            if self.ws.study.type == "creep":
+                return self._redraw_actual_creep(reset=reset)
+            return self._redraw_actual(reset=reset)
+        ws = self.ws
+        r = ws.results[self.solver.currentIndex()]
+        m = ws.mesh
+        P = m.nodes
+        if getattr(m, "is_hex", False):
+            # bricks are drawn by their 8 corners (same corner order as VTK); results live on all 27 nodes
+            cells = np.hstack([np.full((len(m.hexes), 1), 8), m.hexes[:, :8]]).ravel()
+            grid = pv.UnstructuredGrid(cells, np.full(len(m.hexes), 12, np.uint8), P.copy())
+        else:
+            ctype = 24 if m.quadratic else 10
+            n = m.tets.shape[1]
+            cells = np.hstack([np.full((len(m.tets), 1), n), m.tets]).ravel()
+            grid = pv.UnstructuredGrid(cells, np.full(len(m.tets), ctype, np.uint8), P.copy())
+        key = self.field.currentData()
+        bb = float(np.linalg.norm(P.max(0) - P.min(0)))
+        if key in ("f_life", "f_dmg", "f_fos"):
+            from ..modules.structural import fatigue as ft
+            stt = ws.study
+            N, _ = ft.study_life(r.vm, stt)
+            if key == "f_life":
+                vals, label, unit = np.log10(N), "Life", f"log10 {ft.life_unit(stt)}"
+            elif key == "f_dmg":
+                vals, label, unit = stt.cycles / N, "Damage", "n/N"
+            else:
+                vals = np.minimum(ft.study_safety(r.vm, stt), 100.0)
+                label, unit = "Factor of safety", "(capped at 100)"
+            grid.point_data["Displacement"] = np.zeros_like(P)
+        elif key == "cf_idx":
+            u = r.disp
+            vals = r.fidx if r.fidx is not None else np.zeros(len(P))
+            label, unit = "Failure index", "1 / strength ratio; fails at 1"
+            grid.point_data["Displacement"] = u * (self.scale.value() / 100 * 0.08 * bb / (np.abs(u).max() or 1.0))
+        elif key in ("nl_vm", "nl_peeq"):
+            u = r.disp
+            vals = r.vm if key == "nl_vm" else r.peeq
+            if vals is None:
+                vals = np.zeros(len(P))
+            label, unit = ("von Mises", "MPa") if key == "nl_vm" else ("Equivalent plastic strain", "")
+            sc = 1.0 if ws.study.nlgeom else self.scale.value() / 100 * 0.08 * bb / (np.abs(u).max() or 1.0)
+            grid.point_data["Displacement"] = u * sc
+        elif key in ("vm", "disp"):
+            u = r.disp
+            mat = ws.study.material
+            if key == "vm":
+                Ct = None
+                if ws.study.ortho:
+                    from ..modules.structural.ortho import C_tensor
+                    Ct = C_tensor(ws.study.ortho)
+                if (ws.study.ortho or {}).get("layup"):
+                    from ..modules.structural import laminate      # ply by ply; larger value at an interface node
+                    vals = laminate.nodal_von_mises(m, u, ws.study.ortho)
+                elif has_body_materials(ws.study) and not getattr(m, "is_hex", False):
+                    # each body with its own material (a joint node takes the larger of its bodies' values)
+                    vals, _sy = stress.study_stress(ws.study, m, u, temp=r.temp if ws.study.type == "thermal_stress"
+                                                    and r.temp is not None else None)
+                elif ws.study.type == "thermal_stress" and r.temp is not None:
+                    _, vals = stress.nodal_stress(P, m.tets, u, mat["E"] * 1000.0, mat["nu"],
+                                                  dT=np.asarray(r.temp) - ws.study.t_ref, alpha=ws.study.alpha)
+                elif getattr(m, "is_hex", False):
+                    _, vals = stress.mesh_stress(m, u, mat["E"] * 1000.0, mat["nu"])
+                else:
+                    _, vals = stress.nodal_stress(P, m.tets, u, mat["E"] * 1000.0, mat["nu"], Ct)
+                label, unit = "von Mises", "MPa"
+            else:
+                vals = np.linalg.norm(u, axis=1)
+                label, unit = "Displacement", "mm"
+            umax = np.abs(u).max() or 1.0
+            sc = 1.0 if (ws.study.type == "nonlinear" and ws.study.nlgeom) else self.scale.value() / 100 * 0.08 * bb / umax
+            grid.point_data["Displacement"] = u * sc
+        elif isinstance(key, tuple) and ws.study.type == "em_cavity":
+            if r.modes is None or len(r.modes) <= key[1]:
+                vals = np.zeros(len(P))
+                label, unit = f"Mode {key[1] + 1}: {r.freqs[key[1]] / 1e9:.5g} GHz (no field from this solver)", ""
+            else:
+                vals = np.linalg.norm(r.modes[key[1]], axis=1)
+                label, unit = f"Mode {key[1] + 1}: {r.freqs[key[1]] / 1e9:.5g} GHz - |E|", "relative"
+        elif isinstance(key, tuple) and key[0] == "hp":
+            md = r.modes[key[1]] if r.modes is not None else np.zeros_like(P)
+            vals = md[:, 2]
+            label, unit = f"Pressure amplitude at {r.freqs[key[1]]:g} Hz", "Pa"
+        elif isinstance(key, tuple) and ws.study.type == "acoustic":
+            md = r.modes[key[1]] if r.modes is not None else np.zeros_like(P)
+            vals = md[:, 0]
+            label, unit = f"Mode {key[1] + 1}: {r.freqs[key[1]]:.5g} Hz - pressure", "relative"
+        elif isinstance(key, tuple):
+            md = (r.modes[key[1]] if r.modes is not None else np.zeros_like(P))
+            vals = np.linalg.norm(md, axis=1)
+            grid.point_data["Displacement"] = md * (self.scale.value() / 100 * 0.1 * bb)
+            val = (r.freqs or r.factors)[key[1]]
+            label, unit = (f"Mode {key[1] + 1}: {val:.5g} Hz" if r.freqs else
+                           f"Mode {key[1] + 1}: load factor {val:.5g}"), "relative"
+        elif key in ("dyn_u", "dyn_vm"):
+            fr = np.asarray(r.frames)
+            i = min(self.time.value(), len(fr) - 1)
+            u = fr[i]
+            mags = np.linalg.norm(fr, axis=2)                    # (frames, nodes)
+            umax = float(mags.max()) or 1.0
+            mat = ws.study.material
+            if key == "dyn_u":
+                vals = mags[i]
+                label, unit = f"Displacement at t = {r.times[i] * 1e3:.4g} ms", "mm"
+                self._clim = (0.0, umax)
+            else:
+                vals, _sy = stress.study_stress(ws.study, m, u)
+                label, unit = f"von Mises at t = {r.times[i] * 1e3:.4g} ms", "MPa"
+                ck = (self.solver.currentIndex(), "vm")
+                if getattr(self, "_vm_peak", (None, 0))[0] != ck:
+                    # colour limit = peak stress of the frame with the largest displacement (same in every frame)
+                    ip = int(np.argmax(mags.max(axis=1)))
+                    self._vm_peak = (ck, float(np.max(stress.study_stress(ws.study, m, fr[ip])[0])))
+                self._clim = (0.0, max(self._vm_peak[1], float(np.max(vals))))
+            self.time_lab.setText(f"t = {r.times[i] * 1e3:.4g} ms of {r.times[-1] * 1e3:.4g} ms")
+            if self.hist is not None:
+                self.hist.set_mark(r.times[i])
+            grid.point_data["Displacement"] = u * (self.scale.value() / 100 * 0.08 * bb / umax)
+        elif key in ("creep_u", "creep_vm", "creep_e"):
+            fr = np.asarray(r.frames) if r.frames is not None else np.asarray([r.disp])
+            i = min(self.time.value(), len(fr) - 1) if getattr(self, "has_time", False) else len(fr) - 1
+            mags = np.linalg.norm(fr, axis=2)
+            umax = float(mags.max()) or 1.0
+            tt = r.times or [0.0] * len(fr)
+            self.time_lab.setText(f"t = {tt[i]:.4g} h of {tt[-1]:.4g} h")
+            if key == "creep_u":
+                vals = mags[i]
+                label, unit = f"Displacement at t = {tt[i]:.4g} h", "mm"
+                self._clim = (0.0, umax)
+                grid.point_data["Displacement"] = fr[i] * (self.scale.value() / 100 * 0.08 * bb / umax)
+            else:
+                vals = np.asarray(r.vm if key == "creep_vm" else r.ceeq, float)
+                label, unit = (("von Mises after the creep", "MPa") if key == "creep_vm"
+                               else ("Equivalent creep strain", "-"))
+                grid.point_data["Displacement"] = fr[-1] * (self.scale.value() / 100 * 0.08 * bb / umax)
+        elif key == "volt":
+            vals = r.volt
+            label, unit = "Electric potential", "V"
+        elif key == "liquid" and r.liquid_frames is not None:
+            i = min(self.time.value(), len(r.liquid_frames) - 1) if getattr(self, "has_time", False) else -1
+            vals = np.asarray(r.liquid_frames[i], float)
+            label, unit = (f"Liquid fraction at t = {r.times[i]:.4g} s" if r.times else "Liquid fraction"), "0 - 1"
+            if r.times:
+                self.time_lab.setText(f"t = {r.times[i]:.4g} s of {r.times[-1]:.4g} s")
+            self._clim = (0.0, 1.0)
+        elif key == "temp" and getattr(self, "has_time", False) and r.frames is not None:
+            i = min(self.time.value(), len(r.frames) - 1)
+            vals = r.frames[i]
+            label, unit = f"Temperature at t = {r.times[i]:.4g} s", "°C"
+            self.time_lab.setText(f"t = {r.times[i]:.4g} s of {r.times[-1]:.4g} s")
+            self._clim = (float(np.min(r.frames)), float(np.max(r.frames)))       # same colours at every time
+        else:
+            vals = r.temp
+            label, unit = ("Electric potential", "V") if ws.study.type in ("electric", "piezo") else ("Temperature", "°C")
+        lo, hi = float(np.min(vals)), float(np.max(vals))
+        if (key == "temp" and getattr(self, "has_time", False) or key in ("dyn_u", "dyn_vm", "liquid", "creep_u")) and \
+                getattr(self, "_clim", None):
+            lo, hi = self._clim
+        fa = self._anim
+        if fa is not None:
+            # video frame: the load (or the mode's phase) is at `fa` of its final value. Linear results scale with
+            # it; the colour range stays that of the final state so the colours mean the same in every frame.
+            if "Displacement" in grid.point_data:
+                grid.point_data["Displacement"] = np.asarray(grid.point_data["Displacement"]) * fa
+            lin = isinstance(key, tuple) or key in ("vm", "disp", "temp", "nl_vm", "nl_peeq")
+            if lin and not (key == "temp" and ws.study.type in ("thermal", "thermal_stress", "electric") and lo != 0):
+                vals = np.asarray(vals) * abs(fa)
+            elif key == "temp":                      # temperatures / potentials ramp from their minimum
+                vals = lo + (np.asarray(vals) - lo) * abs(fa)
+        if "Displacement" in grid.point_data:
+            grid.points = P + np.asarray(grid.point_data["Displacement"])
+            del grid.point_data["Displacement"]
+        vals = np.asarray(vals, float)
+        Pd = np.asarray(grid.points)
+        self._plot = dict(P=P, Pd=Pd, vals=vals, label=label, unit=unit, solver=r.solver,
+                          disp=r.disp if (r.disp is not None and np.shape(r.disp) == np.shape(P)) else None)
+        self._tree_cache = None
+        ws.viewer.show_result(grid, vals, "point", label, unit, (lo, hi if hi > lo else lo + 1e-12),
+                              deform_scale=1.0, reset=reset)
+        self._overlays()
+
+    # ------------------------------------------------------------------ result tools
+    def _section_toggled(self, on):
+        """The Tools checkbox turns the view's section on / off (the same tool as the toolbar's Section View)."""
+        if bool(on) != (self.ws.viewer.section is not None):
+            self.ws.viewer.set_section(on=bool(on), auto_side=bool(on))
+
+    def _section_follow(self):
+        try:
+            on = self.ws.viewer.section is not None
+            if self.section.isChecked() != on:
+                self.section.blockSignals(True)
+                self.section.setChecked(on)
+                self.section.blockSignals(False)
+        except RuntimeError:                       # this panel was closed
+            pass
+
+    def _overlays(self):
+        """Min / max markers and probe labels (redrawn after every plot: the viewer clears its actors)."""
+        pl = self._plot
+        if pl is None:
+            return
+        v = self.ws.viewer
+        fmt = lambda x: f"{x:.5g}"                                      # noqa: E731
+        if self.minmax.isChecked() and len(pl["vals"]):
+            i0, i1 = int(np.nanargmin(pl["vals"])), int(np.nanargmax(pl["vals"]))
+            v.add_point_labels(pl["Pd"][[i0, i1]], [f"min {fmt(pl['vals'][i0])}", f"max {fmt(pl['vals'][i1])}"],
+                               name="minmax", font_size=13, point_color="black", point_size=9, shape_opacity=0.85,
+                               always_visible=True, reset_camera=False, render=False)
+        if self.probes:
+            v.add_point_labels(pl["Pd"][self.probes], [f"{k + 1}: {fmt(pl['vals'][n])}" for k, n in enumerate(self.probes)],
+                               name="probes", font_size=13, point_color="#c62828", point_size=9, shape_opacity=0.85,
+                               always_visible=True, reset_camera=False, render=False)
+        v.render()
+        self._probe_list()
+
+    def min_max(self):
+        """((value, xyz), (value, xyz)) of the plotted result: minimum and maximum, at undeformed coordinates."""
+        pl = self._plot
+        i0, i1 = int(np.nanargmin(pl["vals"])), int(np.nanargmax(pl["vals"]))
+        return (float(pl["vals"][i0]), pl["P"][i0]), (float(pl["vals"][i1]), pl["P"][i1])
+
+    def _probe_toggle(self, on):
+        self.ws.viewer.probe_mode = bool(on)
+
+    def _probe_click(self, xyz):
+        if not self.probe_btn.isChecked() or self._plot is None:
+            return
+        self.add_probe(xyz, deformed=True)
+
+    def add_probe(self, xyz, deformed=False):
+        """Probe the node nearest to xyz (a point of the displayed, deformed model when deformed=True)."""
+        from scipy.spatial import cKDTree
+        pl = self._plot
+        key = "Pd" if deformed else "P"
+        if self._tree_cache is None or self._tree_cache[0] != key:
+            self._tree_cache = (key, cKDTree(pl[key]))
+        n = int(self._tree_cache[1].query(np.asarray(xyz, float))[1])
+        if n not in self.probes:
+            self.probes.append(n)
+        self.redraw()
+        return n
+
+    def clear_probes(self):
+        self.probes = []
+        self.redraw()
+
+    def _probe_list(self):
+        pl = self._plot
+        lines = [f"{k + 1}: ({pl['P'][n][0]:.4g}, {pl['P'][n][1]:.4g}, {pl['P'][n][2]:.4g}) mm   "
+                 f"{pl['label']} = {pl['vals'][n]:.6g} {pl['unit']}" for k, n in enumerate(self.probes)]
+        self.probe_text.setPlainText("\n".join(lines))
+
+    def export_csv(self, path=None):
+        """Plotted result at every node as CSV. Returns the path (None when cancelled)."""
+        pl = self._plot
+        if pl is None:
+            return None
+        if path is None:
+            path, _ = QFileDialog.getSaveFileName(self, "Export values", self._default_path("_values.csv"), "CSV (*.csv)")
+            if not path:
+                return None
+        u = pl["disp"]
+        with open(path, "w", encoding="utf-8", newline="") as fh:
+            fh.write(f"# {self.ws.study.name}; solver: {pl['solver']}; result: {pl['label']} [{pl['unit']}]\n")
+            fh.write("node,x_mm,y_mm,z_mm" + (",ux_mm,uy_mm,uz_mm" if u is not None else "") + ",value\n")
+            for i in range(len(pl["P"])):
+                row = [str(i + 1)] + [f"{c:.9g}" for c in pl["P"][i]]
+                if u is not None:
+                    row += [f"{c:.9g}" for c in u[i]]
+                fh.write(",".join(row + [f"{pl['vals'][i]:.9g}"]) + "\n")
+        return path
+
+    # ------------------------------------------------------------------ mesh convergence
+    def base_size(self):
+        """Element size (mm) the study is meshed with (the value Run uses)."""
+        bb = self.ws.tess.nodes.max(0) - self.ws.tess.nodes.min(0)
+        return self.ws.study.mesh_size or max(float(np.sort(bb)[0]) / 4, float(np.linalg.norm(bb)) / 60)
+
+    def convergence_check(self, blocking=False):
+        """Re-solve on two finer meshes (one solver) and show the extrapolated values and error bands.
+        blocking=True runs in this thread and returns the result (tests); otherwise a worker thread is used."""
+        from ..modules.structural import convergence as cv
+        ws = self.ws
+        wd = os.path.join(ws.workdir, "convergence")
+        solver = self.solver.currentText().split(" ")[0]
+        solver = next((n for n in solvers.ADAPTERS if n.split(" ")[0] == solver), None)
+        if blocking:
+            ws.convergence = cv.check(ws.study, ws.geometry, wd, self.base_size(), solver=solver)
+            return ws.convergence
+        from PySide6.QtWidgets import QProgressDialog
+        dlg = QProgressDialog("Meshing and solving on three meshes...", None, 0, 0, self)
+        dlg.setWindowTitle("Mesh convergence check")
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.setMinimumWidth(460)
+        br = _Bridge()
+        self._conv_bridge = br                      # keep alive
+        br.line.connect(dlg.setLabelText)
+
+        def done(res, err):
+            dlg.close()
+            if res is None:
+                QMessageBox.warning(self, "Mesh convergence check", f"The check failed:\n{err}")
+                return
+            ws.convergence = res
+            ConvergenceDialog(self, res).exec()
+        br.done.connect(done)
+        size = self.base_size()
+
+        def work():
+            try:
+                br.done.emit(cv.check(ws.study, ws.geometry, wd, size, solver=solver, log=br.line.emit), "")
+            except Exception as e:  # noqa: BLE001
+                br.done.emit(None, f"{e}\n\n{traceback.format_exc()[-1200:]}")
+        threading.Thread(target=work, daemon=True).start()
+        dlg.show()
+
+    # ------------------------------------------------------------------ export
+    def export_gltf(self, path=None):
+        """The 3-D view as shown -> .gltf. `path` given = no dialog (tests)."""
+        if not path:
+            path, _ = QFileDialog.getSaveFileName(self, "Export 3-D model", self._default_path(".gltf"),
+                                                  "glTF (*.gltf *.glb)")
+        if path:
+            try:
+                path = self.ws.viewer.export_3d(path)
+            except Exception as e:  # noqa: BLE001
+                QMessageBox.warning(self, "Export 3-D model", f"The file could not be written:\n{e}")
+                return None
+        return path
+
+    def _default_path(self, ext):
+        name = "".join(c if c.isalnum() or c in "-_" else "_" for c in self.ws.study.name) or "study"
+        return os.path.join(self.ws.workdir, f"{name}{ext}")
+
+    def export_video(self, path=None):
+        """Animation of the current plot -> .mp4 / .gif. `path` given = no dialog (tests)."""
+        from PySide6.QtWidgets import QFileDialog, QProgressDialog
+        from . import export
+        if path is None:
+            path, _ = QFileDialog.getSaveFileName(self, "Export video", self._default_path(".mp4"),
+                                                  "MP4 video (*.mp4);;Animated GIF (*.gif)")
+            if not path:
+                return None
+        dlg = QProgressDialog("Recording the animation...", None, 0, 48, self)
+        dlg.setWindowTitle("Export video")
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(0)
+        try:
+            out = export.export_video(self, path, frames=48, progress=lambda k, n: dlg.setValue(k))
+        except Exception as e:  # noqa: BLE001
+            dlg.close()
+            QMessageBox.warning(self, "Export video", f"The video could not be written:\n{e}")
+            return None
+        dlg.close()
+        if self.ws.window().isVisible() and not getattr(self, "_quiet", False):
+            QMessageBox.information(self, "Export video", f"Video saved:\n{out}")
+        return out
+
+    def export_report(self, path=None):
+        """One-page analysis report -> .pdf and .html. `path` given = no dialog (tests)."""
+        from PySide6.QtWidgets import QFileDialog
+        from . import export
+        if path is None:
+            path, _ = QFileDialog.getSaveFileName(self, "Export report", self._default_path("_report.pdf"),
+                                                  "PDF report (*.pdf)")
+            if not path:
+                return None
+        try:
+            out = export.export_report(self, path)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "Export report", f"The report could not be written:\n{e}")
+            return None
+        if not getattr(self, "_quiet", False):
+            QMessageBox.information(self, "Export report", f"Report saved:\n{out}\n(and the same as .html)")
+        return out

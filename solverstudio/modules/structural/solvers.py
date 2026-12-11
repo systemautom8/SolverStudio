@@ -1,0 +1,301 @@
+"""Registry of structural solver adapters and the cross-check verdict."""
+from __future__ import annotations
+
+import importlib.util
+import re
+import shutil
+
+from .common import run_child
+from .model import key_outputs
+
+ADAPTERS = {
+    # name: (module, study types, availability check)
+    "Kratos": ("solverstudio.modules.structural.run_kratos", ("static", "frequency", "nonlinear", "contact"),
+               lambda: importlib.util.find_spec("KratosMultiphysics") is not None),
+    "scikit-fem": ("solverstudio.modules.structural.run_skfem", ("static", "frequency", "buckling", "thermal",
+                                                                  "acoustic", "acoustic_harm", "em_cavity", "piezo",
+                                                                  "dynamic", "creep"),
+                   lambda: importlib.util.find_spec("skfem") is not None),
+    # CalculiX *BUCKLE failed the C3 benchmark (spurious factors 1.67 / 12.2 / 0.55 that change with the
+    # eigensolver accuracy, while the true Euler mode 41.0 appears only as a higher mode) -> not enabled
+    # for buckling. Static / frequency / thermal pass and agree with the other solvers to 5 digits.
+    "CalculiX": ("solverstudio.modules.structural.run_calculix", ("static", "frequency", "thermal", "nonlinear",
+                                                                  "contact", "dynamic", "creep"),
+                 lambda: _wsl_has("ccx")),
+    "FEniCSx": ("solverstudio.modules.structural.run_fenicsx", ("static", "frequency", "buckling", "thermal", "nonlinear",
+                                                                "acoustic", "acoustic_harm", "em_cavity", "piezo",
+                                                                "dynamic"),
+                lambda: _wsl_has("ccx") and _wsl_py("dolfinx")),
+    # Elmer (CSC) runs natively on Windows: with Kratos and scikit-fem it keeps static / frequency / thermal
+    # cross-checked by an independent code on a PC without WSL (benchmarks: tests/bench_elmer.py)
+    "Elmer": ("solverstudio.modules.structural.run_elmer", ("static", "frequency", "thermal"),
+              lambda: _elmer()),
+}
+
+
+def _elmer():
+    from .run_elmer import available as _a
+    return _a()
+
+_wsl_cache = {}
+
+
+def _wsl_py(mod):
+    key = "py:" + mod
+    if key not in _wsl_cache:
+        try:
+            from ...core import wsl
+            d = wsl.distro_for("ccx")
+            _wsl_cache[key] = bool(d) and wsl.run(d, f"python3 -c 'import {mod}'", timeout=120).returncode == 0
+        except Exception:  # noqa: BLE001
+            _wsl_cache[key] = False
+    return _wsl_cache[key]
+
+
+def _wsl_has(prog):
+    if prog not in _wsl_cache:
+        try:
+            from ...core import wsl
+            _wsl_cache[prog] = wsl.has(prog)
+        except Exception:  # noqa: BLE001
+            _wsl_cache[prog] = False
+    return _wsl_cache[prog]
+
+
+def available(study_type):
+    if study_type == "fatigue":            # a fatigue study solves the static case
+        study_type = "static"
+    if study_type == "electric":           # solved as its thermal analogue (thermal_analogue)
+        study_type = "thermal"
+    if study_type == "thermal_stress":     # needs a solver that does both stages; Kratos has no thermal stage
+        return [n for n in available("thermal") if n in available("static") and n != "Elmer"]
+    out = []
+    for name, (mod, types, check) in ADAPTERS.items():
+        if study_type in types and importlib.util.find_spec(mod) is not None and check():
+            out.append(name)
+    return out
+
+
+# Finer limits than the study type (each from a benchmark result):
+#  * Kratos SmallStrainJ2Plasticity3DLaw failed N1 (hardening 0.727 x the specified modulus, no plastic
+#    strain output) -> Kratos is not used for plasticity; it passes N2 (large-deflection elastic).
+#  * Kratos and FEniCSx: no pressure loads in nonlinear studies.
+def _body_mats(st):
+    from .model import has_body_materials
+    return has_body_materials(st)
+
+
+LIMITS = {
+    "Kratos": lambda st: not (st.type == "nonlinear" and (st.plastic or st.hyper
+                                                          or any(l.kind == "pressure" for l in st.loads)))
+    and not st.ortho and not (st.type == "frequency" and st.prestress)
+    and not any(l.kind == "pressure_field" for l in st.loads)
+    # the adapter has no temperatures: a static study with a temperature field (thermal expansion) would be solved
+    # with no thermal load at all (NAFEMS LE11, 2026-12-10: sigma_zz -120.75 = the fully restrained value)
+    and not st.temp_field
+    and not (_body_mats(st) and st.type != "contact"),     # one material for the whole model (contact: own adapter)
+    "CalculiX": lambda st: not (st.ortho and st.type in ("nonlinear", "buckling", "creep"))
+    and not (st.type == "frequency" and st.prestress)
+    # no latent heat in CalculiX (its binary has no such keyword - *LATENT HEAT is Abaqus'); a temperature-dependent
+    # specific heat steps over a narrow melting range, so melting studies are solved by scikit-fem and FEniCSx
+    and not (st.type == "thermal" and st.transient and getattr(st, "phase_change", False)),
+    "scikit-fem": lambda st: not (st.ortho and st.type in ("buckling", "nonlinear", "creep")),
+    "Elmer": lambda st: not st.ortho and not st.prestress and not st.transient and not st.heat_source
+    and not st.temp_field and not st.contact_pairs and not (st.crack and st.crack.get("model") != "full")
+    and not st.fsi and not (_body_mats(st) and st.type not in ("static", "fatigue", "frequency", "thermal"))
+    and not any(l.kind == "pressure_field" for l in st.loads)
+    and not any(c.get("type") == "contact" for c in (st.connections or []))
+    and all(f.kind in ("fixed", "fix_x", "fix_y", "fix_z", "roller") for f in st.fixtures),
+    "FEniCSx": lambda st: not (st.ortho and st.type == "nonlinear") and not (st.type == "nonlinear" and (st.nlgeom and st.plastic and not st.hyper or
+                                                           any(l.kind == "pressure" for l in st.loads))),
+}
+
+
+HEX_SOLVERS = ("CalculiX", "FEniCSx")                 # hexahedral meshes: 20-node bricks / Q2
+HEX_TYPES = ("static", "frequency", "thermal")
+LAYUP_SOLVERS = ("CalculiX", "scikit-fem", "FEniCSx")
+LAYUP_TYPES = ("static", "frequency")
+
+
+def available_for(study):
+    """Solvers that are installed, support the study type and pass the limits above."""
+    if (getattr(study, "ortho", None) or {}).get("layup"):
+        # layered laminate (structural/laminate.py): static and frequency, tetrahedra, on the three solvers that
+        # take a stiffness per element
+        if study.type not in LAYUP_TYPES or getattr(study, "element", "tet") == "hex" or study.prestress:
+            return []
+        return [n for n in available(study.type) if n in LAYUP_SOLVERS and LIMITS.get(n, lambda st: True)(study)]
+    if getattr(study, "element", "tet") == "hex":
+        if study.type not in HEX_TYPES:
+            return []
+        return [n for n in available(study.type) if n in HEX_SOLVERS and LIMITS.get(n, lambda st: True)(study)]
+    return [n for n in available(study.type) if LIMITS.get(n, lambda st: True)(study)]
+
+
+def run(name, study, mesh, workdir, log=None):
+    mod = ADAPTERS[name][0]
+    if study.type == "fatigue":
+        import copy
+        study = copy.deepcopy(study)
+        study.type = "static"
+    if study.type == "electric":
+        study = thermal_analogue(study)
+    if study.pfield_src and any(l.kind == "pressure_field" for l in study.loads):
+        import copy as _c
+        from . import pfield
+        study = pfield.resolve(_c.deepcopy(study), mesh)        # evaluate the pressure source on this mesh
+    if study.type == "thermal_stress":
+        return run_thermal_stress(name, study, mesh, workdir, log)
+    if study.type == "piezo":                # the material tensors (input data) are computed once, here
+        import copy
+        from . import piezo
+        study = copy.deepcopy(study)
+        pz = study.piezo or piezo.PRESETS[piezo.DEFAULT]
+        study.piezo_t = piezo.tensors(pz, study.pz_dir, study.pz_dT)
+    r = run_child(mod, study, mesh.path, workdir, log=log)
+    try:
+        r.load_scale = load_scale(study, mesh)
+    except Exception:  # noqa: BLE001 - only used to decide whether the reaction is worth comparing
+        r.load_scale = None
+    return r
+
+
+def load_scale(study, mesh) -> float:
+    """Sum of the magnitudes of all applied mechanical loads (N): forces, pressure x area, weight. Used to tell a
+    real support reaction from the round-off of a self-balanced load (a tube under internal pressure, a part
+    squeezed between two equal forces): there the net reaction is ~0 in every solver and comparing those zeros
+    would call a correct result 'solvers disagree' (found 2026-12-08: 73 % 'difference' on the coupled tube)."""
+    import numpy as np
+    total = 0.0
+    for ld in study.loads:
+        if ld.kind == "force":
+            total += abs(ld.value)
+        elif ld.kind == "pressure":
+            total += abs(ld.value) * mesh.face_area(ld.faces)
+        elif ld.kind == "pressure_field" and len(study.pfield):
+            p = np.abs(np.asarray(study.pfield, float)[mesh.face_nodes(ld.faces)])
+            total += float(p.mean()) * abs(ld.value) * mesh.face_area(ld.faces)
+        elif ld.kind == "gravity" and not getattr(mesh, "is_hex", False) and len(mesh.tets):
+            X = mesh.nodes[mesh.tets[:, :4]]
+            vol = np.abs(np.einsum("mi,mi->m", X[:, 1] - X[:, 0], np.cross(X[:, 2] - X[:, 0], X[:, 3] - X[:, 0]))).sum() / 6.0
+            total += study.material["density"] * 1e-12 * vol * abs(ld.value) * 1000.0
+    return float(total)
+
+
+def run_thermal_stress(name, study, mesh, workdir, log=None):
+    """Coupled thermal -> stress on ONE solver: its own steady temperature field becomes the thermal-expansion
+    load of its own static solve (the chain stays independent per solver, so the final cross-check covers both
+    stages). If the study has no thermal loads the part is at the uniform temperature `study.t_uniform`."""
+    import copy
+    import os
+    import numpy as np
+    from .model import MECH_LOADS, THERMAL_LOADS
+    mod = ADAPTERS[name][0]
+    from .model import ELECTRIC_LOADS
+    r0, q = None, None
+    if any(l.kind in ELECTRIC_LOADS for l in study.loads):
+        # stage 0, Joule heating: current flow (the thermal analogue) -> heat source sigma |grad V|^2
+        from . import stress
+        el = copy.deepcopy(study)
+        el.type = "thermal"
+        el.fixtures = []
+        el.conductivity = study.sigma
+        el.heat_source = []
+        el.loads = [l for l in copy.deepcopy(study.loads) if l.kind in ELECTRIC_LOADS]
+        for l in el.loads:
+            l.kind = {"voltage": "temperature", "current": "heat_flux"}[l.kind]
+        r0 = run_child(mod, el, mesh.path, os.path.join(workdir, "electric"), log=log)
+        g = stress.nodal_gradient(mesh.nodes, mesh.tets, r0.temp)          # V/mm
+        q = study.sigma * 1e-3 * np.einsum("ni,ni->n", g, g)              # W/mm^3
+        if not any(l.kind in ("temperature", "convection") for l in study.loads):
+            raise RuntimeError("Joule heating needs a temperature or convection condition that carries the "
+                               "heat away (otherwise the steady temperature is unbounded).")
+    th = copy.deepcopy(study)
+    th.type = "thermal"
+    th.loads = [l for l in study.loads if l.kind in THERMAL_LOADS]
+    th.fixtures = []
+    th.heat_source = [float(x) for x in q] if q is not None else []
+    r1 = None
+    if th.loads:
+        r1 = run_child(mod, th, mesh.path, os.path.join(workdir, "thermal"), log=log)
+        temp = np.asarray(r1.temp, float)
+    else:
+        temp = np.full(len(mesh.nodes), float(study.t_uniform))
+    sta = copy.deepcopy(study)
+    sta.type = "static"
+    sta.loads = [l for l in study.loads if l.kind in MECH_LOADS]
+    sta.temp_field = [float(x) for x in temp]
+    r2 = run_child(mod, sta, mesh.path, os.path.join(workdir, "static"), log=log)
+    r2.temp = temp
+    if r0 is not None:
+        from . import stress as _s
+        r2.volt, r2.current_a = np.asarray(r0.temp, float), r0.heat
+        r2.joule_w = _s.integrate_nodal(mesh.nodes, mesh.tets, q)
+        r2.seconds += r0.seconds
+    if r1 is not None:
+        r2.heat = r1.heat
+        r2.seconds += r1.seconds
+    return r2
+
+
+from .model import EPS0, MU0  # noqa: E402
+
+
+def thermal_analogue(study):
+    """Steady conduction of charge obeys the same equation as heat conduction:
+    div(sigma grad V) = 0  <->  div(k grad T) = 0,  current I <-> heat flow, voltage <-> temperature.
+    Electrostatics: div(eps grad V) = 0 with eps = eps0 eps_r; the solvers run with k = eps_r and the
+    'heat flow' they return is Q / eps0 (converted back in model.key_outputs)."""
+    import copy
+    st = copy.deepcopy(study)
+    st.type = "thermal"
+    st.conductivity = {"dc": st.sigma, "electrostatic": st.eps_r, "magnetic": st.mu_part}[st.elec_mode]
+    scale = {"dc": 1.0, "electrostatic": EPS0, "magnetic": MU0}[st.elec_mode]
+    for l in st.loads:
+        l.kind = {"voltage": "temperature", "current": "heat_flux"}[l.kind]
+        if l.kind == "heat_flux":
+            l.value = l.value / scale
+    return st
+
+
+TOL = {"dynamic": 0.02, "piezo": 0.01, "thermal_stress": 0.02, "contact": 0.03, "acoustic_harm": 0.02, "electric": 0.01, "em_cavity": 0.015, "acoustic": 0.01, "fatigue": 0.02, "static": 0.02, "frequency": 0.01, "buckling": 0.02, "thermal": 0.01, "nonlinear": 0.03, "creep": 0.03}
+
+
+def verdict(study, results):
+    """Compare the key outputs of all solvers. Returns (status, table rows, worst spread).
+
+    status: 'verified' (>= 2 solvers agree within the study tolerance), 'disagree', or 'single'."""
+    outs = {r.solver: key_outputs(study, r) for r in results}
+    def natural(k):     # "mode 10" after "mode 9", "600 Hz" before "1100 Hz"
+        return [float(t) if re.fullmatch(r"[0-9.]+", t) else t for t in re.findall(r"[0-9.]+|[^0-9.]+", k)]
+    keys = sorted(set().union(*[o.keys() for o in outs.values()]), key=natural) if outs else []
+    rows, worst = [], 0.0
+    for k in keys:
+        vals = [outs[s].get(k) for s in outs]
+        v = [x for x in vals if x is not None]
+        if len(v) >= 2:
+            ref = max(abs(x) for x in v) or 1.0
+            if k.startswith("|K_II| at crack tip"):
+                # K_II next to zero (a crack nearly in mode I): judged on the scale of that tip's K_I
+                ki = [outs[s].get(k.replace("|K_II|", "K_I")) for s in outs]
+                ref = max([ref] + [abs(x) for x in ki if x is not None])
+            spread = (max(v) - min(v)) / ref
+            worst = max(worst, spread)
+        else:
+            spread = None
+        rows.append((k, vals, spread))
+    tol = TOL.get(study.type, 0.02)
+    if study.type == "fatigue":
+        # life is ~ stress^(1/b) (|1/b| ~ 12): judge agreement on the stresses, report the life spread
+        worst = max([sp for k, v, sp in rows if sp is not None and "life" not in k] + [0.0])
+    if any("strength ratio" in k for k, v, sp in rows):
+        # the composite strength ratio comes from the peak of a stress field (often at a re-entrant edge or a
+        # fixture): reported with its spread, agreement is judged on the other outputs
+        worst = max([sp for k, v, sp in rows if sp is not None and "strength ratio" not in k] + [0.0])
+    if len(results) < 2:
+        status = "single"
+    elif worst <= tol:
+        status = "verified"
+    else:
+        status = "disagree"
+    return status, list(outs), rows, worst

@@ -1,0 +1,129 @@
+"""Self-test of an unpacked all-in-one package, run with the package's OWN Python and with WSL switched off
+(SOLVERSTUDIO_NO_WSL=1), i.e. as on a PC that has nothing installed:
+
+    <pkg>\\python\\python.exe packaging\\selftest_bundle.py <pkg> <scratch folder>
+
+Checks: nothing is imported from outside the package; the mesher runs; a static cantilever is solved by the two
+Windows-native structural solvers (Kratos, scikit-fem, Elmer), agrees with beam theory and is VERIFIED; a frequency study
+likewise; SU2 and OpenRadioss are found inside the package and start; the lists of solvers that the program offers
+without WSL; the main window opens. Exit code 0 = all passed."""
+import os
+import subprocess
+import sys
+import time
+
+pkg, scratch = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
+os.environ["SOLVERSTUDIO_BUNDLE"] = pkg
+os.environ["SOLVERSTUDIO_NO_WSL"] = "1"
+os.environ["PYTHONNOUSERSITE"] = "1"
+os.environ["SOLVERSTUDIO_NO_PACK_PROMPT"] = "1"
+os.environ["PYTHONPATH"] = os.path.join(pkg, "app")
+sys.path.insert(0, os.path.join(pkg, "app"))
+ok = True
+
+
+def check(name, good, text=""):
+    global ok
+    ok &= bool(good)
+    print(f"{name}: {text}  {'PASS' if good else 'FAIL'}", flush=True)
+
+
+import numpy as np  # noqa: E402
+import solverstudio  # noqa: E402
+import PySide6  # noqa: E402
+import vtk  # noqa: E402
+import KratosMultiphysics  # noqa: E402,F401
+import skfem  # noqa: E402
+from solverstudio.core import mesher, materials, wsl  # noqa: E402
+from solverstudio.modules.structural import model, solvers  # noqa: E402
+from solverstudio.modules.cfd import su2  # noqa: E402
+from impactstudio import solver as isolver  # noqa: E402
+
+inside = lambda m: os.path.abspath(m.__file__).lower().startswith(pkg.lower())  # noqa: E731
+check("running the package's own Python", os.path.abspath(sys.executable).lower().startswith(pkg.lower()), sys.executable)
+check("everything is loaded from inside the package", all(inside(m) for m in (np, solverstudio, PySide6, vtk, skfem)),
+      ", ".join(os.path.relpath(os.path.dirname(m.__file__), pkg) for m in (np, solverstudio, PySide6, vtk, skfem)))
+check("WSL is switched off for this test", wsl.distros() == [] and not wsl.has("ccx"))
+
+geo = {"kind": "box", "path": "", "dims": {"x": 10, "y": 10, "z": 100}, "scale_to_mm": 1.0}
+m = mesher.run_mesher(geo, "mesh2", 2.5, 0.4, os.path.join(scratch, "mesh"))
+check("mesher (child process of the package's Python)", len(m.tets) > 500, m.summary())
+steel = materials.Material("steel", 7850, 200.0, 0.3, 0, 0, 0).to_dict()
+st = model.StructStudy(name="selftest", type="static", material=steel,
+                       fixtures=[model.Fixture("fixed", [m.find_face([0, 0, 0])])],
+                       loads=[model.Load("force", [m.find_face([0, 0, 100])], 100.0, [0, -1, 0])])
+names = solvers.available_for(st)
+check("structural solvers offered without WSL", names == ["Kratos", "scikit-fem", "Elmer"], str(names))
+from solverstudio.modules.structural.run_elmer import find_elmer  # noqa: E402
+check("Elmer inside the package", (find_elmer() or "").lower().startswith(pkg.lower()), str(find_elmer()))
+res = [solvers.run(n, st, m, os.path.join(scratch, n)) for n in names]
+status, _n, rows, worst = solvers.verdict(st, res)
+tip = [float(np.abs(r.disp[:, 1]).max()) for r in res]
+exact = 100.0 * 100.0 ** 3 / (3 * 200000.0 * 10.0 ** 4 / 12) + 100.0 * 100.0 * 1.2 / (200000.0 / 2.6 * 100.0)   # + shear
+check("static cantilever on all three, against beam theory", status == "verified" and all(abs(t - exact) / exact < 0.01 for t in tip),
+      f"{status}, tip " + " / ".join(f"{t:.5f}" for t in tip) + f" mm (beam theory with shear {exact:.5f}), solvers differ {worst * 100:.2g} %")
+sf = model.StructStudy(name="selftest f", type="frequency", material=steel, n_modes=3,
+                       fixtures=[model.Fixture("fixed", [m.find_face([0, 0, 0])])])
+rf = [solvers.run(n, sf, m, os.path.join(scratch, "f_" + n)) for n in solvers.available_for(sf)]
+sv = solvers.verdict(sf, rf)
+f1 = 1.875104 ** 2 / (2 * np.pi * 0.1 ** 2) * np.sqrt(200e9 * (0.01 ** 4 / 12) / (7850 * 0.01 ** 2))
+check("frequency study on all three", sv[0] == "verified" and len(rf) == 3 and abs(rf[0].freqs[0] - f1) / f1 < 0.02,
+      f"{sv[0]}, mode 1 {rf[0].freqs[0]:.1f} Hz (Euler-Bernoulli {f1:.1f})")
+
+exe = su2.find_su2()
+r = subprocess.run([exe, "-h"], capture_output=True, text=True, timeout=120) if exe else None
+check("SU2 inside the package starts", bool(exe) and exe.lower().startswith(pkg.lower()) and r is not None
+      and "SU2" in (r.stdout + r.stderr), str(exe))
+root = isolver.find_install()
+check("OpenRadioss inside the package", bool(root) and root.lower().startswith(pkg.lower())
+      and os.path.getsize(os.path.join(root, "exec", "engine_win64.exe")) > 1e6, str(root))
+table = {t: solvers.available_for(model.StructStudy(type=t, material=steel)) for t in model.STUDY_TYPES}
+two = [t for t, v in table.items() if len(v) >= 2]
+one = [t for t, v in table.items() if len(v) == 1]
+none = [t for t, v in table.items() if not v]
+print(f"    without WSL - cross-checked by two solvers: {', '.join(two)}")
+print(f"    without WSL - one solver only (shown as not cross-checked): {', '.join(one) or '-'}")
+print(f"    without WSL - not available: {', '.join(none) or '-'}")
+check("study types listed", len(two) >= 2)
+
+# illumination: both light tracers (numba, and Mitsuba in worker processes) from inside the package, no WSL.
+# A 1000 lm point 1 m above a 2 x 2 m black plate puts exactly 1000 / 6 lm on it (one sixth of the sphere).
+from solverstudio.modules.optics import illum_model as IM, illum_scene as IS, illum_trace as IT  # noqa: E402
+from solverstudio.modules.optics import illum_mitsuba as IMI  # noqa: E402
+check("Mitsuba inside the package", IMI.available() and IMI.version() != "", IMI.version())
+tb = mesher.run_mesher({"kind": "box", "path": "", "dims": {"x": 2000, "y": 2000, "z": 10}, "scale_to_mm": 1.0},
+                       "tess", 1.0, 0.3, os.path.join(scratch, "illum"))
+top = tb.find_face([0, 0, 10])
+ist = IM.IllumStudy(name="selftest light", sources=[IM.LightSource("Bulb", "point", 1000.0, [], [0, 0, 1010])],
+                    targets=[IM.Target("Plate", [top])], cells=20)
+isc = IS.build(tb.nodes, tb.tris, tb.tri_face, tb.face_body, tb.bodies, ist, tb.body_names)
+ra = IT.run(isc, 4_000_000, record_paths=0)
+rb = IMI.run(isc, 1_600_000, workdir=scratch)
+iv = IM.verdict(isc, [ra, rb])
+check("illumination: both light tracers vs the exact 1000/6 lm", iv[0] == "verified" and all(
+      abs(r.target_flux[0] - 1000 / 6) / (1000 / 6) < 0.015 for r in (ra, rb)),
+      f"{iv[0]}, {ra.target_flux[0]:.3f} / {rb.target_flux[0]:.3f} lm (exact {1000 / 6:.3f}), Mitsuba in "
+      f"{rb.processes} worker process(es)")
+
+# the window (as the launcher starts it)
+p = subprocess.Popen([os.path.join(pkg, "python", "pythonw.exe"), "-m", "solverstudio"], cwd=os.path.join(pkg, "app"))
+import ctypes  # noqa: E402
+found, t0 = False, time.time()
+while time.time() - t0 < 90 and not found and p.poll() is None:
+    time.sleep(2)
+    titles = []
+
+    def cb(h, _l):
+        pid = ctypes.c_ulong()
+        ctypes.windll.user32.GetWindowThreadProcessId(h, ctypes.byref(pid))
+        if pid.value == p.pid and ctypes.windll.user32.IsWindowVisible(h):
+            b = ctypes.create_unicode_buffer(256)
+            ctypes.windll.user32.GetWindowTextW(h, b, 256)
+            titles.append(b.value)
+        return True
+    ctypes.windll.user32.EnumWindows(ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(cb), 0)
+    found = any(t.startswith("SolverStudio") for t in titles)
+check("the main window opens from the package", found, f"after {time.time() - t0:.0f} s")
+p.terminate()
+print("ALL PASS" if ok else "SOME FAIL")
+sys.exit(0 if ok else 1)

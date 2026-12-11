@@ -1,0 +1,119 @@
+"""Body-fitted tetra mesh for SU2 (child process):  python -m solverstudio.modules.cfd.su2_mesh job.json
+
+job: {"geometry": {...}, "mode": "internal"|"external", "patches": {name: [face ids]} (internal),
+      "domain": [xlo,ylo,zlo,xhi,yhi,zhi] mm, "axis": int, "sign": +-1 (external),
+      "h_surf": mm, "h_far": mm, "out": path.su2}
+Markers: internal -> one per patch + "walls"; external -> "body", "inlet", "outlet", "farfield".
+Coordinates are written in metres.
+"""
+import json
+import sys
+
+import numpy as np
+
+
+def main(job_path):
+    import gmsh
+    from solverstudio.core.mesher import _build, remove_sliver_faces  # noqa: F401  (same CAD build as everywhere)
+    job = json.load(open(job_path))
+    gmsh.initialize(interruptible=False)
+    gmsh.option.setNumber("General.Terminal", 1)
+    gmsh.option.setString("Geometry.OCCTargetUnit", "MM")
+    gmsh.model.add("su2")
+    _build(gmsh, job["geometry"])
+    occ = gmsh.model.occ
+    hs, hf = float(job["h_surf"]), float(job["h_far"])
+    if job["mode"] == "internal":
+        vols = [t for _, t in gmsh.model.getEntities(3)]
+        groups = {k: [int(f) for f in v] for k, v in job["patches"].items()}
+        used = {f for v in groups.values() for f in v}
+        groups["walls"] = [int(t) for _, t in gmsh.model.getEntities(2) if int(t) not in used]
+        gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 16)
+        fluid = vols
+
+        def sizes(k):
+            gmsh.option.setNumber("Mesh.MeshSizeMax", hs * k)
+            gmsh.option.setNumber("Mesh.MeshSizeMin", hs * 0.3 * k)
+    else:
+        body = gmsh.model.getEntities(3)
+        lo, hi = np.array(job["domain"][:3]), np.array(job["domain"][3:])
+        box = occ.addBox(*lo, *(hi - lo))
+        out, _ = occ.cut([(3, box)], body, removeObject=True, removeTool=True)
+        occ.synchronize()
+        fluid = [t for d, t in out if d == 3]
+        ax, sg = int(job["axis"]), float(job["sign"])
+        groups = {"body": [], "inlet": [], "outlet": [], "farfield": []}
+        tol = 1e-6 * float(np.linalg.norm(hi - lo))
+        for _, f in gmsh.model.getBoundary([(3, v) for v in fluid], oriented=False):
+            b = np.array(gmsh.model.getBoundingBox(2, f))
+            flo, fhi = b[:3], b[3:]
+            on = [i for i in range(3) if (abs(flo[i] - lo[i]) < tol and abs(fhi[i] - lo[i]) < tol) or
+                  (abs(flo[i] - hi[i]) < tol and abs(fhi[i] - hi[i]) < tol)]
+            if not on:
+                groups["body"].append(int(f))
+            elif on[0] == ax:
+                upstream = abs(flo[ax] - (lo[ax] if sg > 0 else hi[ax])) < tol
+                groups["inlet" if upstream else "outlet"].append(int(f))
+            else:
+                groups["farfield"].append(int(f))
+        fd = gmsh.model.mesh.field.add("Distance")
+        gmsh.model.mesh.field.setNumbers(fd, "SurfacesList", groups["body"])
+        L = float(job.get("L", 10 * hs))
+        th = gmsh.model.mesh.field.add("Threshold")
+        gmsh.model.mesh.field.setNumber(th, "InField", fd)
+        for k, v in (("DistMin", 0.15 * L), ("DistMax", 2.5 * L)):
+            gmsh.model.mesh.field.setNumber(th, k, v)
+        wake = gmsh.model.mesh.field.add("Box")
+        blo, bhi = np.array(job["body_bbox"][:3]), np.array(job["body_bbox"][3:])
+        wlo, whi = blo - 0.5 * L, bhi + 0.5 * L
+        if sg > 0:
+            whi[ax] = bhi[ax] + 3 * L
+        else:
+            wlo[ax] = blo[ax] - 3 * L
+        for k, v in (("XMin", wlo[0]), ("XMax", whi[0]), ("YMin", wlo[1]),
+                     ("YMax", whi[1]), ("ZMin", wlo[2]), ("ZMax", whi[2]), ("Thickness", L)):
+            gmsh.model.mesh.field.setNumber(wake, k, v)
+        mn = gmsh.model.mesh.field.add("Min")
+        gmsh.model.mesh.field.setNumbers(mn, "FieldsList", [th, wake])
+        gmsh.model.mesh.field.setAsBackgroundMesh(mn)
+        for o in ("Mesh.MeshSizeFromPoints", "Mesh.MeshSizeExtendFromBoundary"):
+            gmsh.option.setNumber(o, 0)
+        gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 24)
+
+        def sizes(k):
+            gmsh.model.mesh.field.setNumber(th, "SizeMin", hs * k)
+            gmsh.model.mesh.field.setNumber(th, "SizeMax", hf * k)
+            gmsh.model.mesh.field.setNumber(wake, "VIn", 2.5 * hs * k)
+            gmsh.model.mesh.field.setNumber(wake, "VOut", hf * k)
+            gmsh.option.setNumber("Mesh.MeshSizeMax", hf * k)
+    for name, faces in groups.items():
+        if faces:
+            gmsh.model.addPhysicalGroup(2, faces, name=name)
+    gmsh.model.addPhysicalGroup(3, fluid, name="fluid")
+    gmsh.option.setNumber("Mesh.Algorithm", 6)
+    gmsh.option.setNumber("Mesh.Algorithm3D", 10)
+    gmsh.option.setNumber("Mesh.Optimize", 1)
+    # Deterministic meshing: Gmsh's parallel meshers give a slightly different mesh on every run (found
+    # 2026-12-06: the same box produced two different wall triangulations). One thread -> the same model always
+    # gets the same mesh, so results are reproducible to the last digit.
+    gmsh.option.setNumber("General.NumThreads", 1)
+    for _k in ("Mesh.MaxNumThreads1D", "Mesh.MaxNumThreads2D", "Mesh.MaxNumThreads3D"):
+        gmsh.option.setNumber(_k, 1)
+    sizes(1.0)
+    gmsh.model.mesh.generate(3)
+    if sum(len(e) for e in gmsh.model.mesh.getElements(3)[1]) == 0:
+        raise RuntimeError("the volume mesh is empty")
+    gmsh.option.setNumber("Mesh.ScalingFactor", 1e-3)                # written in metres
+    tags = gmsh.model.mesh.getNodes()[0]
+    gmsh.option.setNumber("Mesh.SaveAll", 0)
+    gmsh.write(job["out"])
+    if job.get("also_msh"):                                           # same mesh for OpenFOAM (gmshToFoam)
+        gmsh.option.setNumber("Mesh.MshFileVersion", 2.2)
+        gmsh.write(job["out"].replace(".su2", ".msh"))
+    ntet = sum(len(e) for e in gmsh.model.mesh.getElements(3)[1])
+    print(f"SU2 mesh: {len(tags)} nodes, {ntet} tetrahedra, markers {[k for k, v in groups.items() if v]}")
+    gmsh.finalize()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

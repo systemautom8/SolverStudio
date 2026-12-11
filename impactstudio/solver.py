@@ -1,0 +1,236 @@
+"""Locate and drive the OpenCourant (OpenRadioss) executables."""
+from __future__ import annotations
+
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+
+CONFIG = os.path.join(os.path.expanduser("~"), ".impactstudio.json")
+CANDIDATES = [
+    os.path.join(os.path.expanduser("~"), "OpenCourant", "OpenCourant"),
+    r"C:\OpenCourant", r"C:\OpenRadioss",
+    os.path.join(os.path.expanduser("~"), "OpenRadioss"),
+]
+
+
+def load_config() -> dict:
+    try:
+        with open(CONFIG, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_config(cfg: dict):
+    with open(CONFIG, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, indent=2)
+
+
+def is_install(path: str) -> bool:
+    return bool(path) and os.path.isfile(os.path.join(path, "exec", "starter_win64.exe")) \
+        and os.path.isfile(os.path.join(path, "exec", "engine_win64.exe"))
+
+
+def bundled_install() -> str | None:
+    """Solver shipped inside the single-exe build: <unpack dir>\\solver next to <unpack dir>\\app."""
+    b = os.environ.get("SOLVERSTUDIO_BUNDLE", "")       # SolverStudio all-in-one package: solvers\OpenCourant
+    if b and is_install(os.path.join(b, "solvers", "OpenCourant")):
+        return os.path.join(b, "solvers", "OpenCourant")
+    if getattr(sys, "frozen", False):
+        p = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(sys.executable))), "solver")
+        if is_install(p):
+            return p
+    return None
+
+
+def find_install() -> str | None:
+    b = bundled_install()                               # a packaged solver always wins: it is the tested one
+    if b:
+        return b
+    p = load_config().get("solver_path")
+    if p and is_install(p):
+        return p
+    for c in CANDIDATES:
+        if is_install(c):
+            return c
+    return None
+
+
+def environment(root: str, threads: int) -> dict:
+    env = os.environ.copy()
+    env["OPENRADIOSS_PATH"] = root
+    env["RAD_CFG_PATH"] = os.path.join(root, "hm_cfg_files")
+    env["RAD_H3D_PATH"] = os.path.join(root, "extlib", "h3d", "lib", "win64")
+    env["KMP_STACKSIZE"] = "400m"
+    env["KMP_AFFINITY"] = "disabled"
+    env["OMP_NUM_THREADS"] = str(threads)
+    env["PATH"] = os.pathsep.join([
+        os.path.join(root, "extlib", "hm_reader", "win64"),
+        os.path.join(root, "extlib", "intelOneAPI_runtime", "win64"),
+        env.get("PATH", "")])
+    return env
+
+
+def default_threads() -> int:
+    return max(1, (os.cpu_count() or 2) // 2)
+
+
+# engine console lines with /PRINT/-n:   "NC=   24800 T= 1.8310E-03 DT= 7.3831E-08 ERR= -0.4% ..."
+#                                        "ELAPSED TIME=   379.14 s  REMAINING TIME=   413754.60 s"
+# (the .out file uses a table: "   200  0.3413E-02  0.1706E-04 NODE ...")
+_CYCLE = re.compile(r"^\s*NC=\s*(\d+)\s+T=\s*([-+0-9.Ee]+)\s+DT=\s*([-+0-9.Ee]+)")
+_CYCLE_TABLE = re.compile(r"^\s*(\d+)\s+([-+0-9.Ee]+)\s+([-+0-9.Ee]+)\s+")
+_REMAIN = re.compile(r"REMAINING TIME=\s*([-+0-9.Ee]+)\s*s")
+
+
+class Job:
+    """Runs starter -> engine -> converters. Callbacks run in a worker thread."""
+
+    def __init__(self, root, workdir, job, t_end, threads=0, on_line=None, on_progress=None, on_done=None,
+                 on_remaining=None):
+        self.root, self.workdir, self.job, self.t_end = root, workdir, job, t_end
+        self.threads = threads or default_threads()
+        self.on_line = on_line or (lambda s: None)
+        self.on_progress = on_progress or (lambda f, msg: None)
+        self.on_done = on_done or (lambda ok, msg: None)
+        self.on_remaining = on_remaining or (lambda s: None)
+        self._proc = None
+        self._cancel = False
+        self.thread = None
+
+    def start(self):
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def cancel(self):
+        self._cancel = True
+        p = self._proc
+        if p and p.poll() is None:
+            p.kill()
+
+    # ------------------------------------------------------------------
+    def _exe(self, name):
+        return os.path.join(self.root, "exec", name)
+
+    def _stream(self, cmd, phase):
+        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        env = environment(self.root, self.threads)
+        self._proc = subprocess.Popen(cmd, cwd=self.workdir, env=env, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, text=True, errors="replace",
+                                      creationflags=flags, stdin=subprocess.DEVNULL)
+        errors = []
+        for line in self._proc.stdout:
+            line = line.rstrip()
+            self.on_line(line)
+            if line.strip().startswith("ERROR ID"):
+                errors.append(line.strip())
+            if phase == "engine":
+                m = _CYCLE.match(line) or _CYCLE_TABLE.match(line)
+                if m:
+                    try:
+                        t = float(m.group(2))
+                        self.on_progress(min(t / self.t_end, 1.0),
+                                         f"Solving: t = {t:.4g} ms of {self.t_end:.4g} ms (cycle {int(m.group(1)):,})")
+                    except ValueError:
+                        pass
+                r = _REMAIN.search(line)
+                if r:
+                    try:
+                        self.on_remaining(float(r.group(1)))
+                    except ValueError:
+                        pass
+        rc = self._proc.wait()
+        return rc, errors
+
+    def _run(self):
+        try:
+            for f in glob.glob(os.path.join(self.workdir, f"{self.job}A[0-9][0-9][0-9]*")) + \
+                    glob.glob(os.path.join(self.workdir, f"{self.job}T01*")) + \
+                    glob.glob(os.path.join(self.workdir, "*.vtk")):
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+            self.on_progress(0.0, "Checking model (starter)...")
+            rc, errs = self._stream([self._exe("starter_win64.exe"), "-i", f"{self.job}_0000.rad",
+                                     "-nt", str(self.threads), "-np", "1"], "starter")
+            out = os.path.join(self.workdir, f"{self.job}_0000.out")
+            if self._cancel:
+                return self.on_done(False, "Stopped by user")
+            if not starter_ok(out, self.workdir, self.job):
+                return self.on_done(False, "The solver rejected the model.\n" + starter_errors(out, errs))
+            self.on_progress(0.0, "Solving (engine)...")
+            rc, errs = self._stream([self._exe("engine_win64.exe"), "-i", f"{self.job}_0001.rad",
+                                     "-nt", str(self.threads)], "engine")
+            if self._cancel:
+                return self.on_done(False, "Stopped by user")
+            eng_out = os.path.join(self.workdir, f"{self.job}_0001.out")
+            status = engine_status(eng_out)
+            self.on_progress(1.0, "Converting results...")
+            n = convert_results(self.root, self.workdir, self.job, self.threads)
+            if n == 0:
+                return self.on_done(False, "The engine produced no result frames.\n" + status)
+            self.on_done(True, f"{n} result frames. {status}")
+        except Exception as e:  # report, never crash the GUI thread
+            self.on_done(False, f"{type(e).__name__}: {e}")
+
+
+def starter_ok(out_path, workdir, job) -> bool:
+    try:
+        with open(out_path, errors="replace") as fh:
+            txt = fh.read()
+    except OSError:
+        return False
+    return ("NORMAL TERMINATION" in txt or "TERMINATION WITH WARNING" in txt) and bool(
+        glob.glob(os.path.join(workdir, f"{job}_0000_*.rst")))
+
+
+def starter_errors(out_path: str, extra) -> str:
+    lines = []
+    try:
+        with open(out_path, errors="replace") as fh:
+            txt = fh.read().splitlines()
+        for i, l in enumerate(txt):
+            if re.match(r"\s*ERROR ID", l):
+                lines.extend(txt[i:i + 8])
+    except OSError:
+        pass
+    lines = lines or list(extra)
+    return "\n".join(lines[:40]) or "(no details - see the solver log)"
+
+
+def engine_status(out_path: str) -> str:
+    try:
+        with open(out_path, errors="replace") as fh:
+            txt = fh.read()
+    except OSError:
+        return "engine log missing"
+    if "NORMAL TERMINATION" in txt:
+        return "Normal termination."
+    m = re.findall(r"(ERROR TERMINATION.*|.*TIME STEP.*TOO SMALL.*)", txt)
+    return ("Solver stopped early: " + m[-1].strip()) if m else "Run ended (see log)."
+
+
+def convert_results(root, workdir, job, threads=1) -> int:
+    env = environment(root, threads)
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    anims = sorted(f for f in glob.glob(os.path.join(workdir, f"{job}A[0-9][0-9][0-9]"))
+                   if re.search(r"A\d{3}$", f))
+    n = 0
+    for a in anims:
+        vtk = a + ".vtk"
+        with open(vtk, "w") as fh:
+            subprocess.run([os.path.join(root, "exec", "anim_to_vtk_win64.exe"), os.path.basename(a)],
+                           cwd=workdir, env=env, stdout=fh, stderr=subprocess.DEVNULL, creationflags=flags)
+        if os.path.getsize(vtk) > 0:
+            n += 1
+    th = os.path.join(workdir, f"{job}T01")
+    if os.path.exists(th):
+        subprocess.run([os.path.join(root, "exec", "th_to_csv_win64.exe"), os.path.basename(th)],
+                       cwd=workdir, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       creationflags=flags)
+    return n

@@ -1,0 +1,98 @@
+"""FEniCSx piezoelectric / pyroelectric solver (static), mixed P2 (u) x P2 (phi) - runs INSIDE WSL.
+Called from fenicsx_wsl.main for study type "piezo" (same mesh / facet tags). Independent of the scikit-fem
+implementation: one monolithic mixed variational form assembled by UFL / PETSc.
+    int [C eps(u) + e^T grad(phi) - s0] : eps(v) dx  -  int [e : eps(u) - kappa grad(phi) + d0] . grad(q) dx  =  int t . v ds
+"""
+import numpy as np
+
+
+def solve(st, msh, tags, dsum, area, deg, X, out):
+    import basix.ufl
+    import ufl
+    from dolfinx import fem
+    from dolfinx.fem.petsc import LinearProblem, assemble_vector
+    from petsc4py import PETSc
+    from scipy.spatial import cKDTree
+    tdim = 3
+    T = st["piezo_t"]
+    C = fem.Constant(msh, np.array(T["C"], float))
+    E3 = fem.Constant(msh, np.array(T["e"], float))
+    KP = fem.Constant(msh, np.array(T["kappa"], float))
+    S0 = fem.Constant(msh, np.array(T["s0"], float))
+    D0 = fem.Constant(msh, np.array(T["d0"], float))
+    cell = msh.basix_cell()
+    W = fem.functionspace(msh, basix.ufl.mixed_element([basix.ufl.element("Lagrange", cell, deg, shape=(3,)),
+                                                         basix.ufl.element("Lagrange", cell, deg)]))
+    (u, p) = ufl.TrialFunctions(W)
+    (v, q) = ufl.TestFunctions(W)
+    i, j, k, l = ufl.indices(4)
+
+    def eps(w):
+        return ufl.sym(ufl.grad(w))
+    sig = ufl.as_tensor(C[i, j, k, l] * eps(u)[k, l] + E3[k, i, j] * ufl.grad(p)[k], (i, j))
+    Dv = ufl.as_vector(E3[k, i, j] * eps(u)[i, j] - KP[k, l] * ufl.grad(p)[l], k)
+    a = ufl.inner(sig, eps(v)) * ufl.dx + ufl.inner(Dv, ufl.grad(q)) * ufl.dx
+    L = ufl.inner(S0, eps(v)) * ufl.dx - ufl.inner(D0, ufl.grad(q)) * ufl.dx
+    n = ufl.FacetNormal(msh)
+    for ld in st["loads"]:
+        if ld["kind"] == "force":
+            d = np.asarray(ld["direction"], float)
+            tr = d / np.linalg.norm(d) * ld["value"] / area(ld["faces"])
+            L = L + ufl.inner(fem.Constant(msh, tr), v) * dsum(ld["faces"])
+        elif ld["kind"] == "pressure":
+            L = L - ld["value"] * ufl.inner(n, v) * dsum(ld["faces"])
+        elif ld["kind"] != "voltage":
+            raise SystemExit(f"piezo study: load {ld['kind']} is not supported")
+    V0, _ = W.sub(0).collapse()
+    Q0, _ = W.sub(1).collapse()
+    bcs, ubc = [], []
+    for fx in st["fixtures"]:
+        fac = np.concatenate([tags.find(f) for f in fx["faces"]])
+        if fx["kind"] == "fixed":
+            comps = (0, 1, 2)
+        elif fx["kind"] == "roller":
+            f2v = msh.topology.connectivity(tdim - 1, 0)
+            raise SystemExit("piezo study (FEniCSx): use Fixed X / Y / Z instead of Roller")
+        else:
+            comps = ("xyz".index(fx["kind"][-1]),)
+        for c in comps:
+            Vc, _ = W.sub(0).sub(c).collapse()
+            dofs = fem.locate_dofs_topological((W.sub(0).sub(c), Vc), tdim - 1, fac)
+            z = fem.Function(Vc)
+            bcs.append(fem.dirichletbc(z, dofs, W.sub(0).sub(c)))
+            ubc.append((c, np.asarray(dofs[0])))
+    groups = []
+    for ld in st["loads"]:
+        if ld["kind"] == "voltage":
+            fac = np.concatenate([tags.find(f) for f in ld["faces"]])
+            dofs = fem.locate_dofs_topological((W.sub(1), Q0), tdim - 1, fac)
+            val = fem.Function(Q0)
+            val.x.array[:] = ld["value"]
+            bcs.append(fem.dirichletbc(val, dofs, W.sub(1)))
+            groups.append(np.asarray(dofs[0]))
+    wh = LinearProblem(a, L, bcs=bcs, petsc_options_prefix="pz",
+                       petsc_options={"ksp_type": "preonly", "pc_type": "lu", "pc_factor_mat_solver_type": "mumps"}).solve()
+    wh = wh[0] if isinstance(wh, tuple) else wh
+    r = assemble_vector(fem.form(ufl.action(a, wh) - L)).array
+    # same definition as the scikit-fem solver: residual of the electric equation summed over the electrode
+    charges = [float(r[g].sum()) * 1e-3 for g in groups]
+    R = np.zeros(3)
+    seen = set()
+    for c, dofs in ubc:
+        for d_ in dofs:
+            if (c, int(d_)) not in seen:
+                seen.add((c, int(d_)))
+                R[c] += r[int(d_)]
+    uh = wh.sub(0).collapse()
+    ph = wh.sub(1).collapse()
+    Lb = float(np.linalg.norm(X.max(0) - X.min(0)))
+
+    def nodes(fn, comps):
+        co = fn.function_space.tabulate_dof_coordinates()
+        dd, ii = cKDTree(co).query(X)
+        if dd.max() > 1e-6 * Lb:
+            raise SystemExit("piezo: dof / node matching failed")
+        arr = fn.x.array.reshape(-1, comps) if comps > 1 else fn.x.array
+        return arr[ii]
+    out.update(disp=nodes(uh, 3), temp=nodes(ph, 1), reaction=R, charges=np.array(charges))
+    out["solver"] = str(out["solver"]) + " (u, phi)"

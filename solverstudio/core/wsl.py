@@ -1,0 +1,114 @@
+"""Run Linux solvers inside WSL from Windows (distro auto-detected, cached in ~/.solverstudio.json)."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+
+CONFIG = os.path.join(os.path.expanduser("~"), ".solverstudio.json")
+NOWIN = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
+
+def _cfg():
+    try:
+        with open(CONFIG, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def _save(c):
+    with open(CONFIG, "w", encoding="utf-8") as fh:
+        json.dump(c, fh, indent=2)
+
+
+def disabled():
+    """SOLVERSTUDIO_NO_WSL=1: behave as on a PC without WSL (only the Windows-native solvers) - used to test the
+    all-in-one package on a machine that does have WSL."""
+    return os.environ.get("SOLVERSTUDIO_NO_WSL", "") not in ("", "0")
+
+
+def only():
+    """SOLVERSTUDIO_WSL_DISTRO=<name>: use this one WSL distro and nothing else (and do not touch the remembered
+    choices) - used to test the solver pack on a PC that also has the developer's own distro."""
+    return os.environ.get("SOLVERSTUDIO_WSL_DISTRO", "").strip()
+
+
+_MEM = {}                                       # choices remembered for this run only, when only() is set
+
+
+def distros():
+    if disabled():
+        return []
+    if only():
+        return [only()]
+    try:
+        out = subprocess.run(["wsl.exe", "-l", "-q"], capture_output=True, timeout=30, creationflags=NOWIN).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    txt = out.decode("utf-16-le", errors="ignore") if b"\x00" in out else out.decode(errors="ignore")
+    return [l.strip().strip("\x00") for l in txt.splitlines() if l.strip().strip("\x00")]
+
+
+def run(distro, script, timeout=None):
+    """Run a bash script string (no shell expansion by wsl.exe itself)."""
+    return subprocess.run(["wsl.exe", "-d", distro, "--exec", "bash", "-c", script], capture_output=True,
+                          text=True, timeout=timeout, creationflags=NOWIN, errors="replace")
+
+
+def distro_for(prog, refresh=False):
+    """The WSL distro that has `prog` on PATH (cached)."""
+    if disabled():
+        return None
+    pinned = bool(only())
+    c = _MEM if pinned else _cfg()
+    key = f"prog:{prog}"
+    if not refresh and key in c:
+        return c[key] or None
+    found = None
+    for d in distros():
+        try:
+            r = run(d, f"command -v {prog}", timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if r.returncode == 0 and r.stdout.strip():
+            found = d
+            break
+    c[key] = found or ""
+    if not pinned:
+        _save(c)
+    return found
+
+
+def has(prog):
+    return distro_for(prog) is not None
+
+
+def path(win_path):
+    p = os.path.abspath(win_path)
+    drive, rest = os.path.splitdrive(p)
+    return f"/mnt/{drive[0].lower()}" + rest.replace("\\", "/")
+
+
+def nproc(distro):
+    r = run(distro, "nproc", timeout=30)
+    try:
+        return int(r.stdout.strip())
+    except ValueError:
+        return 2
+
+
+def native_run(distro, here, command, inputs=("job.inp",), timeout=None):
+    """Run `command` in a scratch folder on the Linux disk, then copy every file it made back to `here`.
+
+    A solver that writes many small records (CalculiX: .dat/.sta/.cvg every increment) is ~17 x slower when its
+    working folder is on the Windows drive (/mnt/c, measured 2026-12-07: 31.6 s vs 1.8 s for the same job), so
+    the inputs are copied to ~/.solverstudio_tmp/<random>, the job runs there, and the results come back.
+    `here` is the WSL path of the Windows folder. The scratch folder is always removed.
+    """
+    cp_in = " ".join(f"'{here}/{f}'" for f in inputs)
+    script = (f"t=$(mktemp -d \"$HOME/.solverstudio_tmp.XXXXXXXX\") || exit 97; "
+              f"cp {cp_in} \"$t/\" && cd \"$t\" && {{ {command}; }}; "
+              f"cp -f \"$t\"/* '{here}/' 2>/dev/null; cd /; rm -rf \"$t\"")
+    return run(distro, script, timeout=timeout)

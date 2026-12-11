@@ -1,0 +1,90 @@
+"""DEM: particle-wall contact has its own restitution and friction (close-out B18, user 2026-12-10: "Separate wall
+friction in DEM"). Every case sets the particle-particle value to something that would give a different answer, so a
+mix-up fails. One 4 mm sphere in a closed 60 mm box (floor at z = 0), both engines from the same start.
+
+  W1 wall restitution: particle e 0.4, wall e 0.8, dropped 30 mm: first rebound apex = e_w^2 h = 19.2 mm (2 %).
+     For information, wall e 0.5: LIGGGHTS 7.43 mm, Yade 7.14 mm (-4.9 %; effective e 0.488) - Yade's Hertz-Mindlin
+     viscous damping gives the requested restitution only approximately at low values; the same 7.135 mm comes from
+     the one-material deck used before 2026-12-10 (checked), so it is the engine's model, not the wall material.
+  W2 rolling: gravity tilted 30 deg along +x (the floor is the incline), wall friction 0.5 >= (2/7) tan 30 = 0.165,
+     particle friction 0.05: the sphere rolls without slipping, a = (5/7) g sin 30 = 3.504 m/s^2 (2 %)
+  W3 sliding: wall friction 0.05 < 0.165, particle friction 0.5: it slides, a = g (sin 30 - 0.05 cos 30)
+     = 4.480 m/s^2 (2 %)
+(solid sphere on an incline: rolling if mu >= (2/7) tan theta, a = 5/7 g sin theta; otherwise a = g (sin - mu cos))
+"""
+import math
+import os
+import sys
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from solverstudio.core import mesher  # noqa: E402
+from solverstudio.modules.dem import model as dm, run_dem  # noqa: E402
+
+OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_out", "dem_wall_friction")
+G, R = 9.81, 0.002
+
+
+def study(tag, **kw):
+    geo = {"kind": "box", "path": "", "dims": {"x": 60, "y": 60, "z": 60}, "scale_to_mm": 1.0}
+    surf = mesher.run_mesher(geo, "tess", 1.0, 0.3, os.path.join(OUT, tag, "geo"))
+    st = dm.DemStudy(name=tag, geometry=geo, count=1, diameter_mm=4.0, soften_to=5e7, **kw)
+    wd = os.path.join(OUT, tag)
+    run_dem.write_inputs(st, surf, wd)
+    return st, wd
+
+
+def main():
+    ok = True
+    # ---------------- W1
+    h = 0.030
+    for e_p, e_w, scored in ((0.4, 0.8, True), (0.9, 0.5, False)):
+        st, wd = study(f"W1_{e_w}", restitution=e_p, wall_restitution=e_w, friction=0.0, wall_friction=0.0,
+                       end_time=0.25, frames=2500)
+        np.save(os.path.join(wd, "pos0.npy"), np.array([[0.010, -0.020, R + h]]))   # off the floor's diagonals
+        for eng in ("LIGGGHTS", "Yade"):
+            res = run_dem.run(eng, st, wd)
+            z = res.pos[:, 0, 2] - R
+            vz = res.vel[:, 0, 2]
+            bounce = np.nonzero((vz[:-1] < 0) & (vz[1:] > 0))[0]
+            after = z[bounce[0] + 1:] if len(bounce) else z
+            apex = after[:np.argmax(np.diff(after) < 0) + 1].max() if len(after) > 2 else np.nan
+            ex = e_w ** 2 * h
+            if scored:
+                good = abs(apex - ex) / ex < 0.02
+                ok &= good
+                print(f"W1 {eng:9s} wall e {e_w}: rebound apex {apex * 1000:.3f} mm (e_w^2 h = {ex * 1000:.3f}; with the "
+                      f"particle e {e_p} it would be {e_p ** 2 * h * 1000:.1f})  {'PASS' if good else 'FAIL'}", flush=True)
+            else:
+                print(f"   (information) {eng:9s} wall e {e_w}: apex {apex * 1000:.3f} mm vs e_w^2 h {ex * 1000:.3f} "
+                      f"({(apex / ex - 1) * 100:+.1f} %), effective e {np.sqrt(apex / h):.4f}", flush=True)
+    # ---------------- W2 / W3
+    th = math.radians(30.0)
+    grav = [G * math.sin(th), 0.0, -G * math.cos(th)]
+    for tag, mu_p, mu_w in (("W2", 0.05, 0.5), ("W3", 0.5, 0.05)):
+        rolls = mu_w >= 2.0 / 7.0 * math.tan(th)
+        a_ex = 5.0 / 7.0 * G * math.sin(th) if rolls else G * (math.sin(th) - mu_w * math.cos(th))
+        a_wrong = 5.0 / 7.0 * G * math.sin(th) if mu_p >= 2.0 / 7.0 * math.tan(th) else \
+            G * (math.sin(th) - mu_p * math.cos(th))
+        st, wd = study(tag, restitution=0.3, wall_restitution=0.3, friction=mu_p, wall_friction=mu_w,
+                       end_time=0.10, frames=200)
+        st.gravity = grav
+        # resting on the floor (a hair above it), on a line that crosses neither diagonal of the floor's two facets
+        np.save(os.path.join(wd, "pos0.npy"), np.array([[-0.008, -0.020, R * 1.0005]]))
+        for eng in ("LIGGGHTS", "Yade"):
+            res = run_dem.run(eng, st, wd)
+            t, x = res.times, res.pos[:, 0, 0]
+            m = (t > 0.02) & np.isfinite(x)                 # after the first contact has settled
+            c = np.polyfit(t[m], x[m], 2)
+            a = 2.0 * c[0]
+            good = abs(a - a_ex) / a_ex < 0.02
+            ok &= good
+            print(f"{tag} {eng:9s} {'rolls' if rolls else 'slides'}: a = {a:.4f} m/s^2 (exact {a_ex:.4f}; with the "
+                  f"particle friction it would be {a_wrong:.3f})  {'PASS' if good else 'FAIL'}", flush=True)
+    print("ALL PASS" if ok else "SOME FAIL")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

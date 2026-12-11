@@ -1,0 +1,33 @@
+# Python environment and caches
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# test and run outputs (gigabytes of solver files; the suite rewrites them)
+tests/_out/
+*.log
+prof.out
+
+# packaging stage and build products (rebuilt by packaging/build_allinone.ps1 / build_launcher.ps1)
+packaging/_stage/
+packaging/_payload.zip
+packaging/_allinone_stub.exe
+packaging/*.exe
+*.exe
+*.dll
+
+# large solver / mesh artefacts that may appear next to sources
+*.frd
+*.rst
+*.vtk
+*.vtu
+*.npz
+*.su2
+
+# editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
