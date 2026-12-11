@@ -48,7 +48,8 @@ def face_info(surface, face):
 def min_distance(a: pv.PolyData, b: pv.PolyData):
     """(distance, point on a, point on b): the minimum distance between two triangulated surfaces (closest point to
     the other surface from every vertex of a once-subdivided copy of each, both ways)."""
-    import vtk
+    from impactstudio.gui.viewer import _vtk
+    vtk = _vtk()
     best = (np.inf, None, None)
     for src, dst, swap in ((a, b, False), (b, a, True)):
         pts = np.asarray(src.subdivide(1, "linear").points) if src.n_cells else np.asarray(src.points)
@@ -67,7 +68,8 @@ def min_distance(a: pv.PolyData, b: pv.PolyData):
 
 
 def point_face_distance(p, poly: pv.PolyData):
-    import vtk
+    from impactstudio.gui.viewer import _vtk
+    vtk = _vtk()
     loc = vtk.vtkCellLocator()
     loc.SetDataSet(poly)
     loc.BuildLocator()

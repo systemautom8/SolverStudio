@@ -511,8 +511,11 @@ def main():
             step(f"[{tag}] results: tick '{ck.text()[:30]}'", lambda ck=ck: ck.click() if valid(ck) else None)
         buttons = [b for b in rp.findChildren(QAbstractButton) if not isinstance(b, (QCheckBox, QRadioButton))
                    and b.isVisible() and b.isEnabled()]
-        last = [b for b in buttons if "close" in (b.text() + b.toolTip()).lower()]
+        last = [b for b in buttons if "close" in (b.text() + b.toolTip()).lower() or
+                b.toolTip().startswith(("OK", "Cancel"))]  # the ones that close the panel: at the end
         for b in [b for b in buttons if b not in last] + last:
+            if not valid(b):                              # the panel was closed (or rebuilt) by an earlier button
+                continue
             label = (b.text() or b.toolTip() or type(b).__name__).strip().replace("\n", " ")[:40]
             if any(s in label.lower() for s in ("video",)):
                 continue                                         # a video needs a file name: Cancel = nothing

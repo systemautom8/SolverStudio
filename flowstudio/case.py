@@ -67,16 +67,61 @@ def closed_volume_area(surf: MeshData):
 
 def interior_point(surf: MeshData, rng=np.random.default_rng(1)):
     """A point well inside the closed body (largest distance to the surface among samples), mm."""
-    import pyvista as pv
-    pd = surface_polydata(surf)
     lo, hi = surf.nodes.min(0), surf.nodes.max(0)
     pts = lo + (hi - lo) * rng.random((6000, 3))
-    sel = pv.PolyData(pts).select_interior_points(pd, check_surface=False)
-    inside = pts[sel["selected_points"].astype(bool)]
+    sel, d = _inside_distance(surf.nodes, surf.tris, pts)
+    inside = pts[sel]
     if not len(inside):
         raise CaseError("Could not find a point inside the fluid body. Is the body a closed solid?")
-    d = np.abs(pv.PolyData(inside).compute_implicit_distance(pd)["implicit_distance"])
     return inside[int(np.argmax(d))], float(d.max())
+
+
+def _inside_distance_here(nodes, tris, pts):
+    """(which points lie inside the closed surface, |distance| of those to it) - VTK's filters."""
+    import pyvista as pv
+    cells = np.hstack([np.full((len(tris), 1), 3), tris]).ravel()
+    pd = pv.PolyData(np.asarray(nodes), cells).clean()          # = surface_polydata(surf)
+    sel = pv.PolyData(pts).select_interior_points(pd, check_surface=False)["selected_points"].astype(bool)
+    if not sel.any():
+        return sel, np.zeros(0)
+    return sel, np.abs(pv.PolyData(pts[sel]).compute_implicit_distance(pd)["implicit_distance"])
+
+
+def _inside_distance(nodes, tris, pts):
+    """_inside_distance_here, in a child process when called from a worker thread: VTK's filters hold Python's
+    interpreter lock for their whole run (seconds on a fine surface), and the window froze while a Flow run was being
+    prepared (tests/gui_abuse_all.py: 2.2 and 2.8 s). Same points, same filters: the same answer."""
+    import threading
+    if threading.current_thread() is threading.main_thread():
+        return _inside_distance_here(nodes, tris, pts)
+    import subprocess
+    import sys
+    import tempfile
+    try:
+        from solverstudio.core import runctl
+        _run = runctl.run                     # inside a run: Stop ends the child too
+    except ImportError:
+        _run = subprocess.run
+    d = tempfile.mkdtemp(prefix="flowstudio_inside_")
+    try:
+        job, out = os.path.join(d, "job.npz"), os.path.join(d, "out.npz")
+        np.savez(job, nodes=np.asarray(nodes, float), tris=np.asarray(tris), pts=np.asarray(pts, float))
+        p = _run([sys.executable, "-m", "flowstudio.case", job, out], capture_output=True, text=True,
+                 cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if p.returncode != 0 or not os.path.exists(out):
+            return _inside_distance_here(nodes, tris, pts)        # the child could not run: here, as before
+        with np.load(out) as z:
+            return z["sel"].astype(bool), np.asarray(z["d"], float)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _inside_child(job, out):
+    """Child process of _inside_distance: python -m flowstudio.case job.npz out.npz"""
+    with np.load(job) as z:
+        sel, d = _inside_distance_here(z["nodes"], z["tris"], z["pts"])
+    np.savez(out, sel=sel, d=d)
 
 
 def face_area(surf: MeshData, faces) -> float:
@@ -737,3 +782,8 @@ runTimeModifiable true;
 functions
 {{
 """ + "\n".join(fo) + "\n}")
+
+
+if __name__ == "__main__":
+    import sys as _sys
+    _inside_child(_sys.argv[1], _sys.argv[2])

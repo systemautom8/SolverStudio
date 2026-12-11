@@ -157,12 +157,23 @@ class Frames:
             self._cache[i] = g
         return self._cache[i]
 
+    def _raw(self, i):
+        """Frame i's file as read (every cell, particles included) - the last three are kept: the actual view read
+        the same file twice more per frame (debris, broken), part of a 2.1 s pause in the window."""
+        import pyvista as pv
+        with self._lock:
+            raw = self.__dict__.setdefault("_raw_cache", {})
+            if i not in raw:
+                if len(raw) >= 3:
+                    raw.pop(next(iter(raw)))
+                raw[i] = pv.read(self.files[i])
+            return raw[i]
+
     def debris(self, i):
         """The debris particles in flight at frame i: (positions (n, 3) mm, diameters (n,) mm, body part id per
         particle) - each one is the mass of a failed element carried on by the solver (Sol2SPH); dormant
         particles (inside elements that have not failed) are left out."""
-        import pyvista as pv
-        g = pv.read(self.files[i])
+        g = self._raw(i)
         if 1 not in g.cells_dict:
             return np.zeros((0, 3)), np.zeros(0), np.zeros(0, int)
         ct = np.asarray(g.celltypes)
@@ -183,8 +194,7 @@ class Frames:
         if not hasattr(self, "_broken"):
             self._broken = {}
         if i not in self._broken:
-            import pyvista as pv
-            g = pv.read(self.files[i])
+            g = self._raw(i)
             solids = np.isin(np.asarray(g.celltypes), (10, 24, 12, 13, 14))
             if "PART_ID" in g.cell_data:
                 solids &= g.cell_data["PART_ID"] > 0

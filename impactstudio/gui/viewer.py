@@ -35,6 +35,19 @@ SECTION_PLANES = (("Right plane (YZ)", 0), ("Top plane (XZ)", 1), ("Front plane 
 _NOCLIP = ("sec_cap", "minmax", "probes", "cut")
 
 
+def _vtk():
+    """The few VTK classes used here, from their own modules. `import vtk` loads every one of VTK's 123 modules: 1.9 s
+    the first time, in the window's thread - most of the pause when the first study opened (tests/gui_abuse_all.py)."""
+    from types import SimpleNamespace
+    from vtkmodules.vtkCommonCore import reference
+    from vtkmodules.vtkCommonDataModel import vtkPlane, vtkCellTypes, vtkCellLocator
+    from vtkmodules.vtkFiltersGeneral import vtkContourTriangulator
+    from vtkmodules.vtkRenderingCore import vtkCellPicker, vtkActor
+    return SimpleNamespace(reference=reference, vtkPlane=vtkPlane, vtkCellTypes=vtkCellTypes,
+                           vtkCellLocator=vtkCellLocator, vtkContourTriangulator=vtkContourTriangulator,
+                           vtkCellPicker=vtkCellPicker, vtkActor=vtkActor)
+
+
 class _Sig(QObject):
     face_clicked = Signal(int, bool)      # face tag, ctrl held
     point_clicked = Signal(object)        # xyz (results probe)
@@ -77,7 +90,7 @@ class Viewer(QtInteractor):
         self._sec_timer.timeout.connect(self._apply_section)
         self.iren.add_observer("LeftButtonPressEvent", self._on_press)
         self.iren.add_observer("LeftButtonReleaseEvent", self._on_release)
-        import vtk
+        vtk = _vtk()
         self._picker = vtk.vtkCellPicker()
         self._picker.SetTolerance(0.0005)
 
@@ -401,7 +414,7 @@ class Viewer(QtInteractor):
         self.sig.section_changed.emit()
 
     def _clip_actor(self, a, name=""):
-        import vtk
+        vtk = _vtk()
         if not isinstance(a, vtk.vtkActor) or str(name).startswith(_NOCLIP):
             return
         m = a.GetMapper()
@@ -412,7 +425,7 @@ class Viewer(QtInteractor):
             m.AddClippingPlane(self._sec_plane)
 
     def _apply_section(self, render=True):
-        import vtk
+        vtk = _vtk()
         self._sec_timer.stop()
         for nm in [n for n in self.renderer.actors if str(n).startswith("sec_cap")]:
             self.remove_actor(nm, reset_camera=False, render=False)
@@ -452,7 +465,7 @@ class Viewer(QtInteractor):
     @staticmethod
     def _cut_face(surf, o, n):
         """(filled cut face, its outline) of a closed surface cut by the plane; (None, None) if it misses."""
-        import vtk
+        vtk = _vtk()
         s = surf.slice(normal=n, origin=o)
         if s.n_cells == 0:
             return None, None
@@ -862,7 +875,7 @@ def glow_colors(base, T) -> np.ndarray:
 
 def _has_solid(grid) -> bool:
     """True when the grid has 3-D cells (tets, bricks, ...), i.e. an inside a section can show."""
-    import vtk
+    vtk = _vtk()
     ct = getattr(grid, "celltypes", None)
     if ct is None or not len(ct):
         return False
