@@ -284,6 +284,8 @@ GROW_OFFSET = 2000000       # face tag of the part of a face behind a crack-grow
 def _cut_plane(gmsh, vols, cut):
     """Crack growth: cut the solids by the plane through cut["point"] with normal cut["normal"] and give the pieces
     of the faces cut["faces"] that lie BEHIND the plane (normal . (x - point) < 0) the tag face + GROW_OFFSET.
+    cut["kind"] "circle" / "curve" / "ellipse": the cut follows a circular / spline / elliptical front instead (the
+    pieces inside it become tag + GROW_OFFSET); "ellipse" also makes an embedded crack given by its size.
     Everything else keeps the tags of the uncut model: the mesh is conformal across the cut and the output has the
     original bodies. Returns (volumes, {volume: original volume}, {face: output tag}); faces between two pieces of
     one body are not in the last map (they are inside the part)."""
@@ -326,6 +328,37 @@ def _cut_plane(gmsh, vols, cut):
             v = pt - cc
             rr = float(np.linalg.norm(v - np.dot(v, pn) * pn))
             return (rr < R) == inside_is_crack
+    elif cut.get("kind") == "ellipse":
+        # an embedded penny-shaped or elliptical crack given by its size (structural/fracture.py imprint): the cut is
+        # the elliptic cylinder through the crack's edge, normal to the crack plane - two arcs of the exact ellipse
+        # (major axis e1, radii r1 >= r2) swept along the normal; the arcs span the front's parametric angles plus a
+        # margin (their ends lie outside the part), or the whole ellipse in two halves for a closed front
+        pn = np.asarray(cut["plane_normal"], float)
+        pn /= np.linalg.norm(pn)
+        cc = np.asarray(cut["center"], float)
+        e1 = np.asarray(cut["e1"], float)
+        e1 = e1 - np.dot(e1, pn) * pn
+        e1 /= np.linalg.norm(e1)
+        e2 = np.cross(pn, e1)
+        R1, R2 = float(cut["radius"]), float(cut["radius2"])
+        if R2 > R1:
+            raise RuntimeError("Ellipse cut: radius (along e1) must be the larger semi-axis.")
+        lo, hi = float(cut["angles"][0]), float(cut["angles"][1])
+        if cut.get("closed") or hi - lo > 1.8 * np.pi:
+            lo, hi = -np.pi, np.pi
+        a0 = lo % (2 * np.pi)                       # the arcs' parameters: from a0 in [0, 2 pi) on
+        half = 0.5 * (hi - lo)
+        r_dims = []
+        base = cc - 2 * diag * pn
+        for b0, b1 in ((a0, a0 + half), (a0 + half, a0 + 2 * half)):
+            arc = occ.addEllipse(*base, R1, R2, -1, b0, b1, zAxis=list(pn), xAxis=list(e1))
+            r_dims += [(d, t) for d, t in occ.extrude([(1, arc)], *(4 * diag * pn)) if d == 2]
+        occ.synchronize()
+        inside_is_crack = bool(cut.get("crack_inside", True))
+
+        def behind(pt):
+            v = pt - cc
+            return ((float(v @ e1) / R1) ** 2 + (float(v @ e2) / R2) ** 2 < 1.0) == inside_is_crack
     elif cut.get("kind") == "curve":
         # curved front: the cut is the new front line (a spline through cut["points"], in the crack plane, with
         # its ends carried on straight beyond the part) swept along the crack-plane normal through the whole part
@@ -460,7 +493,9 @@ def _match_faces(gmsh, new_vols, ref, orig, tol):
 
 def _embed_crack(gmsh, vols, crack_def):
     """Full-model crack: the planar polygons crack_def["polys"] (each a list of points, mm; carried on beyond the
-    part where the crack is open) are embedded in the solid. Pieces outside the solid are deleted. Returns
+    part where the crack is open) and the flat elliptical disks crack_def["disks"] ({"center", "normal", "e1", "r1",
+    "r2"}: a penny / elliptical crack, its edge a curved front) are embedded in the solid. Pieces outside the solid
+    are deleted. Returns
     (volumes, {volume: original volume}, {boundary face: original face}, info) with info = dict(faces (the crack's
     surface entities), open (curves of the crack on the part's surface: its nodes are duplicated), front (curves bounded
     by one crack face only: the crack front, nodes shared), kink (curves between two crack faces))."""
@@ -470,10 +505,21 @@ def _embed_crack(gmsh, vols, crack_def):
     orig = sorted({int(f) for v in vols for _, f in gmsh.model.getBoundary([(3, v)], oriented=False)})
     ref = [int(t) for _, t in occ.copy([(2, f) for f in orig])]
     surfs = []
-    for poly in crack_def["polys"]:
+    for poly in crack_def.get("polys") or []:
         P = [occ.addPoint(*[float(x) for x in p]) for p in poly]
         L = [occ.addLine(P[i], P[(i + 1) % len(P)]) for i in range(len(P))]
         surfs.append(occ.addPlaneSurface([occ.addCurveLoop(L)]))
+    for dk in crack_def.get("disks") or []:
+        # a flat elliptical (or circular) crack: centre, normal, major-axis direction e1, radii r1 >= r2 - its edge
+        # inside the part is a curved front (a penny / elliptical crack modelled in full, mixed mode)
+        n = np.asarray(dk["normal"], float)
+        e1 = np.asarray(dk.get("e1") or np.cross(n, [1.0, 0.0, 0.0] if abs(n[0]) < 0.9 else [0.0, 1.0, 0.0]), float)
+        e1 = e1 - (e1 @ n) * n
+        r1, r2 = float(dk["r1"]), float(dk.get("r2") or dk["r1"])
+        if r2 > r1:
+            r1, r2, e1 = r2, r1, np.cross(n, e1)
+        surfs.append(occ.addDisk(*[float(x) for x in dk["center"]], r1, r2, zAxis=[float(x) for x in n],
+                                 xAxis=[float(x) for x in e1 / np.linalg.norm(e1)]))
     _out, omap = occ.fragment([(3, v) for v in vols], [(2, s) for s in surfs])
     occ.synchronize()
     vparent = {}

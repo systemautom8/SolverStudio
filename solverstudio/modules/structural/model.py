@@ -112,7 +112,9 @@ class StructStudy:
     # strengths Xt Xc Yt Yc S12 S23 (MPa) and "criterion" for the first-failure check (composite_failure.py)
     ortho: dict = field(default_factory=dict)
     # fracture (static study): crack in a symmetry plane, {"faces": [crack faces], "ligament": [faces], "radius": mm
-    # (0 = automatic), "state": "plane_strain" | "plane_stress"} - see structural/fracture.py
+    # (0 = automatic), "state": "plane_strain" | "plane_stress"}; or an embedded penny / elliptical crack given by its
+    # size, {"model": "embedded", "plane", "center", "dir", "c", "a", ...}; or a full-model crack that may turn,
+    # {"model": "full", ...} - see structural/fracture.py and crack_path.py
     crack: dict = field(default_factory=dict)
     # two-way coupling with a Flow study (static study with a pressure-field load): {"flow_project": .flow file,
     # "iterations", "relax", "tol", "match_mm", "rho"} - see structural/fsi.py
@@ -374,6 +376,9 @@ def key_outputs(study: StructStudy, r: StructResult) -> dict:
     elif study.type == "static" and r.fracture:
         out["J-integral, mean along the crack front (N/mm)"] = float(r.fracture["J_mean"])
         out["stress intensity factor K_I, largest along the front (MPa sqrt(m))"] = float(r.fracture["K_max"])
+        if (study.crack or {}).get("model") == "embedded" and r.fracture.get("K_min") is not None:
+            # an elliptical crack: the other end of the K curve (the major-axis end) is a design value too
+            out["stress intensity factor K_I, smallest along the front (MPa sqrt(m))"] = float(r.fracture["K_min"])
         g = r.fracture.get("growth")
         if g:
             out["K_I at the last computed crack length (MPa sqrt(m))"] = float(g["K"][-1])

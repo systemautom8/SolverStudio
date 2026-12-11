@@ -30,22 +30,25 @@ from __future__ import annotations
 
 import numpy as np
 
-from .fracture import _element_fields, _GP, _DN4, MPA_SQRT_M
+from .fracture import _element_fields, _GP, _DN4, MPA_SQRT_M, _trapz
 
 H_CS = 1e-30          # complex-step size for the angular derivatives
 
 
 # ------------------------------------------------------------------------------------------ front geometry
-def front_geometry(front_pts, normal, advance):
-    """Front polyline (n, 3) with the crack-plane normal and the advance direction (unit vectors, any length).
-    Returns dict(a, b, seg_t, seg_l, seg_n, seg_len, length, pts)."""
+def front_geometry(front_pts, normal, advance, closed=False):
+    """Front polyline (n, 3) with the crack-plane normal and the advance direction: one vector for a straight front,
+    or one per point (n, 3) for a curved one (unit vectors, any length; only their side is used). closed: the front
+    is a loop (the last point joined to the first - a crack inside the part). Returns dict(a, b, seg_t, seg_l, seg_n,
+    seg_len, length, pts, closed) and, for a front of more than one segment, node_l (the advance direction at every
+    point: the virtual crack extension Q is interpolated between them, so it turns smoothly round a curved front)."""
     P = np.asarray(front_pts, float)
     if len(P) < 2:
         raise ValueError("Crack front: at least two points are needed.")
     n = np.asarray(normal, float)
     n = n / np.linalg.norm(n)
     adv = np.asarray(advance, float)
-    a, b = P[:-1], P[1:]
+    a, b = (P, np.roll(P, -1, axis=0)) if closed else (P[:-1], P[1:])
     seg = b - a
     ln = np.linalg.norm(seg, axis=1)
     t = seg / ln[:, None]
@@ -53,34 +56,84 @@ def front_geometry(front_pts, normal, advance):
     nn = n - (t @ n)[:, None] * t
     nn /= np.linalg.norm(nn, axis=1)[:, None]
     l = np.cross(nn, t)
-    sgn = np.sign(l @ adv)
+    if adv.ndim == 2:
+        adv_seg = (adv + np.roll(adv, -1, axis=0)) if closed else (adv[:-1] + adv[1:])
+        sgn = np.sign(np.einsum("ij,ij->i", l, adv_seg))
+    else:
+        sgn = np.sign(l @ adv)
     sgn[sgn == 0] = 1.0
     l *= sgn[:, None]
     # keep a right-handed frame (l, n, t): if l was flipped, flip t
     t = t * sgn[:, None]
-    return dict(a=a, b=b, seg_t=t, seg_l=l, seg_n=nn, seg_len=ln, length=float(ln.sum()), pts=P)
+    out = dict(a=a, b=b, seg_t=t, seg_l=l, seg_n=nn, seg_len=ln, length=float(ln.sum()), pts=P, closed=bool(closed))
+    if len(a) > 1:
+        tn = (np.roll(P, -1, axis=0) - np.roll(P, 1, axis=0)) if closed else np.gradient(P, axis=0)
+        tn /= np.linalg.norm(tn, axis=1)[:, None]
+        nl = np.cross(n, tn)
+        nl /= np.linalg.norm(nl, axis=1)[:, None]
+        ref = (l + np.roll(l, 1, axis=0)) if closed else np.vstack([l[:1], l[:-1] + l[1:], l[-1:]])
+        out["node_l"] = nl * np.where(np.einsum("ij,ij->i", nl, ref) >= 0, 1.0, -1.0)[:, None]
+    return out
+
+
+def disk_front(mesh, center, normal):
+    """front_geometry of a flat crack modelled in full whose edge surrounds `center` (a penny / elliptical crack -
+    core.mesher crack_surface "disks"): the mesh's front nodes (mesh.crack_front) ordered by their angle round the
+    centre in the crack plane; a loop when they go all round, else an open front from one end of the gap to the other
+    (a crack cut by a symmetry plane of the model). The advance direction points away from the centre."""
+    n = np.asarray(normal, float)
+    n /= np.linalg.norm(n)
+    C = np.asarray(center, float)
+    if mesh.crack_front is None or len(mesh.crack_front) < 3:
+        raise RuntimeError("The crack front was not found in the mesh.")
+    P = mesh.nodes[np.asarray(mesh.crack_front)]
+    e1 = np.cross(n, [1.0, 0.0, 0.0] if abs(n[0]) < 0.9 else [0.0, 1.0, 0.0])
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(n, e1)
+    ang = np.arctan2((P - C) @ e2, (P - C) @ e1)
+    o = np.argsort(ang)
+    P, ang = P[o], ang[o]
+    gaps = np.diff(np.r_[ang, ang[0] + 2 * np.pi])
+    k = int(np.argmax(gaps))
+    closed = bool(gaps[k] < 4.0 * float(np.median(gaps)))
+    if not closed:                                   # start after the gap: one open front from end to end
+        P = np.roll(P, -(k + 1), axis=0)
+    V = P - C
+    V -= np.outer(V @ n, n)
+    return front_geometry(P, n, V / np.linalg.norm(V, axis=1)[:, None], closed=closed)
 
 
 def _closest(fr, X):
-    """For points X (N, 3): distance to the front line, arc length of the closest point, index of that segment, and
-    the local coordinates (x1, x2, x3) in that segment's frame (x3 = 0 at the closest point)."""
+    """For points X (N, 3): distance to the front line, arc length of the closest point, index of that segment and
+    the position on it (0..1)."""
     N = len(X)
     best = np.full(N, np.inf)
     s_at = np.zeros(N)
     k_at = np.zeros(N, np.int64)
+    u_at = np.zeros(N)
     s0 = np.r_[0.0, np.cumsum(fr["seg_len"])]
     for k in range(len(fr["a"])):
         ab = fr["b"][k] - fr["a"][k]
         u = np.clip(((X - fr["a"][k]) @ ab) / (ab @ ab), 0.0, 1.0)
         d = np.linalg.norm(X - (fr["a"][k] + u[:, None] * ab), axis=1)
         m = d < best
-        best[m], s_at[m], k_at[m] = d[m], s0[k] + u[m] * fr["seg_len"][k], k
-    return best, s_at, k_at
+        best[m], s_at[m], k_at[m], u_at[m] = d[m], s0[k] + u[m] * fr["seg_len"][k], k, u[m]
+    return best, s_at, k_at, u_at
+
+
+def _advance_at(fr, k, u):
+    """Advance direction at the closest front points (segment k, position u): interpolated between the front's
+    points when the front has more than one segment (node_l), else the segment's own."""
+    nl = fr.get("node_l")
+    if nl is None:
+        return fr["seg_l"][k]
+    v = (1.0 - u)[:, None] * nl[k] + u[:, None] * nl[(k + 1) % len(nl)]
+    return v / np.linalg.norm(v, axis=1)[:, None]
 
 
 def local_coords(fr, X):
     """(x1, x2) of points X in the frame of their nearest front segment, plus that segment index and arc length."""
-    _d, s_at, k = _closest(fr, X)
+    _d, s_at, k, _u = _closest(fr, X)
     s0 = np.r_[0.0, np.cumsum(fr["seg_len"])]
     base = fr["a"][k] + ((s_at - s0[k]) / fr["seg_len"][k])[:, None] * (fr["b"][k] - fr["a"][k])
     rel = X - base
@@ -165,7 +218,7 @@ def interaction(mesh, disp, fr, E, nu, r_in, r_out, state="plane_strain", fields
     Ee = E / (1 - nu * nu) if state == "plane_strain" else E
     corners = mesh.tets[:, :4]
     used = np.unique(corners)
-    r_n, s_n, k_n = _closest(fr, mesh.nodes[used])
+    r_n, s_n, k_n, u_n = _closest(fr, mesh.nodes[used])
     rr = np.full(len(mesh.nodes), np.inf)
     rr[used] = r_n
     sel = np.nonzero((rr[corners] < r_out).any(axis=1))[0]
@@ -177,10 +230,10 @@ def interaction(mesh, disp, fr, E, nu, r_in, r_out, state="plane_strain", fields
     R = np.stack([fr["seg_l"][kseg], fr["seg_n"][kseg], fr["seg_t"][kseg]], axis=1)    # (m*4, 3, 3) rows l, n, t
     Sg = Ss.reshape(-1, 3, 3)
     Gg = Gs.reshape(-1, 3, 3)
-    # nodal Q = q l (l of the nearest segment), q radial ramp times an along-front weight
+    # nodal Q = q l (l at the closest front point), q radial ramp times an along-front weight
     q_rad = np.clip((r_out - r_n) / (r_out - r_in), 0.0, 1.0)
     ln = np.zeros((len(mesh.nodes), 3))
-    ln[used] = fr["seg_l"][k_n]
+    ln[used] = _advance_at(fr, k_n, u_n)
     sn = np.zeros(len(mesh.nodes))
     sn[used] = s_n
     L_front = fr["length"]
@@ -205,7 +258,7 @@ def interaction(mesh, disp, fr, E, nu, r_in, r_out, state="plane_strain", fields
         Q = qn[:, None] * ln
         dQ = np.einsum("mik,mij->mkj", Q[corners[sel]], dN)
         ss = np.linspace(0.0, L_front, 2001)
-        den = float(np.trapezoid(weight_s(ss), ss)) if hasattr(np, "trapezoid") else float(np.trapz(weight_s(ss), ss))
+        den = float(_trapz(weight_s(ss), ss))
         return {mode: float(np.einsum("mkj,mkj->", A_mode[mode], dQ)) / den for mode in A_mode}
 
     def to_k(I):
@@ -218,11 +271,48 @@ def interaction(mesh, disp, fr, E, nu, r_in, r_out, state="plane_strain", fields
         out.update(s=np.array([0.5 * L_front]), KI=np.array([mean["KI"]]), KII=np.array([mean["KII"]]),
                    KIII=np.array([mean["KIII"]]))
         return out
-    centres = np.linspace(0.0, L_front, K)
-    width = L_front / (K - 1)
-    vals = [to_k(value(lambda s, c=c: np.clip(1.0 - np.abs(s - c) / width, 0.0, 1.0))) for c in centres]
+    closed = bool(fr.get("closed"))
+    centres = np.linspace(0.0, L_front, K, endpoint=not closed)
+    width = L_front / (K if closed else K - 1)
+
+    def hat(c):
+        def f(s):
+            d = np.abs(s - c)
+            if closed:                                  # round a loop: the hat wraps over the start
+                d = np.minimum(d, L_front - d)
+            return np.clip(1.0 - d / width, 0.0, 1.0)
+        return f
+    vals = [to_k(value(hat(c))) for c in centres]
     out.update(s=centres, KI=np.array([v["KI"] for v in vals]), KII=np.array([v["KII"] for v in vals]),
-               KIII=np.array([v["KIII"] for v in vals]))
+               KIII=np.array([v["KIII"] for v in vals]), width=width)
+    return out
+
+
+def interaction_curved(mesh, disp, fr, E, nu, rings, state="plane_strain", stations=None):
+    """K_I, K_II, K_III along a CURVED front: the interaction integral on two rings, extrapolated linearly to zero ring
+    size. The auxiliary fields of interaction() are the plane-strain near-tip fields of a straight front; on a front
+    with radius of curvature rho they leave an error that grows in proportion to the ring's mean radius / rho (measured
+    on an inclined penny crack, a = 10 mm, bench_crack_mixed_curved 2026-12-11: K_II 6 % low on a ring of mean radius
+    1 mm, 12 % at 1.75 mm, 19 % at 2.5 mm, 25 % at 3.25 mm - linear; K_III and K_I half and a quarter of that). Taking
+    the two rings' values to zero mean radius (first-order Richardson extrapolation) removes that term.
+    rings = ((r_in, r_out), (r_in, r_out)), the first the smaller. Both use the same stations (default: one per larger
+    r_out of front length, 3..15). Returns interaction()'s dict with the extrapolated values and "rings" (the two
+    rings' own results, for the path-dependence they show)."""
+    (a1, b1), (a2, b2) = rings
+    K = stations or int(np.clip(round(fr["length"] / max(b1, b2)), 3, 15))
+    fields = _element_fields(mesh, disp, E, nu)
+    k1 = interaction(mesh, disp, fr, E, nu, a1, b1, state, fields=fields, stations=K)
+    k2 = interaction(mesh, disp, fr, E, nu, a2, b2, state, fields=fields, stations=K)
+    m1, m2 = 0.5 * (a1 + b1), 0.5 * (a2 + b2)
+    if m2 <= m1:
+        raise ValueError("interaction_curved: the second ring must lie further out than the first.")
+    w = m1 / (m2 - m1)
+    out = dict(k1)
+    for key in ("KI", "KII", "KIII"):
+        out[key] = np.asarray(k1[key]) + (np.asarray(k1[key]) - np.asarray(k2[key])) * w
+    for key in ("KI_mean", "KII_mean", "KIII_mean"):
+        out[key] = float(k1[key] + (k1[key] - k2[key]) * w)
+    out["rings"] = (k1, k2)
     return out
 
 
@@ -238,14 +328,16 @@ def face_pairs(mesh, side_a, side_b):
     return na[ok], nb[j[ok]]
 
 
-def correlation(mesh, disp, fr, side_a, side_b, E, nu, r_lo, r_hi, state="plane_strain"):
+def correlation(mesh, disp, fr, side_a, side_b, E, nu, r_lo, r_hi, state="plane_strain", stations=None, width=None):
     """K_I, K_II, K_III (MPa sqrt(mm)) from the crack-face displacement jump behind the front, fitted linearly in r
-    and extrapolated to r = 0. Returns dict(KI, KII, KIII, n)."""
+    and extrapolated to r = 0. Returns dict(KI, KII, KIII, n). With stations (arc lengths along the front) and width:
+    also the same fit per station from the pairs within width / 2 of it along the front - dict "at" with arrays KI,
+    KII, KIII (nan where fewer than 3 pairs) - for a front along which K varies."""
     mu = E / (2 * (1 + nu))
     Ee = E / (1 - nu * nu) if state == "plane_strain" else E
     ia, ib = face_pairs(mesh, side_a, side_b)
     X = mesh.nodes[ia]
-    x1, x2, k, _s = local_coords(fr, X)
+    x1, x2, k, s_at = local_coords(fr, X)
     r = np.abs(x1)
     m = (x1 < 0) & (r > r_lo) & (r < r_hi)
     if m.sum() < 3:
@@ -257,10 +349,22 @@ def correlation(mesh, disp, fr, side_a, side_b, E, nu, r_lo, r_hi, state="plane_
     jump = jump * up[:, None]                                  # upper minus lower
     R = np.stack([fr["seg_l"][k], fr["seg_n"][k], fr["seg_t"][k]], axis=1)
     jl = np.einsum("pij,pj->pi", R, jump)                       # local (sliding, opening, tearing)
-    sq = np.sqrt(r[m] / (2 * np.pi))
-    est = {"KI": jl[m, 1] * Ee / (8 * sq), "KII": jl[m, 0] * Ee / (8 * sq), "KIII": jl[m, 2] * mu / (4 * sq)}
-    out = {name: float(np.polyfit(r[m], v, 1)[1]) for name, v in est.items()}
+    sq = np.sqrt(r / (2 * np.pi))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        est = {"KI": jl[:, 1] * Ee / (8 * sq), "KII": jl[:, 0] * Ee / (8 * sq), "KIII": jl[:, 2] * mu / (4 * sq)}
+    out = {name: float(np.polyfit(r[m], v[m], 1)[1]) for name, v in est.items()}
     out["n"] = int(m.sum())
+    if stations is not None:
+        L = fr["length"]
+        at = {name: [] for name in est}
+        for c in np.atleast_1d(stations):
+            d = np.abs(s_at - c)
+            if fr.get("closed"):
+                d = np.minimum(d, L - d)
+            mm = m & (d < 0.5 * float(width))
+            for name, v in est.items():
+                at[name].append(float(np.polyfit(r[mm], v[mm], 1)[1]) if mm.sum() >= 3 else float("nan"))
+        out["at"] = {name: np.array(v) for name, v in at.items()}
     return out
 
 
@@ -297,5 +401,6 @@ def k_equivalent(KI, KII, theta=None):
     return float(c * (KI * c * c - 1.5 * KII * np.sin(th)))
 
 
-__all__ = ["front_geometry", "local_coords", "aux_fields", "aux_displacement", "interaction", "correlation",
+__all__ = ["front_geometry", "disk_front", "local_coords", "aux_fields", "aux_displacement", "interaction",
+           "interaction_curved", "correlation",
            "face_pairs", "kink_angle", "k_equivalent", "MPA_SQRT_M"]

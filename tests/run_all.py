@@ -212,6 +212,13 @@ CASES = [
      3600),
     ("GUI: harmonic / random vibration - Harmonic panel and PSD, run VERIFIED, response curve, PSD graph, every view, "
      "one-cycle video, report", "tests/gui_smoke_harmonic.py", [], ROOT, 2700),
+    ("Cracks with curved fronts (B15): penny-shaped and elliptical crack given by its size - K_I at every station along "
+     "the front vs the exact solutions (Irwin) on every solver, study VERIFIED", "tests/bench_crack_curved_front.py", [],
+     ROOT, 7200),
+    ("GUI: crack given by its size (penny / elliptical) - panel, refusals, front drawn, run VERIFIED vs Irwin, K_I "
+     "graph along the front, report, growth", "tests/gui_smoke_crack_embedded.py", [], ROOT, 7200),
+    ("Mixed mode along a curved front (B15): inclined penny crack in full, K_I / K_II / K_III round the front vs the "
+     "exact solution (two solvers)", "tests/bench_crack_mixed_curved.py", [], ROOT, 3600),
 ]
 BAD = re.compile(r"\bFAIL\b|NOT VERIFIED|Traceback|SOME FAIL|RUN FAILED|TIMEOUT")
 KEEP = re.compile(r"PASS|FAIL|VERIFIED|verdict|agree|exact|theory|Cd |dp/dz|status|OK\b|summary|ERROR|Error")
