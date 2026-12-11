@@ -151,36 +151,57 @@ if BACKEND == "SciPy":
             return self.u
 
     class _PC:
+        def __init__(self):
+            self.type = "lu"
+
         def setType(self, t):
-            pass
+            self.type = str(t)
 
         def setFactorSolverType(self, t):
             pass
 
     class KSP:
-        """Direct solve (the scripts only ever use preonly + LU)."""
+        """preonly + LU (SuperLU), or cg with a Jacobi preconditioner (for symmetric positive definite matrices that
+        change at every Newton step - the melting solver - where a factorisation per step is the cost)."""
 
         def __init__(self):
             self._lu = None
+            self._A = None
+            self.type = "preonly"
             self._pc = _PC()
+            self.rtol = 1e-12
 
         def create(self, comm=None):
             return self
 
         def setOperators(self, A, P=None):
-            self._lu = _factor(A.A)
+            self._A = A.A
+            self._lu = None if self.type == "cg" else _factor(A.A)
 
         def setType(self, t):
-            pass
+            self.type = str(t)
+
+        def setTolerances(self, rtol=None, atol=None, divtol=None, max_it=None):
+            if rtol:
+                self.rtol = float(rtol)
 
         def getPC(self):
             return self._pc
 
         def solve(self, b, x):
-            x.array[:] = self._lu.solve(b.array)
+            if self.type != "cg":
+                x.array[:] = self._lu.solve(b.array)
+                return
+            d = self._A.diagonal()
+            Minv = spla.LinearOperator(self._A.shape, matvec=lambda v: v / d, dtype=float)
+            sol, info = spla.cg(self._A, b.array, rtol=self.rtol, atol=0.0, M=Minv, maxiter=20 * self._A.shape[0])
+            if info != 0:                       # did not converge: fall back to the direct solve
+                sol = _factor(self._A).solve(b.array)
+            x.array[:] = sol
 
         def destroy(self):
             self._lu = None
+            self._A = None
 
     class _Enum:
         def __init__(self, **kw):

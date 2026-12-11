@@ -560,7 +560,8 @@ class MainWindow(QMainWindow):
             from .dem_ws import engines_available
             if ws.tess is None:
                 return ["the geometry is still loading"]
-            return [] if engines_available() else ["neither LIGGGHTS nor Yade is installed in WSL"]
+            return [] if engines_available() else ["no DEM engine is installed (Windows solver pack: LAMMPS + Kratos "
+                                                   "DEM; WSL: LIGGGHTS + Yade)"]
         if kind == "flow":
             if ws.tess is None:
                 return ["the geometry is still loading"]

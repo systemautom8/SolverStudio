@@ -204,7 +204,8 @@ CASES = [
     ("Impact prescribed velocity drives only the chosen direction (axis and oblique skew frame) on OpenRadioss",
      "tests/bench_impvel_dir.py", [], ROOT, 1800),
     ("DEM particle-wall restitution and friction of their own: rebound, rolling and sliding on an incline, exact, "
-     "LIGGGHTS + Yade", "tests/bench_dem_wall_friction.py", [], ROOT, 1800),
+     "on the program's DEM pair (LAMMPS + Kratos DEM without WSL, LIGGGHTS + Yade in WSL)",
+     "tests/bench_dem_wall_friction.py", [], ROOT, 1800),
     ("Combustion: adiabatic flame temperature on NASA CEA vs Cantera (4 fuels x 5 equivalence ratios, pressure, "
      "preheat); study VERIFIED", "tests/bench_combustion_cea.py", [], ROOT, 600),
     ("Rotor with bearings and speed: whirl frequencies (forward / backward) and critical speeds on own FE and ROSS "
@@ -225,8 +226,9 @@ CASES = [
      "view and graph", "tests/gui_smoke_antenna_types.py", [], ROOT, 7200),
     ("GUI abuse, parametric studies: every panel at minimum / maximum / last choice / nonsense, OK, Run - no crash",
      "tests/gui_abuse_param.py", [], ROOT, 1800),
-    ("DEM on several cores: the settled bed the same on 1 and 4 cores (Yade OpenMP, LIGGGHTS MPI), 2000 beads",
-     "tests/perf_dem_threads.py", ["count=2000", "cores=1,4"], ROOT, 3600),    ("Thermal contact resistance between parts: 1-D series resistances exact (equal and different metals, ~bonded, "
+    ("DEM on several cores: the settled bed the same on 1 and 4 cores (Yade OpenMP, LIGGGHTS MPI), 2000 beads - a "
+     "measurement of the WSL engines (SKIPPED: when WSL is hidden or missing)",
+     "tests/perf_dem_threads.py", ["count=2000", "cores=1,4", "engines=LIGGGHTS,Yade"], ROOT, 3600),    ("Thermal contact resistance between parts: 1-D series resistances exact (equal and different metals, ~bonded, "
      "~insulating) on scikit-fem and CalculiX (*GAP CONDUCTANCE)", "tests/bench_thermal_contact.py", [], ROOT, 1800),
     ("Illumination with polarisation: s and p followed through glass (Stokes / Mueller) on the own tracer and the "
      "Mitsuba light loop vs the exact per-polarisation slab transmission (0, 45, 60 deg) and crossed analysers",

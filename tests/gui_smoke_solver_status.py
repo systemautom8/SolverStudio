@@ -57,7 +57,7 @@ def main():
           f"dialog with {len(rows)} solvers in {dt:.1f} s; pack folder named, WSL switched off; errors {errs[:2]}")
     want_pack = {"CalculiX": "calculix", "FEniCSx (DOLFINx)": "fenicsx", "NEC-2 (PyNEC)": "pynec", "openEMS": "openems",
                  "Geant4 (geant4_pybind)": "geant4", "Kratos DEMApplication": "kratos_dem", "SPlisHSPlasH": "splishsplash",
-                 "OpenFOAM": "openfoam"}
+                 "OpenFOAM": "openfoam", "LAMMPS": "lammps"}
     bad = [n for n, c in want_pack.items() if native.has(c) and not rows.get(n, "").startswith("Windows (solver pack)")]
     built = [n for n in ("Kratos Multiphysics", "scikit-fem", "Elmer", "SU2", "OpenRadioss (OpenCourant)",
                          "Wire method of moments (own)", "1-D FDTD (own)") if rows.get(n) != "Windows (built in)"]

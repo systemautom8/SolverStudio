@@ -570,3 +570,151 @@ B7 reset; no warnings, no crashes.
 **The WSL path still works** (SOLVERSTUDIO_NO_NATIVE=1, i.e. the Windows solver pack ignored): 1 MeV / 5 cm iron,
 20,000 photons - OpenMC + Geant4 (WSL) VERIFIED (70 s); 14.1 MeV neutrons / 10 cm iron, 2,000 neutrons - OpenMC +
 Geant4 (WSL) VERIFIED (88 s); the exact answers then come from xs_lib.py in WSL as before.
+
+
+## 11. Granular (DEM)
+
+(written by the 11. granular work of C1, merged from research_no_wsl_dem.md)
+
+Without WSL the Granular study runs on **LAMMPS** (official Windows build) and **Kratos DEMApplication** (pip wheel in
+the Windows solver pack). They replace LIGGGHTS and Yade slot by slot (modules/dem/run_dem.engines()). Every version,
+URL and constant the code relies on, with the page it was read from (read 2026-12-11).
+
+### 1. LAMMPS, official Windows build (engine 1)
+
+* Download folder <https://download.lammps.org/packages/windows/> - listing (2026-12-11):
+  `LAMMPS-Win10-x64-stable.exe` and `2026-09-30_update1/LAMMPS-Win10-x64-30Sep2026_update1.exe` (also `...-latest.exe`
+  = 13Nov2026). Used: the stable serial build
+  <https://download.lammps.org/packages/windows/2026-09-30_update1/LAMMPS-Win10-x64-30Sep2026_update1.exe>
+  (240,593,939 bytes).
+* Checksum, <https://download.lammps.org/packages/windows/2026-09-30_update1/SHA256SUMS>:
+  "730cb1abe8b397572ef0e3dc3cc3514523ad1aa34f8d858d20998a8bf0897c2b  LAMMPS-Win10-x64-30Sep2026_update1.exe" - the
+  downloaded file has exactly this SHA-256.
+* <https://www.lammps.org/download/windows/>: "pre-compiled Windows installers built with the MinGW64 cross-compiler
+  toolchain on Fedora Linux using the standard LAMMPS sources. The LAMMPS binaries contain most optional packages
+  included in the source distribution. Currently not included are: ADIOS (requires an external library) H5MD ... INTEL
+  ... FENIX ... KIM ... MBX ... ML-PACE ..." (GRANULAR and GRANSURF are not on that list); "All packages are 64-bit, are
+  expected to support only Windows 10 and later, and install at user level."; "packages labeled latest or stable always
+  contain the most recent feature or stable release, respectively."; "The serial (non-MPI) executable additionally does
+  not contain the LATBOLTZ package".
+* No administrator rights: the installer's embedded manifest reads
+  `requestedExecutionLevel level="asInvoker" uiAccess="false"` (read from the .exe). It was not run at all: it is an
+  NSIS archive ("Type = Nsis", 7-Zip 24.09), and only `bin\*`, `LICENSE.txt` and `README.txt` were unpacked with
+  `7z x` into `<pack>\lammps` (the installer deleted afterwards; `ffmpeg.exe` deleted - not needed).
+* `lmp.exe -h` of that build: "Large-scale Atomic/Molecular Massively Parallel Simulator - 30 Sep 2026 - Update 1",
+  "Git info (stable / stable_30Sep2026_update1)", "Compiler: MinGW-w64 64bit 13.0 / GNU C++ 16.2.1 20260819 (Fedora
+  MinGW 16.2.1-1.fc44) with OpenMP 5.2", "MPI v1.0: LAMMPS MPI STUBS for LAMMPS version 30 Sep 2026" (no MPI: one
+  process), "Installed packages:" includes "GRANSURF" and "GRANULAR"; styles listed include `granular` (pair) and
+  `surface/global`, `surface/local`, `wall/gran`, `wall/gran/region` (fix).
+
+#### Contact law used (modules/dem/run_dem.py `LAMMPS`)
+`pair_style granular`, `pair_coeff * * hertz/material E e nu tangential mindlin NULL 1.0 mu damping coeff_restitution`
+and the same for the walls with the wall's e and mu.
+
+* <https://docs.lammps.org/granular_normal_models.html>: "For the hertz/material model, the normal force is given by:
+  F_ne,Hertz/material = 4/3 E_eff R_eff^1/2 delta_ij^3/2 n. Here, E_eff = E = ((1-nu_i^2)/E_i + (1-nu_j^2)/E_j)^-1 is
+  the effective Young's modulus"; "R_eff = R_i R_j/(R_i+R_j) is the effective radius for particles i and j, or set to
+  the radius of the particle in a wall-particle contact." Example syntax there: "pair_coeff * * hertz/material 1.0e8
+  50.0 0.3 tangential mindlin NULL 1.0 0.4 damping viscoelastic" ("Parameters: E, eta_n0 (or e), nu").
+* <https://docs.lammps.org/granular_damping_models.html> (coeff_restitution): "For any other normal model, e.g. the
+  hertz and hertz/material models, the damping coefficient is: eta_n = -2 sqrt(5/6) log(e) / sqrt(pi^2 + (log(e))^2)
+  sqrt(3/2 k_nd m_eff)", with "k_nd = 4/3Ea for a Hertz contact model based on material parameters with a being the
+  contact radius of sqrt(delta R)"; "it accurately reproduces the specified coefficient of restitution for both
+  monodisperse and polydisperse particle pairs." (3/2 k_nd = 2 E_eff sqrt(R delta), so this is the same damping as
+  LIGGGHTS' hertz model.)
+* <https://docs.lammps.org/granular_tangential_models.html>: "F_t = min(mu_t F_n0, ||F_te + F_t,damp||) t"; "eta_t =
+  x_gamma,t eta_n"; for mindlin "F_t = min(mu_t F_n0, ||-k_t a xi + F_t,damp||) t ... To match the Mindlin solution,
+  one should set k_t = 8G_eff, where G_eff is the effective shear modulus given by: G_eff = ((2-nu_i)/G_i +
+  (2-nu_j)/G_j)^-1 ... This can also be achieved by specifying NULL for k_t"; "Several works in the literature use
+  x_gamma,t = 1 (Marshall, Tsuji et al, Silbert et al)" (x_gamma,t = 1 is used here).
+* <https://docs.lammps.org/pair_granular.html>: "If the rolling keyword is not specified, the model defaults to none";
+  "Default: For the pair_coeff settings: damping viscoelastic, rolling none, twisting none" (damping is set explicitly
+  here); "This pair style requires that atoms store per-particle radius, torque, and angular velocity (omega) as defined
+  by the atom_style sphere. This pair style requires you to use the comm_modify vel yes command so that velocities are
+  stored by ghost atoms."
+
+#### Walls (fix surface/global, GRANSURF)
+<https://docs.lammps.org/fix_surface_global.html>:
+* "Added in version 4Jul2026." Syntax: "fix ID group-ID surface/global input args input args ... model args model args
+  ... keyword value ..."; "stl args = stype smol stlfile"; "model args = ptype stype fstyle fstyle-args"; "fstyle =
+  hooke or hooke/history or hertz/history or granular"; "granular args = same syntax for args as pair_coeff command of
+  pair_style granular".
+* "flat value = maxangle ... maximum angle (degrees) between a pair of connected triangles/lines for a flat connection";
+  default "flat = one degree" - two coplanar floor triangles act as one surface (a ball on their shared diagonal is not
+  damped twice, the Yade fault noted in README).
+* "This fix is part of the GRANSURF package. It is only enabled if LAMMPS was built with that package."
+* "The equation for the force between a triangle/line and a particle touching it is the same as the corresponding
+  equation on the pair_style gran/* and pair_style granular doc pages, in the limit of one of the two particles going to
+  infinite radius and mass (flat surface). Specifically, delta = radius - r = overlap of particle with triangle/line,
+  m_eff = mass of particle, and the effective radius of contact = RiRj/Ri+Rj is set to the radius of the particle."
+
+### 2. Kratos DEMApplication 10.4.4 (engine 2)
+
+* PyPI wheels (installed in the Windows solver pack env, Python 3.13): `kratosdemapplication-10.4.4-cp313-cp313-win_amd64.whl`,
+  "Requires-Dist: kratosmultiphysics==10.4.4" (<https://pypi.org/project/KratosDEMApplication/10.4.4/>);
+  `kratosmultiphysics-10.4.4-cp313-cp313-win_amd64.whl`. Kernel banner: "Multi-Physics 10.4."4"--0-Release-x86_64,
+  Compiled for Windows and Python3.13 with MSVC-1929".
+* Contact law DEM_D_Hertz_viscous_Coulomb,
+  <https://raw.githubusercontent.com/KratosMultiphysics/Kratos/v10.4.4/applications/DEMApplication/custom_constitutive/DEM_D_Hertz_viscous_Coulomb_CL.cpp>:
+  "mKn = 2.0 * equiv_young * sqrt_equiv_radius_and_indentation;", "mKt = 4.0 * equiv_shear * mKn / equiv_young;",
+  "return 0.666666666666666666667 * mKn * indentation;" (= 4/3 E* sqrt(R*) d^1.5),
+  "equiv_young = my_young * other_young / (other_young * (1.0 - my_poisson * my_poisson) + my_young * (1.0 -
+  other_poisson * other_poisson))", "equiv_shear = 1.0 / ((2.0 - my_poisson)/my_shear_modulus + (2.0 -
+  other_poisson)/other_shear_modulus)", "equiv_visco_damp_coeff_normal = 2.0 * damping_gamma * sqrt(equiv_mass *
+  mKn);", "MaximumAdmisibleShearForce = normal_contact_force * equiv_friction;"; walls (FEM): "const double
+  effective_radius = my_radius - ini_delta;" and the wall's own YOUNG_MODULUS / POISSON_RATIO.
+* Damping from the restitution, `KratosMultiphysics/DEMApplication/sphere_strategy.py` of the installed 10.4.4 wheel:
+  "elif (type_of_law == 'Hertz'): gamma = self.GammaForHertzThornton(coefficient_of_restitution)"; GammaForHertzThornton:
+  "alpha = e*(h1+e*(h2+...))" with h1 = -6.918798 ... h10 = -1489.915, "return math.sqrt(1.0/(1.0 - (1.0+e)*(1.0+e) *
+  math.exp(alpha)) - 1.0)", and "if e > 0.999: return 0.0" (elastic).
+* Friction: "equiv_friction = equiv_tg_of_dynamic_fri_ang + (equiv_tg_of_static_fri_ang - equiv_tg_of_dynamic_fri_ang)
+  * exp(-equiv_friction_decay_coefficient * ShearRelVel)" - static = dynamic = the study's mu, so a plain Coulomb limit.
+* Input layout (materials, relations per material pair, particles and rigid faces made in code) follows Kratos' own
+  test <https://raw.githubusercontent.com/KratosMultiphysics/Kratos/v10.4.4/applications/DEMApplication/tests/test_DEM_3D_restitution.py>
+  ("translational_scheme.SetTranslationalIntegrationSchemeInProperties(properties, True)", "condition_name =
+  "RigidFace3D3N"") and its materials file
+  <https://raw.githubusercontent.com/KratosMultiphysics/Kratos/v10.4.4/applications/DEMApplication/tests/DEM3D_restitution_tests_files/MaterialsDEM2.json>
+  ("COEFFICIENT_OF_RESTITUTION", "STATIC_FRICTION", "DYNAMIC_FRICTION", "DEM_DISCONTINUUM_CONSTITUTIVE_LAW_NAME":
+  "DEM_D_Hertz_viscous_Coulomb", "material_assignation_table": [["SpheresPart", "mat1"], ["RigidFacePart","mat2"]]).
+  Without the schemes in the properties CreateSphericParticle crashes (access violation) - found 2026-12-11.
+
+### 3. Results with WSL hidden (SOLVERSTUDIO_NO_WSL=1, 2026-12-11)
+
+| Benchmark | LAMMPS 30Sep2026 | Kratos DEM 10.4.4 | Reference |
+|---|---|---|---|
+| D1 Hertz impact e = 1 (tests/bench_dem.py) | contact 1.01439 ms (-0.50 %), Fmax 2.36169 N (-0.00 %), exit 1.00000 / 0.00000 m/s | identical to all digits | Hertz 1.01949 ms, 2.36171 N; exits 1 / 0 |
+| D1 e = 0.5 | exit 0.74997 / 0.25003 m/s | 0.74997 / 0.25003 | 0.75 / 0.25 |
+| D2 ball on the floor, e 0.8 (bench_dem_wall.py) | apex 19.217 mm (+0.09 %) | 19.198 mm (-0.01 %) | e^2 h = 19.200 |
+| D3 1000 beads settle | retained 1000, COM 14.641 mm, 0.01 mm/s, packing 0.577 [84 s] | 1000, 14.623 mm, 0.00 mm/s, 0.567 [860 s] | COM agree 0.12 % (5 %), packing 0.55-0.66 |
+| W1 wall e 0.8, particle e 0.4 (bench_dem_wall_friction.py) | apex 19.217 mm | 19.198 mm | 19.200 |
+| W1 info, wall e 0.5 | 7.434 mm (-0.9 %, e 0.4978) | 7.354 mm (-1.9 %, e 0.4951) | 7.500 (Yade was -4.9 %) |
+| W2 rolls on 30 deg (wall mu 0.5) | a = 3.5036 m/s^2 | 3.5030 | 5/7 g sin 30 = 3.5036 |
+| W3 slides (wall mu 0.05) | 4.4802 | 4.4802 | g (sin 30 - 0.05 cos 30) = 4.4802 |
+| GUI (tests/gui_smoke_dem.py) 400 beads, 0.5 s | COM 5.8782 mm, 400 retained | 6.0346 mm, 400 | VERIFIED (2.6 % / 5 %) |
+| D4 silo, 2500 beads, 2 s (`bench_dem_wall.py d4`) | 1115 out, 573.7 /s, half in 1.060 s [534 s] | 1144 out, 570.2 /s, half in 1.020 s [6349 s] | rates agree 0.6 % (10 %); Beverloo for the hole as meshed 638.0 /s: -10.1 / -10.6 % (25 %) |
+
+D4 finding (2026-12-11): the wall triangulation (run_dem.wall_mesh, few triangles on purpose) makes the 12 mm orifice a
+heptagon of 98.51 mm^2 (area-equivalent diameter 11.199 mm), so the Beverloo reference of the simulated hole is 638.0 /s,
+not the 823.6 /s of the nominal circle the benchmark used before - against which every engine reads far low (LAMMPS
+-30.3 %, Kratos -30.8 %; the old WSL runs of 2026-12-05 re-read from their outputs: LIGGGHTS 651.3, Yade 629.4 /s =
++2.1 / -1.4 % of the meshed-hole value). The benchmark now uses the meshed hole (written in its docstring). The two
+native engines agree with each other within 0.6 %, the two WSL engines within 3.4 %; between the pairs the rate differs
+by ~12 % (LAMMPS with LIGGGHTS-like tangential damping x_gamma,t = 0.936 instead of 1: 553 /s, the same within the
+run-to-run scatter of +-4 %). One difference in the laws (quoted above): LAMMPS and Kratos cap elastic + viscous tangential
+force at mu Fn, LIGGGHTS caps only the elastic part (tangential_model_history.h:
+<https://raw.githubusercontent.com/CFDEMproject/LIGGGHTS-PUBLIC/master/src/tangential_model_history.h> "const double
+Ft_shear = kt * shrmag; ... if (Ft_shear > Ft_friction) {" with the damping "Ft1 -= (gammat*sidata.vtr1)" only in the
+else branch).
+
+The WSL pair on the same day (SOLVERSTUDIO_NO_NATIVE=1, tests/bench_dem.py): LIGGGHTS and Yade give exactly the numbers
+above for LAMMPS and Kratos (contact time / force / exit velocities), i.e. the WSL path still works.
+
+Speed (one core each): LAMMPS ~0.6 us per particle and step, Kratos ~6 us (D3: 84 s vs 860 s). Kratos' OpenMP threads
+made it slower here (400 beads settling, 26,291 steps: 71 s on 1 thread, 78 s on 2; free fall 13 s on 1, 51 s on 4) and
+LAMMPS' Windows build has no MPI, so both run on one core.
+
+### 4. Independence
+LAMMPS (Sandia; GRANULAR rewritten as the granular model framework, walls by GRANSURF) and Kratos (CIMNE; own DEM
+strategy, own FEM-wall contact) share no code. Their damping laws differ (LAMMPS: the LIGGGHTS-type 2 sqrt(5/6) law,
+Kratos: Thornton's fit), which is why only the exit velocities - not the contact time - are compared for a damped
+impact (tests/bench_dem.py, as for LIGGGHTS and Yade before).

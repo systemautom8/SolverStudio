@@ -651,7 +651,7 @@ def phase_change(st, X, tets, tris, tri_face, out):
     import basix.ufl
     import ufl
     from dolfinx import fem, mesh as dmesh
-    from fenicsx_la import assemble_matrix, assemble_vector, set_bc, PETSc
+    from fenicsx_la import assemble_matrix, assemble_vector, set_bc, PETSc, BACKEND
     from scipy.spatial import cKDTree
     tab = np.load(st["_phase"])                                  # per original tet: k, rho cp, rho L, Ts, Tl, has
     if tets.shape[1] == 10:
@@ -735,8 +735,16 @@ def phase_change(st, X, tets, tris, tri_face, out):
     Rf = fem.form(R)
     Jf = fem.form(ufl.derivative(R, T, ufl.TrialFunction(V)))
     ksp = PETSc.KSP().create(MPI.COMM_SELF)
-    ksp.setType("preonly")
-    ksp.getPC().setType("lu")
+    if BACKEND == "SciPy":
+        # Windows build (no PETSc): the Jacobian - lumped capacity and latent heat over dt plus conduction - is
+        # symmetric positive definite and changes at every Newton step; conjugate gradients with a Jacobi
+        # preconditioner avoid a SuperLU factorisation per step (600 steps of the Stefan benchmark ran over an hour)
+        ksp.setType("cg")
+        ksp.getPC().setType("jacobi")
+        ksp.setTolerances(rtol=1e-12)
+    else:
+        ksp.setType("preonly")
+        ksp.getPC().setType("lu")
 
     def apply_held(u):
         for dofs, val in held:

@@ -19,7 +19,9 @@ What goes in (every version and URL is quoted with its source in docs/research_n
                 KratosDEMApplication 10.4.4, pySPlisHSPlasH 3.0.0, and openEMS 0.37.0 / CSXCAD 0.7.0 from the
                 official openEMS package
   openEMS\\      official openEMS v0.37.0 Windows package (MSVC build)
-  geant4-data\\  the twelve Geant4 data sets geant4_pybind 0.1.3 expects (G4NDL 4.7.1, G4EMLOW 8.8, ...)
+  geant4-data\\  the Geant4 data sets geant4_pybind 0.1.3 expects (G4NDL 4.7.1, G4EMLOW 8.8, ...; 10 of 12, 2.0 GB)
+  lammps\\       official LAMMPS 30Sep2026_update1 Windows build (serial, GRANULAR + GRANSURF), unpacked, 201 MB
+  nucdata\\      (with --endf-from) the ENDF/B-VIII.0 subset of OpenMC's HDF5 library the radiation study reads, 35 MB
   openfoam\\     (with --openfoam) ESI OpenFOAM v2412 Windows MinGW build
   manifest.json what the program reads (solverstudio/core/native.py)
 The pack is used in place: copy the folder next to SolverStudio-AllInOne.exe as "SolverStudio-WindowsPack", or to
@@ -67,6 +69,12 @@ G4_DATASETS = [
 # not needed by any SolverStudio study (optical surfaces, crystal channeling): left out to save disk, still declared
 G4_SKIP = ("RealSurface", "G4CHANNELING")
 OPENFOAM_URL = "https://dl.openfoam.com/source/v2412/OpenFOAM-v2412-windows-mingw.exe"
+# official LAMMPS Windows build (serial, GRANULAR + GRANSURF); its manifest is asInvoker, but it is never run: 7-Zip
+# unpacks bin\* from the installer (7-Zip is needed on the build machine only). SHA-256 from the published SHA256SUMS.
+LAMMPS_URL = ("https://download.lammps.org/packages/windows/2026-09-30_update1/"
+              "LAMMPS-Win10-x64-30Sep2026_update1.exe")
+LAMMPS_SHA256 = "730cb1abe8b397572ef0e3dc3cc3514523ad1aa34f8d858d20998a8bf0897c2b"
+SEVEN_ZIP = r"C:\Program Files\7-Zip\7z.exe"
 NOWIN = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 
@@ -168,6 +176,29 @@ def get_openfoam(pack):
     return dst
 
 
+def get_lammps(pack):
+    """LAMMPS for the granular study: bin\\* of the official installer, unpacked (not installed); 240.6 MB download,
+    201 MB unpacked (ffmpeg.exe left out)."""
+    dst = os.path.join(pack, "lammps")
+    if os.path.isfile(os.path.join(dst, "bin", "lmp.exe")):
+        return dst
+    exe = download(LAMMPS_URL, os.path.join(pack, "LAMMPS-installer.exe"))
+    h = hashlib.sha256()
+    with open(exe, "rb") as fh:
+        for b in iter(lambda: fh.read(1 << 20), b""):
+            h.update(b)
+    if h.hexdigest() != LAMMPS_SHA256:
+        os.remove(exe)
+        raise SystemExit("LAMMPS installer: SHA-256 does not match the published SHA256SUMS")
+    subprocess.run([SEVEN_ZIP, "x", "-y", f"-o{dst}", exe, "bin\\*", "LICENSE.txt", "README.txt"], check=True,
+                   creationflags=NOWIN)
+    ff = os.path.join(dst, "bin", "ffmpeg.exe")
+    if os.path.isfile(ff):
+        os.remove(ff)
+    os.remove(exe)
+    return dst
+
+
 def _conda_version(envd, pkg):
     for f in glob.glob(os.path.join(envd, "conda-meta", f"{pkg}-*.json")):
         with open(f, encoding="utf-8") as fh:
@@ -216,6 +247,9 @@ def write_manifest(pack):
                               "source": "PyPI geant4_pybind (win_amd64 wheel) + CERN Geant4 data sets",
                               "datasets": {var: name + ver for name, ver, _f, var, _m in G4_DATASETS},
                               "check": "geant4-data/G4EMLOW8.8"}
+    if os.path.isfile(os.path.join(pack, "lammps", "bin", "lmp.exe")):
+        comp["lammps"] = {"version": "30Sep2026_update1", "path": "lammps/bin/lmp.exe", "home": "lammps",
+                          "source": LAMMPS_URL}
     xs = os.path.join(pack, "nucdata", "endfb-viii.0-hdf5", "cross_sections.xml")
     if os.path.isfile(xs):
         comp["nucdata"] = {"version": "ENDF/B-VIII.0", "path": "nucdata/endfb-viii.0-hdf5/cross_sections.xml",
@@ -253,6 +287,7 @@ def main():
         oe = get_openems(pack, a.openems_from)
         pip_wheels(envd, oe)
         get_geant4_data(pack, a.geant4_from)
+        get_lammps(pack)
         if a.openfoam:
             get_openfoam(pack)
         if a.endf_from:

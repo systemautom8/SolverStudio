@@ -115,6 +115,7 @@ def rows():
         except Exception:  # noqa: BLE001
             pass
     add("OpenFOAM", "Flow (meshing and solving); fluid-structure coupling", of)
+    add("LAMMPS", "Granular (DEM); with Kratos DEM the pair without WSL", _where("lammps"))
     add("Kratos DEMApplication", "Granular (DEM)", _where("kratos_dem"))
     add("LIGGGHTS", "Granular (DEM)", _where(None, "liggghts"))
     add("Yade", "Granular (DEM)", _where(None, "yade"))

@@ -21,6 +21,7 @@ PACK = args[0]
 NAME = args[1] if len(args) > 1 else "SolverStudioPackTest"
 KEEP = "--keep" in sys.argv
 os.environ["SOLVERSTUDIO_WSL_DISTRO"] = NAME
+os.environ["SOLVERSTUDIO_NO_NATIVE"] = "1"      # this tests the Linux pack: a Windows solver pack must not stand in for it
 
 from solverstudio.core import solverpack as sp, wsl  # noqa: E402
 

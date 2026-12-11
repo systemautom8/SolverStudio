@@ -369,6 +369,23 @@ def c_radiation():
 EXTRA["radiation"] = c_radiation
 
 
+def c_dem():
+    """Granular: two equal spheres collide head-on (tests/bench_dem.py D1) on the engines the program picks without WSL -
+    LAMMPS (pack) + Kratos DEM (pack): contact time and peak force against Hertz, exit velocities exact (e = 1 and 0.5)."""
+    from solverstudio.modules.dem import run_dem
+    names = run_dem.engines()
+    argv, sys.argv = sys.argv, sys.argv[:1]          # bench_dem reads its engine list from argv[1]
+    try:
+        ok = c_by_module("dem", "bench_dem", "main")
+    finally:
+        sys.argv = argv
+    return record("dem", ok and len(names) >= 2 and all(n in run_dem.NATIVE_ENGINES for n in names),
+                  f"engines without WSL: {run_dem.engines_text(names)}")
+
+
+EXTRA["dem"] = c_dem
+
+
 def cases():
     c = [("static", c_static), ("frequency", c_frequency), ("buckling", c_buckling), ("thermal", c_thermal),
          ("electric", c_electric), ("nonlinear", c_nonlinear), ("fatigue", c_fatigue), ("composite", c_composite),

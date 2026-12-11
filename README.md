@@ -1001,6 +1001,7 @@ wsl.exe did not exist (the clean-PC test on a PC that has WSL); `SOLVERSTUDIO_NO
 | Radio through a wall | openEMS (pack) + the app's own 1-D FDTD | Meep |
 | Magnetics (coil, core) | FEniCSx (pack) + scikit-fem | GetDP |
 | Free surface (dam break, 2-D) | SPlisHSPlasH 3.0.0 (pack, DFSPH) + SolverStudio's own weakly compressible SPH | DualSPHysics + PySPH (used when the pack is missing) |
+| Granular (DEM) | LAMMPS 30Sep2026 (official Windows build, STL walls by `fix surface/global`) + Kratos DEMApplication 10.4.4 (pack) | LIGGGHTS + Yade (used when the pack is missing) |
 | Radiation: gamma rays (beam, layers, point source) | Geant4 11.4 (pack) + SolverStudio MC (own photon Monte Carlo on the pack's ENDF/B-VIII.0 data) | OpenMC when the pack is missing |
 | Radiation: neutrons | Geant4 alone + the exact uncollided answer: **not cross-checked without WSL** (said so in the study) | OpenMC (Linux only) |
 
@@ -1019,6 +1020,14 @@ wsl.exe did not exist (the clean-PC test on a PC that has WSL); `SOLVERSTUDIO_NO
   far wall reached at 0.6580 / 0.6594 s (0.21 %); against Martin & Moyce (1952) Table 2 worst 2.9 % / 3.4 % (10 %).
   SPlisHSPlasH needs its water to start three particle radii from the walls, so the column is placed one spacing in,
   settled in a closed box for 1.2 s and then released (the experiment's gate). `tests/gui_smoke_sph_native.py` N1-N7.
+* Granular (DEM) on LAMMPS + Kratos DEM, WSL hidden: `bench_dem.py` D1 contact 1.01439 ms (Hertz 1.01949, -0.50 %),
+  peak force 2.36169 N (2.36171), exit velocities exact for e = 1 and 0.5 on both; `bench_dem_wall.py` D2 apex 19.217 /
+  19.198 mm (19.200), D3 1000 beads kept, centres of mass 0.12 % apart; `bench_dem_wall_friction.py` rolling 3.5036 /
+  3.5030 and sliding 4.4802 / 4.4802 m/s^2 (exact 3.5036, 4.4802); `gui_smoke_dem.py` VERIFIED. Silo D4
+  (`bench_dem_wall.py d4`): rates 573.7 / 570.2 per s, within 0.6 % of each other; its Beverloo reference is now taken
+  for the outlet as meshed (a 12 mm hole becomes a 98.51 mm^2 heptagon, 638.0 per s instead of 823.6 - the old
+  LIGGGHTS / Yade rates read +2.1 / -1.4 % against it). Kratos DEM is about ten times slower than LAMMPS (1000 beads,
+  1 s: 15-20 min against 1.5 min) - for C2.
 * Radiation (`tests/bench_radiation_own_mc.py`, new; `bench_radiation_b9.py`; `bench_systems.py` G1-G2), WSL hidden:
   G1 1 MeV, 5 cm iron VERIFIED - uncollided 0.094365 (own MC) / 0.094995 (Geant4) vs 0.094398 exact, totals 0.2922 /
   0.2941; G2 20 cm water 0.24360 / 0.24325 vs 0.243071; L1 three layers own MC 0.122570 vs 0.122564 exact; point source
