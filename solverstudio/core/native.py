@@ -40,8 +40,10 @@ LABELS = {
     "pynec": ("NEC-2 (PyNEC)", "Antennas"),
     "openems": ("openEMS", "Radio through a wall; antennas (reference)"),
     "geant4": ("Geant4 (geant4_pybind)", "Radiation shielding"),
+    "nucdata": ("ENDF/B-VIII.0 data (subset of OpenMC's HDF5 library)",
+                "Radiation: exact answers; SolverStudio's own photon Monte Carlo"),
     "kratos_dem": ("Kratos DEMApplication", "Granular (DEM)"),
-    "splishsplash": ("SPlisHSPlasH", "Free surface (SPH)"),
+    "splishsplash": ("SPlisHSPlasH", "Free surface (SPH); with SolverStudio's own SPH the pair without WSL"),
     "openfoam": ("OpenFOAM (ESI, Windows)", "Flow"),
     "lammps": ("LAMMPS", "Granular (DEM)"),
 }
@@ -162,8 +164,10 @@ def env(extra=None) -> dict:
         e["PATH"] = os.pathsep.join(dirs + [e.get("PATH", "")])
         e["CONDA_PREFIX"] = envd
         e["I_MPI_FABRICS"] = "shm"                # Intel MPI (DOLFINx's MPI): one process, no process manager
-        e["XDG_CACHE_HOME"] = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "SolverStudio",
-                                           "cache")
+        # FEniCSx keeps its compiled forms in <XDG_CACHE_HOME>\fenics; SOLVERSTUDIO_JIT_CACHE gives another folder
+        # (the relocation test compiles every form afresh)
+        e["XDG_CACHE_HOME"] = os.environ.get("SOLVERSTUDIO_JIT_CACHE") or os.path.join(
+            os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "SolverStudio", "cache")
         g4 = component("geant4")
         if g4 and g4.get("data"):
             e["GEANT4_DATA_DIR"] = g4["data"]

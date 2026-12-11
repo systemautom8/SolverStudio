@@ -6,6 +6,9 @@
                               of downloading them from CERN
     --openems-from <folder>   use this unpacked official openEMS Windows package instead of downloading it
     --openfoam                also install ESI OpenFOAM v2412 for Windows (official MinGW build, user mode)
+    --endf-from <folder>      make the ENDF/B-VIII.0 subset (radiation/endf_subset.py, 35 MB) from an unpacked
+                              official OpenMC HDF5 library (https://openmc.org/data/; e.g. WSL's ~/nucdata copy - HDF5
+                              cannot open \\\\wsl.localhost paths, so copy the folder to a Windows path first)
     --manifest-only           only (re)write manifest.json from what the folder holds
 
 What goes in (every version and URL is quoted with its source in docs/research_no_wsl.md):
@@ -213,6 +216,10 @@ def write_manifest(pack):
                               "source": "PyPI geant4_pybind (win_amd64 wheel) + CERN Geant4 data sets",
                               "datasets": {var: name + ver for name, ver, _f, var, _m in G4_DATASETS},
                               "check": "geant4-data/G4EMLOW8.8"}
+    xs = os.path.join(pack, "nucdata", "endfb-viii.0-hdf5", "cross_sections.xml")
+    if os.path.isfile(xs):
+        comp["nucdata"] = {"version": "ENDF/B-VIII.0", "path": "nucdata/endfb-viii.0-hdf5/cross_sections.xml",
+                           "source": "https://openmc.org/data/ (subset: solverstudio/modules/radiation/endf_subset.py)"}
     oe = os.path.join(pack, "openEMS", "openEMS.exe")
     if os.path.isfile(oe):
         comp["openems"] = {"version": _pip_version(envd, "openEMS") or "0.37.0", "path": "openEMS/openEMS.exe",
@@ -236,6 +243,7 @@ def main():
     ap.add_argument("--geant4-from")
     ap.add_argument("--openems-from")
     ap.add_argument("--openfoam", action="store_true")
+    ap.add_argument("--endf-from")
     ap.add_argument("--manifest-only", action="store_true")
     a = ap.parse_args()
     pack = os.path.abspath(a.pack)
@@ -247,6 +255,10 @@ def main():
         get_geant4_data(pack, a.geant4_from)
         if a.openfoam:
             get_openfoam(pack)
+        if a.endf_from:
+            sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            from solverstudio.modules.radiation import endf_subset
+            endf_subset.main(a.endf_from, os.path.join(pack, "nucdata", "endfb-viii.0-hdf5"))
     write_manifest(pack)
 
 

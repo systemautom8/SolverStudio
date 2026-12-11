@@ -495,6 +495,9 @@ program file cannot exceed 4 GB. On a PC without that WSL set-up the all-in-one 
 Kratos + scikit-fem (still two independent solvers), Impact on OpenRadioss + the built-in explicit solver, and the
 SU2 half of Flow only - so Flow, Granular and Free-surface studies need WSL. On this PC the exe uses the WSL solvers
 that are installed, as before. `packaging\selftest_bundle.py` tests an unpacked package with WSL switched off.
+**Since 2026-12-11** the Windows solver pack replaces that: a folder `SolverStudio-WindowsPack` next to the exe gives
+every study type its two Windows-native solvers (see "no WSL dependency" below);
+`packaging\selftest_bundle.py <pkg> <scratch> <pack>` tests the package together with a pack.
 
 ### Still not built after 2026-12-08
 Turbulence models for gas flow; a second solver that confirms viscous-gas wall friction; crack growth for curved
@@ -965,6 +968,90 @@ compared with the exact answer for the nuclear data it loads (sources and deriva
   7.76 / 7.75, published 7.68) and within 3 % at 7 mfp. 2 MeV, 5 cm lead: totals 0.16216 / 0.16223 (+0.04 %; -2.8 %
   before the positron fix). `tests/gui_smoke_radiation_b9.py`: the
   Source and Shield panels, refusals, a neutron, a gamma and a point-source run VERIFIED, every view and graph, report.
+
+## Added 2026-12-11: no WSL dependency (close-out C1)
+
+Every study type now runs on a Windows PC without WSL, still checked by two independent solvers (or one solver and
+the exact answer of every scored output) - with one exception, neutron shielding, which runs on Geant4 alone without
+WSL and says so (see "What still needs WSL"). The solvers that used to need WSL come from the **Windows solver pack**, or
+are replaced by a Windows-native second solver where no Windows build exists. With WSL present nothing is lost: a
+solver with a Windows build runs from the pack, and the Linux-only codes (Meep, GetDP, OpenMC, LIGGGHTS, Yade,
+DualSPHysics, PySPH) still join as extra cross-checks.
+
+### The Windows solver pack
+`packaging/build_windows_pack.py <folder>` builds it without administrator rights: a conda-forge (win-64) environment
+made with micromamba - Python 3.13, FEniCSx (DOLFINx 0.11.0), CalculiX 2.24, GCC 16 (MinGW-w64; FEniCSx compiles its
+forms with it), SciPy - plus Windows wheels from PyPI (PyNEC 2.4.1 = NEC-2, geant4_pybind 0.1.3 = Geant4 11.4, Kratos
+10.4.4 with DEMApplication, pySPlisHSPlasH 3.0.0), the official openEMS 0.37.0 package, the Geant4 data sets, ESI
+OpenFOAM v2412 for Windows and the other parts listed below; a `manifest.json` says what is inside. The program
+(`solverstudio/core/native.py`) looks for it in `SolverStudio-WindowsPack` next to `SolverStudio-AllInOne.exe`, in
+`%LOCALAPPDATA%\SolverStudio\native`, or where `SOLVERSTUDIO_NATIVE_PACK` points. It is used in place - copy the
+folder, nothing is installed. **Help > Solvers and verification status** lists every solver and where it runs on this
+PC: built in, Windows solver pack, WSL, or not installed. `SOLVERSTUDIO_NO_WSL=1` makes the program behave as if
+wsl.exe did not exist (the clean-PC test on a PC that has WSL); `SOLVERSTUDIO_NO_NATIVE=1` ignores the pack.
+
+### Which solvers run without WSL
+| Study type | Without WSL | With WSL also |
+|---|---|---|
+| Static, frequency, fatigue, thermal, electric | Kratos, scikit-fem, Elmer + CalculiX 2.24 and FEniCSx 0.11 (pack) | - |
+| Buckling, acoustics, RF cavity, piezo, melting | scikit-fem + FEniCSx (pack) | - |
+| Nonlinear, contact, creep, dynamics, harmonic, hexahedra, laminates, cracks | CalculiX / FEniCSx (pack) with scikit-fem / Kratos as before | - |
+| Antennas: dipole, monopole, Yagi-Uda | NEC-2 (pack) + the app's own wire method of moments | Meep (dipole, monopole) |
+| Antennas: small loop | NEC-2 (pack) + the exact radiation resistance | - |
+| Radio through a wall | openEMS (pack) + the app's own 1-D FDTD | Meep |
+| Magnetics (coil, core) | FEniCSx (pack) + scikit-fem | GetDP |
+| Free surface (dam break, 2-D) | SPlisHSPlasH 3.0.0 (pack, DFSPH) + SolverStudio's own weakly compressible SPH | DualSPHysics + PySPH (used when the pack is missing) |
+| Radiation: gamma rays (beam, layers, point source) | Geant4 11.4 (pack) + SolverStudio MC (own photon Monte Carlo on the pack's ENDF/B-VIII.0 data) | OpenMC when the pack is missing |
+| Radiation: neutrons | Geant4 alone + the exact uncollided answer: **not cross-checked without WSL** (said so in the study) | OpenMC (Linux only) |
+
+### Numbers with WSL hidden
+* `tests/bench_no_wsl.py` (new, in Run All): one exact case per study type, WSL hidden, every verdict VERIFIED - see
+  the plan's status table for the full list.
+* `tests/bench_structural.py`: CalculiX 2.24 and FEniCSx 0.11 on Windows give the WSL builds' numbers: tip 0.19996 mm,
+  f1 813.3 Hz, buckling 41.004, heat 5.0000 W.
+* `tests/bench_antennas.py` A1-A5 ALL PASS: NEC-2 manual example 82.6967 + j46.3023 ohm (WSL: the same); monopole NEC-2
+  270.93 MHz / own MoM 276.40 (1.98 %, tolerance 3 %), R 36.35 / 37.40 ohm; loop within 0.005 % of exact; Yagi 9.308 /
+  9.337 dBi.
+* `tests/bench_rf_wall.py` ALL PASS on openEMS + own FDTD: 14.596 / 14.580 dB (exact 14.571), 3.342 / 3.304 (3.304),
+  0.910 / 0.915 (0.916), 2.526 / 2.534 (2.542).
+* Magnetics: FEniCSx and scikit-fem 19.67178 mT at the centre (exact 19.69085), 8.15249 at the probe (8.15458).
+* `tests/bench_sph.py` ALL PASS on SPlisHSPlasH + SolverStudio SPH: surge fronts agree within 1.25 % (tolerance 5 %),
+  far wall reached at 0.6580 / 0.6594 s (0.21 %); against Martin & Moyce (1952) Table 2 worst 2.9 % / 3.4 % (10 %).
+  SPlisHSPlasH needs its water to start three particle radii from the walls, so the column is placed one spacing in,
+  settled in a closed box for 1.2 s and then released (the experiment's gate). `tests/gui_smoke_sph_native.py` N1-N7.
+* Radiation (`tests/bench_radiation_own_mc.py`, new; `bench_radiation_b9.py`; `bench_systems.py` G1-G2), WSL hidden:
+  G1 1 MeV, 5 cm iron VERIFIED - uncollided 0.094365 (own MC) / 0.094995 (Geant4) vs 0.094398 exact, totals 0.2922 /
+  0.2941; G2 20 cm water 0.24360 / 0.24325 vs 0.243071; L1 three layers own MC 0.122570 vs 0.122564 exact; point source
+  exposure buildup in water 2.085 / 3.639 / 7.724 at 1 / 2 / 4 mfp (NUREG/CR-5740 2.08 / 3.62 / 7.68), iron and lead
+  likewise within 3 % - every gamma case VERIFIED. Neutrons N1-N4, L2: Geant4's uncollided within 0.02-0.52 % of the
+  exact answer for its own data (G4NDL), each study honestly "not cross-checked". The own Monte Carlo follows OpenMC's
+  published photon physics (coherent and incoherent scattering with form factors / scattering functions,
+  photoelectric absorption with atomic relaxation, pair production, no Doppler broadening) and reads the same
+  ENDF/B-VIII.0 files (a 35 MB subset in the pack, read with h5py - equal to OpenMC's Python API to 3e-16); against
+  OpenMC itself (WSL, 2-8 million histories) it agrees within 0.3 % except lead buildup, 0.2-0.4 % low (unexplained,
+  well inside the 3 % tolerance). Geant4 natively gives the WSL run's numbers to the last digit.
+
+### Found on the way
+* **FEniCSx for Windows needs a C compiler** (FFCx builds every form with CFFI; the conda package expects Visual
+  Studio). The pack carries GCC and `structural/ss_jit.py` points CFFI at it. DOLFINx itself is built with Microsoft's
+  compiler, which defines `__STDC_NO_COMPLEX__`: GCC must be told the same, otherwise its form structs have two more
+  pointers and DOLFINx reads the geometry hash from the wrong place ("geometry element does not match mesh geometry").
+* **DOLFINx for Windows has no PETSc**: `structural/fenicsx_la.py` gives the scripts the same small interface with
+  DOLFINx's own matrices, SciPy's SuperLU and ARPACK. ARPACK's tolerance is set to 1e-10 (relative): at 1e-14 the
+  Maxwell cavity, whose gradient null space lies next to the shift, ran for minutes; more pairs are asked for until
+  enough physical modes are among them (TE101 8.2439 GHz, worst of five modes 0.014 %).
+* **Intel MPI** (DOLFINx's MPI on Windows) does not start a lone process without `I_MPI_FABRICS=shm`.
+* **A fat dipole's feed**: the own wire method of moments with a zero-width gap puts the default dipole's resonance
+  2.2 % above NEC-2 and Meep; a uniform field over a gap one wire diameter wide brings it to 1.3 % (NEC-2 feeds over its
+  23.8 mm source segment, Meep over a 5 mm gap).
+
+### What still needs WSL
+Nothing to run a study. One cross-check: **neutron shielding** - its second code, OpenMC, exists for Linux only, so
+without WSL a neutron study runs on Geant4 alone and says it is not cross-checked (its uncollided transmission is still
+checked against the exact answer); an own neutron transport code good to 3 % at 14 MeV (inelastic, (n,2n), correlated
+energy-angle data) was not built. Otherwise WSL adds the Linux-only codes as extra cross-checks only: Meep (no Windows
+build), GetDP (its Windows binaries are on getdp.info only, which refused every connection on 2026-12-11), OpenMC,
+LIGGGHTS and Yade, DualSPHysics (the Windows executable is behind a registration form) and PySPH (compiles at run time).
 
 ### Source on GitHub
 The program's source (no Python environment, no test outputs) is in a private GitHub repository; the work still to

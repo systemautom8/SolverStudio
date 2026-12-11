@@ -552,7 +552,8 @@ class MainWindow(QMainWindow):
             except ValueError as e:
                 return [str(e)]
             from ..modules.sph import core as sph_core
-            return [] if sph_core.available() else ["neither DualSPHysics nor PySPH is installed in WSL"]
+            return [] if sph_core.plan() else ["no free-surface engine is installed (Windows solver pack: SPlisHSPlasH "
+                                               "+ SolverStudio SPH; WSL: DualSPHysics + PySPH)"]
         if getattr(ws, "study", None) is None:
             return ["no study in this tab"]
         if kind == "dem":

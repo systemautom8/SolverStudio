@@ -177,7 +177,8 @@ CASES = [
      "exact beam fluence", "tests/gui_smoke_radiation_actual.py", [], ROOT, 3600),
     ("Radiation B9: 14.1 MeV neutrons through water / polyethylene / iron / lead vs exp(-Sigma_t x) (ENDF/B-VIII.0; "
      "Geant4 G4NDL library difference measured), slabs of three layers (gamma + neutron), 1 MeV point source: exact "
-     "uncollided flux and NUREG/CR-5740 buildup (OpenMC + Geant4)", "tests/bench_radiation_b9.py", [], ROOT, 10800),
+     "uncollided flux and NUREG/CR-5740 buildup (Geant4 + OpenMC under WSL, or SolverStudio MC for gamma rays "
+     "without WSL)", "tests/bench_radiation_b9.py", [], ROOT, 10800),
     ("GUI: radiation B9 - particle and source choices, up to three layers, neutron / gamma / point-source runs VERIFIED, "
      "refusals, views, graphs, exports", "tests/gui_smoke_radiation_b9.py", [], ROOT, 3600),
     ("Johnson-Cook on OpenRadioss vs its exact formulas: failure strain at three stress states (sign of sigma*), rate "
@@ -236,6 +237,15 @@ CASES = [
      "inverse-square law cell by cell on both tracers", "tests/bench_illum_ies.py", [], ROOT, 3600),
     ("Illumination on curved targets: black sphere (triangle solid angles), integrating sphere Phi/(1-rho), dome under "
      "a parallel beam (projected area) on both tracers", "tests/bench_illum_curved.py", [], ROOT, 3600),
+    ("Free surface without WSL: SPlisHSPlasH + SolverStudio SPH in the study's tab (GUI)", "tests/gui_smoke_sph_native.py",
+     [], ROOT, 3600),
+    ("Radiation: SolverStudio's own photon Monte Carlo and the native ENDF/B-VIII.0 / G4NDL reading (C1) - data = "
+     "OpenMC's API to 1e-15, samplers vs exact distributions, uncollided / buildup vs exact and NUREG/CR-5740",
+     "tests/bench_radiation_own_mc.py", [], ROOT, 1800),
+    ("No WSL (C1): every study type with WSL hidden on the Windows solver pack - one exact case each, VERIFIED by two "
+     "independent solvers (or one solver + the exact answer of every output)", "tests/bench_no_wsl.py", [], ROOT, 14400),
+    ("GUI: Help > Solvers - where each solver runs (built in, Windows solver pack, WSL); no Linux-pack prompt when the "
+     "Windows pack is there", "tests/gui_smoke_solver_status.py", [], ROOT, 900),
 ]
 BAD = re.compile(r"\bFAIL\b|NOT VERIFIED|Traceback|SOME FAIL|RUN FAILED|TIMEOUT")
 KEEP = re.compile(r"PASS|FAIL|VERIFIED|verdict|agree|exact|theory|Cd |dp/dz|status|OK\b|summary|ERROR|Error")

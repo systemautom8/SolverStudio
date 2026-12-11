@@ -128,7 +128,14 @@ def rows():
     add("1-D FDTD (own)", "Radio through a wall: second solver", BUILTIN)
     add("GetDP", "Magnetics", _where(None, "getdp"))
     add("Geant4 (geant4_pybind)", "Radiation shielding", _where("geant4", "geant4"))
-    add("OpenMC", "Radiation shielding", _where(None, "openmc"))
+    try:
+        from ..modules.systems import domains as D
+        own = BUILTIN + " + ENDF/B-VIII.0 data of the solver pack" if D.rad_own_available() else \
+            MISSING + " - needs the Windows solver pack (its ENDF/B-VIII.0 data)"
+    except Exception:  # noqa: BLE001
+        own = MISSING
+    add("SolverStudio MC (own photon Monte Carlo)", "Radiation shielding: gamma rays, second code without WSL", own)
+    add("OpenMC", "Radiation shielding (the second neutron code)", _where(None, "openmc"))
     add("Mitsuba 3", "Illumination: second light tracer", BUILTIN if _mod("mitsuba") else MISSING)
     add("Light tracer (own)", "Illumination", BUILTIN)
     add("Cantera + NASA CEA", "Combustion", BUILTIN if _mod("cantera") and _mod("cea") else MISSING)
