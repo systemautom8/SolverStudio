@@ -200,8 +200,13 @@ def c1(size=None):
                        (x / 3250) ** 2 + (y / 2750) ** 2 > 0.98)
     st.loads = [model.Load("pressure", outer, -10.0)]
     res = solve_all(st, m)
-    ids = at_point(m, (2000, 0, 25), 26.0)
-    ids = ids[np.abs(m.nodes[ids, 1]) < 1e-6]
+    # point D = (2000, 0): a vertex of the quarter model (inner ellipse meets the symmetry plane) - the nodes on the
+    # edge through it, across the thickness (plane stress: the same at every z). A sphere of 26 mm around D (as on the
+    # uniform 40 mm mesh) takes in points along the edge on the refined mesh, where sigma_yy is lower.
+    ids = np.nonzero((np.abs(m.nodes[:, 0] - 2000.0) < 1e-3) & (np.abs(m.nodes[:, 1]) < 1e-3))[0]
+    assert len(ids) >= 2, "no mesh nodes on the edge through D"
+    print(f"   LE1 point D: {len(ids)} nodes on the edge through it, z {m.nodes[ids, 2].min():g} to "
+          f"{m.nodes[ids, 2].max():g} mm", flush=True)
     vals = {n: (float(tensor(st, m, r)[ids, 1, 1].mean()) if not isinstance(r, Exception) else r) for n, r in res.items()}
     return report("C1", 92.7, "MPa", vals, 0.03, "COMSOL 92.7, Abaqus CPS8 92.81, Fusion 92.83, Ansys 93.03, "
                   "Altair Tetra10 95.28", "NAFEMS LE1 sigma_yy at D")
