@@ -1,4 +1,6 @@
-"""GUI smoke test for the DEM workspace: box hopper with an outlet face, both engines, verdict, animation."""
+"""GUI smoke test for the DEM workspace: box hopper with an outlet face, both engines, verdict, animation. The engines
+are the program's own pair (run_dem.engines(): LAMMPS + Kratos DEM from the Windows solver pack, else LIGGGHTS + Yade
+in WSL); the tree and the banner must name that pair and say where it runs."""
 import os
 import sys
 import time
@@ -8,7 +10,7 @@ from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 from solverstudio.gui import main as gm, dem_ws as dw  # noqa: E402
-from solverstudio.modules.dem import model as dm  # noqa: E402
+from solverstudio.modules.dem import model as dm, run_dem  # noqa: E402
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_out", "gui_dem")
 
@@ -57,8 +59,15 @@ def main():
         rp.slider.setValue(k)
         app.processEvents()
         w.grab().save(os.path.join(OUT, f"frame_{k:03d}.png"))
-    print("GUI DEM SMOKE", "OK" if status == "verified" else "NOT VERIFIED")
-    return 0 if status == "verified" else 1
+    pair = run_dem.engines_text()
+    tree = [ws.tree.topLevelItem(0).child(i).text(0) for i in range(ws.tree.topLevelItem(0).childCount())]
+    named = (all(any(n.startswith(e) for n in names) for e in run_dem.engines()) and pair in rp.ban.text()
+             and any(t == f"Engines: {pair}" for t in tree))
+    print(f"engines {pair}: run {names}; tree {[t for t in tree if t.startswith('Engines')]}; banner names the pair: "
+          f"{pair in rp.ban.text()}  {'PASS' if named else 'FAIL'}")
+    good = status == "verified" and named
+    print("GUI DEM SMOKE", "OK" if good else "NOT VERIFIED" if status != "verified" else "ENGINES NOT NAMED")
+    return 0 if good else 1
 
 
 if __name__ == "__main__":

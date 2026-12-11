@@ -7,6 +7,9 @@ end up elsewhere, so 'identical answers' means the bed: centre of mass height wi
 same engine), every bead retained, nearly at rest. Prints the measured times - dem_threads() is set from them.
 
     python tests/perf_dem_threads.py [count=10000] [cores=1,2,4] [engines=LIGGGHTS,Yade]
+
+Without engines= it runs the two the program uses (run_dem.engines(): LAMMPS + Kratos DEM from the Windows solver pack,
+else LIGGGHTS + Yade in WSL); LAMMPS' Windows build has no MPI, so it runs on one core whatever is asked.
 """
 import os
 import sys
@@ -25,7 +28,12 @@ def main():
     args = dict(a.split("=", 1) for a in sys.argv[1:] if "=" in a)
     count = int(args.get("count", 10000))
     cores = [int(x) for x in args.get("cores", "1,2,4").split(",")]
-    engines = [e for e in args.get("engines", "LIGGGHTS,Yade").split(",") if e]
+    engines = [e for e in args.get("engines", "").split(",") if e] or run_dem.engines()
+    missing = [e for e in engines if not run_dem.engine_available(e)]
+    if missing or not engines:
+        print(f"SKIPPED: {', '.join(missing) or 'no DEM engine'} not available on this PC (WSL hidden or not "
+              f"installed) - the multi-core measurement needs them")
+        return True
     geo = {"kind": "box", "path": "", "dims": {"x": 60, "y": 60, "z": 150}, "scale_to_mm": 1.0}
     surf = mesher.run_mesher(geo, "tess", 1.0, 0.3, os.path.join(OUT, "geo"))
     rho, E, nu, e, mu = dm.MATERIALS["Glass beads"]
@@ -55,9 +63,10 @@ def main():
             print(f"   {eng} {n} cores vs {cores[0]}: speed-up {t1 / tn:.2f}x, bed height {dz * 100:+.3f} %  "
                   f"{'ok' if good else 'FAIL'}", flush=True)
     if len(engines) == 2:
-        zl = rows[("LIGGGHTS", cores[0])][1]["centre of mass height (mm)"]
-        zy = rows[("Yade", cores[0])][1]["centre of mass height (mm)"]
-        print(f"LIGGGHTS vs Yade bed height (1 core): {zl:.3f} / {zy:.3f} mm ({(zy / zl - 1) * 100:+.2f} %)", flush=True)
+        zl = rows[(engines[0], cores[0])][1]["centre of mass height (mm)"]
+        zy = rows[(engines[1], cores[0])][1]["centre of mass height (mm)"]
+        print(f"{engines[0]} vs {engines[1]} bed height ({cores[0]} core): {zl:.3f} / {zy:.3f} mm "
+              f"({(zy / zl - 1) * 100:+.2f} %)", flush=True)
     print("ALL PASS" if ok else "SOME FAIL")
     return ok
 
