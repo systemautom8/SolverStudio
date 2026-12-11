@@ -20,7 +20,8 @@ for f in files:
 print(f"{len(files)} files compiled, {bad} with errors")
 WSL_ONLY = ("fenicsx_wsl", "fenicsx_nl", "fenicsx_axi", "getdp_axi", "pysph_case", "meep_dipole", "nec_dipole", "openems_dipole",
             "openmc_slab", "geant4_slab", "meep_wall", "openems_wall",
-            "openmc_point", "geant4_point", "xs_lib")    # run inside WSL with their own interpreters
+            "openmc_point", "geant4_point", "xs_lib",
+            "nec_antenna", "meep_monopole")    # run inside WSL with their own interpreters
 mods = []
 for f in glob.glob("solverstudio/**/*.py", recursive=True):
     m = f[:-3].replace(os.sep, ".").replace("/", ".")
