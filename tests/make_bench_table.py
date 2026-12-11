@@ -12,7 +12,13 @@ for f in sorted(glob.glob(os.path.join(root, "tests", "_out", "commercial", "res
     for r in json.load(open(f, encoding="utf-8")):
         rows[(r["case"], r["label"])] = r                        # later files replace older rows
 lines = ["| Case | Quantity | Target | This app (error) | Published by | Result |", "|---|---|---|---|---|---|"]
-for (case, label), r in sorted(rows.items(), key=lambda kv: (kv[0][0][:2], kv[0][0])):
+def natural(case):
+    """'C8.10' after 'C8.9': digits compared as numbers."""
+    import re
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", case)]
+
+
+for (case, label), r in sorted(rows.items(), key=lambda kv: natural(kv[0][0])):
     app = ", ".join(f"{k} {v:.5g} ({r['error_pct'][k]:+.2f} %)" for k, v in r["app"].items())
     lines.append(f"| {case} | {label} | {r['target']:g} {r['unit']} | {app} | {r['vendors']} | "
                  f"{'PASS' if r['pass'] else '**FAIL**'} |")

@@ -151,8 +151,11 @@ def main():
               and "2 engine(s)" in rows["Q beads"][2], rows["Q beads"][2])
         check("granular failure listed, queue went on", rows["Q beads broken"][1] == "failed"
               and "deliberate failure" in rows["Q beads broken"][2] and not getattr(dems[1], "_quiet", False))
-        check("free surface verified", rows["Tank 1"][1] == "VERIFIED" and "VERIFIED" in sphs[0].ban.text()
-              and "UNVERIFIED" not in sphs[0].ban.text(), rows["Tank 1"][2])
+        # the banner lives on the results panel of a parametric tab
+        rp_ = getattr(sphs[0], "results_panel", None)
+        ban = rp_.ban.text() if rp_ is not None else str(getattr(sphs[0], "outcome", ""))
+        check("free surface verified", rows["Tank 1"][1] == "VERIFIED" and "VERIFIED" in ban
+              and "UNVERIFIED" not in ban, rows["Tank 1"][2])
         check("oversize water block listed, not run", rows["Tank 2"][1] == "not run" and "fit inside" in rows["Tank 2"][2])
         check("structural study still runs in the mixed queue", rows["Q static"][1] == "VERIFIED")
     check("no pop-ups and no questions during the queue", not msgs and not asked, str(msgs)[:300] + str(asked)[:200])

@@ -115,30 +115,41 @@ def main():
     check("click in probe mode", ws.viewer.probe_mode and len(rp.probes) == n0 + 1 and rp.probes[0] == n_tip,
           f"{len(rp.probes)} probes (the tip was already probed)")
     rp.probe_btn.setChecked(False)
-    # section view
-    full = None
+    # section view: the viewer's own tool since 2026-12 (the same in every study type) - VTK clipping planes on every
+    # result actor, a cut face, the plane measured in the shown model's bounds
+    import vtk
+    vw = ws.viewer
+
+    def clipped():
+        n_c = n_all = 0
+        for nm, a in vw.renderer.actors.items():
+            if isinstance(a, vtk.vtkActor) and a.GetMapper() is not None and not str(nm).startswith(
+                    ("sec_cap", "minmax", "probes", "cut")):
+                n_all += 1
+                cp = a.GetMapper().GetClippingPlanes()
+                n_c += int(cp is not None and cp.GetNumberOfItems() > 0)
+        return n_c, n_all
     good, detail = True, []
     for i in range(rp.field.count()):
         rp.field.setCurrentIndex(i)
         rp.section.setChecked(False)
         app.processEvents()
-        full = len(rp._plot["Pd"])
+        off_c, _ = clipped()
         rp.section.setChecked(True)
+        app.processEvents()
+        good &= vw.section is not None and off_c == 0
         for ax in range(3):
-            rp.sec_axis.setCurrentIndex(ax)
-            for pos in (0, 50, 100):
-                rp.sec_pos.setValue(pos)
+            for frac in (0.02, 0.5, 0.98):
+                vw.set_section(on=True, axis=ax, frac=frac)
                 app.processEvents()
-                g, v = rp._section(rp._plot["Pd"], rp._plot["vals"])
-                Pd = rp._plot["Pd"]
-                lo, hi = Pd[:, ax].min(), Pd[:, ax].max()
-                cutpos = lo + (0.02 + 0.96 * pos / 100) * (hi - lo)
-                side = np.asarray(g.points)[:, ax]
-                one_side = side.max() <= cutpos + 1e-6 * (hi - lo) or side.min() >= cutpos - 1e-6 * (hi - lo)
-                inrange = v.min() >= rp._plot["vals"].min() - 1e-9 and v.max() <= rp._plot["vals"].max() + 1e-9
-                good &= bool(g.n_points > 0 and one_side and inrange and len(v) == g.n_points)
-                detail.append(g.n_points)
-    check("section view", good and min(detail) < full, f"{len(detail)} cuts, {min(detail)}-{max(detail)} points of {full}")
+                o, n = vw.section_plane()
+                b = np.asarray(vw._sec_bounds, float).reshape(3, 2)
+                at = b[ax, 0] + frac * (b[ax, 1] - b[ax, 0])
+                n_c, n_all = clipped()
+                good &= bool(abs(o[ax] - at) < 1e-9 * max(1.0, abs(at)) and abs(abs(n[ax]) - 1.0) < 1e-12
+                             and n_c == n_all and n_all >= 1)
+                detail.append((ax, frac, n_c, n_all))
+    check("section view", good, f"{len(detail)} planes, every result actor cut ({detail[0][3]} actors)")
     rp.section.setChecked(False)
     app.processEvents()
     # CSV
