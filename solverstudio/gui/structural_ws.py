@@ -4473,12 +4473,17 @@ class StructResultsPanel(QWidget):
         dlg.canceled.connect(g.stop)
 
         def ended(res, status, msg):
-            dlg.close()
+            from shiboken6 import isValid
+            if isValid(dlg):
+                dlg.close()
+            if not isValid(ws):                     # the study was closed meanwhile
+                return
+            parent = self if isValid(self) else ws  # the results may have been closed meanwhile
             if status == "done":
                 ws.convergence = res
-                ConvergenceDialog(self, res).exec()
+                ConvergenceDialog(parent, res).exec()
             elif status == "failed":
-                crash.run_failed(self, f"{ws.study.name} (mesh convergence check)", msg)
+                crash.run_failed(parent, f"{ws.study.name} (mesh convergence check)", msg)
             else:
                 ws.statusBar().showMessage("Mesh convergence check stopped", 15000)
         g.ended.connect(ended)

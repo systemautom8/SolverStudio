@@ -758,12 +758,12 @@ def main():
                 if run is not None:
                     run.wait_stopped(120)
                 left = [p.pid for p in procs if p.is_running()]
-                gone = w.tabs.indexOf(tabw) < 0
+                gone = not valid(tabw) or w.tabs.indexOf(tabw) < 0
                 if left or not gone:
                     crashes.append(f"[{tag}] closing while running: tab gone {gone}, processes left {left}")
                     print(f"!! [{tag}] closing while running: tab gone {gone}, processes left {left}", flush=True)
                 reached.append(f"closed while running ({len(procs)} processes ended)")
-        if w.tabs.indexOf(tabw) >= 0:
+        if valid(tabw) and w.tabs.indexOf(tabw) >= 0:
             answer["question"] = QMessageBox.Yes
             step(f"[{tag}] close the tab", lambda: w.close_tab(w.tabs.indexOf(tabw)))
             answer["question"] = QMessageBox.No

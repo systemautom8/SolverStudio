@@ -1452,6 +1452,15 @@ class MainWindow(QMainWindow):
             return
         if not self._scanned(self.make_report):
             return
+        if getattr(self, "_reporting", False):         # already being made (the window answers meanwhile)
+            return
+        self._reporting = True
+        try:
+            self._make_report()
+        finally:
+            self._reporting = False
+
+    def _make_report(self):
         st = self.study
         wd = self.workdir()
         rep = os.path.join(wd, "report")
@@ -1462,6 +1471,8 @@ class MainWindow(QMainWindow):
         imgs = []
         old = rp.plot.currentIndex()
         for k in ("vm", "peeq", "disp", "acc"):
+            if not _alive(rp) or self.results_panel is not rp:
+                return                                 # the results were closed meanwhile: no report
             i = rp.plot.findData(k)
             if i < 0:
                 continue
@@ -1472,6 +1483,9 @@ class MainWindow(QMainWindow):
             p = os.path.join(rep, f"{k}.png")
             self.viewer.screenshot(p)
             imgs.append((results.PLOTS[k][0], results.PLOTS[k][1], v, self.frames.times[fi], os.path.basename(p)))
+            QApplication.processEvents()               # one picture at a time: the window keeps answering
+        if not _alive(rp) or self.results_panel is not rp:
+            return
         rp.plot.setCurrentIndex(old)
         graph_png = None
         if self.th is not None:
