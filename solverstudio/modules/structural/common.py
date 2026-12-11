@@ -80,6 +80,10 @@ def run_child(module: str, study, mesh_path: str, workdir: str, timeout=None, lo
         r.heat = float(z["heat"])
     if "notes" in z.files:
         r.notes = [str(x) for x in z["notes"]]
+    from .harmonic import RESULT_KEYS
+    hk = [k for k in z.files if k in RESULT_KEYS]
+    if hk:                                              # harmonic response (complex arrays, no pickles)
+        r.harm = {k: np.asarray(z[k]) for k in hk}
     r.seconds = time.time() - t0
     return r
 

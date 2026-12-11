@@ -203,6 +203,11 @@ CASES = [
     ("Rotor with bearings and speed: whirl frequencies (forward / backward) and critical speeds on own FE and ROSS "
      "vs the exact massless-shaft solution (Jeffcott, overhung disk, rigid and flexible bearings)",
      "tests/bench_rotor_bearings.py", [], ROOT, 1800),
+    ("Harmonic response and random vibration: NAFEMS 5H / 5R deep beam (peak, stress, frequency, peak PSD, RMS) and "
+     "the exact single-mode SDOF (Ansys VM86) on scikit-fem, FEniCSx and CalculiX", "tests/bench_harmonic.py", [], ROOT,
+     3600),
+    ("GUI: harmonic / random vibration - Harmonic panel and PSD, run VERIFIED, response curve, PSD graph, every view, "
+     "one-cycle video, report", "tests/gui_smoke_harmonic.py", [], ROOT, 2700),
 ]
 BAD = re.compile(r"\bFAIL\b|NOT VERIFIED|Traceback|SOME FAIL|RUN FAILED|TIMEOUT")
 KEEP = re.compile(r"PASS|FAIL|VERIFIED|verdict|agree|exact|theory|Cd |dp/dz|status|OK\b|summary|ERROR|Error")

@@ -534,6 +534,10 @@ def main(job_path, mesh_path, out_path):
         out.update(disp=nd, frames=np.array(fr), times=np.array(tm), hist_t=tt, hist_u=np.array(hist))
         np.savez_compressed(out_path, **out)
         return
+    if st["type"] == "harmonic":
+        harmonic(st, msh, V, a, Lf, bcs, rho, X, out)
+        np.savez_compressed(out_path, **out)
+        return
     if st["type"] == "static":
         prob = LinearProblem(a, Lf, bcs=bcs, petsc_options_prefix="el",
                              petsc_options={"ksp_type": "preonly", "pc_type": "lu"})
@@ -788,6 +792,168 @@ def phase_change(st, X, tets, tris, tri_face, out):
     out.update(temp=T.x.array[node_of].copy(), frames=np.array(fr), times=np.array(tm), liquid=lf[-1],
                liquid_frames=np.array(lf), heat=float(sum(x for x in flows if x > 0)))
     out["solver"] = out["solver"] + " / linear tets (phase change)"
+
+
+# ---------------------------------------------------------------------------------------------- harmonic response
+# Written for DOLFINx / SLEPc on its own (no code shared with the scikit-fem or CalculiX paths); the sweep definition and
+# the mode count rule are the study's (structural/harmonic.py), handed over by the Windows side as numbers.
+_PEAK_T = (-6.0, -3.0, -2.0, -1.0, -0.5, -0.25, 0.25, 0.5, 1.0, 2.0, 3.0, 6.0)   # half-bandwidths around f_i
+
+
+def _h_amp(U):
+    """Largest |Re(U e^{i t})| over a cycle (half major axis of the traced ellipse), complex (..., 3) -> (...)."""
+    p = np.sum(U.real ** 2, axis=-1)
+    q = np.sum(U.imag ** 2, axis=-1)
+    s = np.sum(U.real * U.imag, axis=-1)
+    return np.sqrt(np.maximum(0.5 * (p + q) + np.hypot(0.5 * (p - q), s), 0.0))
+
+
+def _h_psd(tab, f):
+    """PSD table value at f: log-log straight lines between points (linear where f or S is 0), 0 outside."""
+    S = np.zeros_like(f)
+    for (fa, sa), (fb, sb) in zip(tab[:-1], tab[1:]):
+        m = (f >= fa) & (f <= fb)
+        if fb <= fa or not m.any():
+            continue
+        if fa > 0 and sa > 0 and sb > 0:
+            S[m] = np.exp(np.log(sa) + (np.log(sb) - np.log(sa)) * (np.log(f[m]) - np.log(fa)) / (np.log(fb) - np.log(fa)))
+        else:
+            S[m] = sa + (sb - sa) * (f[m] - fa) / (fb - fa)
+    return S
+
+
+def _golden_max(fun, lo, hi, tol):
+    """Maximum of a one-peaked function on [lo, hi] by golden-section search -> (x, fun(x))."""
+    g = (np.sqrt(5.0) - 1.0) / 2.0
+    c, d = hi - g * (hi - lo), lo + g * (hi - lo)
+    fc, fd = fun(c), fun(d)
+    while hi - lo > tol:
+        if fc > fd:
+            hi, d, fd = d, c, fc
+            c = hi - g * (hi - lo)
+            fc = fun(c)
+        else:
+            lo, c, fc = c, d, fd
+            d = lo + g * (hi - lo)
+            fd = fun(d)
+    x = 0.5 * (lo + hi)
+    return x, fun(x)
+
+
+def harmonic(st, msh, V, a, Lf, bcs, rho, X, out):
+    """Harmonic response by modal superposition with modal damping: SLEPc shift-invert (target 0) on K, M with the
+    fixtures as identity rows in K and zero rows in M (they never enter the spectrum near 0), every mode scaled to
+    phi^T M phi = 1, generalised forces phi^T f, u(W) = sum_i phi_i phi_i^T f / (w_i^2 - W^2 + 2 i zeta w_i W) on the
+    sweep (user points, the natural frequencies inside it and points around them), the peak refined by golden section,
+    the complex field at the peak and, with a PSD, the random response (dense integration of |H|^2 S)."""
+    from mpi4py import MPI
+    from slepc4py import SLEPc
+    from petsc4py import PETSc
+    import ufl
+    from dolfinx import fem
+    from dolfinx.fem.petsc import assemble_matrix, assemble_vector, set_bc
+    from scipy.spatial import cKDTree
+    u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+    K = assemble_matrix(fem.form(a), bcs=bcs, diag=1.0)
+    K.assemble()
+    M = assemble_matrix(fem.form(rho * ufl.inner(u, v) * ufl.dx), bcs=bcs, diag=0.0)
+    M.assemble()
+    fvec = assemble_vector(fem.form(Lf))
+    fvec.ghostUpdate(addv=PETSc.InsertMode.ADD, mode=PETSc.ScatterMode.REVERSE)
+    set_bc(fvec, bcs)
+    F = fvec.array.copy()
+    fixed, cut, nmin, nmax = (float(x) for x in st["_rule"])
+    fixed, nmin, nmax = int(fixed), int(nmin), int(nmax)
+    k = fixed or 20
+    while True:
+        e = SLEPc.EPS().create(MPI.COMM_SELF)
+        e.setOperators(K, M)
+        e.setProblemType(SLEPc.EPS.ProblemType.GHEP)
+        e.setDimensions(k + 4)
+        e.setTarget(0.0)
+        e.setWhichEigenpairs(SLEPc.EPS.Which.TARGET_MAGNITUDE)
+        sti = e.getST()
+        sti.setType("sinvert")
+        sti.getKSP().setType("preonly")
+        sti.getKSP().getPC().setType("lu")
+        e.setTolerances(1e-12, 2000)
+        e.solve()
+        vals, vecs = [], []
+        vr, vi = K.createVecs()
+        for i in range(e.getConverged()):
+            lam_ = e.getEigenpair(i, vr, vi)
+            if abs(lam_.imag) > 1e-8 * max(abs(lam_.real), 1.0) or lam_.real <= 1e-9 or lam_.real > 1e30:
+                continue
+            vals.append(lam_.real)
+            vecs.append(vr.array.copy())
+        e.destroy()
+        o = np.argsort(vals)[:k]
+        lam = np.array(vals)[o]
+        Phi = np.array([vecs[j] for j in o]).T                          # (dofs, k)
+        fr = np.sqrt(lam) / (2.0 * np.pi)
+        if fixed:
+            n, more = min(fixed, len(fr)), len(fr) < fixed
+        else:
+            below = int(np.sum(fr <= cut))
+            more = below == len(fr) and len(fr) < nmax
+            n = min(max(below, nmin), nmax, len(fr))
+        if not more or k >= (fixed or nmax):
+            break
+        k = min(2 * k, nmax)
+    lam, Phi, fr = lam[:n], Phi[:, :n], fr[:n]
+    xv, yv = M.createVecRight(), M.createVecLeft()
+    for j in range(n):                                                  # phi^T M phi = 1
+        xv.array[:] = Phi[:, j]
+        M.mult(xv, yv)
+        Phi[:, j] /= np.sqrt(float(Phi[:, j] @ yv.array))
+    w = np.sqrt(lam)
+    gam = Phi.T @ F
+    L = float(np.linalg.norm(X.max(0) - X.min(0)))
+    dd, idx = cKDTree(V.tabulate_dof_coordinates()).query(X)          # the dof block of every mesh node
+    if dd.max() > 1e-6 * L:
+        raise SystemExit("dof/node matching failed")
+    probe = int(st["_probe"])
+    php = Phi.reshape(-1, 3, n)[idx[probe]].T                         # (n, 3): x, y, z of every mode at the probe
+    z = float(st["harm_zeta"])
+
+    def H(fq):
+        om = 2.0 * np.pi * np.asarray(fq, float).reshape(-1, 1)
+        return (gam.reshape(1, -1) / (w.reshape(1, -1) ** 2 - om ** 2 + 2j * z * w.reshape(1, -1) * om)) @ php
+    f0, f1 = float(st["f_start"]), float(st["f_end"])
+    pts = [np.linspace(f0, f1, max(int(st["n_freq"]), 2))]
+    for fi in fr:
+        if f0 <= fi <= f1:
+            pts += [[fi], fi * (1.0 + z * np.array(_PEAK_T))]
+    g = np.unique(np.concatenate(pts))
+    g = g[(g >= f0) & (g <= f1)]
+    amp = _h_amp(H(g))
+    kk = int(np.argmax(amp))
+    lo, hi = g[max(kk - 1, 0)], g[min(kk + 1, len(g) - 1)]
+    fpk, apk = (float(g[kk]), float(amp[kk]))
+    if hi > lo:
+        xg, ag = _golden_max(lambda f_: float(_h_amp(H([f_]))[0]), lo, hi, 1e-10 * max(hi, 1.0))
+        if ag >= apk:
+            fpk, apk = xg, ag
+    g = np.unique(np.append(g, fpk))
+    om = 2.0 * np.pi * fpk
+    xc = Phi @ (gam / (w ** 2 - om ** 2 + 2j * z * w * om))
+    field = xc.reshape(-1, 3)[idx]
+    out.update(freqs=fr, h_f=g, h_u=H(g), h_peak=np.array([fpk, apk]), h_field=field, h_probe=np.array([probe]),
+               h_nat=fr)
+    if st.get("harm_psd"):
+        tab = np.asarray(st["harm_psd"], float).reshape(-1, 2)
+        fa, fb = float(tab[0, 0]), float(tab[-1, 0])
+        th = np.linspace(-1.53, 1.53, 301)
+        gp = [np.linspace(fa, fb, 4001), tab[:, 0]] + ([np.geomspace(max(fa, 1e-4 * fb), fb, 2001)] if fb > 0 else [])
+        gp += [fi * (1.0 + z * np.tan(th)) for fi in fr if fa - 30 * z * fi <= fi <= fb + 30 * z * fi]
+        gp = np.unique(np.concatenate(gp))
+        gp = gp[(gp >= fa) & (gp <= fb)]
+        su = np.sum(np.abs(H(gp)) ** 2, axis=1) * _h_psd(tab, gp)
+        kp = int(np.argmax(su))
+        out.update(psd_f=gp, psd_u=su, psd_rms=np.array([np.sqrt(max(float(np.trapezoid(su, gp)), 0.0))]),
+                   psd_peak=np.array([gp[kp], su[kp]]))
+    out["notes"] = np.array([f"FEniCSx: {n} modes ({fr[0]:.5g} to {fr[-1]:.5g} Hz, SLEPc), damping ratio {z:g} in "
+                             "every mode, modal superposition."])
 
 
 def _to_nodes(V, arr, comps, X):

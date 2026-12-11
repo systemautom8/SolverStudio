@@ -25,6 +25,7 @@ STUDY_TYPES = {
     "em_cavity": "RF cavity resonances (metal-walled volume)",
     "electric": "Electric field / current (DC conduction, electrostatics)",
     "creep": "Creep over time (Norton, load held at a high temperature)",
+    "harmonic": "Harmonic response (frequency sweep, modal damping; random vibration)",
 }
 ELECTRIC = {"voltage": "Voltage (V)", "current": "Current into the face (A) / charge (C, electrostatics)"}
 EPS0 = 8.8541878128e-12
@@ -149,6 +150,16 @@ class StructStudy:
     damp_alpha: float = 0.0                              # Rayleigh damping C = alpha M + beta K (1/s)
     damp_beta: float = 0.0                               # (s)
     dyn_probe: list | None = None                        # history point (mm); None = node farthest from the fixtures
+    # harmonic response (steady state under loads that vary as sin(2 pi f t), modal superposition with modal damping;
+    # structural/harmonic.py): the External Loads are the amplitudes, the sweep is f_start .. f_end with n_freq points
+    # (the fields of the acoustic response, plus every natural frequency inside), dyn_probe is the response point
+    harm_zeta: float = 0.02                              # modal damping ratio, the same in every mode (default 2 %
+    #                                                      as NAFEMS 5H / 5R, docs/research_closeout_structural.md 1.1, 2.1)
+    harm_modes: int = 0                                  # modes used; 0 = automatic (harmonic.auto_modes)
+    # random vibration (optional): one-sided PSD of the load factor, [[f Hz, S 1/Hz], ...] (log-log between points);
+    # the loads above are multiplied by a stationary random factor with this spectrum, fully correlated, so the force
+    # PSD is (load)^2 x S. [] = no random analysis
+    harm_psd: list = field(default_factory=list)
     # creep: the loads are applied at t = 0 and held; Norton creep rate A q^n t^m (q = von Mises stress in MPa,
     # time in hours, A at the study's temperature); creep_src says where the constants came from
     creep_A: float = 0.0                                 # 1/h per MPa^n
@@ -202,6 +213,10 @@ class StructResult:
     joule_w: float | None = None          # Joule chain: integrated heat source (W)
     current_a: float | None = None        # Joule chain: current through the voltage faces (A)
     heat: float | None = None             # W through the temperature faces (sum)
+    # harmonic response (structural/harmonic.py RESULT_KEYS): sweep h_f (Hz), complex probe displacement h_u (n, 3),
+    # h_peak [f, amplitude], complex field at the peak h_field (N, 3), h_probe; random: psd_f, psd_u (mm^2/Hz),
+    # psd_rms (mm), psd_peak [f, PSD]. disp is then the real field at the worst phase, vm its von Mises stress.
+    harm: dict | None = None
     notes: list = field(default_factory=list)
     seconds: float = 0.0
 
@@ -377,6 +392,17 @@ def key_outputs(study: StructStudy, r: StructResult) -> dict:
         h = np.linalg.norm(np.asarray(r.hist_u), axis=1)
         out["peak displacement at the probe (mm)"] = float(h.max())
         out["RMS displacement at the probe (mm)"] = float(np.sqrt(np.mean(h ** 2)))
+    if study.type == "harmonic" and r.harm and r.harm.get("h_peak") is not None:
+        # each solver's own peak of the probe's displacement amplitude (largest |u(t)| over a cycle) and its frequency;
+        # the stress is that of the real field at the worst phase (structural/harmonic.finish)
+        fpk, apk = (float(x) for x in np.ravel(r.harm["h_peak"])[:2])
+        out["peak displacement amplitude at the probe (mm)"] = apk
+        out["frequency of the peak (Hz)"] = fpk
+        if r.vm is not None:
+            out["max von Mises stress at the peak, worst phase (MPa)"] = float(np.max(r.vm))
+        if r.harm.get("psd_rms") is not None:
+            out["RMS displacement at the probe, random (mm)"] = float(np.ravel(r.harm["psd_rms"])[0])
+            out["peak response PSD at the probe (mm²/Hz)"] = float(np.ravel(r.harm["psd_peak"])[1])
     if study.type in ("frequency", "acoustic", "em_cavity") and r.freqs:
         for i, f in enumerate(r.freqs):
             out[f"mode {i + 1} (Hz)"] = float(f)
