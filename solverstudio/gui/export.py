@@ -18,6 +18,8 @@ def _frames_factors(study_type, n):
     """Animation factor per frame. Modes swing through a full cycle; everything else is loaded 0 -> 100 % and held."""
     if study_type in ("frequency", "buckling", "acoustic", "em_cavity"):
         return [float(np.sin(2 * np.pi * k / n)) for k in range(n)]
+    if study_type == "harmonic":                # one cycle of the steady response: the fraction of the period
+        return [k / n for k in range(n)]
     up = int(n * 0.7)
     return [k / max(up - 1, 1) for k in range(up)] + [1.0] * (n - up)
 
@@ -74,11 +76,11 @@ def report_html(panel, image_paths):
     st, mesh = ws.study, ws.mesh
     status, names, rows, worst = ws.verdict if ws.verdict else ("single", [r.solver for r in ws.results], [], 0.0)
     from ..modules.structural import solvers
-    tol = solvers.TOL.get(st.type, 0.02)
+    tol = solvers.tol_text(st.type)
     col = {"verified": "#1e7d32", "disagree": "#c62828", "single": "#b26a00"}.get(status, "#b26a00")
     head = {"verified": f"VERIFIED - {len(names)} independent solvers agree (largest difference {worst * 100:.2g} %, "
-                        f"tolerance {tol * 100:g} %)",
-            "disagree": f"UNVERIFIED - the solvers differ by {worst * 100:.3g} % (tolerance {tol * 100:g} %). "
+                        f"tolerance {tol})",
+            "disagree": f"UNVERIFIED - the solvers differ by {worst * 100:.3g} % (tolerance {tol}). "
                         "Do not use these numbers until the cause is found.",
             "single": "NOT CROSS-CHECKED - only one solver ran this study"}.get(status, status)
     e = html.escape
@@ -137,6 +139,13 @@ def report_html(panel, image_paths):
                                  + ("endurance limit below that" if c["endurance"] else "curve continues below that")))
     if st.type == "contact":
         setup.append(("Contact", f"{len(st.contact_pairs)} pair(s), " + ("frictionless" if st.friction <= 0 else f"friction {st.friction:g}")))
+    if st.type == "harmonic":
+        from .structural_ws import harmonic_summary
+        r0 = next((r for r in ws.results if r.harm), None)
+        pn = mesh.nodes[int(np.ravel(r0.harm["h_probe"])[0])] if r0 is not None else None
+        setup.append(("Harmonic", harmonic_summary(st).split(": ", 1)[1] + "; loads = amplitudes of F sin(2 pi f t); "
+                      "modal superposition" + (f"; response point ({pn[0]:.4g}, {pn[1]:.4g}, {pn[2]:.4g}) mm"
+                                               if pn is not None else "")))
     rows_html = ""
     for k, vals, sp in [(r[0], r[1], r[2]) for r in rows]:
         rows_html += ("<tr><td>" + e(str(k)) + "</td>" + "".join(f"<td align='right'>{_fmt(v)}</td>" for v in vals)
@@ -225,6 +234,14 @@ def report_html(panel, image_paths):
                       "tip are not used); 'inner / outer ring' is the difference between two rings - J does not depend "
                       "on the ring, so a small difference means the mesh is fine enough. K_I from the crack opening is "
                       "an independent estimate (displacement correlation). No fracture toughness is built in.</p>")
+    if st.type == "harmonic" and any(r.harm for r in ws.results):
+        from .structural_ws import harmonic_text
+        conv_html += ("<h3>Harmonic response</h3><p>" + harmonic_text(ws) + "</p><p style='color:#555'>Each solver "
+                      "computes its own modes (scaled to unit modal mass) and sums phi_i phi_i^T F / (w_i^2 - w^2 + "
+                      "2 i zeta w_i w) over them; the sweep includes every natural frequency in it and the peak is "
+                      "refined on that sum. The stress is that of the real displacement at the instant when the "
+                      "response point moves most. Random: response PSD = |H|^2 x the PSD of the loads (fully "
+                      "correlated), RMS = square root of its integral over the PSD's band.</p>")
     notes = sorted({n for r in ws.results for n in (r.notes or [])})
     imgs ="".join(f"<p><img src='{e(p)}' width='640'><br><i>{e(cap)}</i></p>" for p, cap in image_paths)
     return f"""<html><body style="font-family:Segoe UI,Arial;font-size:10pt">
@@ -270,6 +287,12 @@ def export_report(panel, path):
     finally:
         panel.field.setCurrentIndex(cur)
         panel.redraw()
+    for wdg, cap in ((getattr(panel, "resp", None), "Response curve at the response point (amplitude, every solver)"),
+                     (getattr(panel, "psd_plot", None), "Random vibration: response PSD at the response point")):
+        if wdg is not None:                      # the 2-D graphs of the results panel (harmonic response)
+            p = os.path.join(img_dir, f"graph_{len(shots) + 1}.png")
+            if wdg.save_png(p):
+                shots.append((p, cap))
     with open(base + ".html", "w", encoding="utf-8") as fh:
         fh.write(report_html(panel, [(os.path.relpath(p, os.path.dirname(base)).replace(os.sep, "/"), c) for p, c in shots]))
     doc = QTextDocument()

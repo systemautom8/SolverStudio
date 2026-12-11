@@ -366,6 +366,76 @@ def creep_steps(fe, st, b, K, f, D, lam_e, mu_e, to_nodes):
     return dict(disp=frames[-1], frames=np.array(frames), times=np.array(times), vm=np.ravel(vm), ceeq=np.ravel(ce))
 
 
+def harmonic_response(fe, st, mesh, b, K, f, D, rhof, to_nodes, cmap):
+    """Steady-state harmonic response by modal superposition with modal damping (structural/harmonic.py), from
+    scikit-fem's own modes: shift-invert Lanczos (ARPACK, K factorised once) on K, M with the fixtures' dofs removed,
+    every mode scaled to phi^T M phi = 1, generalised forces phi^T f, and
+        u(Omega) = sum_i phi_i (phi_i^T f) / (w_i^2 - Omega^2 + 2 i zeta w_i Omega)
+    at every sweep point, the peak refined on that sum, the whole field at the peak; the random response integrates
+    the same transfer function. Returns the result arrays (harmonic.RESULT_KEYS and freqs)."""
+    import scipy.sparse.linalg as spla
+    from skfem.helpers import dot
+    from . import harmonic as hm
+    from .model import dyn_probe_node
+
+    @fe.BilinearForm
+    def mass(u, v, w):
+        return w["rho"] * dot(u, v)
+    M = mass.assemble(b, rho=rhof)
+    I = b.complement_dofs(D)
+    Kc, Mc = K[I][:, I].tocsc(), M[I][:, I].tocsc()
+    try:
+        lu = spla.splu(Kc)
+    except RuntimeError as e:
+        raise SystemExit("scikit-fem: the stiffness matrix is singular - the fixtures must stop every rigid-body "
+                         "motion of the part") from e
+    opinv = spla.LinearOperator(Kc.shape, matvec=lu.solve, dtype=float)
+    fixed, _cut, _lo, hi = hm.mode_rule(st)
+    k = fixed or 20
+    while True:
+        k = max(1, min(k, len(I) - 2))
+        lam, V = spla.eigsh(Kc, k=k, M=Mc, sigma=0.0, which="LM", OPinv=opinv)
+        o = np.argsort(lam)
+        lam, V = lam[o], V[:, o]
+        fr = np.sqrt(np.maximum(lam, 0.0)) / (2 * np.pi)
+        n, more = hm.modes_to_use(fr, st)
+        if not more or k >= min(fixed or hi, len(I) - 2):
+            break
+        k = min(2 * k, hi)
+    lam, V, fr = lam[:n], V[:, :n], fr[:n]
+    V = V / np.sqrt(np.einsum("ij,ij->j", V, Mc @ V))              # mass-normalised: phi^T M phi = 1
+    w = np.sqrt(np.maximum(lam, 0.0))
+    gam = V.T @ f[I]                                                 # generalised forces
+    probe = dyn_probe_node(st, mesh)                                 # a corner node: scikit-fem vertex dofs
+    row = -np.ones(b.N, np.int64)
+    row[I] = np.arange(len(I))
+    php = np.zeros((n, 3))
+    for c in range(3):
+        j = row[b.nodal_dofs[c][cmap[probe]]]
+        if j >= 0:
+            php[:, c] = V[j, :]
+    z = float(st.harm_zeta)
+
+    def H(fq):
+        om = 2 * np.pi * np.asarray(fq, float)[:, None]
+        return (gam[None, :] / (w[None, :] ** 2 - om ** 2 + 2j * z * w[None, :] * om)) @ php
+
+    g = hm.grid(st, fr)
+    fpk, apk = hm.peak_refine(H, g, hm.amplitude(H(g)))
+    g = np.unique(np.append(g, fpk))
+    om = 2 * np.pi * fpk
+    x = np.zeros(b.N, complex)
+    x[I] = V @ (gam / (w ** 2 - om ** 2 + 2j * z * w * om))
+    field = to_nodes(b, x.real, 3) + 1j * to_nodes(b, x.imag, 3)
+    out = dict(freqs=fr, h_f=g, h_u=H(g), h_peak=np.array([fpk, apk]), h_field=field, h_probe=np.array([probe]),
+               h_nat=fr)
+    if hm.psd_table(st) is not None:
+        out.update(hm.random_response(st, H, fr))
+    out["notes"] = np.array([f"scikit-fem: {n} modes ({fr[0]:.5g} to {fr[-1]:.5g} Hz), damping ratio {z:g} in every "
+                             "mode, modal superposition."])
+    return out
+
+
 def assembly_threads() -> int:
     """Threads for scikit-fem's assembly: half the logical CPUs, at most 8 (measured 2026-12-10 on 104 445 dofs of P2
     elasticity: 51.7 s on 1 thread, 20.1 s on 4, 15.4 s on 8, 14.3 s on 12 - the same matrix to the last bit). The
@@ -855,6 +925,8 @@ def main(job_path):
                 frames.append(nd.copy())
                 times.append(float(tt[k]))
         res.update(disp=nd, frames=np.array(frames), times=np.array(times), hist_t=tt, hist_u=np.array(hist))
+    elif st.type == "harmonic":
+        res.update(harmonic_response(fe, st, mesh, b, K, f, D, rhof, to_nodes, cmap))
     elif st.type == "creep":
         res.update(creep_steps(fe, st, b, K, f, D, lam_e, mu_e, to_nodes))
     elif st.type == "buckling":

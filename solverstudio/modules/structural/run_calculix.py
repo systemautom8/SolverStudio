@@ -33,6 +33,7 @@ def _face_lookup(tets):
 
 HELD = {}      # "mask": (N,3) bool - dofs held by fixtures (filled by write_inp, used for the reaction sum)
 #                "load": (3,) the part of the applied loads that acts directly on held dofs (see _load_on_held)
+HARM = {}      # harmonic: "model" = deck lines up to the steps, "loads" = the load lines (filled by write_inp)
 
 
 def _load_on_held(st, mesh, held, nf):
@@ -341,6 +342,12 @@ def write_inp(st, mesh, path):
             step = ["*STEP, INC=1000000", f"*VISCO, CETOL={CREEP_CETOL:.3e}",
                     f"{dt0:.9e}, {th:.9e}, {1.1e-6 * th:.9e}, {th / 60.0:.9e}"]
             prints = ["*NODE FILE, TIME POINTS=TP", "U", "*EL FILE, TIME POINTS=TP", "S, CEEQ"]
+        elif st.type == "harmonic":
+            # the decks (*FREQUENCY, STORAGE=YES + *STEADY STATE DYNAMICS) are composed by harmonic_run from the model
+            # part and the load lines kept here; the response point is node set PROBE
+            from .model import dyn_probe_node
+            nset("PROBE", [dyn_probe_node(st, mesh)])
+            HARM["loads"] = list(loads)                  # *DLOAD (pressures) and *CLOAD (forces) lines
         elif st.type == "frequency":
             step = ["*STEP", "*FREQUENCY", f"{int(st.n_modes)}"]
             prints = ["*NODE FILE", "U"]
@@ -349,6 +356,11 @@ def write_inp(st, mesh, path):
             step = ["*STEP", "*BUCKLE", f"{int(st.n_buckling)}"]
             prints = ["*NODE FILE", "U"]
     L += ["*BOUNDARY"] + bc if bc else []
+    if st.type == "harmonic":                        # model part only; the steps are added by harmonic_run
+        HARM["model"] = list(L)
+        with open(path, "w", encoding="ascii") as fh:
+            fh.write("\n".join(L) + "\n")
+        return
     if st.type == "creep":
         tp = np.linspace(st.creep_hours / 60.0, st.creep_hours, 60)
         L += ["*TIME POINTS, NAME=TP"] + [", ".join(f"{x:.9e}" for x in tp[i:i + 6]) for i in range(0, len(tp), 6)]
@@ -569,11 +581,225 @@ def parse_frd_modes(path, n_nodes):
     return modes
 
 
+# ---------------------------------------------------------------------------------------------- harmonic response
+HARM_BIAS = 3.0     # *STEADY STATE DYNAMICS bias (CalculiX's default): points concentrated about the eigenfrequencies
+HARM_CHECK = 1e-4   # largest relative misfit allowed between CalculiX's printed response and its own modes (see below)
+
+
+def parse_eigenvalues(txt):
+    """Eigenvalues (rad^2/time^2) of the first EIGENVALUE OUTPUT table of a .dat file."""
+    i = txt.find("E I G E N V A L U E   O U T P U T")
+    vals = []
+    if i < 0:
+        return np.array(vals)
+    for line in txt[i:].splitlines()[1:]:
+        v = re.findall(_NUM, line)
+        if v and v[0].isdigit() and len(v) >= 4:
+            vals.append(float(v[1]))
+        elif vals and line.strip() and not v:
+            break
+    return np.array(vals)
+
+
+def parse_probe_modes(txt):
+    """Mode shapes at the probe from the *NODE PRINT of the *FREQUENCY step (CalculiX: "All output of the eigenmodes is
+    normalized by means of the mass matrix, i.e. the generalized mass is one") -> (n_modes, 3)."""
+    rows = re.findall(r"E I G E N V A L U E\s+N U M B E R\s+\d+\s*\n.*?displacements \(vx,vy,vz\) for set PROBE and time"
+                      r"\s+\S+\s*\n\s*\n\s*\d+\s+(" + _NUM + r")\s+(" + _NUM + r")\s+(" + _NUM + ")", txt, re.S)
+    return np.array(rows, float).reshape(-1, 3)
+
+
+def parse_ssd(txt):
+    """Every frequency of a *STEADY STATE DYNAMICS step in the .dat file: the frequency (cycles/time), the modal
+    coordinates CalculiX prints as "P A R T I C I P A T I O N   F A C T O R S   F O R   F R E Q U E N C Y" (complex,
+    one per mode) and the probe displacement - two blocks per frequency, "first the real part ..., then the imaginary
+    part" (ccx manual 6.9.6). Returns (f (k,), q (k, n) complex, u (k, 3) complex)."""
+    fs, qs, us = [], [], []
+    for part in re.split(r"P A R T I C I P A T I O N   F A C T O R S   F O R   F R E Q U E N C Y", txt)[1:]:
+        f = float(re.match(r"\s*(" + _NUM + ")", part).group(1))
+        head, _sep, rest = part.partition("displacements")
+        q = []
+        for line in head.splitlines()[1:]:
+            v = re.findall(_NUM, line)
+            if len(v) >= 4 and v[0].isdigit():
+                q.append(complex(float(v[2]), float(v[3])))
+        blk = re.findall(r"for set PROBE and time\s+\S+\s*\n\s*\n\s*\d+\s+(" + _NUM + r")\s+(" + _NUM + r")\s+(" + _NUM
+                         + ")", rest)
+        if len(blk) < 2:
+            raise SystemExit(f"CalculiX: no real and imaginary probe displacement at {f:g} Hz in the .dat file")
+        fs.append(f)
+        qs.append(q)
+        us.append(np.array(blk[0], float) + 1j * np.array(blk[1], float))
+    if not fs or len({len(q) for q in qs}) != 1:
+        raise SystemExit("CalculiX: the steady state dynamics output could not be read")
+    return np.array(fs), np.array(qs, complex), np.array(us)
+
+
+def parse_frd_complex(path, n_nodes):
+    """The first DISP (real part) and DISPI (imaginary part) blocks of a steady state dynamics .frd -> (N, 3) complex."""
+    got, cur, name = {}, None, None
+    with open(path, encoding="latin-1") as fh:
+        for line in fh:
+            if line.startswith(" -4  "):
+                name = line[5:13].strip()
+                cur = np.zeros((n_nodes, 3)) if name in ("DISP", "DISPI") and name not in got else None
+            elif cur is not None and line.startswith(" -1"):
+                cur[int(line[3:13]) - 1] = [float(line[13 + 12 * k: 25 + 12 * k]) for k in range(3)]
+            elif cur is not None and line.startswith(" -3"):
+                got[name], cur = cur, None
+    if "DISP" not in got or "DISPI" not in got:
+        raise SystemExit("CalculiX: no complex displacement (DISP / DISPI) in the .frd file")
+    return got["DISP"] + 1j * got["DISPI"]
+
+
+class _Scratch:
+    """A scratch folder on the Linux disk kept for the several CalculiX runs of one harmonic job: the steady state
+    deck at the peak reads the modes the main deck stored in job.eig ("either in the same input deck, or in an input
+    deck run previously", ccx manual 6.9.6). Results come back as <tag>.dat / .frd / .log; close() removes it."""
+
+    def __init__(self):
+        self.distro = wsl.distro_for("ccx")
+        if not self.distro:
+            raise SystemExit("CalculiX (ccx) not found in WSL")
+        self.here = wsl.path(os.getcwd())
+        r = wsl.run(self.distro, 'mktemp -d "$HOME/.solverstudio_tmp.XXXXXXXX"', timeout=120)
+        self.t = r.stdout.strip()
+        if r.returncode != 0 or ".solverstudio_tmp." not in self.t:
+            raise SystemExit("CalculiX: could not make a scratch folder in WSL")
+
+    def ccx(self, deck, tag):
+        for ext in (".dat", ".frd", ".log"):
+            if os.path.exists(tag + ext):
+                os.remove(tag + ext)
+        cmd = (f"cp '{self.here}/{deck}' '{self.t}/job.inp' && cd '{self.t}' && rm -f job.dat job.frd && "
+               f"export OMP_NUM_THREADS=1 CCX_NPROC_STIFFNESS=1 CCX_NPROC_EQUATION_SOLVER=1; ccx -i job > ccx.log 2>&1;"
+               f" rc=$?; cp -f job.dat '{self.here}/{tag}.dat' 2>/dev/null; cp -f ccx.log '{self.here}/{tag}.log'; "
+               f"if [ -f job.frd ]; then cp -f job.frd '{self.here}/{tag}.frd'; fi; echo rc=$rc")
+        r = wsl.run(self.distro, cmd)
+        log = open(tag + ".log", encoding="latin-1").read() if os.path.exists(tag + ".log") else r.stdout
+        if "rc=0" not in r.stdout or "*ERROR" in log or not os.path.exists(tag + ".dat"):
+            err = [l for l in log.splitlines() if "ERROR" in l][:10]
+            raise SystemExit("CalculiX failed:\n" + "\n".join(err or log.splitlines()[-15:]))
+        return log
+
+    def close(self):
+        if ".solverstudio_tmp." in self.t:
+            wsl.run(self.distro, f"rm -rf '{self.t}'", timeout=120)
+
+
+def _ssd_step(lo, hi, npt, bias, nmod, zeta, loads, extra=()):
+    """A *STEADY STATE DYNAMICS step over [lo, hi] Hz: npt points between fixed points (bounds and eigenfrequencies),
+    the same viscous damping ratio in every mode (*MODAL DAMPING, MODAL=DIRECT: "lowest mode of the range, highest mode
+    of the range, viscous damping factor"), the loads as amplitudes, the probe printed."""
+    return (["*STEP", "*STEADY STATE DYNAMICS", f"{lo:.13e}, {hi:.13e}, {int(npt)}, {bias:g}", "*MODAL DAMPING",
+             f"1, {int(nmod)}, {zeta:.9e}"] + list(loads) + ["*NODE PRINT, NSET=PROBE", "U"] + list(extra) + ["*END STEP"])
+
+
+def harmonic_run(st, mesh, out):
+    """Harmonic response on CalculiX: *FREQUENCY, STORAGE=YES (mass-normalised modes, printed at the probe) then
+    *STEADY STATE DYNAMICS over the sweep with *MODAL DAMPING, the loads as amplitudes.
+
+    CalculiX prints, at each of its frequencies, the complex modal coordinates q_i(f) and the probe displacement. Its
+    generalised forces follow as Gamma_i = q_i(f) (w_i^2 - w^2 + 2 i zeta w_i w) - they must come out real and the same at
+    every frequency - and the sum over its own modes, sum_i phi_i(probe) Gamma_i / (w_i^2 - w^2 + 2 i zeta w_i w), must
+    reproduce the printed displacement at every point. Both are checked (HARM_CHECK); if either fails the run stops
+    ("cannot be parsed reliably") instead of guessing. That sum - CalculiX's own transfer function at the probe - gives
+    the peak (refined between CalculiX's points) and the random response (dense integration; CalculiX's own points
+    are too sparse at a resonance for an integral). A second steady state deck at the peak frequency gives the whole
+    complex field from CalculiX itself (.frd DISP / DISPI)."""
+    from . import harmonic as hm
+    from .model import dyn_probe_node
+    write_inp(st, mesh, "model.inp")
+    model_lines, loads = HARM["model"], HARM["loads"]
+    probe = dyn_probe_node(st, mesh)
+    z = float(st.harm_zeta)
+    fixed, _cut, _lo, hi = hm.mode_rule(st)
+
+    def write(name, lines):
+        with open(name, "w", encoding="ascii") as fh:
+            fh.write("\n".join(lines) + "\n")
+    sc = _Scratch()
+    try:
+        n = fixed
+        if not fixed:                      # automatic: count the modes below the cut-off on a frequency-only deck
+            k = 20
+            while True:
+                write("count.inp", model_lines + ["*STEP", "*FREQUENCY", f"{k}", "*END STEP"])
+                sc.ccx("count.inp", "count")
+                fr = np.sqrt(np.maximum(parse_eigenvalues(open("count.dat", encoding="latin-1").read()), 0)) / (2 * np.pi)
+                n, more = hm.modes_to_use(fr, st)
+                if not more or k >= hi:
+                    break
+                k = min(2 * k, hi)
+        npt = min(max(int(st.n_freq), 10), 200)
+        write("job.inp", model_lines + ["*STEP", "*FREQUENCY, STORAGE=YES", f"{n}", "*NODE PRINT, NSET=PROBE", "U",
+                                        "*END STEP"]
+              + _ssd_step(st.f_start, st.f_end, npt, HARM_BIAS, n, z, loads))
+        log = sc.ccx("job.inp", "job")
+        txt = open("job.dat", encoding="latin-1").read()
+        lam = parse_eigenvalues(txt)
+        php = parse_probe_modes(txt)
+        fs, q, U = parse_ssd(txt)
+        if len(lam) < n or len(php) < n or q.shape[1] < n:
+            raise SystemExit(f"CalculiX: expected {n} modes, found {len(lam)} eigenvalues, {len(php)} mode shapes, "
+                             f"{q.shape[1]} modal coordinates")
+        w = np.sqrt(np.maximum(lam[:n], 0.0))
+        nat = w / (2 * np.pi)
+        for i in range(n):                 # an eigenfrequency inside the sweep is one of the points: 13 digits there
+            j = int(np.argmin(np.abs(fs - nat[i])))
+            if abs(fs[j] - nat[i]) <= 2e-6 * nat[i]:
+                nat[i] = fs[j]
+        w = 2 * np.pi * nat
+        php, q = php[:n], q[:, :n]
+        om = 2 * np.pi * fs[:, None]
+        G = q * (w[None, :] ** 2 - om ** 2 + 2j * z * w[None, :] * om)        # generalised force at every point
+        gam = G[np.argmax(np.abs(q), axis=0), np.arange(n)].real
+        spread = float(np.max(np.abs(G - gam[None, :]))) / max(float(np.max(np.abs(gam))), 1e-300)
+
+        def H(fq):
+            o = 2 * np.pi * np.asarray(fq, float)[:, None]
+            return (gam[None, :] / (w[None, :] ** 2 - o ** 2 + 2j * z * w[None, :] * o)) @ php
+
+        misfit = float(np.max(np.abs(H(fs) - U))) / max(float(np.max(np.abs(U))), 1e-300)
+        if spread > HARM_CHECK or misfit > HARM_CHECK:
+            raise SystemExit(f"CalculiX's harmonic output cannot be parsed reliably: generalised forces differ by "
+                             f"{spread:.2e} between frequencies, the sum over its modes misses its printed response by "
+                             f"{misfit:.2e} (allowed {HARM_CHECK:g})")
+        g = hm.grid(st, nat)
+        fpk, _a = hm.peak_refine(H, g, hm.amplitude(H(g)))
+        write("peak.inp", model_lines + _ssd_step(fpk, fpk * (1.0 + 1e-9), 2, 1.0, n, z, loads, ["*NODE FILE", "U"]))
+        sc.ccx("peak.inp", "peak")
+    finally:
+        sc.close()
+    f2, _q2, U2 = parse_ssd(open("peak.dat", encoding="latin-1").read())
+    field = parse_frd_complex("peak.frd", len(mesh.nodes))
+    up = U2[0]
+    if float(np.max(np.abs(field[probe] - up))) > 1e-4 * max(float(np.max(np.abs(up))), 1e-300):
+        raise SystemExit("CalculiX: the field at the peak (.frd) does not match the printed probe displacement")
+    hf = np.append(fs, f2[0])
+    hu = np.vstack([U, up[None, :]])
+    hf, keep = np.unique(hf, return_index=True)
+    res = dict(freqs=nat, h_f=hf, h_u=hu[keep], h_peak=np.array([f2[0], float(hm.amplitude(up))]), h_field=field,
+               h_probe=np.array([probe]), h_nat=nat, nodes=mesh.nodes)
+    if hm.psd_table(st) is not None:
+        res.update(hm.random_response(st, H, nat))
+    ver = re.search(r"Version\s+(\S+)", log)
+    res["solver"] = "CalculiX " + ("C3D10" if mesh.quadratic else "C3D4") + \
+        f" ({ver.group(1).rstrip(',') if ver else '2.x'})"
+    res["notes"] = np.array([f"CalculiX: {n} modes ({nat[0]:.5g} to {nat[-1]:.5g} Hz), *STEADY STATE DYNAMICS with "
+                             f"*MODAL DAMPING {z:g}; its printed response matches the sum over its own modes to "
+                             f"{max(misfit, spread):.1e}."])
+    np.savez_compressed(out, **res)
+
+
 def main(job_path):
     st, mesh, out = load_job(job_path)
     if getattr(mesh, "is_hex", False):
         from .calculix_hex import run as run_hex
         run_hex(st, mesh, out)
+        return
+    if st.type == "harmonic":
+        harmonic_run(st, mesh, out)
         return
     write_inp(st, mesh, "job.inp")
     distro = wsl.distro_for("ccx")

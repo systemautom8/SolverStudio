@@ -29,13 +29,15 @@ from ..modules.structural.model import has_body_materials
 TYPE_ICON = {"static": "load", "frequency": "graph", "buckling": "pressure", "thermal": "settings",
              "nonlinear": "contact", "fatigue": "graph", "acoustic": "velocity", "em_cavity": "settings",
              "electric": "settings", "acoustic_harm": "velocity", "contact": "contact",
-             "thermal_stress": "load", "piezo": "settings", "dynamic": "graph", "creep": "graph"}
+             "thermal_stress": "load", "piezo": "settings", "dynamic": "graph", "creep": "graph", "harmonic": "graph"}
 
 
 def _load_types(st):
     if st.type == "thermal_stress":                 # coupled: mechanical, thermal and electrical loads in one menu
         return dict(sm.LOADS, **sm.THERMAL, voltage="Voltage (V) - Joule heating",
                     current="Current into the face (A) - Joule heating")
+    if st.type == "harmonic":                       # the vibrating loads: their values are the amplitudes
+        return {"force": "Force amplitude (total, N)", "pressure": "Pressure amplitude (MPa, into the face)"}
     if st.type == "piezo":
         return {"voltage": "Voltage on an electrode face (V)", "force": sm.LOADS["force"], "pressure": sm.LOADS["pressure"]}
     return {"thermal": sm.THERMAL, "electric": sm.ELECTRIC, "acoustic_harm": sm.ACOUSTIC_LOADS}.get(st.type, sm.LOADS)
@@ -1531,6 +1533,265 @@ class HistoryPlot(QWidget):
         p.end()
 
 
+def harmonic_summary(st) -> str:
+    """One line for the study tree: sweep, damping, modes, random."""
+    from ..modules.structural import harmonic as hm
+    fixed, cut, lo, hi = hm.mode_rule(st)
+    txt = (f"Harmonic: {st.f_start:g} - {st.f_end:g} Hz, {int(st.n_freq)} points, damping {st.harm_zeta * 100:g} %, "
+           + (f"{fixed} modes" if fixed else f"modes up to {cut:.4g} Hz"))
+    b = hm.psd_band(st)
+    return txt + (f"; random: force PSD {b[0]:g} - {b[1]:g} Hz" if b else "")
+
+
+def harmonic_text(ws) -> str:
+    """Peak, natural frequencies in the sweep, worst instant and random RMS of every solver (results panel, report)."""
+    st = ws.study
+    lines = []
+    for r in ws.results:
+        h = r.harm or {}
+        if h.get("h_peak") is None:
+            continue
+        fpk, apk = (float(x) for x in np.ravel(h["h_peak"])[:2])
+        nat = [x for x in (r.freqs or []) if st.f_start <= x <= st.f_end]
+        ph = float(np.degrees(float(h.get("phase", 0.0)))) % 180.0
+        txt = (f"<b>{r.solver.split(' ')[0]}</b>: peak {apk:.4g} mm at {fpk:.5g} Hz; natural frequencies in the sweep "
+               + (", ".join(f"{x:.5g}" for x in nat) + " Hz" if nat else "none") + f"; {len(r.freqs or [])} modes; "
+               f"plots at the instant {ph:.1f}&deg; after the load's peak")
+        if h.get("psd_rms") is not None:
+            txt += (f"; random: RMS {float(np.ravel(h['psd_rms'])[0]):.4g} mm (1&sigma;), peak PSD "
+                    f"{float(np.ravel(h['psd_peak'])[1]):.4g} mm&sup2;/Hz at {float(np.ravel(h['psd_peak'])[0]):.5g} Hz")
+        lines.append(txt)
+    return ("<br>".join(lines) + f"<br><span style='color:#555'>Modal superposition, damping ratio "
+            f"{st.harm_zeta * 100:g} % in every mode. Amplitude = the largest displacement over a cycle; the stress plot "
+            "is the instant when the response point moves most.</span>")
+
+
+class HarmonicPanel(Panel):
+    """Harmonic response: the frequency sweep, the damping, the modes, the response point, and the optional random
+    vibration (PSD of the load factor)."""
+
+    def __init__(self, ws):
+        from ..modules.structural import harmonic as hm
+        super().__init__("Harmonic (frequency response)", "graph", ws)
+        st = ws.study
+        f = self.group("Frequency sweep")
+        self.f0 = dspin(st.f_start, 0.0, 1e7, 3, "Hz", 10)
+        self.f1 = dspin(st.f_end, 0.0, 1e7, 3, "Hz", 10)
+        self.n = dspin(st.n_freq, 2, 5000, 0, "", 10)
+        f.addRow("Start", self.f0)
+        f.addRow("End", self.f1)
+        f.addRow("Points", self.n)
+        d = self.group("Damping and modes")
+        self.zeta = dspin(st.harm_zeta * 100.0, 0.0, 99.0, 3, "%", 0.5)
+        self.modes = dspin(st.harm_modes, 0, hm.MODES_LIMIT, 0, "", 1)
+        self.modes.setSpecialValueText("Automatic")
+        d.addRow("Damping ratio (every mode)", self.zeta)
+        d.addRow("Number of modes", self.modes)
+        p = self.group("Response point (response curve, peak)")
+        self.auto = QCheckBox("Automatic: the point farthest from the fixtures")
+        self.auto.setChecked(not st.dyn_probe)
+        p.addRow(self.auto)
+        pr = list(st.dyn_probe) if st.dyn_probe else list(np.asarray(ws.tess.nodes).mean(0)) if ws.tess is not None \
+            else [0.0, 0.0, 0.0]
+        self.pr = [dspin(float(x), -1e9, 1e9, 3, "mm", 1) for x in pr]
+        for lab_, w_ in zip("XYZ", self.pr):
+            p.addRow(lab_, w_)
+        r = self.group("Random vibration (optional)")
+        self.rnd = QCheckBox("Also compute the random response (PSD of the loads)")
+        self.rnd.setChecked(bool(st.harm_psd))
+        r.addRow(self.rnd)
+        self.kind = QComboBox()
+        self.kind.addItem("Flat (white noise) between two frequencies", "flat")
+        self.kind.addItem("Table: one 'frequency, PSD' pair per line", "table")
+        r.addRow("Spectrum", self.kind)
+        t = hm.psd_table(st)
+        flat = t is None or (len(t) == 2 and abs(t[0, 1] - t[1, 1]) <= 1e-12 * max(abs(t[0, 1]), 1e-300))
+        self.kind.setCurrentIndex(0 if flat else 1)
+        self.level = dspin(float(t[0, 1]) if t is not None else 1.0, 0.0, 1e12, 6, "1/Hz", 0.1)
+        self.pa = dspin(float(t[0, 0]) if t is not None else st.f_start, 0.0, 1e7, 3, "Hz", 10)
+        self.pb = dspin(float(t[-1, 0]) if t is not None else st.f_end, 0.0, 1e7, 3, "Hz", 10)
+        r.addRow("PSD level", self.level)
+        r.addRow("From", self.pa)
+        r.addRow("To", self.pb)
+        self.table = QPlainTextEdit()
+        self.table.setPlaceholderText("20, 0.01\n80, 0.04\n350, 0.04\n2000, 0.007")
+        self.table.setFixedHeight(90)
+        if t is not None and not flat:
+            self.table.setPlainText("\n".join(f"{a:g}, {b:g}" for a, b in t))
+        r.addRow(self.table)
+        self.info = QLabel("")
+        self.info.setWordWrap(True)
+        self.body.addWidget(self.info)
+        lab = QLabel("<span style='color:#555'>Every External Load vibrates as F sin(2&pi; f t) with its value as the "
+                     "amplitude; the steady response is the sum over the lowest modes, each damped with the ratio above "
+                     "(typical: 0.5-2 % for metal parts, 2-7 % for bolted or polymer assemblies). The sweep always "
+                     "includes every natural frequency inside it, so no resonance peak is missed. Results: response "
+                     "curve at the response point, the frequency and size of its peak, the displacement and stress at "
+                     "the peak (at the instant of the cycle when the point moves most). Random: the loads are scaled "
+                     "by a random factor with this PSD (fully correlated), so the force PSD is (load)&sup2; &times; the "
+                     "value - with a 1 N force the value is the force PSD in N&sup2;/Hz. Results: response PSD and RMS "
+                     "(1&sigma;) displacement at the response point. Solvers: scikit-fem, FEniCSx, CalculiX (each with "
+                     "its own modes).</span>")
+        lab.setWordWrap(True)
+        self.body.addWidget(lab)
+        for w_ in (self.f0, self.f1, self.modes, self.zeta, self.pb):
+            w_.valueChanged.connect(self._sync)
+        for w_ in (self.auto, self.rnd):
+            w_.toggled.connect(self._sync)
+        self.kind.currentIndexChanged.connect(self._sync)
+        self.table.textChanged.connect(self._sync)
+        self._sync()
+
+    def _sync(self, *_):
+        from ..modules.structural import harmonic as hm
+        for w_ in self.pr:
+            w_.setEnabled(not self.auto.isChecked())
+        on = self.rnd.isChecked()
+        flat = self.kind.currentData() == "flat"
+        self.kind.setEnabled(on)
+        for w_ in (self.level, self.pa, self.pb):
+            w_.setEnabled(on and flat)
+        self.table.setEnabled(on and not flat)
+        top = self.f1.value()
+        if on and flat:
+            top = max(top, self.pb.value())
+        elif on:                                   # the table's last frequency, if it can be read yet
+            try:
+                top = max([top] + [float(l.replace(";", " ").replace(",", " ").split()[0])
+                                   for l in self.table.toPlainText().splitlines() if l.strip()])
+            except (ValueError, IndexError):
+                pass
+        z = self.zeta.value() / 100.0
+        modes = (f"{int(self.modes.value())} modes" if self.modes.value() else
+                 f"automatic: every mode up to {hm.CUTOFF * top:.4g} Hz (1.5 x the highest frequency), at least "
+                 f"{hm.MODES_MIN}, at most {hm.MODES_MAX}")
+        self.info.setText(f"<b>Modes:</b> {modes}. <b>Resonance width:</b> at {z * 100:g} % damping a peak at f is "
+                          f"about {2 * z * 100:.3g} % of f wide (half-power points, 2 &zeta; f)."
+                          + ("" if z > 0 else " <span style='color:#c62828'>Enter a damping ratio above 0: without "
+                                              "damping the response at a natural frequency is infinite.</span>"))
+
+    def _psd(self):
+        """The PSD table [[f, S], ...] from the inputs ([] when random is off). Raises ValueError with a message."""
+        if not self.rnd.isChecked():
+            return []
+        if self.kind.currentData() == "flat":
+            a, b, s = self.pa.value(), self.pb.value(), self.level.value()
+            if b <= a or s <= 0:
+                raise ValueError("Random vibration: the PSD band must end above its start and the level must be above 0.")
+            return [[a, s], [b, s]]
+        rows = []
+        for i, line in enumerate(self.table.toPlainText().splitlines(), 1):
+            parts = [x for x in line.replace(";", " ").replace(",", " ").replace("\t", " ").split() if x]
+            if not parts:
+                continue
+            try:
+                if len(parts) != 2:
+                    raise ValueError
+                fq, s = float(parts[0]), float(parts[1])
+                if not (np.isfinite(fq) and np.isfinite(s)):
+                    raise ValueError
+            except ValueError:
+                raise ValueError(f"Random vibration, PSD table line {i}: write 'frequency, PSD' (two numbers).") from None
+            rows.append([fq, s])
+        if len(rows) < 2 or any(b[0] <= a[0] for a, b in zip(rows, rows[1:])) or rows[0][0] < 0 or \
+                any(s < 0 for _f, s in rows) or not any(s > 0 for _f, s in rows):
+            raise ValueError("Random vibration: give at least two lines with rising frequencies (0 Hz or above) and PSD "
+                             "values of 0 or more (not all 0).")
+        return rows
+
+    def apply(self):
+        st = self.main.study
+        if not self.f1.value() > self.f0.value():
+            raise ValueError("Harmonic: the sweep must end above its start frequency.")
+        if not self.zeta.value() > 0:
+            raise ValueError("Harmonic: enter a damping ratio above 0 % - without damping the response at a natural "
+                             "frequency is infinite.")
+        psd = self._psd()
+        st.f_start, st.f_end, st.n_freq = self.f0.value(), self.f1.value(), int(self.n.value())
+        st.harm_zeta, st.harm_modes = self.zeta.value() / 100.0, int(self.modes.value())
+        st.dyn_probe = None if self.auto.isChecked() else [w_.value() for w_ in self.pr]
+        st.harm_psd = psd
+
+
+class ResponsePlot(QWidget):
+    """Response against frequency: one line per solver, the natural frequencies as dashed lines, the peak marked.
+    logx / logy: logarithmic axes (a PSD is drawn on log-log axes)."""
+    COLORS = ("#c62828", "#1565c0", "#2e7d32", "#6a1b9a")
+
+    def __init__(self, curves, marks=(), unit="mm", logy=True, logx=False, ylabel="amplitude"):
+        super().__init__()
+        self.curves = [(n, np.asarray(f, float), np.asarray(y, float)) for n, f, y in curves]
+        self.marks, self.unit, self.logy, self.logx, self.ylabel = list(marks), unit, logy, logx, ylabel
+        self.setMinimumHeight(170)
+
+    def save_png(self, path, w=760, h=280):
+        """The graph as a PNG of a fixed size (report). Returns True when written."""
+        twin = ResponsePlot(self.curves, self.marks, self.unit, self.logy, self.logx, self.ylabel)
+        twin.resize(w, h)
+        ok = twin.grab().save(path)
+        twin.deleteLater()
+        return bool(ok)
+
+    def paintEvent(self, _):
+        from PySide6.QtGui import QPainter, QPen, QColor, QPolygonF
+        from PySide6.QtCore import QPointF
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        l, r, tp, b = 62, 10, 20, 24
+        p.fillRect(0, 0, w, h, QColor("white"))
+        pts = [(f, y) for _n, f, y in self.curves]
+        fx = np.concatenate([f for f, _y in pts]) if pts else np.array([0.0, 1.0])
+        yy = np.concatenate([y for _f, y in pts]) if pts else np.array([0.0, 1.0])
+        okx = fx > 0 if self.logx else np.isfinite(fx)
+        oky = yy > 0 if self.logy else np.isfinite(yy)
+        f0, f1 = (float(np.min(fx[okx])), float(np.max(fx[okx]))) if okx.any() else (0.0, 1.0)
+        y0, y1 = (float(np.min(yy[oky])), float(np.max(yy[oky]))) if oky.any() else (0.0, 1.0)
+        if self.logy:
+            y0 = max(y0, y1 * 1e-6)
+        if f1 <= f0:
+            f1 = f0 + 1.0
+        if y1 <= y0:
+            y1 = y0 * 2.0 if y0 > 0 else y0 + 1.0
+        tx = (lambda v: np.log10(v)) if self.logx else (lambda v: v)
+        ty = (lambda v: np.log10(v)) if self.logy else (lambda v: v)
+        a0, a1, c0, c1 = tx(f0), tx(f1), ty(y0), ty(y1)
+
+        def X(v):
+            return l + (tx(max(v, f0)) - a0) / (a1 - a0) * (w - l - r)
+
+        def Y(v):
+            return h - b - (ty(max(v, y0)) - c0) / (c1 - c0) * (h - tp - b)
+        p.setPen(QPen(QColor("#999"), 1))
+        p.drawRect(l, tp, w - l - r, h - tp - b)
+        p.setPen(QPen(QColor("#9e9e9e"), 1, Qt.DashLine))
+        for k, fm in enumerate(self.marks):
+            if f0 <= fm <= f1:
+                p.drawLine(int(X(fm)), tp, int(X(fm)), h - b)
+                p.drawText(int(X(fm)) + 2, tp + 12, f"f{k + 1}")
+        x = l + 4
+        for i, (name, f, y) in enumerate(self.curves):
+            col = QColor(self.COLORS[i % len(self.COLORS)])
+            sel = (f >= f0) & (f <= f1) & ((y > 0) if self.logy else np.isfinite(y))
+            if sel.sum() >= 2:
+                p.setPen(QPen(col, 1.6))
+                p.drawPolyline(QPolygonF([QPointF(X(a), Y(c)) for a, c in zip(f[sel], y[sel])]))
+                k = int(np.argmax(np.where(sel, y, -np.inf)))
+                p.setBrush(col)
+                p.drawEllipse(QPointF(X(f[k]), Y(y[k])), 3.5, 3.5)
+                p.setBrush(Qt.NoBrush)
+            p.setPen(col)
+            p.drawText(x, tp - 6, name)
+            x += 12 + p.fontMetrics().horizontalAdvance(name)
+        p.setPen(QColor("#333"))
+        p.drawText(x + 6, tp - 6, f"{self.ylabel} [{self.unit}]")
+        p.drawText(2, tp + 10, f"{y1:.3g}")
+        p.drawText(2, h - b, f"{y0:.3g}")
+        p.drawText(l, h - 6, f"{f0:.4g} Hz")
+        p.drawText(w - r - 70, h - 6, f"{f1:.4g} Hz")
+        p.end()
+
+
 class PrestressPanel(Panel):
     """Frequency study: include the stiffening / softening effect of the applied loads."""
 
@@ -2055,6 +2316,8 @@ class StructuralWorkspace(QMainWindow):
             act("Transient", "graph", lambda: self.show_panel(TransientPanel(self)))
         if self.study.type == "dynamic":
             act("Dynamics", "graph", lambda: self.show_panel(DynamicsPanel(self)))
+        if self.study.type == "harmonic":
+            act("Harmonic", "graph", lambda: self.show_panel(HarmonicPanel(self)))
         if self.study.type == "creep":
             act("Creep", "graph", lambda: self.show_panel(CreepPanel(self)))
         if self.study.type in ("static", "thermal_stress"):
@@ -2077,7 +2340,7 @@ class StructuralWorkspace(QMainWindow):
         if self.study.type in ("static", "frequency", "fatigue"):
             act("Composite", "material", lambda: self.show_panel(CompositePanel(self)))
         if self.study.type in ("static", "frequency", "buckling", "thermal", "thermal_stress", "nonlinear", "fatigue",
-                               "contact"):
+                               "contact", "harmonic"):
             act("Connections", "contact", lambda: self.show_panel(ConnectionsPanel(self)))
         if self.study.type == "contact":
             act("Contact Pair", "contact", lambda: self.show_panel(ContactPanel(self)))
@@ -2128,6 +2391,10 @@ class StructuralWorkspace(QMainWindow):
                                         + (f"damping {zt:.3g} %" if zt else "undamped")])
             it.setIcon(0, icon("graph"))
             it.setData(0, Qt.UserRole, ("dynamics", None))
+        if st.type == "harmonic":
+            it = QTreeWidgetItem(root, [harmonic_summary(st)])
+            it.setIcon(0, icon("graph"))
+            it.setData(0, Qt.UserRole, ("harmonic", None))
         if st.type == "creep":
             it = QTreeWidgetItem(root, [f"Creep: {st.creep_hours:g} h at {st.creep_T:g} °C, rate {st.creep_A:.3g} "
                                         f"q^{st.creep_n:g}" + (f" t^{st.creep_m:g}" if st.creep_m else "")])
@@ -2249,6 +2516,8 @@ class StructuralWorkspace(QMainWindow):
             self.show_panel(CreepPanel(self))
         elif k == "dynamics":
             self.show_panel(DynamicsPanel(self))
+        elif k == "harmonic":
+            self.show_panel(HarmonicPanel(self))
         elif k == "contact":
             self.show_panel(ContactPanel(self, i))
         elif k == "crack":
@@ -2576,6 +2845,14 @@ class StructuralWorkspace(QMainWindow):
                               "rigid-body motion (e.g. Fixed X / Fixed Y on a side face of the pressed part).")
         if st.type == "dynamic" and (st.t_end <= 0 or st.n_steps < 2):
             issues.append("Dynamics: set a duration and at least 2 time steps (Dynamics in the toolbar).")
+        if st.type == "harmonic":
+            from ..modules.structural import harmonic as _hm
+            issues += _hm.issues(st)
+            if st.dyn_probe:
+                lo, hi = self.tess.nodes.min(0), self.tess.nodes.max(0)
+                if any(not (lo[i] - 1e-9 <= st.dyn_probe[i] <= hi[i] + 1e-9) for i in range(3)):
+                    issues.append("Harmonic: the response point is outside the part's bounding box (set it in "
+                                  "Harmonic, or choose Automatic).")
         if st.type in ("static", "buckling", "contact", "dynamic") and not st.loads:
             issues.append("Add at least one external load.")
         if st.element == "hex":
@@ -2954,10 +3231,10 @@ class StructResultsPanel(QWidget):
         st = ws.study
         lay = QVBoxLayout(self)
         status, names, rows, worst = ws.verdict
-        tol = solvers.TOL.get(st.type, 0.02)
+        tol = solvers.tol_text(st.type)
         txt = {"verified": f"VERIFIED by {len(names)} independent solvers (largest difference {worst * 100:.2g} %, "
-                           f"tolerance {tol * 100:g} %)",
-               "disagree": f"UNVERIFIED: the solvers disagree by {worst * 100:.3g} % (tolerance {tol * 100:g} %). "
+                           f"tolerance {tol})",
+               "disagree": f"UNVERIFIED: the solvers disagree by {worst * 100:.3g} % (tolerance {tol}). "
                            f"Do not use these numbers until the cause is found.",
                "single": "NOT CROSS-CHECKED: only one solver is installed for this study type."}[status]
         col = {"verified": "#1e7d32", "disagree": "#c62828", "single": "#b26a00"}[status]
@@ -3078,6 +3355,10 @@ class StructResultsPanel(QWidget):
         elif st.type == "dynamic":
             self.field.addItem("Displacement over time [mm]", "dyn_u")
             self.field.addItem("von Mises stress over time [MPa]", "dyn_vm")
+        elif st.type == "harmonic":
+            self.field.addItem("Displacement amplitude at the peak [mm]", "h_amp")
+            self.field.addItem("von Mises stress at the peak, worst instant [MPa]", "vm")
+            self.field.addItem("Displacement at the peak, worst instant [mm]", "disp")
         elif st.type == "creep":
             self.field.addItem("Displacement over time [mm]", "creep_u")
             self.field.addItem("von Mises stress at the end [MPa] (after the creep)", "creep_vm")
@@ -3119,6 +3400,25 @@ class StructResultsPanel(QWidget):
             pn = ws.mesh.nodes[sm.dyn_probe_node(st, ws.mesh)]
             f.addRow(QLabel(f"Displacement of the point ({pn[0]:.4g}, {pn[1]:.4g}, {pn[2]:.4g}) mm over time:"))
             f.addRow(self.hist)
+        self.resp = self.psd_plot = self.harm_lab = None
+        if st.type == "harmonic" and r0 is not None and r0.harm:
+            from ..modules.structural import harmonic as hm
+            hr = [r for r in ws.results if r.harm]
+            self.resp = ResponsePlot([(r.solver.split(" ")[0], r.harm["h_f"], hm.amplitude(r.harm["h_u"])) for r in hr],
+                                     marks=r0.freqs or [], unit="mm", logy=True, ylabel="amplitude")
+            pn = ws.mesh.nodes[int(np.ravel(r0.harm["h_probe"])[0])]
+            f.addRow(QLabel(f"Displacement amplitude at the response point ({pn[0]:.4g}, {pn[1]:.4g}, {pn[2]:.4g}) mm "
+                            "(dashed: natural frequencies):"))
+            f.addRow(self.resp)
+            if r0.harm.get("psd_f") is not None:
+                self.psd_plot = ResponsePlot([(r.solver.split(" ")[0], r.harm["psd_f"], r.harm["psd_u"]) for r in hr
+                                              if r.harm.get("psd_f") is not None], marks=r0.freqs or [],
+                                             unit="mm²/Hz", logy=True, logx=True, ylabel="response PSD")
+                f.addRow(QLabel("Random vibration: response PSD at the response point:"))
+                f.addRow(self.psd_plot)
+            self.harm_lab = QLabel(harmonic_text(ws))
+            self.harm_lab.setWordWrap(True)
+            f.addRow(self.harm_lab)
         if st.type in ("thermal", "electric", "acoustic", "acoustic_harm", "em_cavity"):
             self.scale.setVisible(False)
             f.labelForField(self.scale).setVisible(False)
@@ -3443,6 +3743,28 @@ class StructResultsPanel(QWidget):
             label, unit = ("von Mises", "MPa") if key == "nl_vm" else ("Equivalent plastic strain", "")
             sc = 1.0 if ws.study.nlgeom else self.scale.value() / 100 * 0.08 * bb / (np.abs(u).max() or 1.0)
             grid.point_data["Displacement"] = u * sc
+        elif ws.study.type == "harmonic" and key in ("h_amp", "vm", "disp") and r.harm:
+            # the complex field at the peak: amplitude (largest |u| over a cycle) or the real field Re(U e^{i theta}) at
+            # the worst instant (a video plays the whole cycle, theta + 2 pi x the animation factor)
+            from ..modules.structural import harmonic as hm
+            U = np.asarray(r.harm["h_field"])
+            th = float(r.harm.get("phase", 0.0))
+            fpk = float(np.ravel(r.harm["h_peak"])[0])
+            u0 = np.asarray(r.disp, float)
+            fa = self._anim
+            u = hm.real_field(U, th + 2.0 * np.pi * fa) if fa is not None else u0
+            amp = hm.amplitude(U)
+            if key == "h_amp":
+                vals, label, unit = amp, f"Amplitude, {fpk:.5g} Hz", "mm"
+                self._clim = (0.0, float(np.max(amp)))
+            elif key == "disp":
+                vals, label, unit = np.linalg.norm(u, axis=1), f"Displacement, {fpk:.5g} Hz", "mm"
+                self._clim = (0.0, float(np.max(amp)))
+            else:
+                vals, _sy = stress.study_stress(ws.study, m, u)
+                label, unit = f"von Mises, {fpk:.5g} Hz", "MPa"
+                self._clim = (0.0, max(float(np.max(r.vm)) if r.vm is not None else 0.0, float(np.max(vals))))
+            grid.point_data["Displacement"] = u * (self.scale.value() / 100 * 0.08 * bb / (float(np.abs(u0).max()) or 1.0))
         elif key in ("vm", "disp"):
             u = r.disp
             mat = ws.study.material
@@ -3555,11 +3877,12 @@ class StructResultsPanel(QWidget):
             vals = r.temp
             label, unit = ("Electric potential", "V") if ws.study.type in ("electric", "piezo") else ("Temperature", "°C")
         lo, hi = float(np.min(vals)), float(np.max(vals))
-        if (key == "temp" and getattr(self, "has_time", False) or key in ("dyn_u", "dyn_vm", "liquid", "creep_u")) and \
-                getattr(self, "_clim", None):
+        harm = ws.study.type == "harmonic" and key in ("h_amp", "vm", "disp") and r.harm is not None
+        if (key == "temp" and getattr(self, "has_time", False) or key in ("dyn_u", "dyn_vm", "liquid", "creep_u")
+                or harm) and getattr(self, "_clim", None):
             lo, hi = self._clim
         fa = self._anim
-        if fa is not None:
+        if fa is not None and not harm:          # (a harmonic video moves through the cycle itself, above)
             # video frame: the load (or the mode's phase) is at `fa` of its final value. Linear results scale with
             # it; the colour range stays that of the final state so the colours mean the same in every frame.
             if "Displacement" in grid.point_data:

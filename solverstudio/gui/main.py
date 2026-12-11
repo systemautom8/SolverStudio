@@ -26,6 +26,7 @@ CATALOG = [
     ("Structural", "static", "Static", "load", None),
     ("Structural", "frequency", "Frequency", "graph", None),
     ("Structural", "dynamic", "Dynamics over time (transient response)", "graph", None),
+    ("Structural", "harmonic", "Harmonic / random vibration (frequency response, PSD)", "graph", None),
     ("Structural", "buckling", "Buckling", "pressure", None),
     ("Structural", "thermal", "Thermal", "settings", None),
     ("Impact / Explicit", "impact", "Drop Test / Impact / Crush", "drop", None),
@@ -288,7 +289,7 @@ class MainWindow(QMainWindow):
         k = d.choice
         try:
             if k in ("static", "frequency", "buckling", "thermal", "nonlinear", "fatigue", "acoustic", "em_cavity",
-                     "electric", "acoustic_harm", "contact", "thermal_stress", "piezo", "dynamic", "creep"):
+                     "electric", "acoustic_harm", "contact", "thermal_stress", "piezo", "dynamic", "creep", "harmonic"):
                 self._new_structural(k)
             elif k == "composite":
                 self._new_structural("static")
@@ -400,6 +401,8 @@ class MainWindow(QMainWindow):
             d.study.prestress = True
         if k == "dynamic":                       # sensible start values (the thermal default of 60 s is far too long)
             d.study.t_end, d.study.n_steps = 0.01, 200
+        if k == "harmonic":                      # a smooth response curve (the natural frequencies are added anyway)
+            d.study.n_freq = 100
         wd = self._unique_workdir(d.study.name)
         ws = StructuralWorkspace(d.study, d.geometry, wd)
         ws.setWindowFlags(Qt.Widget)

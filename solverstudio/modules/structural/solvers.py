@@ -14,17 +14,18 @@ ADAPTERS = {
                lambda: importlib.util.find_spec("KratosMultiphysics") is not None),
     "scikit-fem": ("solverstudio.modules.structural.run_skfem", ("static", "frequency", "buckling", "thermal",
                                                                   "acoustic", "acoustic_harm", "em_cavity", "piezo",
-                                                                  "dynamic", "creep"),
+                                                                  "dynamic", "creep", "harmonic"),
                    lambda: importlib.util.find_spec("skfem") is not None),
     # CalculiX *BUCKLE failed the C3 benchmark (spurious factors 1.67 / 12.2 / 0.55 that change with the
     # eigensolver accuracy, while the true Euler mode 41.0 appears only as a higher mode) -> not enabled
     # for buckling. Static / frequency / thermal pass and agree with the other solvers to 5 digits.
+    # Harmonic: *FREQUENCY, STORAGE=YES + *STEADY STATE DYNAMICS with *MODAL DAMPING (run_calculix.harmonic_run).
     "CalculiX": ("solverstudio.modules.structural.run_calculix", ("static", "frequency", "thermal", "nonlinear",
-                                                                  "contact", "dynamic", "creep"),
+                                                                  "contact", "dynamic", "creep", "harmonic"),
                  lambda: _wsl_has("ccx")),
     "FEniCSx": ("solverstudio.modules.structural.run_fenicsx", ("static", "frequency", "buckling", "thermal", "nonlinear",
                                                                 "acoustic", "acoustic_harm", "em_cavity", "piezo",
-                                                                "dynamic"),
+                                                                "dynamic", "harmonic"),
                 lambda: _wsl_has("ccx") and _wsl_py("dolfinx")),
     # Elmer (CSC) runs natively on Windows: with Kratos and scikit-fem it keeps static / frequency / thermal
     # cross-checked by an independent code on a PC without WSL (benchmarks: tests/bench_elmer.py)
@@ -153,6 +154,9 @@ def run(name, study, mesh, workdir, log=None):
         pz = study.piezo or piezo.PRESETS[piezo.DEFAULT]
         study.piezo_t = piezo.tensors(pz, study.pz_dir, study.pz_dT)
     r = run_child(mod, study, mesh.path, workdir, log=log)
+    if study.type == "harmonic" and r.harm:
+        from . import harmonic                   # worst-phase field at the peak and its stress (same for every solver)
+        harmonic.finish(study, mesh, r)
     try:
         r.load_scale = load_scale(study, mesh)
     except Exception:  # noqa: BLE001 - only used to decide whether the reaction is worth comparing
@@ -258,7 +262,32 @@ def thermal_analogue(study):
     return st
 
 
-TOL = {"dynamic": 0.02, "piezo": 0.01, "thermal_stress": 0.02, "contact": 0.03, "acoustic_harm": 0.02, "electric": 0.01, "em_cavity": 0.015, "acoustic": 0.01, "fatigue": 0.02, "static": 0.02, "frequency": 0.01, "buckling": 0.02, "thermal": 0.01, "nonlinear": 0.03, "creep": 0.03}
+TOL = {"dynamic": 0.02, "piezo": 0.01, "thermal_stress": 0.02, "contact": 0.03, "acoustic_harm": 0.02, "electric": 0.01, "em_cavity": 0.015, "acoustic": 0.01, "fatigue": 0.02, "static": 0.02, "frequency": 0.01, "buckling": 0.02, "thermal": 0.01, "nonlinear": 0.03, "creep": 0.03,
+       # harmonic: amplitudes, stresses and the random RMS within 3 %. A resonant amplitude is the static share of the
+       # mode times 1 / (2 zeta) (research 1.4: "At w = wn: |X| = (F0/k)/(2 zeta)"), so it carries the static
+       # tolerance (2 %) of the generalised force and mode shape; the stress at the peak adds the stress recovery and the
+       # worst-phase choice, the RMS (proportional to the peak x sqrt(f), research 2.4) adds the frequency - 3 % as the
+       # other derived dynamic results (contact, nonlinear, creep).
+       "harmonic": 0.03}
+# Tighter limits for some outputs (name ending -> tolerance): the frequency of the peak is the natural frequency of the
+# dominant mode (shifted by zeta^2 at most), computed by each solver's own eigen solve - the Frequency study's 1 %.
+KEY_TOL = {"harmonic": {"(Hz)": 0.01}}
+
+
+def key_tol(study_type, key):
+    """Tolerance of one compared output."""
+    for end, t in KEY_TOL.get(study_type, {}).items():
+        if key.endswith(end):
+            return t
+    return TOL.get(study_type, 0.02)
+
+
+def tol_text(study_type):
+    """The tolerance as shown in the verdict banner and the report, e.g. '3 % (1 % on frequencies)'."""
+    txt = f"{TOL.get(study_type, 0.02) * 100:g} %"
+    extra = [f"{t * 100:g} % on frequencies" if end == "(Hz)" else f"{t * 100:g} % on '{end}'"
+             for end, t in KEY_TOL.get(study_type, {}).items()]
+    return txt + (f" ({', '.join(extra)})" if extra else "")
 
 
 def verdict(study, results):
@@ -292,9 +321,12 @@ def verdict(study, results):
         # the composite strength ratio comes from the peak of a stress field (often at a re-entrant edge or a
         # fixture): reported with its spread, agreement is judged on the other outputs
         worst = max([sp for k, v, sp in rows if sp is not None and "strength ratio" not in k] + [0.0])
+    within = worst <= tol
+    if study.type in KEY_TOL:                # every output against its own tolerance (key_tol)
+        within = all(sp <= key_tol(study.type, k) for k, v, sp in rows if sp is not None)
     if len(results) < 2:
         status = "single"
-    elif worst <= tol:
+    elif within:
         status = "verified"
     else:
         status = "disagree"

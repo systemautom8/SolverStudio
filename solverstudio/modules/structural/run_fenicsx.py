@@ -42,6 +42,15 @@ def main(job_path):
                             _probe=dyn_probe_node(st, mesh))
         job_path = job_path.replace(".json", "_dy.json")
         json.dump(job, open(job_path, "w", encoding="utf-8"))
+    if job["study"]["type"] == "harmonic":
+        # same response point and mode count rule as the other adapters (the rule is applied to FEniCSx's own modes)
+        from .common import load_job
+        from .model import dyn_probe_node
+        from . import harmonic as hm
+        st, mesh, _ = load_job(job_path)
+        job["study"].update(_probe=dyn_probe_node(st, mesh), _rule=[float(x) for x in hm.mode_rule(st)])
+        job_path = job_path.replace(".json", "_hm.json")
+        json.dump(job, open(job_path, "w", encoding="utf-8"))
     if job["study"]["type"] == "nonlinear":
         # same plasticity parameters as the other adapters
         from .common import load_job
