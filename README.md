@@ -43,7 +43,7 @@ SolverStudio.bat      or      .venv\Scripts\python -m solverstudio
 | Contact between parts | CalculiX (penalty, surface to surface) + Kratos ContactStructuralMechanics (mortar, augmented Lagrangian) | C1 stacked blocks with different Poisson ratios, frictionless: settlement 1.0000e-3 mm (Kratos) / 1.0015e-3 (CalculiX) vs exact 1.000e-3, lateral 1.5000e-4 exact, upper block slides freely; C2 Hertz hemisphere R 10 on block, 1000 N: solvers agree 0.27 % (approach) / 0.51 % (contact radius); vs Hertz -9.7 % / +4.6 % (finite bodies, linear tets) | **2 solvers**; linear tetrahedra; each part needs fixtures |
 | Magnetics: coil / solenoid with iron core in air (axisymmetric) | GetDP 3.5 + FEniCSx | M1 thick coil: centre field 19.689 / 19.672 mT (exact 19.691), M2 thin solenoid 6.2487 / 6.2488 (exact 6.2488), end field = half; M3 iron core: 0.4-0.6 % apart | **2 solvers** (arbitrary 3-D CAD magnetics: not available) |
 | Antennas (centre-fed dipole) | NEC-2 (PyNEC, method of moments) + Meep 1.29 (FDTD, cylindrical) | A1 0.5 m dipole: resonance 272.606 / 272.590 MHz (0.01 %), R 73.9 / 71.3 ohm | **2 solvers** (dipoles only) |
-| Radiation shielding (gamma slab) | OpenMC 0.15.3 (ENDF/B-VIII.0) + Geant4 (Livermore EM) | G1 1 MeV, 5 cm iron: uncollided 0.0953 / 0.0952 (NIST exp(-mu t) 0.0944), total 0.2931 / 0.2928 | **2 codes**; photons only, pencil beam, 4 materials |
+| Radiation shielding (gamma or neutron beam through 1-3 layers; 1 MeV gamma point source) | OpenMC 0.15.3 (ENDF/B-VIII.0) + Geant4 11.4 (Livermore EM; HP neutrons on G4NDL 4.7.1 = JEFF-3.3) | G1 1 MeV, 5 cm iron: uncollided 0.0953 / 0.0952 (NIST exp(-mu t) 0.0944), total 0.2931 / 0.2928; N4 14.1 MeV neutrons, 10 cm lead: uncollided 0.17187 / 0.17250 vs exact 0.17161 (ENDF/B-VIII.0) and 0.17254 (G4NDL) | **2 codes**; neutrons above 1 eV only (no thermal, no neutron-made gammas); point source 1 MeV in water / iron / lead |
 
 ## Found by the cross-check
 
@@ -936,6 +936,35 @@ direction is driven and the face is free across it (add a Fixture or Roller to h
 not along a model axis gets its own skew frame. `tests/bench_impvel_dir.py` on OpenRadioss: pulled along Z, one card,
 the face narrows 10.000 -> 9.941 mm (Poisson, free); pulled along (1, 0, 1)/sqrt 2, the face moves exactly v t along
 that direction and 0.139 mm across it.
+
+### Radiation shielding: neutrons, layered slabs, a point source (close-out B9)
+Systems > Radiation shielding: the Source panel now offers gamma rays or neutrons, and a beam onto a slab or a point
+source inside a medium; the Shield panel takes one to three layers. OpenMC and Geant4 run every case and each is
+compared with the exact answer for the nuclear data it loads (sources and derivations:
+`docs/research_closeout_em_radiation.md`, "B9 implementation").
+* **Neutrons**, 0.1 - 20 MeV (default 14.1 MeV, D-T), through water, polyethylene, iron or lead: OpenMC with
+  ENDF/B-VIII.0 at 294 K; Geant4's high-precision neutron models on G4NDL 4.7.1, which is JEFF-3.3 (Geant4 left
+  ENDF/B-VII.1 in release 10.6). Exact uncollided transmission exp(-Σt x), Σt read from the ENDF/B-VIII.0 files OpenMC
+  loads and from the G4NDL files Geant4 loads. At 14.1 MeV the two libraries differ by +0.43 % (iron), -0.31 % (lead),
+  +0.01 / +0.02 % (water / polyethylene); the study allows that difference on top of its 2 %. Both codes stop neutrons
+  below 1 eV (no thermal-scattering data) and do not follow the gamma rays the neutrons make.
+* **Layers:** exact exp(-Σ μi ti); the views draw each layer and the halving ticks run across them.
+* **Point source:** 1 MeV gamma rays in water, iron or lead; flux and exposure buildup factor at 0.5 - 10 mean free
+  paths against the exact uncollided flux S exp(-μr)/(4πr²) and the published NUREG/CR-5740 buildup factors; a
+  'Flux around the source' view and flux / buildup graphs.
+* **Gamma slab, fixed on the way:** Geant4 now makes lead K x-rays (they lie below its default production cut), stops
+  photons below 10 keV as OpenMC does, and annihilates positrons where they are born as OpenMC's local deposition does
+  (2 MeV, 5 cm lead: totals -2.8 % -> +0.8 % from OpenMC's).
+* `tests/bench_radiation_b9.py` ALL PASS (about 90 min): 14.1 MeV neutrons through 20 cm water / 20 cm polyethylene /
+  10 cm iron / 10 cm lead - OpenMC's uncollided transmission (10^6 histories) within 0.06 - 0.20 % of exp(-Σt x) for
+  ENDF/B-VIII.0, Geant4's within 0.02 - 0.43 % of the same for G4NDL; lead shows the library difference directly
+  (Geant4 +0.52 % from the ENDF/B-VIII.0 answer, +0.54 % predicted); totals within 0.55 %. Layers: 1 MeV gamma rays
+  through 2 cm iron + 1 cm lead + 5 cm water within 0.34 % of the exact answer for the codes' data; 14.1 MeV neutrons
+  through 10 cm polyethylene + 5 cm iron + 5 cm lead within 0.56 %. Point source: uncollided flux within 1.4 % of
+  exact at 1 - 4 mean free paths; exposure buildup within 1.2 % of NUREG/CR-5740 up to 4 mfp (water at 4 mfp:
+  7.76 / 7.75, published 7.68) and within 3 % at 7 mfp. 2 MeV, 5 cm lead: totals 0.16216 / 0.16223 (+0.04 %; -2.8 %
+  before the positron fix). `tests/gui_smoke_radiation_b9.py`: the
+  Source and Shield panels, refusals, a neutron, a gamma and a point-source run VERIFIED, every view and graph, report.
 
 ### Source on GitHub
 The program's source (no Python environment, no test outputs) is in a private GitHub repository; the work still to

@@ -104,19 +104,22 @@ class ParamPanel(Panel):
         self._show_applicable()
 
     def _show_applicable(self):
-        """Show only the values that apply to the current choices (e.g. no block length for a cylinder)."""
-        if self.g.visible is None or self._form is None:
+        """Show only the values that apply to the current choices (e.g. no block length for a cylinder), each under
+        the label that fits them (Group.label_for)."""
+        if (self.g.visible is None and self.g.label_for is None) or self._form is None:
             return
         try:
             p = self._trial()
         except ValueError:
             return
         for k, w in self.w.items():
-            on = bool(self.g.visible(p, k))
+            on = bool(self.g.visible(p, k)) if self.g.visible is not None else True
             w.setVisible(on)
             lab = self._form.labelForField(w)
             if lab is not None:
                 lab.setVisible(on)
+                if self.g.label_for is not None:
+                    lab.setText(self.g.label_for(p, k) or self.ws.spec.meta[k].label)
 
     def values(self):
         v = {}
@@ -452,8 +455,17 @@ class ResultsPanel(Panel):
             fig.savefig(p, dpi=110)
             imgs.append((gr.label, p))
         out, spec, ws = self.ws.out, self.ws.spec, self.ws
-        par = "".join(f"<tr><td>{html.escape(spec.meta[k].label)}</td><td>{html.escape(spec.meta[k].show(ws.out_p[k]))}"
-                      f"</td></tr>" for k in spec.meta if k in ws.out_p)
+
+        def applies(k):
+            """(shown, label): only the values that apply to the run's choices, under the label the panel gives."""
+            for g in spec.groups:
+                if k in g.params:
+                    on = g.visible is None or bool(g.visible(ws.out_p, k))
+                    lab = (g.label_for(ws.out_p, k) if g.label_for is not None else None) or spec.meta[k].label
+                    return on, lab
+            return True, spec.meta[k].label
+        par = "".join(f"<tr><td>{html.escape(lab)}</td><td>{html.escape(spec.meta[k].show(ws.out_p[k]))}</td></tr>"
+                      for k in spec.meta if k in ws.out_p for on, lab in [applies(k)] if on)
         rows = "".join("<tr><td>" + html.escape(lab) + "</td>" + "".join(
             f"<td align=right>{'-' if v is None else f'{v:.6g}'}</td>" for v in vals) +
             f"<td>{'' if sp is None else f'{sp:.2g} / {tol:g}' if tol else ''}</td>"
