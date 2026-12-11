@@ -13,7 +13,6 @@ import re
 
 import numpy as np
 
-from ...core import wsl
 from .model import mm_units
 
 # Abaqus / CalculiX C3D20 reference positions, in element node order
@@ -202,14 +201,9 @@ def run(st, mesh, out):
     L += (["*BOUNDARY"] + bc if bc else []) + step + loads + prints + ["*END STEP"]
     with open("job.inp", "w", encoding="ascii") as fh:
         fh.write("\n".join(L) + "\n")
-    distro = wsl.distro_for("ccx")
-    if not distro:
-        raise SystemExit("CalculiX (ccx) not found in WSL")
-    here = wsl.path(os.getcwd())
-    r = wsl.native_run(distro, here, "export OMP_NUM_THREADS=1 CCX_NPROC_STIFFNESS=1 CCX_NPROC_EQUATION_SOLVER=1; "
-                                     "ccx -i job > ccx.log 2>&1; echo rc=$?")
-    log = open("ccx.log", encoding="latin-1").read() if os.path.exists("ccx.log") else r.stdout
-    if "rc=0" not in r.stdout or "*ERROR" in log:
+    from .run_calculix import run_ccx
+    ok, log, _where = run_ccx("job")                   # Windows solver pack's ccx, else WSL's
+    if not ok or "*ERROR" in log:
         err = [l for l in log.splitlines() if "ERROR" in l][:10]
         raise SystemExit("CalculiX failed:\n" + "\n".join(err or log.splitlines()[-15:]))
     from .run_calculix import parse_dat, parse_frd_modes

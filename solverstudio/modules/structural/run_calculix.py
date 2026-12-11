@@ -1,8 +1,9 @@
-"""CalculiX (ccx, in WSL) adapter: static, frequency, buckling, steady thermal.
+"""CalculiX (ccx) adapter: static, frequency, buckling, steady thermal.
 
-Independent of the other adapters where it matters: pressure, gravity and convection use CalculiX's
-own *DLOAD / *FILM element-face loads; reactions and heat flows are CalculiX's own *NODE PRINT
-totals. A uniform traction ("force" load) is applied as consistent nodal loads of the quadratic
+ccx runs natively on Windows when the Windows solver pack has it (conda-forge calculix 2.24, core/native.py), else
+in WSL (Ubuntu's calculix-ccx 2.21). Independent of the other adapters where it matters: pressure, gravity and
+convection use CalculiX's own *DLOAD / *FILM element-face loads; reactions and heat flows are CalculiX's own
+*NODE PRINT totals. A uniform traction ("force" load) is applied as consistent nodal loads of the quadratic
 surface triangles (corner nodes 0, mid-side nodes A/3 each), which is exact for flat faces.
 
     python -m solverstudio.modules.structural.run_calculix job.json
@@ -11,13 +12,72 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import sys
 
 import numpy as np
 
-from ...core import wsl
+from ...core import native, wsl
 from .common import load_job, face_tri6, face_node_ids
 from .model import mm_units, plastic_params
+
+# Single-threaded on purpose: CalculiX 2.21 (Ubuntu package) with OMP/stiffness/SPOOLES all at 8 threads returned
+# silently wrong displacements in 2 of 10 identical runs (0.1176 and 0.2055 mm instead of 0.2006, found by the
+# cross-check 2026-12-05); 1 thread was correct in every repeat. The Windows build is run the same way.
+CCX_ENV = {"OMP_NUM_THREADS": "1", "CCX_NPROC_STIFFNESS": "1", "CCX_NPROC_EQUATION_SOLVER": "1",
+           "CCX_NPROC_RESULTS": "1"}
+
+
+def available():
+    """CalculiX is installed: the Windows-native build of the solver pack, or ccx in WSL."""
+    return native.has("calculix") or wsl.has("ccx")
+
+
+def thin_frd(path, every, n_steps):
+    """Keep every k-th displacement block (and the last) of a transient .frd - the awk filter of the WSL path in
+    Python: lines before the first step block, the blocks k with k % every == 0 or k == n_steps, and the end line."""
+    out, k, keep = [], 0, True
+    with open(path, encoding="latin-1") as fh:
+        for line in fh:
+            if line.startswith("    1PSTEP"):
+                k += 1
+                keep = (k % every == 0) or k == n_steps
+            if k == 0 or keep or line.startswith(" 9999"):
+                out.append(line)
+    with open(path + ".thin", "w", encoding="latin-1") as fh:
+        fh.writelines(out)
+    os.replace(path + ".thin", path)
+
+
+def run_ccx(deck="job", thin=None, timeout=None):
+    """Run CalculiX on <deck>.inp in the current folder; <deck>.dat / .frd and ccx.log end up here.
+    Returns (ok, log text, solver note). thin=(every, n_steps): thin the .frd of a transient run afterwards."""
+    exe = native.path("calculix")
+    if exe:
+        try:
+            r = native.run([exe, "-i", deck], cwd=os.getcwd(), timeout=timeout, extra_env=CCX_ENV)
+        except OSError as e:
+            return False, f"*ERROR CalculiX (Windows build) did not start: {e}", "native"
+        log = (r.stdout or "") + (r.stderr or "")
+        with open("ccx.log", "w", encoding="latin-1", errors="replace") as fh:
+            fh.write(log)
+        ok = r.returncode == 0 and os.path.exists(deck + ".dat")
+        if ok and thin and os.path.exists(deck + ".frd"):
+            thin_frd(deck + ".frd", *thin)
+        return ok, log, "native"
+    distro = wsl.distro_for("ccx")
+    if not distro:
+        raise SystemExit("CalculiX (ccx) is not installed: neither the Windows solver pack nor WSL has it")
+    here = wsl.path(os.getcwd())
+    envs = " ".join(f"{k}={v}" for k, v in CCX_ENV.items())
+    awk = ""
+    if thin:
+        awk = ("awk -v e=%d -v n=%d '/^    1PSTEP/{k++; keep=(k%%e==0||k==n)} k==0||keep||/^ 9999/' %s.frd "
+               "> %s.thin && mv %s.thin %s.frd; " % (thin[0], thin[1], deck, deck, deck, deck))
+    r = wsl.native_run(distro, here, f"export {envs}; ccx -i {deck} > ccx.log 2>&1; rc=$?; {awk}echo rc=$rc",
+                       inputs=(deck + ".inp",), timeout=timeout)
+    log = open("ccx.log", encoding="latin-1").read() if os.path.exists("ccx.log") else r.stdout
+    return "rc=0" in r.stdout, log, "wsl"
 
 # C3D10 / C3D4 face numbering (CalculiX manual): F1 = 1-2-3, F2 = 1-4-2, F3 = 2-4-3, F4 = 3-4-1
 FACES = ((0, 1, 2), (0, 3, 1), (1, 3, 2), (2, 3, 0))
@@ -665,37 +725,65 @@ def parse_frd_complex(path, n_nodes):
 
 
 class _Scratch:
-    """A scratch folder on the Linux disk kept for the several CalculiX runs of one harmonic job: the steady state
-    deck at the peak reads the modes the main deck stored in job.eig ("either in the same input deck, or in an input
-    deck run previously", ccx manual 6.9.6). Results come back as <tag>.dat / .frd / .log; close() removes it."""
+    """A scratch folder kept for the several CalculiX runs of one harmonic job: the steady state deck at the peak
+    reads the modes the main deck stored in job.eig ("either in the same input deck, or in an input deck run
+    previously", ccx manual 6.9.6). Results come back as <tag>.dat / .frd / .log; close() removes it.
+    Windows-native ccx: a sub-folder of the job folder; WSL: a folder on the Linux disk (much faster than /mnt/c)."""
 
     def __init__(self):
+        self.exe = native.path("calculix")
+        if self.exe:
+            self.t = os.path.abspath("ccx_scratch")
+            shutil.rmtree(self.t, ignore_errors=True)
+            os.makedirs(self.t)
+            return
         self.distro = wsl.distro_for("ccx")
         if not self.distro:
-            raise SystemExit("CalculiX (ccx) not found in WSL")
+            raise SystemExit("CalculiX (ccx) is not installed: neither the Windows solver pack nor WSL has it")
         self.here = wsl.path(os.getcwd())
         r = wsl.run(self.distro, 'mktemp -d "$HOME/.solverstudio_tmp.XXXXXXXX"', timeout=120)
         self.t = r.stdout.strip()
         if r.returncode != 0 or ".solverstudio_tmp." not in self.t:
             raise SystemExit("CalculiX: could not make a scratch folder in WSL")
 
+    def _native(self, deck, tag):
+        shutil.copyfile(deck, os.path.join(self.t, "job.inp"))
+        for f in ("job.dat", "job.frd"):
+            if os.path.exists(os.path.join(self.t, f)):
+                os.remove(os.path.join(self.t, f))
+        r = native.run([self.exe, "-i", "job"], cwd=self.t, extra_env=CCX_ENV)
+        log = (r.stdout or "") + (r.stderr or "")
+        with open(tag + ".log", "w", encoding="latin-1", errors="replace") as fh:
+            fh.write(log)
+        for ext in (".dat", ".frd"):
+            if os.path.exists(os.path.join(self.t, "job" + ext)):
+                shutil.copyfile(os.path.join(self.t, "job" + ext), tag + ext)
+        return r.returncode == 0, log
+
     def ccx(self, deck, tag):
         for ext in (".dat", ".frd", ".log"):
             if os.path.exists(tag + ext):
                 os.remove(tag + ext)
-        cmd = (f"cp '{self.here}/{deck}' '{self.t}/job.inp' && cd '{self.t}' && rm -f job.dat job.frd && "
-               f"export OMP_NUM_THREADS=1 CCX_NPROC_STIFFNESS=1 CCX_NPROC_EQUATION_SOLVER=1; ccx -i job > ccx.log 2>&1;"
-               f" rc=$?; cp -f job.dat '{self.here}/{tag}.dat' 2>/dev/null; cp -f ccx.log '{self.here}/{tag}.log'; "
-               f"if [ -f job.frd ]; then cp -f job.frd '{self.here}/{tag}.frd'; fi; echo rc=$rc")
-        r = wsl.run(self.distro, cmd)
-        log = open(tag + ".log", encoding="latin-1").read() if os.path.exists(tag + ".log") else r.stdout
-        if "rc=0" not in r.stdout or "*ERROR" in log or not os.path.exists(tag + ".dat"):
+        if self.exe:
+            ok, log = self._native(deck, tag)
+        else:
+            envs = " ".join(f"{k}={v}" for k, v in CCX_ENV.items())
+            cmd = (f"cp '{self.here}/{deck}' '{self.t}/job.inp' && cd '{self.t}' && rm -f job.dat job.frd && "
+                   f"export {envs}; ccx -i job > ccx.log 2>&1;"
+                   f" rc=$?; cp -f job.dat '{self.here}/{tag}.dat' 2>/dev/null; cp -f ccx.log '{self.here}/{tag}.log'; "
+                   f"if [ -f job.frd ]; then cp -f job.frd '{self.here}/{tag}.frd'; fi; echo rc=$rc")
+            r = wsl.run(self.distro, cmd)
+            log = open(tag + ".log", encoding="latin-1").read() if os.path.exists(tag + ".log") else r.stdout
+            ok = "rc=0" in r.stdout
+        if not ok or "*ERROR" in log or not os.path.exists(tag + ".dat"):
             err = [l for l in log.splitlines() if "ERROR" in l][:10]
             raise SystemExit("CalculiX failed:\n" + "\n".join(err or log.splitlines()[-15:]))
         return log
 
     def close(self):
-        if ".solverstudio_tmp." in self.t:
+        if self.exe:
+            shutil.rmtree(self.t, ignore_errors=True)
+        elif ".solverstudio_tmp." in self.t:
             wsl.run(self.distro, f"rm -rf '{self.t}'", timeout=120)
 
 
@@ -814,23 +902,12 @@ def main(job_path):
         harmonic_run(st, mesh, out)
         return
     write_inp(st, mesh, "job.inp")
-    distro = wsl.distro_for("ccx")
-    if not distro:
-        raise SystemExit("CalculiX (ccx) not found in WSL")
-    here = wsl.path(os.getcwd())
-    # Single-threaded on purpose: CalculiX 2.21 (Ubuntu package) with OMP/stiffness/SPOOLES all at 8 threads
-    # returned silently wrong displacements in 2 of 10 identical runs (0.1176 and 0.2055 mm instead of
-    # 0.2006, found by the cross-check 2026-12-05); 1 thread was correct in every repeat.
-    n = 1
-    thin = ""
+    thin = None
     if st.type == "dynamic":                     # keep every k-th displacement block (and the last) of job.frd
         nst = max(int(st.n_steps), 1)
-        thin = ("awk -v e=%d -v n=%d '/^    1PSTEP/{k++; keep=(k%%e==0||k==n)} k==0||keep||/^ 9999/' job.frd "
-                "> job.thin && mv job.thin job.frd; " % (max(nst // 60, 1), nst))
-    r = wsl.native_run(distro, here, f"export OMP_NUM_THREADS={n} CCX_NPROC_STIFFNESS={n} "
-                       f"CCX_NPROC_EQUATION_SOLVER={n}; ccx -i job > ccx.log 2>&1; rc=$?; {thin}echo rc=$rc")
-    log = open("ccx.log", encoding="latin-1").read() if os.path.exists("ccx.log") else r.stdout
-    if "rc=0" not in r.stdout or "*ERROR" in log:
+        thin = (max(nst // 60, 1), nst)
+    ok, log, _where = run_ccx("job", thin=thin)
+    if not ok or "*ERROR" in log:
         err = [l for l in log.splitlines() if "ERROR" in l][:10]
         raise SystemExit("CalculiX failed:\n" + "\n".join(err or log.splitlines()[-15:]))
     res = parse_dat("job.dat", len(mesh.nodes), HELD.get("mask"))

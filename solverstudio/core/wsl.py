@@ -51,8 +51,15 @@ def distros():
     return [l.strip().strip("\x00") for l in txt.splitlines() if l.strip().strip("\x00")]
 
 
+def missing_error():
+    """What starting wsl.exe raises on a PC without WSL - also raised while SOLVERSTUDIO_NO_WSL hides it."""
+    return FileNotFoundError(2, "WSL is not available on this PC (or switched off by SOLVERSTUDIO_NO_WSL)", "wsl.exe")
+
+
 def run(distro, script, timeout=None):
     """Run a bash script string (no shell expansion by wsl.exe itself)."""
+    if disabled():
+        raise missing_error()
     return subprocess.run(["wsl.exe", "-d", distro, "--exec", "bash", "-c", script], capture_output=True,
                           text=True, timeout=timeout, creationflags=NOWIN, errors="replace")
 
@@ -92,6 +99,8 @@ def path(win_path):
 
 
 def nproc(distro):
+    if disabled():
+        return max(1, os.cpu_count() or 2)
     r = run(distro, "nproc", timeout=30)
     try:
         return int(r.stdout.strip())

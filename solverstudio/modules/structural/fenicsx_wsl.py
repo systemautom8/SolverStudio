@@ -1,8 +1,10 @@
-"""FEniCSx (dolfinx 0.10, PETSc, SLEPc) solver - runs INSIDE WSL with the system python3.
+"""FEniCSx solver script - runs INSIDE WSL with the system python3 (dolfinx 0.10, PETSc, SLEPc) or natively on
+Windows with the Python of the Windows solver pack (conda-forge dolfinx 0.11, no PETSc: SciPy does the linear
+algebra, fenicsx_la.py; forms compiled by the pack's GCC, ss_jit.py).
 
-Self-contained (no SolverStudio imports):  python3 fenicsx_wsl.py job.json mesh.npz out.npz
+Self-contained (no SolverStudio imports):  python fenicsx_wsl.py job.json mesh.npz out.npz
 P2 Lagrange on a quadratic (P2) geometry; loads via UFL facet integrals; reactions from the residual;
-eigenproblems with SLEPc shift-and-invert.
+eigenproblems by shift-and-invert (SLEPc, or ARPACK through SciPy).
 """
 import json
 import sys
@@ -10,14 +12,25 @@ import sys
 import numpy as np
 
 
+def _setup():
+    """Windows: form compiler = the pack's GCC (no Visual Studio needed). The script's own folder holds the helpers."""
+    import os
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    if sys.platform == "win32":
+        import ss_jit
+        ss_jit.install()
+
+
 def main(job_path, mesh_path, out_path):
+    _setup()
     from mpi4py import MPI
     import basix.ufl
     import ufl
     import dolfinx
     from dolfinx import fem, mesh as dmesh, cpp
-    from dolfinx.fem.petsc import assemble_matrix, assemble_vector, LinearProblem
-    from petsc4py import PETSc
+    from fenicsx_la import assemble_matrix, assemble_vector, LinearProblem, PETSc, xvec, BACKEND
     from scipy.spatial import cKDTree
 
     job = json.load(open(job_path))
@@ -92,7 +105,7 @@ def main(job_path, mesh_path, out_path):
         np.savez_compressed(out_path, **out)
         return
     if st["type"] == "em_cavity":
-        from slepc4py import SLEPc
+        from fenicsx_la import SLEPc
         C0 = 299792458.0e3
         Lb = np.sort(X.max(0) - X.min(0))[::-1]
         sig = 0.7 * np.pi ** 2 * (1 / Lb[0] ** 2 + 1 / Lb[1] ** 2)
@@ -202,7 +215,7 @@ def main(job_path, mesh_path, out_path):
         np.savez_compressed(out_path, **out)
         return
     if st["type"] == "acoustic":
-        from slepc4py import SLEPc
+        from fenicsx_la import SLEPc
         c = st["sound_speed"] * 1000.0
         V = fem.functionspace(msh, ("Lagrange", deg))
         p_, q_ = ufl.TrialFunction(V), ufl.TestFunction(V)
@@ -468,7 +481,7 @@ def main(job_path, mesh_path, out_path):
     if st["type"] == "dynamic":
         # M a + C v + K u = g(t) f from rest; Newmark average acceleration (beta 1/4, gamma 1/2), matrix factorised
         # once. Times, load multipliers and the probe node come from the Windows side (same in every solver).
-        from dolfinx.fem.petsc import set_bc
+        from fenicsx_la import set_bc
         tt, g, probe = np.asarray(st["_dyn_t"], float), np.asarray(st["_dyn_g"], float), int(st["_probe"])
         nst, dt = len(tt) - 1, float(tt[1] - tt[0])
         be, ga = 0.25, 0.5
@@ -505,7 +518,7 @@ def main(job_path, mesh_path, out_path):
             bv = assemble_vector(form)
             bv.ghostUpdate(addv=PETSc.InsertMode.ADD, mode=PETSc.ScatterMode.REVERSE)
             set_bc(bv, bcs)                      # every fixture is homogeneous: no lifting needed
-            ksp.solve(bv, target.x.petsc_vec)
+            ksp.solve(bv, xvec(target))
             target.x.scatter_forward()
             bv.destroy()
         if g[0] != 0:                            # start acceleration: M a0 = g(0) f
@@ -555,7 +568,7 @@ def main(job_path, mesh_path, out_path):
         out["reaction"] = R
         np.savez_compressed(out_path, **out)
         return
-    from slepc4py import SLEPc
+    from fenicsx_la import SLEPc
     K = assemble_matrix(fem.form(a), bcs=bcs, diag=1.0)
     K.assemble()
     if st["type"] == "frequency":
@@ -630,8 +643,7 @@ def phase_change(st, X, tets, tris, tri_face, out):
     import basix.ufl
     import ufl
     from dolfinx import fem, mesh as dmesh
-    from dolfinx.fem.petsc import assemble_matrix, assemble_vector, set_bc
-    from petsc4py import PETSc
+    from fenicsx_la import assemble_matrix, assemble_vector, set_bc, PETSc
     from scipy.spatial import cKDTree
     tab = np.load(st["_phase"])                                  # per original tet: k, rho cp, rho L, Ts, Tl, has
     if tets.shape[1] == 10:
@@ -847,11 +859,9 @@ def harmonic(st, msh, V, a, Lf, bcs, rho, X, out):
     sweep (user points, the natural frequencies inside it and points around them), the peak refined by golden section,
     the complex field at the peak and, with a PSD, the random response (dense integration of |H|^2 S)."""
     from mpi4py import MPI
-    from slepc4py import SLEPc
-    from petsc4py import PETSc
     import ufl
     from dolfinx import fem
-    from dolfinx.fem.petsc import assemble_matrix, assemble_vector, set_bc
+    from fenicsx_la import SLEPc, PETSc, assemble_matrix, assemble_vector, set_bc
     from scipy.spatial import cKDTree
     u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
     K = assemble_matrix(fem.form(a), bcs=bcs, diag=1.0)

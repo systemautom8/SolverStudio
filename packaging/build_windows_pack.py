@@ -1,0 +1,254 @@
+"""Build the Windows solver pack (no administrator rights, nothing installed system-wide):
+
+    .venv\\Scripts\\python packaging\\build_windows_pack.py <pack folder> [options]
+
+    --geant4-from <folder>    copy the Geant4 data sets from this folder (e.g. an existing ~/.geant4_pybind) instead
+                              of downloading them from CERN
+    --openems-from <folder>   use this unpacked official openEMS Windows package instead of downloading it
+    --openfoam                also install ESI OpenFOAM v2412 for Windows (official MinGW build, user mode)
+    --manifest-only           only (re)write manifest.json from what the folder holds
+
+What goes in (every version and URL is quoted with its source in docs/research_no_wsl.md):
+  env\\          conda-forge win-64 environment made by micromamba (single program, no admin): Python 3.13, FEniCSx
+                (fenics-dolfinx 0.11.0, which has no PETSc on Windows - the scripts use SciPy then), CalculiX 2.24, GCC
+                16 (MinGW-w64 UCRT; FEniCSx compiles each form with it), NumPy, SciPy, h5py; and pip wheels for
+                win_amd64: PyNEC 2.4.1 (NEC-2), geant4_pybind 0.1.3 (Geant4 11.4), KratosMultiphysics +
+                KratosDEMApplication 10.4.4, pySPlisHSPlasH 3.0.0, and openEMS 0.37.0 / CSXCAD 0.7.0 from the
+                official openEMS package
+  openEMS\\      official openEMS v0.37.0 Windows package (MSVC build)
+  geant4-data\\  the twelve Geant4 data sets geant4_pybind 0.1.3 expects (G4NDL 4.7.1, G4EMLOW 8.8, ...)
+  openfoam\\     (with --openfoam) ESI OpenFOAM v2412 Windows MinGW build
+  manifest.json what the program reads (solverstudio/core/native.py)
+The pack is used in place: copy the folder next to SolverStudio-AllInOne.exe as "SolverStudio-WindowsPack", or to
+%LOCALAPPDATA%\\SolverStudio\\native. Downloads are deleted after unpacking.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import glob
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.request
+import zipfile
+
+MICROMAMBA_URL = "https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-win-64"
+CONDA_SPECS = ["python=3.13", "fenics-dolfinx=0.11.0", "calculix=2.24", "scipy", "numpy", "h5py", "setuptools", "pip",
+               "libblas=*=*openblas", "gcc"]
+PIP_WHEELS = ["PyNEC==2.4.1", "geant4_pybind==0.1.3", "KratosMultiphysics==10.4.4", "KratosDEMApplication==10.4.4",
+              "pysplishsplash==3.0.0"]
+OPENEMS_URL = ("https://github.com/thliebig/openEMS-Project/releases/download/v0.37.0/"
+               "openEMS_x64_v0.37.0_msvc.zip")
+G4_URL = "https://cern.ch/geant4-data/datasets"
+# geant4_pybind 0.1.3's own list (name, version, file, environment variable, md5 of the .tar.gz)
+G4_DATASETS = [
+    ("G4NDL", "4.7.1", "G4NDL", "G4NEUTRONHPDATA", "54f0ed3995856f02433d42ec96d70bc6"),
+    ("G4EMLOW", "8.8", "G4EMLOW", "G4LEDATA", "328330009df633f7e9b3a9f445745298"),
+    ("PhotonEvaporation", "6.1.2", "G4PhotonEvaporation", "G4LEVELGAMMADATA", "d80ba9bdefcf9e23487a26adfa273304"),
+    ("RadioactiveDecay", "6.1.2", "G4RadioactiveDecay", "G4RADIOACTIVEDATA", "20d494f73d4bddabd7fab5c06a58895c"),
+    ("G4PARTICLEXS", "4.2", "G4PARTICLEXS", "G4PARTICLEXSDATA", "b63341cc97a472b04ff607b094493174"),
+    ("G4PII", "1.3", "G4PII", "G4PIIDATA", "05f2471dbcdf1a2b17cbff84e8e83b37"),
+    ("RealSurface", "2.2", "G4RealSurface", "G4REALSURFACEDATA", "ea8f1cfa8d8aafd64b71fb30b3e8a6d9"),
+    ("G4SAIDDATA", "2.0", "G4SAIDDATA", "G4SAIDXSDATA", "d5d4e9541120c274aeed038c621d39da"),
+    ("G4ABLA", "3.3", "G4ABLA", "G4ABLADATA", "b25d093339e1e4532e31038653580ca6"),
+    ("G4INCL", "1.3", "G4INCL", "G4INCLDATA", "72c3ff5f7f1e6f727f2ebf3b11ce784f"),
+    ("G4ENSDFSTATE", "3.0", "G4ENSDFSTATE", "G4ENSDFSTATEDATA", "c500728534ce3e9fb2fefa0112eb3a74"),
+    ("G4CHANNELING", "2.0", "G4CHANNELING", "G4CHANNELINGDATA", "e853fbcba1e8640f7c3a437253955482"),
+]
+# not needed by any SolverStudio study (optical surfaces, crystal channeling): left out to save disk, still declared
+G4_SKIP = ("RealSurface", "G4CHANNELING")
+OPENFOAM_URL = "https://dl.openfoam.com/source/v2412/OpenFOAM-v2412-windows-mingw.exe"
+NOWIN = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
+
+def say(*a):
+    print(*a, flush=True)
+
+
+def download(url, dest):
+    say("download", url)
+    with urllib.request.urlopen(url, timeout=600) as r, open(dest, "wb") as fh:
+        shutil.copyfileobj(r, fh, 1 << 20)
+    return dest
+
+
+def md5(path):
+    h = hashlib.md5()
+    with open(path, "rb") as fh:
+        for b in iter(lambda: fh.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def make_env(pack):
+    mm = os.path.join(pack, "bin", "micromamba.exe")
+    if not os.path.isfile(mm):
+        os.makedirs(os.path.dirname(mm), exist_ok=True)
+        download(MICROMAMBA_URL, mm)
+    envd = os.path.join(pack, "env")
+    e = dict(os.environ, MAMBA_ROOT_PREFIX=os.path.join(pack, "mamba"))
+    if not os.path.isfile(os.path.join(envd, "python.exe")):
+        subprocess.run([mm, "create", "-y", "-q", "-p", envd, "-c", "conda-forge", "--override-channels", *CONDA_SPECS],
+                       env=e, check=True)
+    subprocess.run([mm, "clean", "-a", "-y", "-q"], env=e, check=False)
+    return envd
+
+
+def pip_wheels(envd, openems_dir):
+    py = os.path.join(envd, "python.exe")
+    wheels = list(PIP_WHEELS)
+    if openems_dir:
+        tag = f"cp{sys.version_info[0]}{sys.version_info[1]}"
+        out = subprocess.run([py, "-c", "import sys; print(f'cp{sys.version_info[0]}{sys.version_info[1]}')"],
+                             capture_output=True, text=True).stdout.strip() or tag
+        for pat in (f"csxcad-*-{out}-{out}-win_amd64.whl", f"openems-*-{out}-{out}-win_amd64.whl"):
+            wheels += glob.glob(os.path.join(openems_dir, "python", pat))
+    subprocess.run([py, "-m", "pip", "install", "--no-deps", "--no-cache-dir", "--quiet", *wheels], check=True)
+
+
+def get_openems(pack, src):
+    dst = os.path.join(pack, "openEMS")
+    if os.path.isfile(os.path.join(dst, "openEMS.exe")):
+        return dst
+    if src and os.path.isfile(os.path.join(src, "openEMS.exe")):
+        shutil.copytree(src, dst)
+        return dst
+    tmp = tempfile.mkdtemp(prefix="oems_", dir=pack)
+    z = download(OPENEMS_URL, os.path.join(tmp, "openems.zip"))
+    with zipfile.ZipFile(z) as zf:
+        zf.extractall(tmp)
+    os.remove(z)
+    exe = glob.glob(os.path.join(tmp, "**", "openEMS.exe"), recursive=True)
+    if not exe:
+        raise SystemExit("openEMS.exe not found in the downloaded package")
+    shutil.move(os.path.dirname(exe[0]), dst)
+    shutil.rmtree(tmp, ignore_errors=True)
+    return dst
+
+
+def get_geant4_data(pack, src):
+    dst = os.path.join(pack, "geant4-data")
+    os.makedirs(dst, exist_ok=True)
+    for name, ver, fname, _var, md5sum in G4_DATASETS:
+        sub = name + ver
+        if name in G4_SKIP or os.path.isdir(os.path.join(dst, sub)):
+            continue
+        if src and os.path.isdir(os.path.join(src, sub)):
+            say("copy", sub)
+            shutil.copytree(os.path.join(src, sub), os.path.join(dst, sub))
+            continue
+        tgz = download(f"{G4_URL}/{fname}.{ver}.tar.gz", os.path.join(dst, f"{fname}.{ver}.tar.gz"))
+        if md5(tgz) != md5sum:
+            os.remove(tgz)
+            raise SystemExit(f"MD5 check failed for {fname}.{ver}.tar.gz")
+        with tarfile.open(tgz) as tf:
+            tf.extractall(dst, filter="data")
+        os.remove(tgz)
+    return dst
+
+
+def get_openfoam(pack):
+    """ESI's installer runs in user mode ("The installer can be run directly under user mode", openfoam.com MinGW
+    page); /S = silent, /D = target folder (NSIS)."""
+    dst = os.path.join(pack, "openfoam")
+    if glob.glob(os.path.join(dst, "**", "simpleFoam.exe"), recursive=True):
+        return dst
+    exe = download(OPENFOAM_URL, os.path.join(pack, "OpenFOAM-v2412-windows-mingw.exe"))
+    subprocess.run([exe, "/S", f"/D={dst}"], check=True)
+    os.remove(exe)
+    return dst
+
+
+def _conda_version(envd, pkg):
+    for f in glob.glob(os.path.join(envd, "conda-meta", f"{pkg}-*.json")):
+        with open(f, encoding="utf-8") as fh:
+            j = json.load(fh)
+        if j.get("name") == pkg:
+            return j.get("version", "")
+    return ""
+
+
+def _pip_version(envd, dist):
+    for d in glob.glob(os.path.join(envd, "Lib", "site-packages", "*.dist-info")):
+        n, _, v = os.path.basename(d)[:-len(".dist-info")].partition("-")
+        if n.lower().replace("_", "-") == dist.lower().replace("_", "-"):
+            return v
+    return ""
+
+
+def write_manifest(pack):
+    envd = os.path.join(pack, "env")
+    comp = {}
+    if os.path.isfile(os.path.join(envd, "python.exe")):
+        comp["python"] = {"version": _conda_version(envd, "python"), "path": "env/python.exe",
+                          "source": "conda-forge python (micromamba)"}
+        if os.path.isdir(os.path.join(envd, "Lib", "site-packages", "dolfinx")):
+            comp["fenicsx"] = {"version": _conda_version(envd, "fenics-dolfinx"), "path": "env/python.exe",
+                               "check": "env/Lib/site-packages/dolfinx/__init__.py",
+                               "source": "conda-forge fenics-dolfinx (win-64, no PETSc)"}
+        if os.path.isfile(os.path.join(envd, "Library", "bin", "ccx.exe")):
+            comp["calculix"] = {"version": _conda_version(envd, "calculix"), "path": "env/Library/bin/ccx.exe",
+                                "source": "conda-forge calculix (win-64)"}
+        if os.path.isfile(os.path.join(envd, "Library", "bin", "gcc.exe")):
+            comp["gcc"] = {"version": _conda_version(envd, "gcc"), "path": "env/Library/bin/gcc.exe",
+                           "source": "conda-forge gcc (MinGW-w64 UCRT)"}
+        for name, dist, chk in (("pynec", "PyNEC", "env/Lib/site-packages/PyNEC"),
+                                ("kratos_dem", "KratosDEMApplication", "env/Lib/site-packages/KratosMultiphysics/DEMApplication"),
+                                ("splishsplash", "pySPlisHSPlasH", None)):
+            v = _pip_version(envd, dist)
+            if v:
+                comp[name] = {"version": v, "path": "env/python.exe", "source": f"PyPI {dist} (win_amd64 wheel)"}
+                if chk and os.path.exists(os.path.join(pack, chk)):
+                    comp[name]["check"] = chk
+        v = _pip_version(envd, "geant4_pybind")
+        g4d = os.path.join(pack, "geant4-data")
+        if v and os.path.isdir(g4d):
+            comp["geant4"] = {"version": v, "path": "env/python.exe", "data": "geant4-data",
+                              "source": "PyPI geant4_pybind (win_amd64 wheel) + CERN Geant4 data sets",
+                              "datasets": {var: name + ver for name, ver, _f, var, _m in G4_DATASETS},
+                              "check": "geant4-data/G4EMLOW8.8"}
+    oe = os.path.join(pack, "openEMS", "openEMS.exe")
+    if os.path.isfile(oe):
+        comp["openems"] = {"version": _pip_version(envd, "openEMS") or "0.37.0", "path": "openEMS/openEMS.exe",
+                           "source": OPENEMS_URL}
+    of = glob.glob(os.path.join(pack, "openfoam", "**", "simpleFoam.exe"), recursive=True)
+    if of:
+        comp["openfoam"] = {"version": "v2412", "path": os.path.relpath(of[0], pack).replace("\\", "/"),
+                            "home": "openfoam", "source": OPENFOAM_URL}
+    man = {"format": 1, "name": "SolverStudio Windows solver pack",
+           "built": datetime.datetime.now().isoformat(timespec="seconds"), "builder": "packaging/build_windows_pack.py",
+           "components": comp}
+    with open(os.path.join(pack, "manifest.json"), "w", encoding="utf-8") as fh:
+        json.dump(man, fh, indent=2)
+    say("manifest:", ", ".join(f"{k} {v.get('version', '')}" for k, v in comp.items()))
+    return man
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("pack")
+    ap.add_argument("--geant4-from")
+    ap.add_argument("--openems-from")
+    ap.add_argument("--openfoam", action="store_true")
+    ap.add_argument("--manifest-only", action="store_true")
+    a = ap.parse_args()
+    pack = os.path.abspath(a.pack)
+    os.makedirs(pack, exist_ok=True)
+    if not a.manifest_only:
+        envd = make_env(pack)
+        oe = get_openems(pack, a.openems_from)
+        pip_wheels(envd, oe)
+        get_geant4_data(pack, a.geant4_from)
+        if a.openfoam:
+            get_openfoam(pack)
+    write_manifest(pack)
+
+
+if __name__ == "__main__":
+    main()

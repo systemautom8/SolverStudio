@@ -1,15 +1,24 @@
-"""Windows-side wrapper: runs fenicsx_wsl.py with WSL's python3 (dolfinx from Ubuntu packages)."""
+"""Windows-side wrapper: runs fenicsx_wsl.py with the Python of the Windows solver pack (conda-forge DOLFINx 0.11,
+SciPy linear algebra, forms compiled by the pack's GCC) when the pack has FEniCSx, else with WSL's python3 (DOLFINx
+0.10 from the Ubuntu packages, PETSc / SLEPc)."""
 from __future__ import annotations
 
 import json
 import os
 import sys
 
-from ...core import wsl
+from ...core import native, wsl
+
+
+def use_native():
+    """FEniCSx runs on Windows itself: the solver pack has DOLFINx and the compiler for its forms."""
+    return native.has("fenicsx") and native.has("gcc")
 
 
 def main(job_path):
     job = json.load(open(job_path, encoding="utf-8"))
+    nat = use_native()
+    fp = (lambda p_: os.path.abspath(p_)) if nat else wsl.path        # a file name as the solver's Python sees it
     if job["study"].get("ortho"):
         from .ortho import C_tensor
         job["study"]["_C"] = C_tensor(job["study"]["ortho"]).ravel().tolist()
@@ -24,7 +33,7 @@ def main(job_path):
                 import numpy as _np
                 cf = job_path.replace(".json", "_Ccell.npy")
                 _np.save(cf, laminate.element_tensors_rtz(mesh_, st_.ortho).reshape(-1, 81))
-                job["study"]["_Ccell"] = wsl.path(cf)                  # in local (radial, hoop, axial) axes
+                job["study"]["_Ccell"] = fp(cf)                  # in local (radial, hoop, axial) axes
                 pa_, za_ = laminate.cyl_axis(st_.ortho)
                 job["study"]["_cyl"] = {"point": pa_.tolist(), "dir": za_.tolist(),
                                         "sphere": bool(laminate.is_sphere(st_.ortho))}
@@ -74,7 +83,7 @@ def main(job_path):
             em = element_materials(st, mesh)
             cf = job_path.replace(".json", "_cellmat.npy")
             _np.save(cf, _np.stack([em[k] for k in ("E", "nu", "rho", "k", "alpha", "dens", "cp")], axis=1))
-            job["study"]["_cellmat"] = wsl.path(cf)
+            job["study"]["_cellmat"] = fp(cf)
             job_path = job_path.replace(".json", "_bm.json")
             json.dump(job, open(job_path, "w", encoding="utf-8"))
     if job["study"].get("transient") and job["study"].get("phase_change"):
@@ -92,13 +101,24 @@ def main(job_path):
                          has.astype(float)], axis=1)
         pf = job_path.replace(".json", "_phase.npy")
         _np.save(pf, tab)
-        job["study"]["_phase"] = wsl.path(pf)
+        job["study"]["_phase"] = fp(pf)
         job_path = job_path.replace(".json", "_pc.json")
         json.dump(job, open(job_path, "w", encoding="utf-8"))
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fenicsx_wsl.py")
+    if nat:
+        r = native.run_python(script, [job_path, job["mesh"], job["out"]], cwd=os.getcwd(),
+                              extra_env={"OMP_NUM_THREADS": "4"})
+        with open("fenicsx.log", "w", encoding="utf-8", errors="replace") as fh:
+            fh.write((r.stdout or "") + (r.stderr or ""))
+        if r.returncode != 0 or not os.path.exists(job["out"]):
+            log = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
+            raise SystemExit("FEniCSx (Windows build) failed:\n" + "\n".join(log[-15:]))
+        return
     distro = wsl.distro_for("python3")
     if not distro or not wsl.has("ccx"):     # the solver distro (has the apt packages)
         distro = wsl.distro_for("ccx")
-    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fenicsx_wsl.py")
+    if not distro:
+        raise SystemExit("FEniCSx is not installed: neither the Windows solver pack nor WSL has it")
     here = wsl.path(os.getcwd())
     cmd = (f"cd '{here}' && OMP_NUM_THREADS=4 python3 '{wsl.path(script)}' '{wsl.path(job_path)}' "
            f"'{wsl.path(job['mesh'])}' '{wsl.path(job['out'])}' > fenicsx.log 2>&1; echo rc=$?")

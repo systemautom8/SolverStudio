@@ -50,12 +50,22 @@ def wsl_path(win_path: str) -> str:
     return f"/mnt/{drive[0].lower()}" + rest.replace("\\", "/")
 
 
+def _no_wsl() -> bool:
+    """SOLVERSTUDIO_NO_WSL=1: as on a PC without WSL (the same switch as solverstudio/core/wsl.py)."""
+    return os.environ.get("SOLVERSTUDIO_NO_WSL", "") not in ("", "0")
+
+
 def _wsl(distro, cmd, timeout=60):
+    if _no_wsl():
+        raise FileNotFoundError(2, "WSL is not available on this PC (or switched off by SOLVERSTUDIO_NO_WSL)",
+                                "wsl.exe")
     return subprocess.run(["wsl.exe", "-d", distro, "--exec", "bash", "-c", cmd], capture_output=True,
                           text=True, timeout=timeout, creationflags=NOWIN)
 
 
 def list_distros() -> list[str]:
+    if _no_wsl():
+        return []
     if _pinned():
         return [_pinned()]
     try:
@@ -68,7 +78,7 @@ def list_distros() -> list[str]:
 
 def find_install(refresh=False) -> dict | None:
     """{'distro': name, 'bashrc': path, 'version': str, 'cores': n} for the newest OpenFOAM found."""
-    if os.environ.get("SOLVERSTUDIO_NO_WSL", "") not in ("", "0"):      # test switch: as on a PC without WSL
+    if _no_wsl():                                                         # test switch: as on a PC without WSL
         return None
     cfg = load_config()
     if not refresh and cfg.get("openfoam"):

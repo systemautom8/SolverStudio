@@ -37,13 +37,22 @@ def _text(b):
     return b.decode("utf-8", errors="replace").strip()
 
 
+def _hidden():
+    """SOLVERSTUDIO_NO_WSL=1 (core/wsl.py): behave exactly as if this Windows had no wsl.exe."""
+    from . import wsl
+    return wsl.disabled()
+
+
 def _wsl(args, timeout=120, **kw):
+    if _hidden():
+        from . import wsl
+        raise wsl.missing_error()
     return subprocess.run(["wsl.exe", *args], capture_output=True, timeout=timeout, creationflags=NOWIN, **kw)
 
 
 def wsl_ready():
     """(True, '') when Windows can run WSL 2 distros; (False, why) otherwise."""
-    if not shutil.which("wsl.exe"):
+    if _hidden() or not shutil.which("wsl.exe"):
         return False, "This Windows has no wsl.exe (Windows 10 version 2004 or newer is needed)."
     try:
         r = _wsl(["--status"], timeout=60)
@@ -55,6 +64,8 @@ def wsl_ready():
 
 
 def distros():
+    if _hidden():
+        return []
     try:
         out = _wsl(["-l", "-q"], timeout=30).stdout
     except (OSError, subprocess.TimeoutExpired):
@@ -68,6 +79,8 @@ def installed(name=NAME):
 
 def enable_wsl():
     """Ask Windows (with its own administrator prompt) to switch the WSL feature on. Needs a restart afterwards."""
+    if _hidden():                       # the test switch: never start an administrator prompt
+        return False
     import ctypes
     rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", "wsl.exe", "--install --no-distribution", None, 1)
     return rc > 32

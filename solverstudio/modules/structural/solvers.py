@@ -20,13 +20,15 @@ ADAPTERS = {
     # eigensolver accuracy, while the true Euler mode 41.0 appears only as a higher mode) -> not enabled
     # for buckling. Static / frequency / thermal pass and agree with the other solvers to 5 digits.
     # Harmonic: *FREQUENCY, STORAGE=YES + *STEADY STATE DYNAMICS with *MODAL DAMPING (run_calculix.harmonic_run).
+    # CalculiX and FEniCSx: the Windows-native builds of the Windows solver pack (core/native.py) when installed,
+    # else the WSL ones
     "CalculiX": ("solverstudio.modules.structural.run_calculix", ("static", "frequency", "thermal", "nonlinear",
                                                                   "contact", "dynamic", "creep", "harmonic"),
-                 lambda: _wsl_has("ccx")),
+                 lambda: _native("calculix") or _wsl_has("ccx")),
     "FEniCSx": ("solverstudio.modules.structural.run_fenicsx", ("static", "frequency", "buckling", "thermal", "nonlinear",
                                                                 "acoustic", "acoustic_harm", "em_cavity", "piezo",
                                                                 "dynamic", "harmonic"),
-                lambda: _wsl_has("ccx") and _wsl_py("dolfinx")),
+                lambda: _native("fenicsx") and _native("gcc") or (_wsl_has("ccx") and _wsl_py("dolfinx"))),
     # Elmer (CSC) runs natively on Windows: with Kratos and scikit-fem it keeps static / frequency / thermal
     # cross-checked by an independent code on a PC without WSL (benchmarks: tests/bench_elmer.py)
     "Elmer": ("solverstudio.modules.structural.run_elmer", ("static", "frequency", "thermal"),
@@ -37,6 +39,30 @@ ADAPTERS = {
 def _elmer():
     from .run_elmer import available as _a
     return _a()
+
+
+def _native(component):
+    """The Windows solver pack has this component (core/native.py)."""
+    try:
+        from ...core import native
+        return native.has(component)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+NATIVE_COMPONENT = {"CalculiX": "calculix", "FEniCSx": "fenicsx"}     # the solvers that have a WSL build too
+
+
+def where(name):
+    """'Windows' or 'WSL' - where an installed structural solver runs ('' when it is not installed)."""
+    try:
+        if not ADAPTERS[name][2]():
+            return ""
+    except Exception:  # noqa: BLE001
+        return ""
+    comp = NATIVE_COMPONENT.get(name)
+    return "Windows" if comp is None or _native(comp) else "WSL"
+
 
 _wsl_cache = {}
 
