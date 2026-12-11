@@ -44,6 +44,15 @@ def trace_batches(sp, tasks, tmp, variant):
     mi.set_variant(variant)
     import drjit as dr
     pol = bool(mi.is_polarized)
+    ray_eps = float(mi.math.RayEpsilon)
+
+    def spawn(p, n, d):
+        """Origin of a ray leaving the surface point p (normal n) along d, as Mitsuba's SurfaceInteraction::
+        spawn_ray: (1 + max|p|) x RayEpsilon along the normal, to the side d goes. Along the normal it cannot cross a
+        neighbouring facet (a step along a grazing ray can, at a concave edge); Mitsuba's own offset keeps the
+        sideways shift of a tilted ray small (~1e-4 x the coordinates)."""
+        mag = (1.0 + dr.maximum(dr.maximum(dr.abs(p.x), dr.abs(p.y)), dr.abs(p.z))) * ray_eps
+        return p + n * dr.select(dr.dot(n, d) >= 0.0, mag, -mag)
     V = np.asarray(sp["V"], float)
     T = np.asarray(sp["tris"], np.int64)
     M = len(T)
@@ -95,6 +104,7 @@ def trace_batches(sp, tasks, tmp, variant):
     NB = int(sp.get("b_n", 1))
     BL, BC, BX, BZ = (f32(sp[key]) for key in ("b_lam", "b_cdf", "b_rx", "b_rz")) if spectral else (None,) * 4
     GID = i32(sp["gid"]) if spectral else None
+    SMX, SMZ = (f32(sp["s_mx"]), f32(sp["s_mz"])) if spectral else (None, None)
     SELL = f32(sp["sell"]) if spectral else None
     # photometric-file lamps: two-level tables (theta row, then phi), the lamps' axes
     has_ies = int(sp.get("ies_n", 0)) > 0
@@ -159,32 +169,30 @@ def trace_batches(sp, tasks, tmp, variant):
         sb = rng.next_float32()
         uu, vv = sa * (1.0 - sb), sa * sb
         nt = gv(NRM, jt)
-        o_tr = gv(V0, jt) + uu * gv(E1, jt) + vv * gv(E2, jt) + nt * eps
+        o_tr = gv(V0, jt) + uu * gv(E1, jt) + vv * gv(E2, jt)          # on the face; moved off it below
         t1, t2 = basis(nt)
         r1, r2 = rng.next_float32(), rng.next_float32()
         sr = dr.sqrt(r1)
         phi = 2.0 * math.pi * r2
         d_lam = t1 * (sr * dr.cos(phi)) + t2 * (sr * dr.sin(phi)) + nt * dr.safe_sqrt(1.0 - r1)
         d_tr = dr.select(ek == SRC_BEAM, nt, d_lam)
-        o = dr.select(is_pt, o_pt, o_tr)
         d = dr.normalize(dr.select(is_pt, d_pt, d_tr))
+        o = dr.select(is_pt, o_pt, spawn(o_tr, nt, d))                    # off the emitting face, as Mitsuba does
         w = dr.full(mi.Float, w0, n)
         q, u, v = dr.zeros(mi.Float, n), dr.zeros(mi.Float, n), dr.zeros(mi.Float, n)
         e1 = basis(d)[0]
         active = dr.full(mi.Bool, True, n)
-        bins = dr.zeros(mi.Float, nbins)
+        bins = dr.zeros(mi.Float64, nbins)          # double: single-precision sums of equal weights drift
         if spectral:
-            # the photon's band: binary search in its source's row of cumulative probabilities
-            row = dr.gather(mi.Int32, ESRC, idx) * NB
-            ub = rng.next_float32()
-            band = dr.binary_search(0, NB - 1, lambda i_: dr.gather(mi.Float, BC, mi.UInt32(row) + i_) < ub)
-            bidx = mi.UInt32(row) + band
-            lam = dr.gather(mi.Float, BL, bidx)
-            rxx = dr.gather(mi.Float, BX, bidx)
-            rzz = dr.gather(mi.Float, BZ, bidx)
-            l2 = (lam * 1e-3) ** 2
-            binsX = dr.zeros(mi.Float, nbins)
-            binsZ = dr.zeros(mi.Float, nbins)
+            # the wavelength is drawn only at the first dispersive glass; until then the photon carries its source's
+            # own colour (exact: the path does not depend on the wavelength before that)
+            src_i = dr.gather(mi.Int32, ESRC, idx)
+            row = src_i * NB
+            lam = dr.full(mi.Float, -1.0, n)
+            rxx = dr.gather(mi.Float, SMX, mi.UInt32(src_i))
+            rzz = dr.gather(mi.Float, SMZ, mi.UInt32(src_i))
+            binsX = dr.zeros(mi.Float64, nbins)
+            binsZ = dr.zeros(mi.Float64, nbins)
         for depth in range(MAX_DEPTH):
             si = scene.ray_intersect(mi.Ray3f(o, d), active)
             hit = active & si.is_valid()
@@ -204,10 +212,10 @@ def trace_batches(sp, tasks, tmp, variant):
             cell = dr.gather(mi.Int32, TOFF, kk, is_t) + iv * nu_k + iu
             curv = dr.gather(mi.Int32, TKIND, kk, is_t) == 1             # curved target: the triangle's patch
             cell = dr.select(curv, dr.gather(mi.Int32, TOFF, kk, is_t) + dr.gather(mi.Int32, TCELL, j, is_t), cell)
-            dr.scatter_reduce(dr.ReduceOp.Add, bins, w, mi.UInt32(cell), is_t)
+            dr.scatter_reduce(dr.ReduceOp.Add, bins, mi.Float64(w), mi.UInt32(cell), is_t)
             if spectral:
-                dr.scatter_reduce(dr.ReduceOp.Add, binsX, w * rxx, mi.UInt32(cell), is_t)
-                dr.scatter_reduce(dr.ReduceOp.Add, binsZ, w * rzz, mi.UInt32(cell), is_t)
+                dr.scatter_reduce(dr.ReduceOp.Add, binsX, mi.Float64(w * rxx), mi.UInt32(cell), is_t)
+                dr.scatter_reduce(dr.ReduceOp.Add, binsZ, mi.Float64(w * rzz), mi.UInt32(cell), is_t)
             f = dr.select(cs < 0.0, nn, -nn)                 # normal on the side the photon came from
             kind = dr.gather(mi.Int32, KIND, j, hit)
             refl = dr.gather(mi.Float, REFL, j, hit)
@@ -224,6 +232,15 @@ def trace_batches(sp, tasks, tmp, variant):
             if spectral:                                     # dispersion: Sellmeier at the photon's wavelength
                 g = dr.gather(mi.Int32, GID, j, is_g)
                 disp = is_g & (g >= 0)
+                need = disp & (lam < 0.0)                    # first dispersive glass: the photon's band, now
+                ub = rng.next_float32()
+                band = dr.binary_search(0, NB - 1,
+                                        lambda i_: dr.gather(mi.Float, BC, mi.UInt32(row) + i_, need) < ub)
+                bidx = mi.UInt32(row) + band
+                lam = dr.select(need, dr.gather(mi.Float, BL, bidx, need), lam)
+                rxx = dr.select(need, dr.gather(mi.Float, BX, bidx, need), rxx)
+                rzz = dr.select(need, dr.gather(mi.Float, BZ, bidx, need), rzz)
+                l2 = (lam * 1e-3) ** 2
                 g6 = mi.UInt32(dr.maximum(g, 0) * 6)
                 n2 = mi.Float(1.0)
                 for i_ in range(3):
@@ -281,8 +298,8 @@ def trace_batches(sp, tasks, tmp, variant):
                 e1 = dr.select(is_d, basis(d_dif)[0], e1)
             w = dr.select(is_m | is_d, w * refl, w)
             d_new = dr.select(is_m | go_ref, d_ref, dr.select(is_d, d_dif, dr.select(go_tra, d_tra, d)))
-            o = dr.select(go_tra, p - f * eps, p + f * eps)
             d = dr.normalize(d_new)
+            o = spawn(p, nn, d)                                             # the next ray starts as Mitsuba's do
             # Russian roulette (unbiased) for weak photons after RR_DEPTH bounces
             if depth >= RR_DEPTH:
                 weak = active & (w < 0.01 * w0)

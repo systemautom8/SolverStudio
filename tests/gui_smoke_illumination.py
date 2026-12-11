@@ -9,6 +9,9 @@ mirrors, lenses, and reflective surfaces can be applied").
   G5 run on both light tracers -> VERIFIED; the three views draw (screenshots), graph, where-the-light-goes,
      CSV and glTF export
   G6 Run All runs the study and lists it as VERIFIED
+  G7 (B11) a lamp from a photometric file (.ies) with a colour temperature, colour and dispersion on, a curved
+     target (a ball): the Light Source panel reads the file, the run is VERIFIED with colour rows, the four views
+     (with the colour view) draw, the patch graph and the patch CSV export
 """
 import os
 import sys
@@ -170,7 +173,7 @@ def main():
               f"noise {noise * 100:.2g} %" if noise is not None else "")
     rp = ws.results_panel
     shots = []
-    for v in range(len(iw.VIEWS)):
+    for v in range(rp.view.count()):
         for s in range(rp.solver.count()):
             rp.view.setCurrentIndex(v)
             rp.solver.setCurrentIndex(s)
@@ -212,6 +215,111 @@ def main():
     g = any(r[0] == st.name and r[1] == "VERIFIED" for r in rows_q)
     ok &= g
     print(f"G6 Run All: {[(r[0], r[1], r[2]) for r in rows_q]}  {'PASS' if g else 'FAIL'}", flush=True)
+
+    # G7
+    msgs.clear()
+    from solverstudio.modules.optics import illum_ies as IES
+    import numpy as np_
+    va = np_.arange(0.0, 180.01, 5.0)
+    iesf = os.path.join(OUT, "downlight.ies")
+    IES.write(iesf, va, [0.0], (100.0 * np_.where(va <= 90, np_.cos(np_.radians(va)), 0.0))[None, :], lumens=1000)
+    geo = {"kind": "parts", "path": "", "scale_to_mm": 1.0, "source": "test",
+           "dims": {"parts": [{"kind": "sphere", "name": "Ball", "c": [0.0, 0.0, 0.0], "r": 200.0}]}}
+    st7 = M.IllumStudy(name="Ball under a downlight", geometry=geo)
+    ws7 = iw.IllumWorkspace(st7, os.path.join(OUT, "g7"))
+    ws7.setWindowFlags(Qt.Widget)
+    w._add(ws7, st7.name, "light")
+    wait(app, lambda: ws7.tess is not None, 600)
+    errs = []
+    try:
+        p = iw.SourcePanel(ws7)
+        ws7.show_panel(p)
+        p.kind.setCurrentIndex(p.kind.findData("ies"))
+        app.processEvents()
+        assert p.ies_box.isVisible() and p.pos_box.isVisible() and not p.faces.isVisible()
+        p.ies_path.setText(iesf)
+        p._ies_info()
+        assert "vertical x" in p.ies_info.text(), p.ies_info.text()
+        p.lm.setValue(1200.0)
+        for s_, v_ in zip(p.pos, (0.0, 0.0, 1000.0)):
+            s_.setValue(v_)
+        p.spec.setCurrentIndex(p.spec.findData("blackbody"))
+        app.processEvents()
+        assert p.spec_val.isVisible() and abs(p.spec_val.value() - 2856.0) < 1e-9
+        p.spec_val.setValue(3000.0)
+        p._ok()
+        app.processEvents()
+        s0 = st7.sources[0]
+        assert s0.kind == "ies" and s0.ies_path == iesf and s0.spectrum == "blackbody" and s0.spectrum_value == 3000.0
+        ball = sorted({int(f) for f, b in ws7.tess.face_body})
+        p = iw.TargetPanel(ws7)
+        ws7.show_panel(p)
+        p.faces.set_faces(ball)
+        p._ok()
+        p = iw.SettingsPanel(ws7)
+        ws7.show_panel(p)
+        p.col.setChecked(True)
+        # the ball takes ~4 % of the downlight's light (sin^2 11.5 deg): enough rays and 25 patches to check it
+        p.rays.setValue(6_000_000)
+        p.cells.setValue(30)
+        p._ok()
+        app.processEvents()
+        assert st7.colour and len(st7.targets) == 1
+        # a broken file is refused with a plain message
+        bad = os.path.join(OUT, "bad.ies")
+        with open(bad, "w") as fh:
+            # 3 vertical angles announced, only 2 candela values given
+            fh.write(chr(10).join(["IESNA:LM-63-2002", "TILT=NONE", "1 1000 1 3 1 1 2 0 0 0", "1 1 0", "0 45 90",
+                                   "0", "100 50", ""]))
+        p = iw.SourcePanel(ws7, st7.sources[0])
+        ws7.show_panel(p)
+        p.ies_path.setText(bad)
+        try:
+            p.apply()
+            errs.append("a broken .ies file was accepted")
+        except ValueError as e:
+            assert "could not be read" in str(e), e
+        ws7.close_panel()
+    except Exception as e:  # noqa: BLE001
+        import traceback
+        errs.append(f"{e} {traceback.format_exc()[-600:]}")
+    if not errs:
+        ws7.run()
+        wait(app, lambda: ws7.results_panel is not None or ws7.outcome is not None and ws7.outcome[0] == "failed", 1800)
+    shots7, colour_rows = [], []
+    if ws7.results_panel is None:
+        errs.append(f"run failed {ws7.outcome}")
+    else:
+        status7, _n7, rows7 = ws7.verdict
+        colour_rows = [(k_, [f"{v_:.4f}" for v_ in vals]) for k_, vals, *_r in rows7 if "colour" in k_]
+        for k_, vals, spread, tol, noise in rows7:
+            print("     ", k_, [f"{v_:.5g}" for v_ in vals], f"diff {spread * 100:.2g} %" if spread is not None else "",
+                  f"tol {tol}" if tol else "", f"noise {noise * 100:.2g} %" if noise is not None else "", flush=True)
+        print(f"   G7 verdict {status7}; curved target {ws7.scene.targets[0].curved} with "
+              f"{ws7.scene.targets[0].nu} patches; colour rows {colour_rows}", flush=True)
+        if status7 != "verified":
+            errs.append(f"verdict {status7}")
+        rp7 = ws7.results_panel
+        for v in range(rp7.view.count()):
+            rp7.view.setCurrentIndex(v)
+            app.processEvents()
+            pth = os.path.join(OUT, f"g7_view{v}.png")
+            w.grab().save(pth)
+            shots7.append(os.path.exists(pth) and bool(rp7.caption.text()))
+        if rp7.view.count() != 4 or "Average colour of the target" not in rp7.caption.text():
+            errs.append("no colour view")
+        gd7 = rp7.graph()
+        gd7.grab().save(os.path.join(OUT, "g7_graph.png"))
+        gd7.close()
+        c7 = rp7.export_csv(os.path.join(OUT, "g7_patches.csv"))
+        with open(c7, encoding="utf-8") as fh:
+            nrow = sum(1 for _ in fh) - 1
+        if nrow != ws7.scene.targets[0].nu:
+            errs.append(f"CSV rows {nrow}")
+    g = not errs and all(shots7) and len(colour_rows) == 2 and not msgs
+    ok &= g
+    print(f"G7 lamp file + colour + curved target: views {len(shots7)}, graph, CSV  {'PASS' if g else 'FAIL'} "
+          f"{errs} {msgs}", flush=True)
     print("ALL PASS" if ok else "SOME FAIL")
     w.close()
     return ok

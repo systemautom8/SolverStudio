@@ -256,3 +256,20 @@ def tri_solid_angle(p, a, b, c):
     den = (la * lb * lc + np.einsum("ij,ij->i", A, B) * lc + np.einsum("ij,ij->i", A, C) * lb
            + np.einsum("ij,ij->i", B, C) * la)
     return 2.0 * np.arctan2(num, den)
+
+
+def prism(m, name, apex_deg, side, length, base_centre):
+    """Triangular glass prism, apex up: cross-section in the x-z plane (isosceles, apex angle apex_deg, the two
+    sloping faces `side` long), extruded `length` along y and centred on base_centre (the middle of the base). Faces
+    'left' (x < 0), 'right', 'base', 'front' (-y), 'back' (+y)."""
+    a = np.radians(apex_deg) / 2.0
+    c = np.asarray(base_centre, float)
+    h = side * np.cos(a)                 # height of the apex above the base
+    w = side * np.sin(a)                 # half base
+    tri = [(-w, 0.0), (w, 0.0), (0.0, h)]
+    y0, y1 = -length / 2.0, length / 2.0
+    P = np.array([c + (x, y, z) for y in (y0, y1) for x, z in tri])
+    # nodes: 0 1 2 at y0 (base-left, base-right, apex), 3 4 5 at y1
+    faces = {"front": [(0, 1, 2)], "back": [(3, 5, 4)],
+             "base": [(0, 3, 4), (0, 4, 1)], "right": [(1, 4, 5), (1, 5, 2)], "left": [(2, 5, 3), (2, 3, 0)]}
+    return m.add(name, P, faces)

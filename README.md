@@ -29,7 +29,7 @@ SolverStudio.bat      or      .venv\Scripts\python -m solverstudio
 | Acoustic modes | scikit-fem, FEniCSx | A1 rigid room 400x300x200: first 8 modes within 0.037 %; A2 closed-open tube 171.50/514.50/857.50 Hz exact | **2 solvers** |
 | RF cavity resonances | FEniCSx (N1curl degree 2), scikit-fem (lower-order edge element) | E1 WR-90 cavity: FEniCSx within 0.016 %, scikit-fem within 1.09 % (tolerance 1.5 %) | **2 solvers** |
 | Optics (lens ray tracing) | Optiland, ray-optics | O1 N-BK7 singlet EFL 49.21299 / BFL 47.53622 = thick-lens theory; O2 RMS spot 45.660 um both (0.000 %); O3 plano-convex EFL 200.00000 | **2 solvers** |
-| Illumination (lamps in lumens, mirrors, lenses, matte surfaces on the CAD model -> lux) | SolverStudio light tracer (own forward Monte Carlo, numba) + Mitsuba 3.9.1 light tracer (ptracer, own thin orthographic meter) | `tests/bench_illumination.py` L1-L9 vs exact: point source over a floor +0.01 / +0.06 %, Lambertian disc -0.04 / -0.03 %, plane mirror -0.00 / +0.07 %, matte room rho 0.8 +0.01 / +0.01 %, N-BK7 slab 0 / 45 deg within 0.03 %, plano-convex lens flux -0.05 %, on-axis illuminance -0.29 / +0.10 %, parabolic reflector -0.02 / +0.02 %; deterministic; energy balance exact | **2 solvers**; flat targets; one colour; polarisation not followed |
+| Illumination (lamps in lumens or from photometric files, mirrors, lenses, matte surfaces on the CAD model -> lux and colour) | SolverStudio light tracer (own forward Monte Carlo, numba) + Mitsuba 3.9.1 (its light tracer with an own thin orthographic meter; for polarisation, colour, lamp files and curved targets a light loop of this app on Mitsuba's ray tracing, Fresnel and Mueller functions) | `tests/bench_illumination.py` L1-L9 vs exact: point source over a floor +0.01 / +0.06 %, Lambertian disc -0.04 / -0.03 %, plane mirror -0.00 / +0.07 %, matte room rho 0.8 +0.01 / +0.01 %, N-BK7 slab 0 / 45 deg within 0.03 %, plano-convex lens flux -0.05 %, on-axis illuminance -0.29 / +0.10 %, parabolic reflector -0.02 / +0.02 %; `bench_illum_polarization` slab 45 / 60 deg and two slabs parallel / crossed within 0.02 %; `bench_illum_spectral` illuminant A chromaticity exact, prism spots within 7 um, dispersive slab within 0.015 %; `bench_illum_ies` three lamp files within 0.014 %; `bench_illum_curved` black sphere exact per patch, integrating sphere 5000 lm, dome +0.11 / +0.02 % | **2 solvers**; flat and curved targets; colour with dispersion (N-BK7, fused silica); polarisation optional; IES LM-63 type C lamps |
 | Flow (internal / external) | **OpenFOAM v2412 solves since 2026-12-07** (OpenFOAM 13 meshes and converts; see the 2026-12-07 section), SU2 cross-check | Poiseuille -0.2 %, power-law pipe -0.3 %, sphere Re 100 Cd +3.1 %, cavity Re 100 within 0.005 of Ghia. Without v2412 installed the old behaviour applies: **OpenFOAM 13 is inaccurate for convective flow** (Ghia cavity Re 100 u_min -0.2259 vs -0.2109; sphere Cd 1.35 on SU2's mesh vs 1.084) - red banner in the Flow tab; install a second OpenFOAM build | SU2 verdict shown on every Newtonian study |
 | Electric (DC conduction / electrostatics) | scikit-fem, CalculiX, FEniCSx (exact thermal analogue) | V1 copper bar R 1.72414e-5 ohm exact, V2 voltage drop exact, V3 slab capacitor 177.084 pF exact on all three; 423 of 429 SOLIDWORKS materials now carry thermal conductivity (KX) | **3 solvers** |
 | Acoustic response (driven sweep) | scikit-fem, FEniCSx | H1 rigid-end duct, H2 anechoic end (0.41297 Pa = rho c v0), H3 open end: worst 0.15 % vs exact, solvers agree to 1e-11 | **2 solvers** |
@@ -743,7 +743,36 @@ published reference problems), `docs/research_thermal_props.md`, `docs/research_
 The reference problems COMSOL, Ansys, Abaqus, Altair and Autodesk Fusion publish with their own results, set up in
 this app and solved by every installed solver. Values are this app's; the last column quotes the vendors.
 
-@@BENCH_TABLE@@
+| Case | Quantity | Target | This app (error) | Published by | Result |
+|---|---|---|---|---|---|
+| C1 | NAFEMS LE1 sigma_yy at D | 92.7 MPa | Kratos 90.003 (-2.91 %), scikit-fem 90.308 (-2.58 %), CalculiX 90.003 (-2.91 %), FEniCSx 90.006 (-2.91 %), Elmer 90.006 (-2.91 %) | COMSOL 92.7, Abaqus CPS8 92.81, Fusion 92.83, Ansys 93.03, Altair Tetra10 95.28 | PASS |
+| C2 | NAFEMS LE10 sigma_yy at D | -5.38 MPa | Kratos -5.3376 (-0.79 %), scikit-fem -5.3696 (-0.19 %), CalculiX -5.3375 (-0.79 %), FEniCSx -5.3364 (-0.81 %), Elmer -5.3364 (-0.81 %) | COMSOL -5.72, Abaqus C3D10 -5.77 / C3D20 -5.64, Altair Tetra10 5.03 (unsigned) | PASS |
+| C3 | NAFEMS LE11 sigma_zz at A | -105 MPa | scikit-fem -103.21 (-1.70 %), CalculiX -104.08 (-0.87 %), FEniCSx -104.08 (-0.88 %) | Ansys SOLID186 -103.27, Abaqus C3D20 -103.26, Altair Tetra10 -98.68 | PASS |
+| C4a | VM25 sigma_t at r = a | 50000 psi | Kratos 49991 (-0.02 %), scikit-fem 49705 (-0.59 %), CalculiX 49986 (-0.03 %), FEniCSx 49985 (-0.03 %), Elmer 49985 (-0.03 %) | Mechanical APDL 49 908 (0.998) | PASS |
+| C4b | VM25 u_r at r = a | 0.0078666 in | Kratos 0.007865 (-0.02 %), scikit-fem 0.007861 (-0.07 %), CalculiX 0.007867 (+0.00 %), FEniCSx 0.007867 (+0.00 %), Elmer 0.007867 (+0.00 %) | Mechanical APDL 0.0078667 | PASS |
+| C4c | VM25 sigma_r at r = 6 in | -7778 psi | Kratos -7793.9 (+0.20 %), scikit-fem -7786.3 (+0.11 %), CalculiX -7796.5 (+0.24 %), FEniCSx -7796.5 (+0.24 %), Elmer -7796.5 (+0.24 %) | Mechanical APDL -7757.5 (0.997) | PASS |
+| C5.1 | NAFEMS FV32 mode 1 | 44.623 Hz | Kratos 44.618 (-0.01 %), scikit-fem 44.618 (-0.01 %), CalculiX 44.618 (-0.01 %), FEniCSx 44.618 (-0.01 %), Elmer 44.618 (-0.01 %) | Abaqus CPS8 within 0.56 %, SimSolid within 0.11 % | PASS |
+| C5.2 | NAFEMS FV32 mode 2 | 130.03 Hz | Kratos 130.01 (-0.01 %), scikit-fem 130.01 (-0.01 %), CalculiX 130.01 (-0.01 %), FEniCSx 130.01 (-0.01 %), Elmer 130.01 (-0.01 %) | Abaqus CPS8 within 0.56 %, SimSolid within 0.11 % | PASS |
+| C5.3 | NAFEMS FV32 mode 3 | 162.7 Hz | Kratos 162.69 (-0.01 %), scikit-fem 162.69 (-0.01 %), CalculiX 162.69 (-0.01 %), FEniCSx 162.69 (-0.01 %), Elmer 162.69 (-0.01 %) | Abaqus CPS8 within 0.56 %, SimSolid within 0.11 % | PASS |
+| C5.4 | NAFEMS FV32 mode 4 | 246.05 Hz | Kratos 245.99 (-0.03 %), scikit-fem 245.99 (-0.03 %), CalculiX 245.99 (-0.03 %), FEniCSx 245.99 (-0.03 %), Elmer 245.99 (-0.03 %) | Abaqus CPS8 within 0.56 %, SimSolid within 0.11 % | PASS |
+| C5.5 | NAFEMS FV32 mode 5 | 379.9 Hz | Kratos 379.72 (-0.05 %), scikit-fem 379.72 (-0.05 %), CalculiX 379.72 (-0.05 %), FEniCSx 379.72 (-0.05 %), Elmer 379.72 (-0.05 %) | Abaqus CPS8 within 0.56 %, SimSolid within 0.11 % | PASS |
+| C5.6 | NAFEMS FV32 mode 6 | 391.44 Hz | Kratos 391.41 (-0.01 %), scikit-fem 391.41 (-0.01 %), CalculiX 391.41 (-0.01 %), FEniCSx 391.41 (-0.01 %), Elmer 391.41 (-0.01 %) | Abaqus CPS8 within 0.56 %, SimSolid within 0.11 % | PASS |
+| C6 | Fusion column P_cr | 16867 N | scikit-fem 16881 (+0.08 %), FEniCSx 16881 (+0.08 %) | Autodesk Fusion 16 881 (0.083 %) | PASS |
+| C7 | NAFEMS T4 T at E | 18.25 degC | scikit-fem 18.253 (+0.02 %), CalculiX 18.254 (+0.02 %), FEniCSx 18.253 (+0.02 %), Elmer 18.253 (+0.02 %) | COMSOL 18.265, Abaqus DC2D8 17.90 (coarse) | PASS |
+| C8.1 | room mode 1 | 34.3 Hz | scikit-fem 34.3 (+0.00 %), FEniCSx 34.3 (+0.00 %) | COMSOL lists the analytic values | PASS |
+| C8.2 | room mode 2 | 42.875 Hz | scikit-fem 42.876 (+0.00 %), FEniCSx 42.876 (+0.00 %) | COMSOL lists the analytic values | PASS |
+| C8.3 | room mode 3 | 54.907 Hz | scikit-fem 54.909 (+0.00 %), FEniCSx 54.909 (+0.00 %) | COMSOL lists the analytic values | PASS |
+| C8.4 | room mode 4 | 65.962 Hz | scikit-fem 65.967 (+0.01 %), FEniCSx 65.967 (+0.01 %) | COMSOL lists the analytic values | PASS |
+| C8.5 | room mode 5 | 68.6 Hz | scikit-fem 68.607 (+0.01 %), FEniCSx 68.607 (+0.01 %) | COMSOL lists the analytic values | PASS |
+| C8.6 | room mode 6 | 74.347 Hz | scikit-fem 74.357 (+0.01 %), FEniCSx 74.357 (+0.01 %) | COMSOL lists the analytic values | PASS |
+| C8.7 | room mode 7 | 78.671 Hz | scikit-fem 78.685 (+0.02 %), FEniCSx 78.685 (+0.02 %) | COMSOL lists the analytic values | PASS |
+| C8.8 | room mode 8 | 80.896 Hz | scikit-fem 80.912 (+0.02 %), FEniCSx 80.912 (+0.02 %) | COMSOL lists the analytic values | PASS |
+| C8.9 | room mode 9 | 85.75 Hz | scikit-fem 85.766 (+0.02 %), FEniCSx 85.766 (+0.02 %) | COMSOL lists the analytic values | PASS |
+| C8.10 | room mode 10 | 85.824 Hz | scikit-fem 85.843 (+0.02 %), FEniCSx 85.843 (+0.02 %) | COMSOL lists the analytic values | PASS |
+| C8.11 | room mode 11 | 92.356 Hz | scikit-fem 92.379 (+0.03 %), FEniCSx 92.379 (+0.03 %) | COMSOL lists the analytic values | PASS |
+| C8.12 | room mode 12 | 95.168 Hz | scikit-fem 95.204 (+0.04 %), FEniCSx 95.204 (+0.04 %) | COMSOL lists the analytic values | PASS |
+| C8.13 | room mode 13 | 102.9 Hz | scikit-fem 102.95 (+0.05 %), FEniCSx 102.95 (+0.05 %) | COMSOL lists the analytic values | PASS |
+| C9a | Abaqus copper rod shortening | -13.11 mm | OpenRadioss -12.998 (-0.85 %) | Abaqus CAX4R -13.11, C3D8R -13.10, variants -13.10 .. -13.18 | PASS |
 
 Not reproduced, with the reason: Ansys VMFL005 laminar pipe (its 10.24 Pa assumes a fully developed inlet profile; the
 app's inlet is uniform, and at Re 500 the entrance length is 75 % of that pipe - developed pipe flow is checked by
@@ -763,10 +792,10 @@ Fixed:
 * Battery: an initial state of charge (PyBaMM `initial_soc`).
 * Drop test as SOLIDWORKS: no Fixtures / External Loads, Setup (height or impact speed, gravity, target, friction)
   and Result Options; the floor appears only in the results.
-Known gaps (the commercial tools have these; this app does not): rotor dynamics only at rest (no speed sweep,
-Campbell diagram or bearing stiffness); DEM uses one friction / restitution for particle-particle and particle-wall
-(Rocky / EDEM take a pair matrix); linear dynamics is a transient response only (no harmonic / random / response
-spectrum); no thermal-resistance interaction; contact only in Static studies.
+Known gaps found by this comparison - closed since (2026-12-10, `docs/plan_closeout_2026-12-10.md`): rotor speed
+sweep with bearings and a Campbell diagram (B13), particle-wall friction and restitution of their own in DEM (B18),
+harmonic and random vibration (B12), thermal contact resistance between parts (B17). Still open: response-spectrum
+(shock) analysis; contact only in Static studies.
 
 ### Actual views (Results > View)
 * **Impact / drop test**: the parts at true scale in their material's look; elements that reached the failure strain
@@ -828,27 +857,53 @@ Constants are sourced (quotes and URLs: `docs/research_latent_heat.md`, `docs/re
 Open a CAD model (STEP / IGES / BREP / STL, every part a solid) or the built-in example (an 800 lm LED spotlight with a
 parabolic reflector and an N-BK7 lens, 2 m above a white-painted board), then apply from the toolbar:
 * **Light Source** - the luminous flux in lumens (the number on the lamp's data sheet), from emitting faces
-  (Lambertian, like an LED or a frosted lamp; or a parallel beam, like sunlight or a laser) or from a point;
+  (Lambertian, like an LED or a frosted lamp; or a parallel beam, like sunlight or a laser), from a point, or from a
+  luminaire's **photometric file** (IES LM-63, type C - the .ies file lighting makers publish), placed at a point and
+  aimed by its downward and 0-degree axes; the lumens you enter scale the file's distribution. Each source has a
+  **colour**: white (equal energy), a blackbody at a colour temperature (an incandescent lamp is about 2856 K) or a
+  single wavelength;
 * **Mirror** - specular faces with their reflectance (coated mirrors and reflector sheets, sourced presets);
 * **Lens** - click a body and it becomes glass (N-BK7, fused silica, PMMA, polycarbonate, float glass or your own
   index): light refracts by Snell's law, part of it reflects by Fresnel's equations, total internal reflection included;
 * **Reflective Surface** - matte (Lambertian) faces with their reflectance (Spectralon, barium sulphate, flat white
   paint, or your own value);
-* **Target** - the flat face(s) where the illuminance is mapped (lux = lumens per square metre).
+* **Target** - the face(s) where the illuminance is measured (lux = lumens per square metre): a flat target gets a grid
+  of square cells; a **curved** one (a dome, a cylinder, the inside of a sphere) is split into patches of about 1 % of
+  its area, and the light is counted where it lands on the target's own faces;
+* **Settings** - rays, map cells, and two physics switches: **polarisation** (s and p followed through every glass
+  surface, Stokes vectors and Mueller matrices) and **colour and dispersion** (the light split into 5 nm bands of its
+  source's spectrum; N-BK7 and fused silica bend each wavelength by its own index - three-term Sellmeier coefficients, a secondary source: the makers' pages refused automated reading, `docs/research_illumination.md` 8d).
 Every other face absorbs all light. Results: the illuminance map (square-on, automatic logarithmic scale when a bright
-spot has a dim surround), the light paths of 400 sampled rays, a lit view whose brightness is only the computed
-illuminance, a graph across the target with error bars, where the light goes (lumens absorbed by each surface,
-escaped), CSV and glTF export.
+spot has a dim surround; on a curved target its patches on the 3-D shape), the light paths of 400 sampled rays, a lit
+view whose brightness is only the computed illuminance, in a colour run the **colour view** (each cell's CIE XYZ as
+screen colours) and each target's chromaticity x, y (checked like the lux values), a graph across the target (curved:
+every patch, brightest first) with error bars, where the light goes (lumens absorbed by each surface, escaped), CSV
+and glTF export.
 
 Two independent light tracers solve every run: SolverStudio's own forward photon tracer (numba; the same answer on
-1 or 22 threads) and Mitsuba 3's light tracer with a measuring film laid a hair in front of the target. The verdict
-compares the light on each target, its average and its peak, and says "too few rays" instead of VERIFIED when the
-statistical noise could hide a difference. `tests/bench_illumination.py` checks both against exact answers: inverse
-square over a floor (cell by cell), a Lambertian disc, a plane mirror's image, a closed matte room (Labsphere's sphere
-multiplier), Fresnel transmission of a glass plate at 0 and 45 deg, a plano-convex lens (flux, and the illuminance on
-the axis half way to the focus by paraxial thick-lens optics) and a parabolic reflector with a lamp at its focus - all
-within 0.5 %. Not modelled (said in the panels): colour (one index, n_d), polarisation (an N-BK7 plate at 45 deg
-passes 0.36 % too little), absorption inside the glass, rough-surface scatter; curved faces are drawn with 2 deg facets.
+1 or 22 threads) and Mitsuba 3. For plain studies Mitsuba's own light tracer runs with a measuring film laid a hair in
+front of the target; with polarisation, colour, a lamp file or a curved target, Mitsuba's side is a light loop of this
+app on Mitsuba's ray tracing, Fresnel and Mueller-matrix functions (Mitsuba's light tracer does not follow polarisation
+or dispersion, has no photometric lamp and measures on planes only). The verdict compares the light on each target, its
+average, its peak and (colour runs) its chromaticity, and says "too few rays" instead of VERIFIED when the statistical
+noise could hide a difference. A photon takes its wavelength only at its first dispersive glass: until then its path
+does not depend on the wavelength, so it carries its lamp's own colour, and a colour run without dispersive glass gets
+the lamps' colours exactly.
+
+Checked against exact answers (`tests/`): `bench_illumination.py` - inverse square over a floor (cell by cell), a
+Lambertian disc, a plane mirror's image, a closed matte room (Labsphere's sphere multiplier), Fresnel transmission of a
+glass plate at 0 and 45 deg, a plano-convex lens and a parabolic reflector, all within 0.5 %; `bench_illum_polarization.py` - an N-BK7 slab at 45 and 60 deg against the exact per-polarisation transmission (90.3299 and 84.4208 lm; ours +0.012 / +0.009 %, Mitsuba +0.008 / -0.005 %; the unpolarised model is -0.36 / -1.50 % off) and two slabs in series, parallel and crossed (82.2103 and 80.9796 lm, both tracers within 0.02 %);
+`bench_illum_spectral.py` - CIE illuminant A's chromaticity from the 5 nm table (0.44754, 0.40743 against the published
+0.44758, 0.40745) found exactly by both tracers, a single wavelength exact, an N-BK7 slab at the F and C lines (ours +0.009 / +0.013 %, Mitsuba -0.015 / -0.015 % against (1 - R) / (1 + R) at each line's index), a
+60 deg N-BK7 prism whose spot centroids land on the Snell's-law positions (ours 1 um, Mitsuba 5-7 um from the exact spots on a 500 mm throw; F-C separation 6.2384 / 6.2374 mm against 6.2395), a blackbody beam through the slab
+(wavelengths drawn at the glass) (light within 0.014 %, colour within 0.0002 in x and y); `bench_illum_ies.py` - three lamp files (axially symmetric, quadrant, no
+symmetry and turned) against the inverse-square law cell by cell, the light on the floor within 0.014 %;
+`bench_illum_curved.py` - a black sphere around an off-centre lamp (every patch = intensity x the solid angle of its
+triangles; 1000 lm exact), an integrating sphere of reflectance 0.8 (Phi / (1 - rho) = 5000 lm: 4999.99 / 5000.00 lm) and a dome under
+a parallel beam (projected area, +0.11 / +0.02 %). Not modelled (said in the panels): absorption inside the glass, rough-surface
+scatter, reflectances that change with the wavelength (one value per surface), dispersion of glasses other than N-BK7
+and fused silica (they keep n_d in a colour run), fluorescence; photometric files with tilt data or of type A / B are
+refused with the reason; curved faces are drawn with 2 deg facets.
 
 ### CFD: the fluid inside a part (New Study > Fluid region: Inside the part)
 Open the part itself (STEP / IGES / BREP): the app closes every opening with a lid and takes the space it encloses as

@@ -248,6 +248,8 @@ def spec_of(scene):
         bl[i, m:], bc[i, m:], bx[i, m:], bz[i, m:] = lam[-1], 1.0, rx[-1], rz[-1]
         bc[i, m - 1:] = 1.0
     sp["b_lam"], sp["b_cdf"], sp["b_rx"], sp["b_rz"], sp["b_n"] = bl, bc, bx, bz, np.array(NB)
+    ar_ = scene.arrays()
+    sp["s_mx"], sp["s_mz"] = np.asarray(ar_["b_mx"], float), np.asarray(ar_["b_mz"], float)
     # photometric-file lamps: two-level sampling tables (a theta row, then phi inside it - each short enough for
     # single precision), the lamp's axes (9 numbers per source)
     from . import illum_ies as ies

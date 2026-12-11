@@ -24,10 +24,12 @@ from impactstudio.gui.viewer import Viewer
 from ..core import mesher
 from ..modules.optics import illum_model as M, illum_scene as S, illum_trace as TR, illum_mitsuba as MI
 from ..modules.optics import illum_example as EX
+from ..modules.optics import illum_ies as IES, illum_spectra as SP
 
 CURVATURE = 180          # elements per full circle on curved faces (2 degrees): lens and reflector shapes
 MIN_RATIO = 0.002        # smallest facet = 0.2 % of the picking size, so small lenses get their own facets
-VIEWS = ("Illuminance on the target (lux)", "Light paths (rays)", "Lit view (brightness)")
+VIEWS = ("Illuminance on the target (lux)", "Light paths (rays)", "Lit view (brightness)",
+         "Colour (as the eye sees it)")          # the last only after a colour run
 SCALES = ("Automatic", "Linear", "Logarithmic (dim light visible)")
 ROLE_RGB = {"other": (150, 158, 168), "mirror": (214, 222, 232), "diffuse": (246, 243, 236), "lens": (150, 205, 230),
             "source": (255, 213, 74), "target": (186, 226, 190)}
@@ -65,8 +67,8 @@ class NewIllumDialog(QDialog):
         w.setLayout(row)
         lay.addRow("File", w)
         note = QLabel("<span style='color:#555'>Then apply, from the toolbar: <b>Light Source</b> (lumens), "
-                      "<b>Mirror</b>, <b>Lens</b>, <b>Reflective Surface</b> (matte) and <b>Target</b> (a flat face "
-                      "where the light is measured). Every face not set absorbs all light.</span>")
+                      "<b>Mirror</b>, <b>Lens</b>, <b>Reflective Surface</b> (matte) and <b>Target</b> (the face(s) "
+                      "where the light is measured, flat or curved). Every face not set absorbs all light.</span>")
         note.setWordWrap(True)
         lay.addRow(note)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -119,27 +121,122 @@ class SourcePanel(Panel):
         f.addRow("Luminous flux", self.lm)
         g = self.group("Position of the point (mm)")
         c = ws.model_centre()
-        pos = src.position if src and src.kind == "point" else c
+        pos = src.position if src and src.kind in ("point", "ies") else c
         self.pos = [dspin(float(v), -1e7, 1e7, 3, " mm", 10) for v in pos]
         for lab, w in zip("XYZ", self.pos):
             g.addRow(lab, w)
         self.pos_box = g.parentWidget()
+        h = self.group("Photometric file (IES LM-63, type C)")
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        self.ies_path = QLineEdit(getattr(src, "ies_path", "") if src else "")
+        b = QPushButton("Browse...")
+        b.clicked.connect(self._browse_ies)
+        row.addWidget(self.ies_path, 1)
+        row.addWidget(b)
+        w = QWidget()
+        w.setLayout(row)
+        h.addRow("File", w)
+        self.aim, wa = self._vec(getattr(src, "aim", None) if src else None, [0.0, 0.0, -1.0])
+        self.zero, wz = self._vec(getattr(src, "zero_axis", None) if src else None, [1.0, 0.0, 0.0])
+        h.addRow("Downward axis (nadir) X Y Z", wa)
+        h.addRow("0-degree axis (length) X Y Z", wz)
+        self.ies_info = QLabel()
+        self.ies_info.setWordWrap(True)
+        h.addRow(self.ies_info)
+        self.ies_box = h.parentWidget()
+        self.ies_path.editingFinished.connect(self._ies_info)
+        cg = self.group("Colour (used when Settings > Colour and dispersion is on)")
+        self.spec = QComboBox()
+        for k, (lab, _u, _d) in SP.SPECTRA.items():
+            self.spec.addItem(lab, k)
+        self.spec_lab = QLabel("Value")
+        self.spec_val = dspin(1.0, 1.0, 1e6, 1, "", 10)
+        cg.addRow("Spectrum", self.spec)
+        cg.addRow(self.spec_lab, self.spec_val)
         self.add_faces(src.faces if src else [], "Faces that give off the light")
         tip = QLabel("<span style='color:#555'><b>Luminous flux</b>: the total light the source gives off, in "
                      "lumens (the number on the lamp's or LED's data sheet). <b>Lambertian</b>: equal brightness "
                      "seen from every direction (most LEDs, frosted lamps). <b>Parallel beam</b>: every ray leaves "
                      "along the face's normal (sunlight, a laser, a collimated source). <b>Point</b>: the same "
-                     "intensity in every direction, I = lumens / 4 pi candela.</span>")
+                     "intensity in every direction, I = lumens / 4 pi candela. <b>Photometric file</b>: a "
+                     "luminaire's measured light distribution (the .ies file from its maker); the lumens you enter "
+                     "scale it. Aim it with its downward axis (the file's 0 deg vertical angle) and its 0-degree "
+                     "axis (along the luminaire's length; horizontal angles turn anticlockwise seen from above). "
+                     "<b>Colour</b>: white (equal energy), a blackbody at a colour temperature (an incandescent "
+                     "lamp is about 2856 K), or a single wavelength.</span>")
         tip.setWordWrap(True)
         self.body.addWidget(tip)
         if src:
             self.kind.setCurrentIndex(self.kind.findData(src.kind))
+            self.spec.setCurrentIndex(max(self.spec.findData(getattr(src, "spectrum", "white")), 0))
+        self._spec_mode(init=src is not None)
+        if src and getattr(src, "spectrum_value", 0.0):
+            self.spec_val.setValue(float(src.spectrum_value))
+        self.spec.currentIndexChanged.connect(lambda *_: self._spec_mode())
         self.kind.currentIndexChanged.connect(self._mode)
         self._mode()
+        self._ies_info()
+
+    @staticmethod
+    def _vec(vals, default):
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        spins = [dspin(float(v), -1e6, 1e6, 4, "", 0.1) for v in (vals if vals is not None else default)]
+        for sp_ in spins:
+            row.addWidget(sp_)
+        w = QWidget()
+        w.setLayout(row)
+        return spins, w
+
+    def _spec_mode(self, init=False):
+        k = self.spec.currentData()
+        _lab, unit, dflt = SP.SPECTRA[k]
+        self.spec_val.setVisible(bool(unit))
+        self.spec_lab.setVisible(bool(unit))
+        if unit == "K":
+            self.spec_lab.setText("Colour temperature")
+            self.spec_val.setRange(500.0, 50000.0)
+            self.spec_val.setSuffix(" K")
+        elif unit == "nm":
+            self.spec_lab.setText("Wavelength")
+            self.spec_val.setRange(380.0, 780.0)
+            self.spec_val.setSuffix(" nm")
+        if unit and not init:
+            self.spec_val.setValue(float(dflt))
+
+    def _browse_ies(self):
+        p, _ = QFileDialog.getOpenFileName(self, "Photometric file", os.path.dirname(self.ies_path.text()) or
+                                           os.path.expanduser("~"), "IES photometric file (*.ies *.IES);;All files (*)")
+        if p:
+            self.ies_path.setText(p)
+            self._ies_info()
+
+    def _ies_info(self):
+        path = self.ies_path.text().strip()
+        if not path:
+            self.ies_info.setText("<span style='color:#555'>Choose the luminaire's .ies file.</span>")
+            return None
+        try:
+            ph = IES.read(path)
+        except (OSError, ValueError) as e:
+            self.ies_info.setText(f"<span style='color:#c62828'>{e}</span>")
+            return None
+        last = ph.h[-1]
+        sym = ("the same all round" if len(ph.h) == 1 or last == 0 else "the same in each quadrant" if last == 90
+               else "mirror image about one plane" if last == 180 else "no symmetry")
+        own = ("absolute photometry (no lamp lumens)" if ph.lumens_per_lamp < 0 else
+               f"{ph.n_lamps} x {ph.lumens_per_lamp:g} lm lamp(s)")
+        self.ies_info.setText(f"<span style='color:#555'>{len(ph.v)} vertical x {len(ph.h)} horizontal angles, "
+                              f"{sym}; the file: {own}, its candela values give {ph.flux():.4g} lm. Your luminous "
+                              f"flux sets the total (the file's shape, your lumens).</span>")
+        return ph
 
     def _mode(self):
-        point = self.kind.currentData() == "point"
+        k = self.kind.currentData()
+        point = k in ("point", "ies")
         self.pos_box.setVisible(point)
+        self.ies_box.setVisible(k == "ies")
         self.faces.setVisible(not point)
         self.main.viewer.selectable = not point
         self.main.show_point_sources(extra=[v.value() for v in self.pos] if point else None)
@@ -148,16 +245,29 @@ class SourcePanel(Panel):
         kind = self.kind.currentData()
         if self.lm.value() <= 0:
             raise ValueError("Enter the luminous flux in lumens (more than 0).")
-        faces = [] if kind == "point" else list(self.faces.faces)
-        if kind != "point" and not faces:
+        point = kind in ("point", "ies")
+        faces = [] if point else list(self.faces.faces)
+        if not point and not faces:
             raise ValueError("Select the face(s) that give off the light.")
+        aim, zero = [v.value() for v in self.aim], [v.value() for v in self.zero]
+        path = self.ies_path.text().strip()
+        if kind == "ies":
+            if not path or not os.path.isfile(path):
+                raise ValueError("Choose the luminaire's photometric file (.ies).")
+            if self._ies_info() is None:
+                raise ValueError("The photometric file could not be read (see the message under it).")
+            IES.frame(aim, zero)                      # a zero axis, or the 0-degree axis along the downward one
         pos = [v.value() for v in self.pos]
         name = self.name.text().strip() or f"Light source {len(self.main.study.sources) + 1}"
-        if self.src:
-            self.src.name, self.src.kind, self.src.lumens, self.src.faces = name, kind, self.lm.value(), faces
-            self.src.position = pos
-        else:
-            self.main.study.sources.append(M.LightSource(name, kind, self.lm.value(), faces, pos))
+        spec = self.spec.currentData()
+        sval = self.spec_val.value() if SP.SPECTRA[spec][1] else 0.0
+        if not self.src:
+            self.src = M.LightSource(name, kind, self.lm.value(), faces, pos)
+            self.main.study.sources.append(self.src)
+        s_ = self.src
+        s_.name, s_.kind, s_.lumens, s_.faces, s_.position = name, kind, self.lm.value(), faces, pos
+        s_.ies_path, s_.aim, s_.zero_axis = path, aim, zero
+        s_.spectrum, s_.spectrum_value = spec, sval
 
 
 class SurfacePanel(Panel):
@@ -249,10 +359,12 @@ class LensPanel(Panel):
         self.add_faces(faces, "Click a face of each lens body (the whole body becomes glass)")
         tip = QLabel("<span style='color:#555'>Every face of the body becomes a glass/air surface: light "
                      "refracts (Snell's law) and part of it reflects (Fresnel), with total internal reflection "
-                     "where it applies. Clear glass, one colour: the index is the catalogue n<sub>d</sub> "
-                     "(587.6 nm); no absorption inside. Polarisation is not followed: each surface reflects the "
-                     "average of its s and p Fresnel reflectances (exact for one surface; a glass plate at 45 deg "
-                     "passes 0.36 % too little). A lens must be a closed solid that touches no other part.</span>")
+                     "where it applies. Clear glass, no absorption inside. One colour: the index is the catalogue "
+                     "n<sub>d</sub> (587.6 nm). With <b>Colour and dispersion</b> on (Settings), N-BK7 and fused "
+                     "silica bend each wavelength by its own index (Sellmeier); other glasses keep n<sub>d</sub>. "
+                     "Polarisation: by default each surface reflects the average of its s and p Fresnel "
+                     "reflectances (a glass plate at 45 deg then passes 0.36 % too little); Settings can follow s "
+                     "and p through every surface. A lens must be a closed solid that touches no other part.</span>")
         tip.setWordWrap(True)
         self.body.addWidget(tip)
         self.glass.setCurrentText(lens.glass if lens and lens.glass in M.GLASSES else
@@ -305,17 +417,19 @@ class TargetPanel(Panel):
         f = self.group("Target")
         self.name = QLineEdit(tg.name if tg else f"Target {len(ws.study.targets) + 1}")
         f.addRow("Name", self.name)
-        self.add_faces(tg.faces if tg else [], "Flat face(s) where the light is measured")
+        self.add_faces(tg.faces if tg else [], "Face(s) where the light is measured")
         tip = QLabel("<span style='color:#555'>The illuminance (lux = lumens per square metre) on these faces is "
-                     "mapped on a grid of square cells (Settings). A target must be flat: one face, or faces in "
-                     "one plane. It keeps its own surface: black, or matte if you made it a Reflective Surface "
-                     "(a white wall then lights the room back).</span>")
+                     "mapped. A flat target (one face, or faces in one plane) gets a grid of square cells "
+                     "(Settings); a curved one (a dome, a cylinder, the inside of a sphere) is split into patches of "
+                     "about 1 % of its area each, and the light that lands on each patch is counted where it lands. "
+                     "Light counts on the side the face looks out of (into the air). It keeps its own surface: black, "
+                     "or matte if you made it a Reflective Surface (a white wall then lights the room back).</span>")
         tip.setWordWrap(True)
         self.body.addWidget(tip)
 
     def apply(self):
         if not self.faces.faces:
-            raise ValueError("Select at least one flat face.")
+            raise ValueError("Select at least one face.")
         name = self.name.text().strip() or "Target"
         if self.tg:
             self.tg.name, self.tg.faces = name, list(self.faces.faces)
@@ -349,12 +463,19 @@ class SettingsPanel(Panel):
                             "treats s and p differently. Off: every surface uses the unpolarised average (0.4 % low "
                             "for a slab at 45 deg, 1.5 % at 60 deg).")
         g.addRow(self.pol)
+        self.col = QCheckBox("Colour and dispersion (wavelengths 380-780 nm)")
+        self.col.setChecked(bool(getattr(st, "colour", False)))
+        self.col.setToolTip("Each source's spectrum (Light Source > Colour) is split into 5 nm bands, N-BK7 and fused "
+                            "silica lenses bend each wavelength by its own index, and the results add each target's "
+                            "colour (CIE 1931 x, y) and a colour view. Off: one colour, every glass at n_d.")
+        g.addRow(self.col)
         tip = QLabel("<span style='color:#555'>Mitsuba traces a quarter as many rays on the processor (as many on an "
                      "NVIDIA graphics card). Both are Monte Carlo methods: the answer carries a statistical uncertainty "
                      "that falls as 1 / sqrt(rays). The results say when there are too few rays on a target to check "
-                     "the two solvers against each other; finer maps need more rays. With polarisation, Mitsuba's side "
-                     "is a light loop of this app on Mitsuba's ray tracing and Mueller matrices (Mitsuba's own light "
-                     "tracer does not follow polarisation).</span>")
+                     "the two solvers against each other; finer maps need more rays. With polarisation, colour, a lamp "
+                     "from a photometric file or a curved target, Mitsuba's side is a light loop of this app on "
+                     "Mitsuba's ray tracing and Mueller matrices (Mitsuba's own light tracer does not follow "
+                     "polarisation or dispersion, has no photometric lamp and measures on planes only).</span>")
         tip.setWordWrap(True)
         self.body.addWidget(tip)
 
@@ -362,6 +483,7 @@ class SettingsPanel(Panel):
         st = self.main.study
         st.rays, st.cells, st.seed = self.rays.value(), self.cells.value(), self.seed.value()
         st.polarized = self.pol.isChecked()
+        st.colour = self.col.isChecked()
 
 
 # ====================================================================== workspace
@@ -479,7 +601,8 @@ class IllumWorkspace(QMainWindow):
         it = QTreeWidgetItem(root, ["Every other face: absorbs all light (black)"])
         it.setIcon(0, icon("body"))
         it = QTreeWidgetItem(root, [f"Settings: {st.rays:,} rays, map {st.cells} cells across"
-                                    + (", polarisation followed" if getattr(st, "polarized", False) else "")])
+                                    + (", polarisation followed" if getattr(st, "polarized", False) else "")
+                                    + (", colour and dispersion" if getattr(st, "colour", False) else "")])
         it.setIcon(0, icon("settings"))
         it.setData(0, Qt.UserRole, ("settings", 0))
         it = QTreeWidgetItem(root, ["Solvers: " + " + ".join(solvers_available())])
@@ -607,7 +730,7 @@ class IllumWorkspace(QMainWindow):
         for tg in st.targets:
             r.update({f: "target" for f in tg.faces})
         for s in st.sources:
-            if s.kind != "point":
+            if s.kind not in ("point", "ies"):
                 r.update({f: "source" for f in s.faces})
         return r
 
@@ -635,7 +758,7 @@ class IllumWorkspace(QMainWindow):
         v = self.viewer
         for k in range(8):
             v.remove_actor(f"point_src{k}")
-        pts = [s.position for s in self.study.sources if s.kind == "point"]
+        pts = [s.position for s in self.study.sources if s.kind in ("point", "ies")]
         if extra is not None:
             pts = pts + [extra]
         if self.tess is None:
@@ -782,6 +905,15 @@ STATUS_TEXT = {
 }
 
 
+def short_name(solver):
+    """Column title for a solver: 'Own tracer', 'Mitsuba' or 'Mitsuba (loop)' (the full name is the tooltip)."""
+    if solver.startswith("SolverStudio"):
+        return "Own tracer"
+    if solver.startswith("Mitsuba"):
+        return "Mitsuba (loop)" if "loop" in solver else "Mitsuba"
+    return solver.split(" light tracer")[0]
+
+
 class IllumResultsPanel(QWidget):
     def __init__(self, ws: IllumWorkspace):
         super().__init__()
@@ -796,8 +928,9 @@ class IllumResultsPanel(QWidget):
         from PySide6.QtWidgets import QHeaderView
         one = len(ws.scene.targets) == 1
         tbl = QTableWidget(len(rows), len(names) + 2)
-        tbl.setHorizontalHeaderLabels(["Output"] + [n.split(" light tracer")[0].replace("SolverStudio", "Own tracer")
-                                                    for n in names] + ["Diff. / tol."])
+        tbl.setHorizontalHeaderLabels(["Output"] + [short_name(n) for n in names] + ["Diff. / tol."])
+        for j, n in enumerate(names):
+            tbl.horizontalHeaderItem(j + 1).setToolTip(n)
         for i, (k, vals, spread, tol, noise) in enumerate(rows):
             lab = k.split(": ", 1)[1] if one and ": " in k else k       # one target: its name is in the box below
             it = QTableWidgetItem(lab[:1].upper() + lab[1:])
@@ -823,7 +956,7 @@ class IllumResultsPanel(QWidget):
         for tg in ws.scene.targets:
             self.target.addItem(icon("target"), tg.name.strip("'"))
         self.view = QComboBox()
-        for v in VIEWS:
+        for v in VIEWS[:3] + (VIEWS[3:] if getattr(ws.scene, "spectral", False) else ()):
             self.view.addItem(v)
         self.solver = QComboBox()
         for r in ws.results:
@@ -873,9 +1006,23 @@ class IllumResultsPanel(QWidget):
         poly.cell_data["face"] = sc.tri_face
         return poly
 
-    def _map_grid(self, tg, values, lift):
-        """Cells of target tg as quads just in front of its face, with cell values; uncovered cells removed."""
+    def _map_grid(self, tg, values, lift, rgb=None):
+        """Cells of target tg as quads just in front of its face, with cell values (and screen colours rgb, cells x
+        3 in 0..1); uncovered cells removed. A curved target: its own triangles, lifted off the face along their
+        normals, each with its patch's value."""
         import pyvista as pv
+        if getattr(tg, "curved", False):
+            sc = self.ws.scene
+            T = sc.tris[tg.tris_idx]
+            pts = (sc.nodes[T] + lift * sc.normal[tg.tris_idx][:, None, :]).reshape(-1, 3)
+            vals = np.asarray(values, float).ravel()[tg.tri_cell]
+            keep = np.isfinite(vals)
+            idx = np.arange(3 * len(T)).reshape(-1, 3)[keep]
+            g = pv.PolyData(pts, np.hstack([np.full((len(idx), 1), 3), idx]).ravel())
+            g.cell_data["v"] = vals[keep]
+            if rgb is not None:
+                g.cell_data["rgb"] = (255 * np.asarray(rgb, float).reshape(-1, 3)[tg.tri_cell][keep]).astype(np.uint8)
+            return g
         nu, nv = tg.nu, tg.nv
         u = np.arange(nu + 1) * tg.du
         v = np.arange(nv + 1) * tg.dv
@@ -889,6 +1036,8 @@ class IllumResultsPanel(QWidget):
         cells = np.hstack([np.full((int(keep.sum()), 1), 4), quads[keep]]).ravel()
         g = pv.PolyData(pts, cells)
         g.cell_data["v"] = vals[keep]
+        if rgb is not None:
+            g.cell_data["rgb"] = (255 * np.asarray(rgb, float).reshape(-1, 3)[keep]).astype(np.uint8)
         return g
 
     def _cell_noise(self, tg, r, k):
@@ -901,8 +1050,22 @@ class IllumResultsPanel(QWidget):
     def _aim(self, tg, face_on):
         """Camera on the lit side of the target: square on for the map, three-quarter for the other views."""
         vw = self.ws.viewer
-        c = tg.o + 0.5 * tg.nu * tg.du * tg.eu + 0.5 * tg.nv * tg.dv * tg.ev
         z = np.array([0.0, 0.0, 1.0])
+        if getattr(tg, "curved", False):
+            # a curved target: a three-quarter view from the side its light comes from (its average normal), framed
+            sc = self.ws.scene
+            P = sc.nodes[np.unique(sc.tris[tg.tris_idx])]
+            lo, hi = P.min(axis=0), P.max(axis=0)
+            c = 0.5 * (lo + hi)
+            n = tg.n if np.linalg.norm(tg.n) > 0.2 else np.array([0.6, -0.5, 0.62])   # closed: no single side
+            side = np.cross(n, z) if abs(float(n @ z)) < 0.9 else np.array([1.0, 0.0, 0.0])
+            d = n + 0.5 * side / max(np.linalg.norm(side), 1e-9) + 0.35 * z
+            d = d / np.linalg.norm(d)
+            D = max(sc.diag, 1.0)
+            vw.camera_position = [tuple(c + d * D), tuple(c), tuple(z if abs(float(d @ z)) < 0.95 else (0, 1, 0))]
+            vw.reset_camera(bounds=(lo[0], hi[0], lo[1], hi[1], lo[2], hi[2]))
+            return
+        c = tg.o + 0.5 * tg.nu * tg.du * tg.eu + 0.5 * tg.nv * tg.dv * tg.ev
         flat = abs(float(tg.n @ z)) > 0.9                  # a floor / ceiling / table top
         if face_on:
             d = tg.n
@@ -951,8 +1114,7 @@ class IllumResultsPanel(QWidget):
         peak, _pse = M.peak(tg, r.maps[k], r.maps_se[k])
         avg = r.target_flux[k] / tg.area * 1e6
         if view == 0:
-            vw.add_mesh(poly.extract_cells(np.nonzero(~tgt_faces)[0]).extract_surface(), color="#b8c0ca", opacity=0.35,
-                        pickable=False, name="model", reset_camera=False)
+            self._rest(poly, tgt_faces)
             g = self._map_grid(tg, lux, 1e-3 * diag)
             top = float(np.nanmax(lux)) if np.isfinite(lux).any() else 1.0
             log = self._log_scale(lux)
@@ -964,11 +1126,17 @@ class IllumResultsPanel(QWidget):
                                              color="black"))
             noise = self._cell_noise(tg, r, k)
             p = M.patch_cells(tg)
+            if getattr(tg, "curved", False):
+                cells_txt = (f"(on its {tg.nu} patches of about {tg.area / tg.nu:,.4g} mm<sup>2</sup>, "
+                             f"{100.0 / tg.nu:.2g} % of the curved target each, as checked). A patch carries about "
+                             f"{noise * 100:.2g} % statistical noise.")
+            else:
+                cells_txt = (f"(on {p} x {p}-cell patches, as checked). Each cell is {tg.du:.3g} x {tg.dv:.3g} mm; "
+                             f"a single cell carries about {noise * 100:.2g} % statistical noise.")
             self.caption.setText(
                 f"<b>Illuminance on '{tg.name.strip(chr(39))}'</b>, computed by the {r.solver} "
-                f"({r.nphot:,} rays): average {avg:,.4g} lux, peak {peak:,.4g} lux (on {p} x {p}-cell patches, as "
-                f"checked). Each cell is {tg.du:.3g} x {tg.dv:.3g} mm; a single cell carries about "
-                f"{noise * 100:.2g} % statistical noise. Only the cells on the target are drawn. Colour scale: "
+                f"({r.nphot:,} rays): average {avg:,.4g} lux, peak {peak:,.4g} lux {cells_txt} Only the target "
+                "is drawn in colour. Colour scale: "
                 + ("logarithmic, 3 decades below the brightest cell (darker cells are black)." if log else
                    "linear from 0."))
         elif view == 1:
@@ -984,8 +1152,11 @@ class IllumResultsPanel(QWidget):
                 f"<b>Light paths</b>: {len(tr.npath)} of the {tr.nphot:,} rays the SolverStudio tracer followed "
                 "(the same rays, spread over the run). Colour = share of its light the ray still carries "
                 "(mirrors and matte surfaces absorb part). Rays that leave the model are drawn as short stubs.")
-        else:
+        elif view == 2:
             self._lit(poly, tg, lux, peak, r)
+        else:
+            self._rest(poly, tgt_faces)
+            self._colour_view(tg, r, k, peak)
         key = (k, view == 0)
         if reset or key != self._aimed:            # new target, or between the square-on map and the other views
             self._aim(tg, face_on=view == 0)
@@ -1050,6 +1221,37 @@ class IllumResultsPanel(QWidget):
             "by material only - their lighting was not computed. Mirrors silver, lenses clear blue, matte "
             "surfaces off-white, absorbers dark.")
 
+    def _rest(self, poly, tgt_faces):
+        """The model without the target, see-through, for orientation - nothing when the target is the whole model
+        (e.g. every face of a ball)."""
+        ids = np.nonzero(~tgt_faces)[0]
+        if len(ids):
+            self.ws.viewer.add_mesh(poly.extract_cells(ids).extract_surface(), color="#b8c0ca", opacity=0.35,
+                                    pickable=False, name="model", reset_camera=False)
+
+    def _colour_view(self, tg, r, k, peak):
+        """The target in the colours the eye would see: each cell's CIE XYZ converted to sRGB for the screen, the
+        checked peak illuminance at full brightness."""
+        with np.errstate(invalid="ignore", divide="ignore"):
+            cov = np.where(tg.cov > 0, tg.cov, np.nan)
+            X, Y, Z = r.maps_X[k] / cov, r.maps[k] / cov, r.maps_Z[k] / cov
+        top = float(peak) / 1e6 if np.isfinite(peak) and peak > 0 else None
+        rgb = SP.xyz_to_srgb(X, Y, Z, white_Y=top)
+        g = self._map_grid(tg, Y * 1e6, 1e-3 * self.ws.scene.diag, rgb=rgb)
+        self.ws.viewer.add_mesh(g, scalars="rgb", rgb=True, name="colour", pickable=False, reset_camera=False,
+                                lighting=False)
+        (x, y), (sx, sy) = r.chroma[k], r.chroma_se[k]
+        if np.isfinite(sx) and np.isfinite(sy) and max(sx, sy) < 1e-9:
+            err = (" - exact for this set-up: the light met no dispersive glass on its way, so it keeps its lamps' "
+                   "colour")
+        else:
+            err = f" (+- {sx:.2g}, +- {sy:.2g})" if np.isfinite(sx) and np.isfinite(sy) else ""
+        self.caption.setText(
+            f"<b>Colour of '{tg.name.strip(chr(39))}'</b> as the eye would see it, from the {r.solver}: each cell's "
+            f"CIE 1931 X Y Z turned into screen colours (sRGB, D65 white), the checked peak illuminance at full "
+            f"brightness. Average colour of the target: x = {x:.4f}, y = {y:.4f}{err}. The screen colours are for "
+            "looking only; the checked numbers are x and y in the table above.")
+
     # ------------------------------------------------------------------ tools
     def graph(self):
         from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
@@ -1061,6 +1263,24 @@ class IllumResultsPanel(QWidget):
         d.setWindowTitle("Illuminance across the target")
         d.resize(900, 460)
         fig = Figure(tight_layout=True)
+        if getattr(tg, "curved", False):
+            ax = fig.add_subplot(111)
+            lux0 = tg.lux(ws.results[0].maps[k]).ravel()
+            order = np.argsort(-np.nan_to_num(lux0, nan=-1.0))
+            x = np.arange(1, len(order) + 1)
+            for r in ws.results:
+                lux = tg.lux(r.maps[k]).ravel()[order]
+                se = (r.maps_se[k] / np.where(tg.cov > 0, tg.cov, np.nan) * 1e6).ravel()[order]
+                ax.errorbar(x, lux, yerr=se, label=short_name(r.solver), lw=1, capsize=0, elinewidth=0.6)
+            ax.set_xlabel("Patch of the curved target, from the brightest to the dimmest (own tracer's order)")
+            ax.set_ylabel("Illuminance [lux]")
+            ax.grid(True, alpha=0.3)
+            ax.legend()
+            fig.suptitle("Every patch (about 1 % of the target each); bars = one standard error (statistical)")
+            v = QVBoxLayout(d)
+            v.addWidget(FigureCanvasQTAgg(fig))
+            d.show()
+            return d
         ax1, ax2 = fig.add_subplot(121), fig.add_subplot(122)
         r0 = ws.results[0]
         lux0 = tg.lux(r0.maps[k])
@@ -1070,7 +1290,7 @@ class IllumResultsPanel(QWidget):
             se = r.maps_se[k] / np.where(tg.cov > 0, tg.cov, np.nan) * 1e6
             u = (np.arange(tg.nu) + 0.5) * tg.du
             v = (np.arange(tg.nv) + 0.5) * tg.dv
-            lab = r.solver.split(" light tracer")[0]
+            lab = short_name(r.solver)
             ax1.errorbar(u, lux[iv, :], yerr=se[iv, :], label=lab, lw=1, capsize=0, elinewidth=0.6)
             ax2.errorbar(v, lux[:, iu], yerr=se[:, iu], label=lab, lw=1, capsize=0, elinewidth=0.6)
         ax1.set_xlabel("Across the target, first in-plane axis [mm]")
@@ -1103,7 +1323,7 @@ class IllumResultsPanel(QWidget):
             rows.append((f"Absorbed by matte surface '{dd.name}'", absorbed(dd.faces)))
             used |= set(dd.faces)
         for s in st.sources:
-            if s.kind != "point":
+            if s.kind not in ("point", "ies"):
                 rows.append((f"Falls back on the emitting face(s) of '{s.name}'", absorbed(s.faces)))
                 used |= set(s.faces)
         for tg in st.targets:
@@ -1151,6 +1371,18 @@ class IllumResultsPanel(QWidget):
         if not path:
             return None
         c = tg.centers()
+        if getattr(tg, "curved", False):
+            with open(path, "w", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh)
+                w.writerow(["patch", "x_mm", "y_mm", "z_mm", "patch_area_mm2"] +
+                           sum(([f"{r.solver} lux", f"{r.solver} std error lux"] for r in ws.results), []))
+                luxs = [(tg.lux(r.maps[k]).ravel(), (r.maps_se[k] / tg.cov * 1e6).ravel()) for r in ws.results]
+                for i in range(tg.nu):
+                    row = [str(i + 1)] + [f"{x:.6g}" for x in c[0, i]] + [f"{tg.cov.ravel()[i]:.6g}"]
+                    for lux, se in luxs:
+                        row += [f"{lux[i]:.6g}", f"{se[i]:.3g}"]
+                    w.writerow(row)
+            return path
         with open(path, "w", newline="", encoding="utf-8") as fh:
             w = csv.writer(fh)
             w.writerow(["u_mm", "v_mm", "x_mm", "y_mm", "z_mm", "cell_area_mm2"] +

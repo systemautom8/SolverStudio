@@ -250,7 +250,7 @@ def _follow(i, seed, w0, V0, E1, E2, N, kind, refl, nglass, face, tgt,
             s_kind, s_cdf, s_pos, s_off, s_tri, s_tcdf,
             t_o, t_u, t_v, t_du, t_dv, t_nu, t_nv, t_off,
             bins, bins2, fabs, tsum, out, stack, rec, path, eps, pol,
-            spec, b_off, b_cdf, b_lam, b_rx, b_rz, gid, sell, binsX, binsZ, txyz,
+            spec, b_off, b_cdf, b_lam, b_rx, b_rz, b_mx, b_mz, gid, sell, binsX, binsZ, txyz,
             s_ies, ies_cdf, ies_nc, ies_ce, ies_pe, s_frame, t_kind, tcell):
     """Trace photon i. Adds into bins/bins2 (target cells), fabs (absorbed per face), tsum (this photon's flux
     per target, for the variance), out[0] escaped, out[1] lost. Records up to path.shape[0] vertices when rec.
@@ -264,8 +264,9 @@ def _follow(i, seed, w0, V0, E1, E2, N, kind, refl, nglass, face, tgt,
     sk = s_kind[si]
     lam, rxx, rzz = 555.0, 0.0, 0.0                       # colour runs: wavelength band, X/Y and Z/Y of the photon
     if spec:
-        bi = _pick(b_cdf, b_off[si], b_off[si + 1], _rand(st))
-        lam, rxx, rzz = b_lam[bi], b_rx[bi], b_rz[bi]
+        # the wavelength is drawn only where it changes the path (a dispersive glass); until then the photon carries
+        # its source's own colour - exact, as the path does not depend on the wavelength before that
+        lam, rxx, rzz = -1.0, b_mx[si], b_mz[si]
     skip = -1
     if sk == SRC_POINT:
         ox, oy, oz = s_pos[si, 0], s_pos[si, 1], s_pos[si, 2]
@@ -374,6 +375,9 @@ def _follow(i, seed, w0, V0, E1, E2, N, kind, refl, nglass, face, tgt,
         else:                                             # GLASS: entering when cs < 0
             ng = nglass[j]
             if spec and gid[j] >= 0:
+                if lam < 0.0:                             # first dispersive glass: the photon's band, now
+                    bi = _pick(b_cdf, b_off[si], b_off[si + 1], _rand(st))
+                    lam, rxx, rzz = b_lam[bi], b_rx[bi], b_rz[bi]
                 ng = _sellmeier(sell, gid[j], lam)        # dispersion: the photon's own wavelength
             if cs < 0.0:
                 eta = 1.0 / ng
@@ -436,7 +440,7 @@ def _follow(i, seed, w0, V0, E1, E2, N, kind, refl, nglass, face, tgt,
 def _trace_all(nphot, seed, nchunks, w0, V0, E1, E2, N, kind, refl, nglass, face, tgt,
                nlo, nhi, child, start, count, s_kind, s_cdf, s_pos, s_off, s_tri, s_tcdf,
                t_o, t_u, t_v, t_du, t_dv, t_nu, t_nv, t_off, nbins, nfaces, ntgt, eps, pol,
-               spec, b_off, b_cdf, b_lam, b_rx, b_rz, gid, sell, s_ies, ies_cdf, ies_nc, ies_ce, ies_pe, s_frame,
+               spec, b_off, b_cdf, b_lam, b_rx, b_rz, b_mx, b_mz, gid, sell, s_ies, ies_cdf, ies_nc, ies_ce, ies_pe, s_frame,
                t_kind, tcell):
     bins = np.zeros((nchunks, max(nbins, 1)))
     bins2 = np.zeros((nchunks, max(nbins, 1)))
@@ -457,7 +461,7 @@ def _trace_all(nphot, seed, nchunks, w0, V0, E1, E2, N, kind, refl, nglass, face
             _follow(i, seed, w0, V0, E1, E2, N, kind, refl, nglass, face, tgt, nlo, nhi, child, start, count,
                     s_kind, s_cdf, s_pos, s_off, s_tri, s_tcdf, t_o, t_u, t_v, t_du, t_dv, t_nu, t_nv, t_off,
                     bins[c], bins2[c], fabs[c], tsum, out[c], stack, False, path, eps, pol,
-                    spec, b_off, b_cdf, b_lam, b_rx, b_rz, gid, sell, binsX[c], binsZ[c], txyz[c],
+                    spec, b_off, b_cdf, b_lam, b_rx, b_rz, b_mx, b_mz, gid, sell, binsX[c], binsZ[c], txyz[c],
                     s_ies, ies_cdf, ies_nc, ies_ce, ies_pe, s_frame, t_kind, tcell)
             for k in range(ntgt):
                 tsq[c, k] += tsum[k] * tsum[k]
@@ -469,7 +473,7 @@ def _trace_all(nphot, seed, nchunks, w0, V0, E1, E2, N, kind, refl, nglass, face
 def _trace_paths(nrec, nphot, seed, w0, V0, E1, E2, N, kind, refl, nglass, face, tgt,
                  nlo, nhi, child, start, count, s_kind, s_cdf, s_pos, s_off, s_tri, s_tcdf,
                  t_o, t_u, t_v, t_du, t_dv, t_nu, t_nv, t_off, nbins, nfaces, ntgt, eps, pol,
-                 spec, b_off, b_cdf, b_lam, b_rx, b_rz, gid, sell, s_ies, ies_cdf, ies_nc, ies_ce, ies_pe, s_frame,
+                 spec, b_off, b_cdf, b_lam, b_rx, b_rz, b_mx, b_mz, gid, sell, s_ies, ies_cdf, ies_nc, ies_ce, ies_pe, s_frame,
                  t_kind, tcell, maxv):
     """Paths of nrec photons spread over the run's photon indices (the same photons the run traced)."""
     paths = np.zeros((nrec, maxv, 4))
@@ -488,7 +492,7 @@ def _trace_paths(nrec, nphot, seed, w0, V0, E1, E2, N, kind, refl, nglass, face,
         nv[r] = _follow(i, seed, w0, V0, E1, E2, N, kind, refl, nglass, face, tgt, nlo, nhi, child, start,
                         count, s_kind, s_cdf, s_pos, s_off, s_tri, s_tcdf, t_o, t_u, t_v, t_du, t_dv, t_nu,
                         t_nv, t_off, bins, bins2, fabs, tsum, out, stack, True, paths[r], eps, pol,
-                        spec, b_off, b_cdf, b_lam, b_rx, b_rz, gid, sell, binsX, binsZ, txyz,
+                        spec, b_off, b_cdf, b_lam, b_rx, b_rz, b_mx, b_mz, gid, sell, binsX, binsZ, txyz,
                         s_ies, ies_cdf, ies_nc, ies_ce, ies_pe, s_frame, t_kind, tcell)
     return paths, nv
 
@@ -538,7 +542,8 @@ def run(scene, nphot=2_000_000, seed=1, record_paths=300, log=None, polarized=Fa
             a["s_kind"], a["s_cdf"], a["s_pos"], a["s_off"], a["s_tri"], a["s_tcdf"],
             a["t_o"], a["t_u"], a["t_v"], a["t_du"], a["t_dv"], a["t_nu"], a["t_nv"], a["t_off"],
             int(a["nbins"]), int(a["nfaces"]), int(a["ntgt"]), float(scene.eps), bool(polarized),
-            bool(a["spectral"]), a["b_off"], a["b_cdf"], a["b_lam"], a["b_rx"], a["b_rz"], a["gid"], a["sell"],
+            bool(a["spectral"]), a["b_off"], a["b_cdf"], a["b_lam"], a["b_rx"], a["b_rz"], a["b_mx"], a["b_mz"], a["gid"],
+            a["sell"],
             a["s_ies"], a["ies_cdf"], int(a["ies_nc"]), a["ies_ce"], a["ies_pe"], a["s_frame"], a["t_kind"],
             a["tcell"])
     bins, bins2, fabs, tsq, out, bX, bZ, txyz = _trace_all(int(nphot), int(seed), int(nchunks), float(w0), *args)

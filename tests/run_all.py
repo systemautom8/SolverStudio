@@ -193,7 +193,8 @@ CASES = [
      "image, matte room, Fresnel slab 0/45 deg, plano-convex lens, parabolic reflector), determinism, energy balance",
      "tests/bench_illumination.py", [], ROOT, 3600),
     ("GUI: illumination study - example spotlight, every panel, set-up errors, run VERIFIED, three views, graph, "
-     "light balance, CSV + glTF, Run All", "tests/gui_smoke_illumination.py", [], ROOT, 2700),
+     "light balance, CSV + glTF, Run All; lamp file + colour + curved target with the colour view",
+     "tests/gui_smoke_illumination.py", [], ROOT, 3600),
     ("Impact prescribed velocity drives only the chosen direction (axis and oblique skew frame) on OpenRadioss",
      "tests/bench_impvel_dir.py", [], ROOT, 1800),
     ("DEM particle-wall restitution and friction of their own: rebound, rolling and sliding on an incline, exact, "
@@ -221,6 +222,15 @@ CASES = [
     ("DEM on several cores: the settled bed the same on 1 and 4 cores (Yade OpenMP, LIGGGHTS MPI), 2000 beads",
      "tests/perf_dem_threads.py", ["count=2000", "cores=1,4"], ROOT, 3600),    ("Thermal contact resistance between parts: 1-D series resistances exact (equal and different metals, ~bonded, "
      "~insulating) on scikit-fem and CalculiX (*GAP CONDUCTANCE)", "tests/bench_thermal_contact.py", [], ROOT, 1800),
+    ("Illumination with polarisation: s and p followed through glass (Stokes / Mueller) on the own tracer and the "
+     "Mitsuba light loop vs the exact per-polarisation slab transmission (0, 45, 60 deg) and crossed analysers",
+     "tests/bench_illum_polarization.py", [], ROOT, 3600),
+    ("Illumination in colour: blackbody chromaticity vs CIE illuminant A, single wavelength, N-BK7 slab and 60 deg "
+     "prism dispersion (Sellmeier, Snell) on both tracers", "tests/bench_illum_spectral.py", [], ROOT, 3600),
+    ("Illumination lamps from IES LM-63 photometric files (axially symmetric, quadrant, no symmetry, turned) vs the "
+     "inverse-square law cell by cell on both tracers", "tests/bench_illum_ies.py", [], ROOT, 3600),
+    ("Illumination on curved targets: black sphere (triangle solid angles), integrating sphere Phi/(1-rho), dome under "
+     "a parallel beam (projected area) on both tracers", "tests/bench_illum_curved.py", [], ROOT, 3600),
 ]
 BAD = re.compile(r"\bFAIL\b|NOT VERIFIED|Traceback|SOME FAIL|RUN FAILED|TIMEOUT")
 KEEP = re.compile(r"PASS|FAIL|VERIFIED|verdict|agree|exact|theory|Cd |dp/dz|status|OK\b|summary|ERROR|Error")

@@ -149,14 +149,18 @@ class Scene:
         ar["nfaces"] = int(len(self.face_tags))
         ar["ntgt"] = K
         # colour runs: every source's bands as one table (offsets per source), the dispersive glass per triangle
-        boff, lam, cdf, rx, rz = [0], [], [], [], []
+        boff, lam, cdf, rx, rz, mx, mz = [0], [], [], [], [], [], []
         for sr in self.sources:
             bd = sr.bands if (self.spectral and sr.bands is not None) else (np.array([555.0]), np.array([1.0]),
                                                                             np.array([0.0]), np.array([0.0]))
             c = np.cumsum(bd[1]) / np.sum(bd[1])
             c[-1] = 1.0
             lam.append(bd[0]), cdf.append(c), rx.append(bd[2]), rz.append(bd[3])
+            pr = np.asarray(bd[1], float) / np.sum(bd[1])
+            mx.append(float(pr @ np.asarray(bd[2], float)))       # the source's own X/Y and Z/Y (mean over bands)
+            mz.append(float(pr @ np.asarray(bd[3], float)))
             boff.append(boff[-1] + len(bd[0]))
+        ar["b_mx"], ar["b_mz"] = np.array(mx, float), np.array(mz, float)
         ar["b_off"] = np.array(boff, np.int64)
         ar["b_lam"], ar["b_cdf"] = np.concatenate(lam).astype(float), np.concatenate(cdf).astype(float)
         ar["b_rx"], ar["b_rz"] = np.concatenate(rx).astype(float), np.concatenate(rz).astype(float)
@@ -519,7 +523,7 @@ def build(nodes, tris, tri_face, face_body, bodies, study, body_names=None):
     targets, off = [], 0
     for k, tg in enumerate(study.targets):
         if not tg.faces:
-            raise ValueError(f"Target '{tg.name}': select the flat face(s) to measure the light on.")
+            raise ValueError(f"Target '{tg.name}': select the face(s) to measure the light on.")
         for f in tg.faces:
             o_ = owner.get(f, "")
             if o_.startswith("mirror") or o_.startswith("lens"):
@@ -545,7 +549,7 @@ def build(nodes, tris, tri_face, face_body, bodies, study, body_names=None):
         tgt[t] = k
         targets.append(g)
     if not targets:
-        raise ValueError("Add a target (Target in the toolbar): the flat face where the light is measured.")
+        raise ValueError("Add a target (Target in the toolbar): the face(s) where the light is measured.")
     lo, hi = P.min(axis=0), P.max(axis=0)
     for s in sources:
         if s.pos is not None:

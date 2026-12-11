@@ -153,6 +153,8 @@ def frame(nadir, zero_axis):
     """Lamp axes: (nadir unit, horizontal-zero unit, horizontal-90 unit): phi counterclockwise seen from above, i.e. the
     right-hand rule about the UP axis (-nadir): e90 = up x e0."""
     n = np.asarray(nadir, float)
+    if not np.all(np.isfinite(n)) or np.linalg.norm(n) < 1e-12:
+        raise ValueError("The lamp's downward axis must not be zero.")
     n = n / np.linalg.norm(n)
     a = np.asarray(zero_axis, float)
     a = a - (a @ n) * n
