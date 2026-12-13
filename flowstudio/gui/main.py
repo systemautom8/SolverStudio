@@ -799,6 +799,8 @@ class MainWindow(QMainWindow):
             if okk:
                 try:
                     status, rows, worst = crosscheck.compare(st, self.res, wd, plan)
+                    if status == "unsupported":
+                        msg = "no result was computed by both OpenFOAM and SU2"
                     self.cross = (status, rows, worst, msg)
                 except Exception as e:  # noqa: BLE001 - the flow result stands; the comparison is reported
                     self.cross = ("failed", [], 0.0, f"SU2 comparison failed: {e}")

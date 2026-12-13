@@ -13,6 +13,9 @@ Parts are written as STEP files by Gmsh/OpenCascade here, then loaded the way th
   N5 sealed hollow sphere (no openings): fluid = 4/3 pi 8^3 = 2144.66 mm^3, no lids
   N6 (argument 'cfd') N1's fluid solved by the app's flow pipeline: Hagen-Poiseuille dp/dz and centreline speed
      within 5 %, mass balance within 0.5 % (as tests/verify_flow_pipe.py on a modelled fluid volume)
+  N7 (with 'cfd') the SU2 cross-check of N6 the way the app runs it (su2.make_mesh -> run_calibrated -> compare):
+     SU2's pressure drop within 5 % of Hagen-Poiseuille and the cross-check verdict 'verified'. Regression for
+     2026-12-13: SU2's mesher dropped fluid_inside and meshed the solid tube with the fluid's patch ids.
 """
 import json
 import math
@@ -185,6 +188,18 @@ def main(args):
             check("N6 CFD on the extracted fluid vs Hagen-Poiseuille:", abs(e_g) < 5 and abs(e_u) < 5 and abs(e_q) < 0.5,
                   f"{rr.n_cells:,} cells; dp/dz {g:.2f} Pa/m (theory {g_theory:.2f}, {e_g:+.2f} %), centreline "
                   f"{ucl:.4f} m/s (theory {2 * U:.4f}, {e_u:+.2f} %), mass balance {e_q:+.3f} %")
+            from solverstudio.modules.cfd import su2, crosscheck
+            if su2.find_su2():
+                wd2 = os.path.join(work, "su2")
+                su2.make_mesh(st, pl, wd2, h_surf=su2.crosscheck_size(st, pl))
+                surf = pipeline.surface(st, wd2, None)
+                su2.run_calibrated(st, pl, wd2, surf, threads=max(4, (os.cpu_count() or 8) // 2))
+                status, rows, worst = crosscheck.compare(st, rr, wd2, pl)
+                dp = next((r for r in rows if "ressure" in str(r[0])), None)
+                check("N7 SU2 cross-check on the extracted fluid:", status == "verified",
+                      f"{status}, largest difference {worst * 100:.2f} % of the tolerance; rows {rows}")
+            else:
+                check("N7 SU2 cross-check on the extracted fluid:", False, "SU2 not installed")
     print("ALL PASS" if ok else "SOME FAIL")
     return 0 if ok else 1
 

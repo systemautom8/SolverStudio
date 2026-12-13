@@ -62,9 +62,10 @@ def friction_force(workdir, study):
         cf = np.column_stack([np.asarray(m.point_data[n], float) for n in comp])
     s = fgas.state(study)
     mach = None
-    for line in open(os.path.join(workdir, "su2.cfg")):
-        if line.startswith("MACH_NUMBER="):
-            mach = float(line.split("=")[1])
+    with open(os.path.join(workdir, "su2.cfg")) as fh:
+        for line in fh:
+            if line.startswith("MACH_NUMBER="):
+                mach = float(line.split("=")[1])
     if mach is None:
         return None
     q = 0.5 * s["rho"] * (mach * s["a"]) ** 2
@@ -78,7 +79,10 @@ def make_mesh(study, plan, workdir, h_surf=None, log=None, also_msh=False):
     """Write mesh.su2 for the study. plan = flowstudio.case.plan(study, surf)."""
     os.makedirs(workdir, exist_ok=True)
     geo = {"kind": study.geometry.kind, "path": study.geometry.path, "dims": study.geometry.dims,
-           "scale_to_mm": study.geometry.scale_to_mm}
+           "scale_to_mm": study.geometry.scale_to_mm,
+           # fluid inside the part: SU2 meshes the same extracted fluid as OpenFOAM (found 2026-12-13: it meshed the
+           # solid part, and the patch face ids pointed at the wrong faces)
+           "fluid_inside": bool(getattr(study.geometry, "fluid_inside", False))}
     job = {"geometry": geo, "out": os.path.join(workdir, "mesh.su2"), "h_surf": h_surf or plan["cell_mm"],
            "also_msh": also_msh}
     if study.type == "internal":
@@ -341,6 +345,7 @@ def write_cfg(study, plan, workdir, iters=3000, surf=None, grad="GREEN_GAUSS"):
             lines += ["FREESTREAM_TURBULENCEINTENSITY= 0.05", "FREESTREAM_TURB2LAMVISCRATIO= 10"]
     else:
         inl, outl, walls = [], [], ["walls"]
+        slips = []
         uin = plan.get("U", 0.0)
         for i, b in enumerate(study.boundaries):
             name = f"bc{i}"
@@ -362,9 +367,11 @@ def write_cfg(study, plan, workdir, iters=3000, surf=None, grad="GREEN_GAUSS"):
             elif b.kind == "outlet_pressure":
                 outl.append(f"{name}, {b.value:.9g}")
             elif b.kind == "slip_wall":
-                lines.append(f"MARKER_EULER= ( {name} )")
+                slips.append(name)
             else:
                 raise ValueError(f"SU2 cross-check: boundary type {b.kind} not supported")
+        if slips:                  # one option line for all of them (two symmetry planes wrote the option twice)
+            lines.append("MARKER_EULER= ( " + ", ".join(slips) + " )")
         lines += ["INC_VELOCITY_INIT= ( 0.0, 0.0, 0.0 )", "INC_INLET_TYPE= " + ", ".join(["VELOCITY_INLET"] * len(inl)),
                   "MARKER_INLET= ( " + ", ".join(inl) + " )",
                   "INC_OUTLET_TYPE= " + ", ".join(["PRESSURE_OUTLET"] * len(outl)),
@@ -456,6 +463,12 @@ def run_calibrated(study, plan, workdir, surf, threads=8, iters=3000, on_line=No
             scale[k] = tgt / got if got > 0 else 1.0
             worst = max(worst, abs(scale[k] - 1))
         if worst <= tol:
+            return total
+        if attempt == 3:
+            # the last run stands as run (its cfg unchanged); say it, do not rescale without a run (2026-12-13)
+            if on_line:
+                on_line(f"SU2 inlet flow calibration did not settle within {tol * 100:g} % after 4 runs "
+                        f"(last mismatch {worst * 100:.2g} %)")
             return total
         cfg = open(os.path.join(workdir, "su2.cfg")).read().splitlines()
         for j, line in enumerate(cfg):

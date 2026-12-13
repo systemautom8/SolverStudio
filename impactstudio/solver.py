@@ -172,9 +172,13 @@ class Job:
 
     def _run(self):
         try:
+            # the previous run's logs and restart files go too: a starter that dies before writing its own must not
+            # pass on the old ones (the engine would then run the previous model - found 2026-12-13)
             for f in glob.glob(os.path.join(self.workdir, f"{self.job}A[0-9][0-9][0-9]*")) + \
                     glob.glob(os.path.join(self.workdir, f"{self.job}T01*")) + \
-                    glob.glob(os.path.join(self.workdir, "*.vtk")):
+                    glob.glob(os.path.join(self.workdir, "*.vtk")) + \
+                    glob.glob(os.path.join(self.workdir, f"{self.job}_0000_*.rst")) + \
+                    [os.path.join(self.workdir, f"{self.job}_0000.out"), os.path.join(self.workdir, f"{self.job}_0001.out")]:
                 try:
                     os.remove(f)
                 except OSError:
@@ -185,7 +189,7 @@ class Job:
             out = os.path.join(self.workdir, f"{self.job}_0000.out")
             if self._cancel:
                 return self.on_done(False, "Stopped by user")
-            if not starter_ok(out, self.workdir, self.job):
+            if rc != 0 or not starter_ok(out, self.workdir, self.job):
                 return self.on_done(False, "The solver rejected the model.\n" + starter_errors(out, errs))
             self.on_progress(0.0, "Solving (engine)...")
             rc, errs = self._stream([self._exe("engine_win64.exe"), "-i", f"{self.job}_0001.rad",
@@ -198,6 +202,11 @@ class Job:
             n = convert_results(self.root, self.workdir, self.job, self.threads)
             if n == 0:
                 return self.on_done(False, "The engine produced no result frames.\n" + status)
+            if status != "Normal termination.":
+                # a run that ended before its end time is not a finished study (found 2026-12-13: it was reported
+                # as one and the cross-check then compared it with a full-length run)
+                return self.on_done(False, f"The solver did not reach the end time - {status} "
+                                           f"({n} result frames were written before it stopped).")
             self.on_done(True, f"{n} result frames. {status}")
         except Exception as e:  # report, never crash the GUI thread
             self.on_done(False, f"{type(e).__name__}: {e}")

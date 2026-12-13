@@ -82,8 +82,10 @@ def _volume_area_vtk(P, T):
     return float(abs(pd.volume)), float(pd.area)
 
 
-def interior_point(surf: MeshData, rng=np.random.default_rng(1)):
+def interior_point(surf: MeshData, rng=None):
     """A point well inside the closed body (largest distance to the surface among samples), mm."""
+    rng = rng if rng is not None else np.random.default_rng(1)     # a fresh generator per call: the same point
+    # every time (a default-argument generator kept its state between calls - 2026-12-13)
     lo, hi = surf.nodes.min(0), surf.nodes.max(0)
     pts = lo + (hi - lo) * rng.random((6000, 3))
     sel, d = _inside_distance(surf.nodes, surf.tris, pts)
@@ -166,7 +168,10 @@ def plan(study: Study, surf: MeshData) -> dict:
     if gas_on:
         from . import gas as _gas
         gs = _gas.state(study)
-        fl.density = gs["rho"]                       # ideal-gas density at the reference state
+        # the gas itself (ideal-gas density at the reference state, its own viscosity) - found 2026-12-13: the
+        # Reynolds number of a gas study was computed with the liquid's viscosity (water: ~50 x too small for air)
+        from .fluids import Fluid
+        fl = Fluid("gas", gs["rho"], float(getattr(study.gas, "mu", 1.81e-5)) or 1.81e-5)
     lo, hi = surf.nodes.min(0), surf.nodes.max(0)
     p: dict = {"bbox": (lo, hi)}
     lvl = int(min(max(study.mesh.level, 1), 7))

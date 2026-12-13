@@ -52,6 +52,9 @@ def save_config(cfg: dict):
 def wsl_path(win_path: str) -> str:
     p = os.path.abspath(win_path)
     drive, rest = os.path.splitdrive(p)
+    if len(drive) != 2 or drive[1] != ":":         # \\server\share\...: WSL has no /mnt path for it (2026-12-13)
+        raise RuntimeError(f"The project folder is on a network share ({drive}): OpenFOAM in WSL can only run on a "
+                           "local drive - save the project on C: (or another local drive).")
     return f"/mnt/{drive[0].lower()}" + rest.replace("\\", "/")
 
 
@@ -339,6 +342,12 @@ class GoalMonitor:
             if any(len(t) < w * 0.8 for t in tails):
                 return None
             scale = max(max(abs(x) for x in t) for t in tails) or 1e-30
+            if grp == "p:" and len(keys) > 1:
+                # pressures: against the difference between the patches (the pressure drop) - with absolute gas
+                # pressures (~1e5 Pa) 1e-3 of the magnitude was a 100 Pa band while a 2 kPa drop still moved by
+                # 5 % (found 2026-12-13); for a liquid with the outlet at 0 this is the same as before
+                last = [t[-1] for t in tails]
+                scale = (max(last) - min(last)) or scale
             worst = max(worst, max((max(t) - min(t)) / scale for t in tails))
         return worst
 

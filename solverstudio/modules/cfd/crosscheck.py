@@ -79,13 +79,15 @@ def of_goals(study, res, plan):
     else:
         if "Pressure drop (inlets - outlets, static)" in g:
             out["Pressure drop (Pa)"] = g["Pressure drop (inlets - outlets, static)"]
-        mf = [v for n, v in g.items() if n.endswith("mass flow") and any(
-            n.startswith((b.name or "") + ":") and b.kind.startswith("inlet") for b in study.boundaries)]
+        # per patch (bc<i>), not by label: two inlets with the same (default) name counted once, an unnamed one not
+        # at all (found 2026-12-13)
+        gas = _gas(study)
+        mf = [abs(res.flow_rate(f"bc{i}")) * (1.0 if gas else res.rho) for i, b in enumerate(study.boundaries)
+              if b.kind.startswith("inlet")]
         if mf:
             out["Inlet mass flow (kg/s)"] = float(sum(mf))
-        if _gas(study):
-            m = [v for n, v in g.items() if n.endswith("average Mach number") and any(
-                n.startswith((b.name or "") + ":") and b.kind.startswith("outlet") for b in study.boundaries)]
+        if gas:
+            m = [res.patch_average(f"bc{i}", "Ma") for i, b in enumerate(study.boundaries) if b.kind.startswith("outlet")]
             if m and all(np.isfinite(m)):
                 out["Outlet Mach number"] = float(np.mean(m))
     if _gas(study) and getattr(study.gas, "viscous", False):
@@ -106,5 +108,8 @@ def compare(study, of_res, su2_dir, plan):
             sp = abs(va - vb) / max(abs(va), abs(vb), 1e-300)
             worst = max(worst, sp)
         rows.append((k, va, vb, sp))
-    status = "verified" if rows and worst <= TOL else "disagree"
+    # verified only on values BOTH solvers computed (found 2026-12-13: rows with one side only left worst at 0 and
+    # gave 'verified' with nothing compared); none in common -> not cross-checked
+    paired = [r for r in rows if r[3] is not None]
+    status = ("verified" if worst <= TOL else "disagree") if paired else "unsupported"
     return status, rows, worst

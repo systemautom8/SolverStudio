@@ -20,7 +20,11 @@ def main(job_path):
     gmsh.option.setNumber("General.Terminal", 1)
     gmsh.option.setString("Geometry.OCCTargetUnit", "MM")
     gmsh.model.add("su2")
-    _build(gmsh, job["geometry"])
+    if job["geometry"].get("fluid_inside"):
+        from flowstudio.geometry import _build as _fluid_build     # the part's negative, as for OpenFOAM
+        _fluid_build(gmsh, job["geometry"])
+    else:
+        _build(gmsh, job["geometry"])
     occ = gmsh.model.occ
     hs, hf = float(job["h_surf"]), float(job["h_far"])
     if job["mode"] == "internal":

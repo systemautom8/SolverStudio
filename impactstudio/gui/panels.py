@@ -822,7 +822,10 @@ class MaterialDialog(QDialog):
         self.tree = QTreeWidget()
         self.tree.setHeaderLabel("Materials: built-in + material libraries on this PC")
         cats = {}
-        for name, m in materials.LIBRARY.items():
+        self._items = {}
+        # built-in (curated / published) entries first in each folder
+        order = sorted(materials.LIBRARY.items(), key=lambda kv: (not (kv[1].note or "").startswith(("Curated", "Published")),))
+        for name, m in order:
             if m.category not in cats:
                 cats[m.category] = QTreeWidgetItem(self.tree, [m.category])
                 cats[m.category].setIcon(0, icon("open"))
@@ -830,9 +833,10 @@ class MaterialDialog(QDialog):
             it.setIcon(0, icon("material"))
             it.setData(0, Qt.UserRole, name)
             it.setToolTip(0, m.note)
+            self._items[name] = it
         for c in cats.values():
             c.setText(0, f"{c.text(0)} ({c.childCount()})")
-            c.setExpanded(c.text(0).startswith("ImpactStudio"))
+            c.setExpanded(False)              # the current material's folder is opened in _load
         self.search.textChanged.connect(self._filter)
         left.addWidget(self.tree, 1)
         left.addWidget(QLabel("Apply to:"))
@@ -910,7 +914,8 @@ class MaterialDialog(QDialog):
                 it.setHidden(not ok)
                 shown += ok
             cat.setHidden(shown == 0)
-            cat.setExpanded(bool(words) and 0 < shown <= 40 or (not words and cat.text(0).startswith("ImpactStudio")))
+            cur = self.tree.currentItem()
+            cat.setExpanded(bool(words) and 0 < shown <= 40 or (not words and cur is not None and cur.parent() is cat))
 
     def _pick(self, it, _prev=None):
         if it is None or it.data(0, Qt.UserRole) is None:
@@ -918,6 +923,12 @@ class MaterialDialog(QDialog):
         self._load(materials.get(it.data(0, Qt.UserRole)))
 
     def _load(self, m):
+        it = getattr(self, "_items", {}).get(m.name)
+        if it is not None and it.parent() is not None:          # show where it is in the tree
+            it.parent().setExpanded(True)
+            self.tree.blockSignals(True)
+            self.tree.setCurrentItem(it)
+            self.tree.blockSignals(False)
         self._cat = m.category
         self._note = m.note
         self.source_lab.setText(m.note)
@@ -938,8 +949,19 @@ class MaterialDialog(QDialog):
         if m.yield_mpa <= 0:
             self.model_lab.setText("<i>Linear elastic</i>")
         else:
-            A, B, n = m.jc_params()
-            self.model_lab.setText(f"<i>Fitted hardening: A = {A:.0f} MPa, B = {B:.0f} MPa, n = {n:.3f}</i>")
+            from .. import deck as _deck
+            full, fail = _deck.published_sets(m)
+            if full:
+                txt = (f"<i>Published Johnson-Cook set: A = {full['A']:g} MPa, B = {full['B']:g} MPa, n = {full['n']:g}, "
+                       f"rate C = {full['C']:g}, thermal m = {full['m']:g}</i>")
+            else:
+                A, B, n = m.jc_params()
+                txt = f"<i>Fitted hardening: A = {A:.0f} MPa, B = {B:.0f} MPa, n = {n:.3f}</i>"
+            if m.fail_strain > 0:
+                txt += ("<br><i>Failure: the published Johnson-Cook failure strain D1-D5 (stress-state and rate "
+                        "dependent; the number above only switches it on)</i>" if fail else
+                        f"<br><i>Failure: constant plastic strain {m.fail_strain:g}</i>")
+            self.model_lab.setText(txt)
 
     def _apply(self):
         m = self.material()

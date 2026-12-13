@@ -277,7 +277,9 @@ CASES = [
      "is ended, nothing starts after it, the study shows 'stopped', a process outside the run lives on",
      "tests/check_stop_native_flow.py", [], ROOT, 1800),
     ("Bug sweep 2026-12-13 regressions: ImpactStudio results scanned without VTK in worker threads (deadlock), "
-     "numpy frame reader = VTK reader; Roller faces must be flat", "tests/check_sweep_regressions.py", [], ROOT, 900),
+     "numpy frame reader = VTK reader; Roller faces must be flat; STL units; ramp end; cross-checks need common values; published J-C sets; network paths", "tests/check_sweep_regressions.py", [], ROOT, 900),
+    ("VTK only in the window's thread: off_thread runs worker VTK work in a child process; 30 s of rendering with "
+     "two VTK worker threads, no deadlock", "tests/check_vtk_threads.py", [], ROOT, 600),
 ]
 BAD = re.compile(r"\bFAIL\b|NOT VERIFIED|Traceback|SOME FAIL|RUN FAILED|TIMEOUT")
 KEEP = re.compile(r"PASS|FAIL|VERIFIED|verdict|agree|exact|theory|Cd |dp/dz|status|OK\b|summary|ERROR|Error")

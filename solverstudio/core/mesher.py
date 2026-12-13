@@ -104,6 +104,9 @@ def _build(gmsh, geom: dict):
         ext = os.path.splitext(path)[1].lower()
         if ext in (".stl",):
             gmsh.merge(path)
+            sc_ = float(geom.get("scale_to_mm", 1.0) or 1.0)
+            if abs(sc_ - 1.0) > 1e-12:          # an STL in m / inch: scaled too (found 2026-12-13: it was not)
+                gmsh.model.mesh.affineTransform([sc_, 0, 0, 0, 0, sc_, 0, 0, 0, 0, sc_, 0])
             gmsh.model.mesh.classifySurfaces(40 * 3.14159 / 180, True, True, 180 * 3.14159 / 180)
             gmsh.model.mesh.createGeometry()
             s = gmsh.model.getEntities(2)

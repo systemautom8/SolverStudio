@@ -1303,7 +1303,8 @@ class MainWindow(QMainWindow):
                 tr, ir = crosscheck.radioss_history(wd)
                 w = crosscheck.common_window(r["t"], tr)
                 a = crosscheck.metrics_explicit(r, w)
-                b = crosscheck.metrics_radioss(wd, r["mass"], float(np.dot(r["v0"], r["normal"])), window_ms=w)
+                b = crosscheck.metrics_radioss(wd, r["mass"], float(np.dot(r["v0"], r["normal"])), window_ms=w,
+                                               g_n=r.get("g_n", 0.0))
                 status, rows = crosscheck.compare(b, a)
                 info = r["info"]
                 fs = study.bodies[0].material.get("fail_strain", 0) if study.bodies else 0

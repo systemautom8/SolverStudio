@@ -107,7 +107,8 @@ def drop_test():
     w = crosscheck.common_window(r["t"], tr)
     print(f"samples: check {len(r['t'])}, OpenRadioss {len(tr)}; force window {w * 1000:.2f} us")
     a = crosscheck.metrics_explicit(r, w)
-    b = crosscheck.metrics_radioss(rw, r["mass"], float(np.dot(r["v0"], r["normal"])), window_ms=w)
+    b = crosscheck.metrics_radioss(rw, r["mass"], float(np.dot(r["v0"], r["normal"])), window_ms=w,
+                                   g_n=r.get("g_n", 0.0))
     status, rows = crosscheck.compare(b, a)
     for lab, va, vb, sp, tol in rows:
         print(f"I3 {lab:32s} OpenRadioss {va:12.5g}  check {vb:12.5g}  diff {sp * 100:6.2f} % (tol {tol * 100:g} %)")

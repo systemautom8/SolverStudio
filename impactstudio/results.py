@@ -23,7 +23,9 @@ PLOTS = {
     "vel":   ("Velocity magnitude", "m/s", "point", "Velocity", "mag", 1.0),
     "acc":   ("Acceleration magnitude", "g", "point", "Acceleration", "mag", 1.0 / G),
     "cont":  ("Contact force (nodal)", "N", "point", "Contact_Forces", "mag", 1000.0),
-    "sener": ("Specific energy", "J/kg", "cell", "3DELEM_Specific_Energy", "scalar", 1e6),
+    # (kg-mm-ms model units: energy is J and mass kg, so the field is J/kg as written - it was scaled by 1e6 until
+    # 2026-12-13; checked: sum(ENER rho V) = the INTERNAL ENERGY of the time history, 0.03690 J on the bar test)
+    "sener": ("Specific energy", "J/kg", "cell", "3DELEM_Specific_Energy", "scalar", 1.0),
 }
 
 

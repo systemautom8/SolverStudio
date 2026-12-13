@@ -277,6 +277,8 @@ def cross_check(out, workdir, log=None, threads=None):
         su2.write_cfg(fst, pl, wd, grad=wls)
         t = su2.run(wd, threads=n)
     status, rows, worst = crosscheck.compare(fst, fres, wd, pl)
+    if status == "unsupported":
+        return status, rows, worst, "no result was computed by both OpenFOAM and SU2"
     msg = f"SU2 on its mesh moved onto the deformed wall (largest wall movement {moved:.4g} mm), {t:.0f} s"
     # An SU2 run that stalled (e.g. after the limiter retry in su2.run) can still land within the tolerance; its
     # answer only counts when SU2 stopped on its residual target, not on its iteration limit. (Inflow vs outflow is

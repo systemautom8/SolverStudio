@@ -72,12 +72,15 @@ class _W:
 
 
 def _curve_points(curve: str, rise: float, t_end: float):
-    t_end = max(t_end, 1e-6) * 1.5 + 1.0
+    te = max(t_end, 1e-6)                  # the run's end time (ms)
+    t_end = te * 1.5 + 1.0                 # the curve runs on past the end (the engine may step a little beyond it)
     rise = max(rise, 1e-6)
     if curve == "constant":
         return [(0, 1), (t_end, 1)]
     if curve == "ramp":
-        return [(0, 0), (t_end / 1.5, 1), (t_end, 1)]
+        # full value AT the end of the run (found 2026-12-13: the ramp ended at te + 0.67 ms, so a 2 ms run reached
+        # 75 % of the load or displacement)
+        return [(0, 0), (te, 1), (t_end, 1)]
     if curve == "ramp_hold":
         return [(0, 0), (rise, 1), (t_end, 1)]
     if curve == "half_sine":
@@ -97,6 +100,26 @@ def _unit(v):
     return v / n
 
 
+def published_sets(m: Material):
+    """(full Johnson-Cook set or None, published failure set or None) that apply to m. A published set is used only
+    while the material is the library one: edited strength values (A, E, density) mean the user's own hardening,
+    and an edited failure strain means the user's constant failure strain (found 2026-12-13: a published set was
+    used whenever the NAME matched, so edits did nothing). A failure strain > 0 switches failure on; for a material
+    whose library failure strain is 0 (the published Johnson-Cook entries) that switches on its published D1-D5."""
+    from . import materials as _mats
+    full = jc.full_set(m.name)
+    if full and not (abs(m.yield_mpa - full["A"]) <= 1e-6 * max(1.0, full["A"]) and abs(m.E - full["E"]) <= 1e-6 * full["E"]
+                     and abs(m.density - full["rho"]) <= 1e-6 * full["rho"]):
+        full = None
+    fail = jc.fail_set(m.name) if m.fail_strain > 0 else None
+    lib = _mats.LIBRARY.get(m.name)
+    if fail and lib is not None and lib.fail_strain > 0 and abs(m.fail_strain - lib.fail_strain) > 1e-9:
+        fail = None
+    if fail and m.name in jc.FULL and full is None:
+        fail = None                       # its D1-D5 belong to the published strength, not to edited values
+    return full, fail
+
+
 def _mat_cards(w: _W, mid: int, m: Material, brittle=True, raw=None):
     rho = m.density * RHO_KGM3_TO_KGMM3
     if m.yield_mpa <= 0:
@@ -107,7 +130,7 @@ def _mat_cards(w: _W, mid: int, m: Material, brittle=True, raw=None):
         if bs:
             _brittle_cards(w, mid, bs[0])
         return
-    full = jc.full_set(m.name)
+    full, fail_pub = published_sets(m)
     if full:
         # a published Johnson-Cook set: its own hardening, strain-rate term (on the plastic strain rate, flagVP = 1,
         # as Johnson & Cook define it) and thermal softening with adiabatic heating (rho cp in J/(mm^3 K))
@@ -129,7 +152,7 @@ def _mat_cards(w: _W, mid: int, m: Material, brittle=True, raw=None):
           "#                  m              T_melt              rhoC_p                 T_r",
           _f(mt) + _f(t_melt) + _f(rcp) + _f(t_r))
     if m.fail_strain > 0:
-        _fail_cards(w, mid, m.fail_strain, jc.fail_set(m.name))
+        _fail_cards(w, mid, m.fail_strain, fail_pub)
 
 
 DEBRIS_ID = 100              # body part k: debris part / SPH property / material DEBRIS_ID + k, solid property

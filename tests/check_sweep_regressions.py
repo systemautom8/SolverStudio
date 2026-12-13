@@ -7,6 +7,11 @@ S1 ImpactStudio results are scanned in worker threads (results reading, the impa
    (run in the main thread) on every frame of a stored result.
 S2 Roller fixtures: a curved face whose summed normal lies on an axis (a half-cylinder) is not a roller on that axis
    (structural.common.roller_axis); a flat face is.
+S3 an STL in metres (scale_to_mm 1000) is meshed at mm size by all three meshers (core, ImpactStudio, FlowStudio).
+S4 ImpactStudio's "ramp" reaches full value at the end of the run (it ended 0.67 ms late).
+S5 a flow / impact cross-check with no value from both solvers is "unsupported", not "verified".
+S6 published Johnson-Cook sets apply only to unchanged library materials (edits are used as entered).
+S7 a project on a network share is refused with a plain message (no IndexError) for OpenFOAM in WSL.
 """
 import glob
 import os
@@ -102,8 +107,76 @@ def s2():
     check("S2 Elmer's lenient form returns None (normal-tangential roller)", roller_axis(m, [2], strict=False) is None)
 
 
+def s3():
+    import tempfile
+    import pyvista as pv
+    d = tempfile.mkdtemp(prefix="ss_stl_")
+    f = os.path.join(d, "cube_m.stl")
+    pv.Cube(center=(0.005, 0.005, 0.005), x_length=0.01, y_length=0.01, z_length=0.01).triangulate().save(f)
+    geo = {"kind": "file", "path": f, "dims": {}, "scale_to_mm": 1000.0}
+    from solverstudio.core import mesher
+    from impactstudio import mesher as im
+    from flowstudio import geometry as fg
+    for nm, fn in (("core", mesher.run_mesher), ("ImpactStudio", im.run_mesher), ("FlowStudio", fg.run_mesher)):
+        m = fn(geo, "tess", 1.0, 0.3, os.path.join(d, nm))
+        ext = np.ptp(np.asarray(m.nodes), axis=0)
+        check(f"S3 STL in m -> 10 mm cube ({nm})", np.allclose(ext, 10.0, rtol=1e-4), str(np.round(ext, 4)))
+    import shutil
+    shutil.rmtree(d, ignore_errors=True)
+
+
+def s4():
+    from impactstudio import deck
+    pts = deck._curve_points("ramp", 0.1, 2.0)
+    full = next(t for t, v in pts if v >= 1.0)
+    check("S4 ramp reaches full value at the end time (2 ms)", abs(full - 2.0) < 1e-12, str(pts))
+
+
+def s5():
+    import types
+    from solverstudio.modules.cfd import crosscheck as cc
+    from solverstudio.modules.impact import crosscheck as ic
+    st = types.SimpleNamespace(type="external", gas=None, boundaries=[])
+    res = types.SimpleNamespace(goal_table=lambda plan: [("Drag force", 1.0, "N")], forces=lambda: None)
+    orig = cc.su2_goals
+    cc.su2_goals = lambda study, wd, plan=None: {}
+    try:
+        status = cc.compare(st, res, "", {})[0]
+    finally:
+        cc.su2_goals = orig
+    check("S5 flow cross-check with nothing in common: unsupported", status == "unsupported", status)
+    check("S5 impact cross-check with nothing in common: unsupported", ic.compare({}, {})[0] == "unsupported")
+
+
+def s6():
+    from impactstudio import deck, materials as M
+    cu = M.get("OFHC copper (Johnson-Cook 1983/85)")
+    edited = M.Material.from_dict(dict(cu.to_dict(), yield_mpa=cu.yield_mpa + 10))
+    al = M.get("Aluminum 6061-T6")
+    al_f = M.Material.from_dict(dict(al.to_dict(), fail_strain=0.5))
+    check("S6 published copper used as is", deck.published_sets(cu)[0] is not None)
+    check("S6 edited copper strength: own hardening", deck.published_sets(edited)[0] is None)
+    check("S6 edited 6061 failure strain: used as entered", deck.published_sets(al_f)[1] is None)
+    check("S6 library 6061: published failure set", deck.published_sets(al)[1] is not None)
+
+
+def s7():
+    from flowstudio.foam import wsl_path
+    try:
+        wsl_path("\\\\server\\share\\project")
+        good = False
+    except RuntimeError as e:
+        good = "network share" in str(e)
+    check("S7 network-share project refused in plain words", good)
+
+
 if __name__ == "__main__":
     s1()
     s2()
+    s3()
+    s4()
+    s5()
+    s6()
+    s7()
     print("ALL PASS" if ok else "SOME FAIL")
     sys.exit(0 if ok else 1)

@@ -36,11 +36,13 @@ def radioss_history(workdir, job="model"):
     return t, imp
 
 
-def metrics_radioss(workdir, mass_kg, v0n, job="model", window_ms=None):
+def metrics_radioss(workdir, mass_kg, v0n, job="model", window_ms=None, g_n=0.0):
+    """g_n: gravity along the floor normal (m/s^2) - its impulse over the run is part of the rebound speed, as in
+    the check solver's v_n (found 2026-12-13: left out, ~6 % of a slow rebound)."""
     from impactstudio.results import TimeHistory, Frames
     th = TimeHistory.find(workdir, job)
     t, f, imp = th.floor_force()
-    out = {"impulse": float(imp[-1]), "rebound": float(imp[-1] / mass_kg + v0n),
+    out = {"impulse": float(imp[-1]), "rebound": float(imp[-1] / mass_kg + v0n + g_n * float(t[-1]) * 1e-3),
            "peak_force": peak_force(t, imp, window_ms)}
     fr = Frames(workdir, job)
     pk = fr.peak("peeq")[0] if len(fr) else 0.0
@@ -63,4 +65,6 @@ def compare(a: dict, b: dict):
         sp = abs(va - vb) / ref if ref else 0.0
         worst = max(worst, sp / TOL[k])
         rows.append((LABELS[k], va, vb, sp, TOL[k]))
+    if not rows:                    # nothing both solvers computed: not cross-checked (2026-12-13)
+        return "unsupported", rows
     return ("verified" if worst <= 1 else "disagree"), rows

@@ -41,8 +41,8 @@ def _setup(study, mesh):
     T = remap[T]
     X = mesh.nodes[used].astype(float)
     body = [b for b in study.bodies if b.tag == tags[0]][0]
-    from impactstudio import jc
-    if jc.full_set(body.material.get("name", "")):
+    from impactstudio import deck as _deck, materials as _imats
+    if _deck.published_sets(_imats.Material.from_dict(body.material))[0]:   # (only while the published set is used)
         raise Unsupported("the strain-rate and temperature terms of a published Johnson-Cook material are not "
                           "modelled by the cross-check solver")
     if study.type == "drop":
@@ -55,10 +55,14 @@ def _setup(study, mesh):
         point = np.asarray(study.floor.point, float)
         normal = np.asarray(study.floor.normal, float)
         normal = normal / np.linalg.norm(normal)
-        g = -normal
+        # gravity as the deck applies it: along drop.gravity_dir (found 2026-12-13: -floor normal was used here)
+        g = np.asarray(study.drop.gravity_dir, float)
+        g = g / (np.linalg.norm(g) or 1.0)
         v0 = np.asarray(body.initial_velocity, float)
         fric = study.floor.friction
-    grav = (9.80665e-3 * g) if study.run.gravity else np.zeros(3)   # mm/ms^2
+    # a drop test always falls under gravity in the deck (deck.py: use_gravity = True for drops); the check does too
+    use_g = study.run.gravity or study.type == "drop"
+    grav = (9.80665e-3 * g) if use_g else np.zeros(3)   # mm/ms^2
     return X, T, used, body.material, point, normal, v0, fric, grav
 
 
@@ -265,5 +269,6 @@ def run(study, mesh, frames=None, log=None, stop=None):
     return {"t": th, "impulse": imp, "force": np.maximum(force, 0), "ke": np.array(hist_ke),
             "ie": np.array(hist_ie), "v_n": np.array(hist_v), "frames": frames_out, "nodes": X, "tets": T,
             "used": used, "mass": float(mass.sum()), "v0": v0, "normal": n, "peeq_max": float(peeq.max()),
+            "g_n": float(np.dot(grav, n)) * 1e3,          # gravity along the floor normal, m/s^2
             "vm_max": vm_peak,
             "info": f"{ne} tets, dt {dt * 1000:.4f} us, {nsteps} steps, {time.time() - t0:.0f} s"}
