@@ -1374,3 +1374,36 @@ Spectrum Analysis" / Ansys "Response Spectrum". Sources with quotes: `docs/resea
   no rigid-response (Gupta / Lindley-Yow), absolute-sum or NRL combinations; the base moves as one (all fixtures
   together, no multi-point excitation); spectrum curves for several damping values are not interpolated (the table is
   the one for the study's damping).
+
+## Added 2026-12-13: bug sweep of every module
+Five read-only reviews (structural; GUI and threads; flow and impact; optics / radiation / antenna; magnetics /
+systems / free surface / granular / core) and a static check (pyflakes) went through the whole program. Every
+finding was checked against the code (and by a run where it could be) before it was fixed; each fix has a
+benchmark against an exact answer or a regression check. The ones that changed results:
+
+* **Window freezes for good** - VTK (pyvista) objects made in worker threads while the window renders deadlock the
+  program (ImpactStudio after a run; also possible in Granular, flow-pressure loads, two-way coupling, Flow runs and
+  the SU2 cross-check). Rule now: no VTK in a worker thread - `core.vtk_safe.off_thread` runs such work in a child
+  process (numpy out); ImpactStudio reads its frames with numpy. `tests/check_vtk_threads.py` (`--repro` shows the
+  deadlock).
+* **Stop and the hang watchdog** missed every Windows-pack program and the program's own solver children
+  (subprocess outside `core.runctl`); the watchdog's processor-time baseline never went down, so a quiet stage after
+  a long one was stopped as hung (`check_runctl` R6).
+* **Wrong numbers**: filled RF cavities (frequencies divided by sqrt(eps_r mu_r) twice, in both solvers -
+  bench_em E2/E3); Kratos contact without gravity and CalculiX reactions without the load lumped on held nodes
+  (bench_contact C3, bench_hex X8); CalculiX hex transient thermal solved steady (bench_hex X7); transient heat flow
+  without the stored heat (bench_transient); composite pre-stress in scikit-fem (bench_coupled S2); Impact ramps that
+  reached full value 0.67 ms after the run; the specific-energy plot 1e6 too high; STL files in m / inch not scaled;
+  SU2 cross-check of "fluid inside the part" meshing the solid (bench_flow_negative N7); Optiland tracing on axis
+  whatever the field (bench_optics O4); IES lamps extrapolated past their last angle; photoelectric subshells counted
+  below their edge.
+* **Verdicts**: cross-checks with no value in common said "verified"; two Cantera models alone said "verified"
+  (now "consistent, same package"); a result only one solver gave among several made the study "verified" (now
+  "partly cross-checked"); solvers that agree but miss an exact answer now "disagree"; a free-surface run with
+  nothing compared is "not cross-checked".
+* **Robustness**: a Roller on a curved face is refused (it was fixed along one axis in every solver), Rollers on
+  hex meshes crashed FEniCSx, no pop-ups during Run All in Flow / Impact, crash autosave only in the window's
+  thread, stopped workers no longer overwrite the next run, truncated OpenRadioss runs are failures, network-share
+  project folders and apostrophes in paths handled.
+
+Materials are named as materials: the "SOLIDWORKS" prefix is gone from the material tree (folders by class).
