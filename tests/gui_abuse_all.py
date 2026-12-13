@@ -46,6 +46,7 @@ TEXT = {"empty": "", "zero": "0", "negative": "-1", "huge": "1e308", "text": NON
 # toolbar actions never triggered here: they leave the program (or start another test suite), or open a folder
 SKIP = ("verification", "exit", "open results folder", "find openfoam", "about")
 STRUCT = {"static": "static", "frequency": "frequency", "dynamic": "dynamic", "harmonic": "harmonic",
+          "shock": "shock",
           "buckling": "buckling", "thermal": "thermal", "nonlinear": "nonlinear", "fatigue": "fatigue",
           "creep": "creep", "composite": "static", "electric": "electric", "em_cavity": "em_cavity", "piezo": "piezo",
           "acoustic": "acoustic", "acoustic_harm": "acoustic_harm", "thermal_stress": "thermal_stress",
@@ -544,7 +545,7 @@ def main():
         st.mesh_size, st.element, st.adaptive, st.quadratic = 0.0, "tet", False, True
         typ = st.type
         if typ in ("static", "buckling", "nonlinear", "fatigue", "creep", "dynamic", "harmonic", "piezo",
-                   "thermal_stress", "frequency"):
+                   "thermal_stress", "frequency", "shock"):
             st.fixtures = [sm.Fixture("fixed", [bot])]
         if typ in ("static", "nonlinear", "fatigue", "creep", "dynamic", "harmonic"):
             st.loads = [sm.Load("force", [top], 100.0, [0.0, -1.0, 0.0])]
@@ -558,6 +559,8 @@ def main():
             st.t_end, st.n_steps = 0.002, 20
         if typ == "harmonic":
             st.f_start, st.f_end, st.n_freq, st.dyn_probe = 10.0, 2000.0, 20, None
+        if typ == "shock":
+            st.rs_table, st.rs_three, st.rs_modes = [[10.0, 1.0], [2000.0, 1.0]], False, 0
         if typ == "thermal":
             st.transient = False
             st.loads = [sm.Load("temperature", [bot], 100.0), sm.Load("convection", [top], 10.0, value2=20.0)]

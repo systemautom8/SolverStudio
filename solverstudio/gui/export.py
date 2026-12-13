@@ -146,6 +146,9 @@ def report_html(panel, image_paths):
         setup.append(("Harmonic", harmonic_summary(st).split(": ", 1)[1] + "; loads = amplitudes of F sin(2 pi f t); "
                       "modal superposition" + (f"; response point ({pn[0]:.4g}, {pn[1]:.4g}, {pn[2]:.4g}) mm"
                                                if pn is not None else "")))
+    if st.type == "shock":
+        from .structural_ws import shock_summary
+        setup.append(("Response spectrum", shock_summary(st).split(": ", 1)[1] + "; the fixtures are the base"))
     rows_html = ""
     for k, vals, sp in [(r[0], r[1], r[2]) for r in rows]:
         rows_html += ("<tr><td>" + e(str(k)) + "</td>" + "".join(f"<td align='right'>{_fmt(v)}</td>" for v in vals)
@@ -242,6 +245,22 @@ def report_html(panel, image_paths):
                       "refined on that sum. The stress is that of the real displacement at the instant when the "
                       "response point moves most. Random: response PSD = |H|^2 x the PSD of the loads (fully "
                       "correlated), RMS = square root of its integral over the PSD's band.</p>")
+    if st.type == "shock" and any(r.shock for r in ws.results):
+        from .structural_ws import shock_text, shock_mode_rows
+        from ..modules.structural import spectrum as _rs
+        dl = ["X", "Y", "Z"] if st.rs_three else [_rs.direction_label(st)]
+        conv_html += "<h3>Response spectrum</h3><p>" + shock_text(ws) + "</p>"
+        for r in ws.results:
+            if not r.shock:
+                continue
+            head = "".join(f"<th>Gamma {d}</th>" for d in dl) + "".join(f"<th>m_eff {d} (t)</th>" for d in dl) + \
+                "".join(f"<th>share {d} (%)</th>" for d in dl)
+            body = "".join("<tr><td>" + str(m) + f"</td><td align='right'>{fq:.5g}</td>" +
+                           "".join(f"<td align='right'>{x:.4g}</td>" for x in g + me) +
+                           "".join(f"<td align='right'>{x:.2f}</td>" for x in sh) + f"<td align='right'>{sa:.4g}</td></tr>"
+                           for m, fq, g, me, sh, sa in shock_mode_rows(ws, r))
+            conv_html += (f"<p><b>{r.solver}</b> - modes</p><table cellspacing='4'><tr><th>mode</th><th>f (Hz)</th>"
+                          + head + "<th>Sa</th></tr>" + body + "</table>")
     notes = sorted({n for r in ws.results for n in (r.notes or [])})
     imgs ="".join(f"<p><img src='{e(p)}' width='640'><br><i>{e(cap)}</i></p>" for p, cap in image_paths)
     return f"""<html><body style="font-family:Segoe UI,Arial;font-size:10pt">

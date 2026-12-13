@@ -14,7 +14,7 @@ ADAPTERS = {
                lambda: importlib.util.find_spec("KratosMultiphysics") is not None),
     "scikit-fem": ("solverstudio.modules.structural.run_skfem", ("static", "frequency", "buckling", "thermal",
                                                                   "acoustic", "acoustic_harm", "em_cavity", "piezo",
-                                                                  "dynamic", "creep", "harmonic"),
+                                                                  "dynamic", "creep", "harmonic", "shock"),
                    lambda: importlib.util.find_spec("skfem") is not None),
     # CalculiX *BUCKLE failed the C3 benchmark (spurious factors 1.67 / 12.2 / 0.55 that change with the
     # eigensolver accuracy, while the true Euler mode 41.0 appears only as a higher mode) -> not enabled
@@ -23,11 +23,11 @@ ADAPTERS = {
     # CalculiX and FEniCSx: the Windows-native builds of the Windows solver pack (core/native.py) when installed,
     # else the WSL ones
     "CalculiX": ("solverstudio.modules.structural.run_calculix", ("static", "frequency", "thermal", "nonlinear",
-                                                                  "contact", "dynamic", "creep", "harmonic"),
+                                                                  "contact", "dynamic", "creep", "harmonic", "shock"),
                  lambda: _native("calculix") or _wsl_has("ccx")),
     "FEniCSx": ("solverstudio.modules.structural.run_fenicsx", ("static", "frequency", "buckling", "thermal", "nonlinear",
                                                                 "acoustic", "acoustic_harm", "em_cavity", "piezo",
-                                                                "dynamic", "harmonic"),
+                                                                "dynamic", "harmonic", "shock"),
                 lambda: _native("fenicsx") and _native("gcc") or (_wsl_has("ccx") and _wsl_py("dolfinx"))),
     # Elmer (CSC) runs natively on Windows: with Kratos and scikit-fem it keeps static / frequency / thermal
     # cross-checked by an independent code on a PC without WSL (benchmarks: tests/bench_elmer.py)
@@ -194,6 +194,9 @@ def _run(name, study, mesh, workdir, log=None):
     if study.type == "harmonic" and r.harm:
         from . import harmonic                   # worst-phase field at the peak and its stress (same for every solver)
         harmonic.finish(study, mesh, r)
+    if study.type == "shock" and r.shock:
+        from . import spectrum                   # modal responses combined (SRSS / CQC), the same for every solver
+        spectrum.finish(study, mesh, r)
     try:
         r.load_scale = load_scale(study, mesh)
     except Exception:  # noqa: BLE001 - only used to decide whether the reaction is worth comparing
@@ -305,10 +308,13 @@ TOL = {"dynamic": 0.02, "piezo": 0.01, "thermal_stress": 0.02, "contact": 0.03, 
        # tolerance (2 %) of the generalised force and mode shape; the stress at the peak adds the stress recovery and the
        # worst-phase choice, the RMS (proportional to the peak x sqrt(f), research 2.4) adds the frequency - 3 % as the
        # other derived dynamic results (contact, nonlinear, creep).
-       "harmonic": 0.03}
+       "harmonic": 0.03,
+       # response spectrum: combined displacement, stress and reaction from each solver's own modes and participation
+       # factors - the static tolerance of the mode shapes plus the stress recovery of every mode, as harmonic
+       "shock": 0.03}
 # Tighter limits for some outputs (name ending -> tolerance): the frequency of the peak is the natural frequency of the
 # dominant mode (shifted by zeta^2 at most), computed by each solver's own eigen solve - the Frequency study's 1 %.
-KEY_TOL = {"harmonic": {"(Hz)": 0.01}}
+KEY_TOL = {"harmonic": {"(Hz)": 0.01}, "shock": {"(Hz)": 0.01, "(%)": 0.01}}
 
 
 def key_tol(study_type, key):
@@ -322,7 +328,8 @@ def key_tol(study_type, key):
 def tol_text(study_type):
     """The tolerance as shown in the verdict banner and the report, e.g. '3 % (1 % on frequencies)'."""
     txt = f"{TOL.get(study_type, 0.02) * 100:g} %"
-    extra = [f"{t * 100:g} % on frequencies" if end == "(Hz)" else f"{t * 100:g} % on '{end}'"
+    extra = [f"{t * 100:g} % on frequencies" if end == "(Hz)" else
+             f"{t * 100:g} % on the effective mass captured" if end == "(%)" else f"{t * 100:g} % on '{end}'"
              for end, t in KEY_TOL.get(study_type, {}).items()]
     return txt + (f" ({', '.join(extra)})" if extra else "")
 

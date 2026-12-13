@@ -85,6 +85,10 @@ def run_child(module: str, study, mesh_path: str, workdir: str, timeout=None, lo
     hk = [k for k in z.files if k in RESULT_KEYS]
     if hk:                                              # harmonic response (complex arrays, no pickles)
         r.harm = {k: np.asarray(z[k]) for k in hk}
+    from .spectrum import SOLVER_KEYS
+    sk = [k for k in z.files if k in SOLVER_KEYS]
+    if sk:                                              # response spectrum: the solver's own modal data
+        r.shock = {k: np.asarray(z[k]) for k in sk}
     r.seconds = time.time() - t0
     return r
 

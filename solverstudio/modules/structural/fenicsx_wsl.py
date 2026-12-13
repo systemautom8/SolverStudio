@@ -559,6 +559,10 @@ def main(job_path, mesh_path, out_path):
         harmonic(st, msh, V, a, Lf, bcs, rho, X, out)
         np.savez_compressed(out_path, **out)
         return
+    if st["type"] == "shock":
+        spectrum(st, msh, V, a, bcs, bdofs, rho, X, out)
+        np.savez_compressed(out_path, **out)
+        return
     if st["type"] == "static":
         prob = LinearProblem(a, Lf, bcs=bcs, petsc_options_prefix="el",
                              petsc_options={"ksp_type": "preonly", "pc_type": "lu"})
@@ -980,6 +984,120 @@ def harmonic(st, msh, V, a, Lf, bcs, rho, X, out):
                    psd_peak=np.array([gp[kp], su[kp]]))
     out["notes"] = np.array([f"FEniCSx: {n} modes ({fr[0]:.5g} to {fr[-1]:.5g} Hz, SLEPc), damping ratio {z:g} in "
                              "every mode, modal superposition."])
+
+
+def spectrum(st, msh, V, a, bcs, bdofs, rho, X, out):
+    """Response spectrum, FEniCSx's own side (no code shared with scikit-fem or CalculiX): SLEPc shift-invert modes
+    (fixtures as identity rows in K, zero rows in M), each scaled to phi^T M phi = 1; participation factors along X, Y,
+    Z, Gamma = phi^T (M0 r) with M0 the mass matrix assembled WITHOUT the fixtures (the free dofs' coupling to the moving
+    base) and r the rigid translation; effective masses Gamma^2; total mass r^T M0 r; support reaction of every mode
+    shape (K0 phi summed over the held dofs, K0 without fixtures); static field under a unit base acceleration
+    (K u = M0 r on the free dofs) and its reaction - for the missing mass. The mode count rule is the study's
+    (structural/spectrum.py), handed over as numbers."""
+    from mpi4py import MPI
+    import ufl
+    from dolfinx import fem
+    from fenicsx_la import SLEPc, PETSc, assemble_matrix
+    from scipy.spatial import cKDTree
+    u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+    mform = rho * ufl.inner(u, v) * ufl.dx
+    K = assemble_matrix(fem.form(a), bcs=bcs, diag=1.0)
+    K.assemble()
+    M = assemble_matrix(fem.form(mform), bcs=bcs, diag=0.0)
+    M.assemble()
+    K0 = assemble_matrix(fem.form(a))
+    K0.assemble()
+    M0 = assemble_matrix(fem.form(mform))
+    M0.assemble()
+    fixed, cut, nmin, nmax = (float(x) for x in st["_rule"])
+    fixed, nmin, nmax = int(fixed), int(nmin), int(nmax)
+    k = fixed or 20
+    while True:
+        e = SLEPc.EPS().create(MPI.COMM_SELF)
+        e.setOperators(K, M)
+        e.setProblemType(SLEPc.EPS.ProblemType.GHEP)
+        e.setDimensions(k + 4)
+        e.setTarget(0.0)
+        e.setWhichEigenpairs(SLEPc.EPS.Which.TARGET_MAGNITUDE)
+        sti = e.getST()
+        sti.setType("sinvert")
+        sti.getKSP().setType("preonly")
+        sti.getKSP().getPC().setType("lu")
+        e.setTolerances(1e-12, 2000)
+        e.solve()
+        vals, vecs = [], []
+        vr, vi = K.createVecs()
+        for i in range(e.getConverged()):
+            lam_ = e.getEigenpair(i, vr, vi)
+            if abs(lam_.imag) > 1e-8 * max(abs(lam_.real), 1.0) or lam_.real <= 1e-9 or lam_.real > 1e30:
+                continue
+            vals.append(lam_.real)
+            vecs.append(vr.array.copy())
+        e.destroy()
+        o = np.argsort(vals)[:k]
+        lam = np.array(vals)[o]
+        Phi = np.array([vecs[j] for j in o]).T
+        fr = np.sqrt(lam) / (2.0 * np.pi)
+        if fixed:
+            n, more = min(fixed, len(fr)), len(fr) < fixed
+        else:
+            below = int(np.sum(fr <= cut))
+            more = below == len(fr) and len(fr) < nmax
+            n = min(max(below, nmin), nmax, len(fr))
+        if not more or k >= (fixed or nmax):
+            break
+        k = min(2 * k, nmax)
+    lam, Phi, fr = lam[:n], Phi[:, :n], fr[:n]
+
+    def mult(A, x):
+        xv, yv = A.createVecRight(), A.createVecLeft()
+        xv.array[:] = x
+        A.mult(xv, yv)
+        return yv.array.copy()
+    for j in range(n):                                                  # phi^T M phi = 1
+        Phi[:, j] /= np.sqrt(float(Phi[:, j] @ mult(M, Phi[:, j])))
+    ndof = Phi.shape[0]
+    held_c = [np.zeros(0, np.int64)] * 3
+    for c, dofs in bdofs:
+        held_c[c] = np.union1d(held_c[c], np.asarray(dofs, np.int64).ravel())
+    held = np.unique(np.concatenate(held_c))
+    free = np.ones(ndof, bool)
+    free[held] = False
+    Mr = []
+    for c in range(3):
+        rv = np.zeros(ndof)
+        rv[c::3] = 1.0                                                  # blocked space: dof = 3 x node + component
+        Mr.append(mult(M0, rv))
+    Mr = np.array(Mr)
+    mtot = np.array([float(Mr[c][c::3].sum()) for c in range(3)])       # r^T M0 r
+    gam = Phi.T @ (Mr * free[None, :]).T                                # (n, 3); Phi is 0 at the held dofs
+
+    def reaction(x):
+        kr = mult(K0, x)
+        return np.array([kr[held_c[c]].sum() for c in range(3)])
+    L = float(np.linalg.norm(X.max(0) - X.min(0)))
+    dd, idx = cKDTree(V.tabulate_dof_coordinates()).query(X)
+    if dd.max() > 1e-6 * L:
+        raise SystemExit("dof/node matching failed")
+    phis = np.array([Phi[:, j].reshape(-1, 3)[idx] for j in range(n)])
+    react = np.array([reaction(Phi[:, j]) for j in range(n)])
+    ksp = PETSc.KSP().create(MPI.COMM_SELF)
+    ksp.setOperators(K)
+    ksp.setType("preonly")
+    ksp.getPC().setType("lu")
+    stat, sreact = [], []
+    for c in range(3):
+        bv, xv = K.createVecs()
+        bv.array[:] = Mr[c] * free                                      # held dofs: 0 (identity rows of K)
+        ksp.solve(bv, xv)
+        x = xv.array.copy()
+        stat.append(x.reshape(-1, 3)[idx])
+        sreact.append(reaction(x))
+    ksp.destroy()
+    out.update(freqs=fr, rs_f=fr, rs_phi=phis, rs_gam=gam, rs_meff=gam ** 2, rs_mtot=mtot, rs_react=react,
+               rs_static=np.array(stat), rs_sreact=np.array(sreact))
+    out["notes"] = np.array([f"FEniCSx: {n} modes ({fr[0]:.5g} to {fr[-1]:.5g} Hz, SLEPc); participation factors "
+                             "phi^T M r with its consistent mass matrix."])
 
 
 def _to_nodes(V, arr, comps, X):
