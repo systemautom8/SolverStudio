@@ -1056,21 +1056,52 @@ The Stop button ends the job's own program; "goals settled" stops the solver thr
 (ESI's page and the package's README say so - quoted in `docs/research_no_wsl_flow.md`), so the pack selects the
 package's serial library and every run is one process. The program says so where it matters: the Flow tab's banner,
 Flow > Calculation Control ("Parallel processes" is switched off with the reason), Help > Solvers, the run log and
-the report. Measured cost (the solver's own clock, same version and settings; WSL with 10-12 processes):
+the report. Measured cost - the solver's own clock for the solve step, same version and settings (Windows: runs of
+2026-12-12 / -13, the plate 2026-12-11; WSL: the full test pass of 2026-12-09 / -10 with the number of processes the
+program chose; the PC was shared with other jobs on the Windows days, which ran SU2 itself 1.5 to 2.4 times slower
+than on the WSL days, so the build's own share of the ratio is smaller than shown):
 
 | Study | Cells | Windows, 1 process | WSL | Ratio |
 |---|---|---|---|---|
-| Pipe, laminar | 49,551 | 19.7 s | 4.0 s (2 processes) | 4.9 |
-| Sphere Re 100 | 57,837 | 33.2 s | 3.3 s | 10.0 |
-| Mach 2 ramp | 89,131 | 1049 s | 122 s | 8.6 |
-| Mach 2 cone | 114,384 | 2271 s | 223 s | 10.2 |
-| Laval nozzle (two cases) | 60,806 | 1255 / 1834 s | 167 / 264 s | 7.5 / 6.9 |
-| Viscous Mach 2 plate | 223,893 | 13,316 s (3.7 h) | 1253 s | 10.6 |
+| Pipe, laminar | 49,551 | 21.6 s | 4.0 s (2 processes) | 5.4 |
+| Power-law pipe | 49,551 | 95.4 s | 23.3 s (2) | 4.1 |
+| Sphere Re 100 | 57,837 | 26.3 s | 3.3 s (12) | 7.9 |
+| Turbulent pipe, k-omega SST | 111,364 | 129.6 s | 20.4 s (4) | 6.4 |
+| Mach 2 ramp | 89,131 | 999 s | 122 s (12) | 8.2 |
+| Mach 2 cone | 114,384 | 1616 s | 223 s (12) | 7.2 |
+| Laval nozzle (two cases) | 60,806 | 1554 / 2365 s | 167 / 264 s (10) | 9.3 / 9.0 |
+| Viscous Mach 2 plate | 223,893 | 13,316 s (3.7 h) | 1253 s (12) | 10.6 |
 
-A small study is as quick as before (the pipe benchmark as a whole: 82 s against 41 s; the WSL run also copies,
-splits and joins the case); a gas study or a mesh of 100,000 cells and more takes 7 to 11 times as long. On a PC
-that has both the pack and WSL the pack's build is used (the rule for every solver: Windows-native when installed);
-`SOLVERSTUDIO_NO_NATIVE=1` makes the program ignore the pack and run the flow in WSL in parallel as before.
+A small study still finishes in a minute or two (the pipe benchmark as a whole: 97 s against 41 s); a gas study or a
+mesh of 100,000 cells and more takes 6 to 11 times as long. On a PC that has both the pack and WSL the pack's build is
+used (the rule for every solver: Windows-native when installed); `SOLVERSTUDIO_NO_NATIVE=1` makes the program ignore
+the pack and run the flow in WSL in parallel as before.
+
+**Benchmarks, WSL hidden** (`SOLVERSTUDIO_NO_WSL=1`, 2026-12-12 / -13; every tolerance as it was) beside the WSL path
+(2026-12-09 / -10):
+
+| Benchmark | Reference | OpenFOAM v2412 for Windows (1 process) | v2412 in WSL | SU2 (Windows in both) |
+|---|---|---|---|---|
+| Pipe, Hagen-Poiseuille (`verify_flow_pipe`) | dp/dz 160 Pa/m, axis 0.1 m/s | 159.22 (-0.5 %), 0.0995 (-0.5 %) | 159.62 (-0.2 %), 0.0998 (-0.2 %) | 163.63 (+2.27 %) |
+| Power-law pipe (`verify_flow_powerlaw`) | 1414.2 Pa/m, 0.0833 m/s | 1408.8 (-0.4 %), 0.0809 (-2.9 %) | 1410.6 (-0.3 %), 0.0811 (-2.7 %) | not offered (non-Newtonian) |
+| Sphere Re 100 (`verify_flow_sphere`, `bench_su2`) | Cd 1.0917 | 1.1326 (+3.7 %) | 1.1241 (+3.0 %) | 1.0826 (-0.8 %) |
+| Lid-driven cavity Re 100 (`bench_flow_cavity`) | Ghia et al.; u_min -0.21404 | max difference 0.0048; -0.21365 (-0.18 %) | 0.0048; -0.21365 | - |
+| Turbulent pipe Re 50,000 (`verify_flow_turbpipe`) | Petukhov 3275 Pa/m | SST -3.7 %, k-epsilon -2.7 %, realizable -5.8 %, S-A +2.5 % | -3.2, -2.2, -5.4, +3.3 % | - |
+| Mach 2 ramp (`verify_flow_wedge`) | p2/p1 1.7066, Mach 1.6405, shock 39.31 deg | 1.7064 (-0.01 %), 1.6362 (-0.26 %), 39.09 deg | 1.7065, 1.6360, 39.32 deg | 1.7066, 1.6347, 39.27 deg; apart 0.02 % |
+| Mach 2 cone (`verify_flow_cone`) | surface p ratio 1.2925 | 1.2950 (+0.19 %) | 1.2950 | 1.2734 (-1.48 %); apart 1.66 % |
+| Laval nozzle, expanded (`verify_flow_nozzle` N1) | mass flow 0.22439 kg/s, exit Mach 2.000, 38,341 Pa | -0.69 %, 2.0060, -0.54 % | -0.69 %, 2.0061, -0.54 % | -0.46 %, 2.0028, +0.05 %; apart 0.23 % |
+| Laval nozzle, normal shock (N2) | exit Mach 0.4407, shock at 39.20 mm | 0.4379 (-0.62 %), 39.64 mm | 0.4378, 39.64 mm | 0.4390, 39.58 mm; apart 0.31 % |
+| Viscous Mach 2 plate (`verify_flow_plate`) | wall shear 19.497 Pa, wall 480.09 K | 21.136 Pa (+8.40 %), 479.94 K | 21.071 Pa (+8.07 %), 479.94 K | 17.658 Pa (-9.44 %); friction force apart 30.8 % (WSL 31.0 %): the study says "disagree" in both, as the test requires (open item B2) |
+| Flow in the part's negative (`bench_flow_negative cfd`) | dp/dz 160 Pa/m | 161.55 (+0.97 %), axis -0.72 % | +1.23 %, axis -0.47 % | - |
+| Elastic tube, two-way coupling (`bench_fsi`) | pressure-drop ratio 0.8701 | 0.8663 (-0.44 %); wall displacement CalculiX / scikit-fem 0.71 % apart | 0.8633 (-0.78 %); 0.32 % apart | on the deformed wall 1.55 % from OpenFOAM (WSL: 1.67 %): VERIFIED |
+
+GUI tests with WSL hidden: `gui_smoke_flow` (pipe and blood examples: plots, probe, goals, report), `gui_smoke_gas`
+(ramp: pressure ratio 1.7069, cross-check VERIFIED within 0.002 %), `gui_smoke_fsi` (coupling converged in 4
+iterations, ratio 0.8675 against 0.8701, structure VERIFIED on three solvers, flow on the deformed wall VERIFIED
+against SU2), `gui_smoke_flow_negative`, `gui_smoke_run_all_other` (the pipe example at its default mesh stays
+UNVERIFIED, 7.8 % from SU2 - 6.5 % in WSL, open item B3; drop, beads, tank and static VERIFIED),
+`gui_smoke_solver_status` S0-S5, and the real program started with the switch on (Help > Solvers, a tab of every
+changed study type, the Supersonic ramp example run to "VERIFIED: OpenFOAM and SU2 agree within 0.0021 %").
 
 **Found on the way** (each with its evidence in `docs/research_no_wsl_flow.md`): the Windows build's binary VTK
 output goes through a text-mode stream and VTK's reader crashes on it (ASCII is written instead); its
