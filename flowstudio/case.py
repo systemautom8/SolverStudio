@@ -59,10 +59,27 @@ def surface_polydata(surf: MeshData, faces=None):
 
 
 def closed_volume_area(surf: MeshData):
-    """Volume (mm^3) and area (mm^2) of the closed body surface."""
-    pd = surface_polydata(surf)
+    """Volume (mm^3) and area (mm^2) of the closed body surface. With every edge used once in each direction (a
+    closed, consistently oriented triangulation - the mesher's surfaces) by the divergence theorem in numpy, else
+    with VTK's re-oriented normals as before - in a child process when called from a worker thread (VTK there
+    deadlocked the window, 2026-12-13; prepare() runs in one)."""
+    P = np.asarray(surf.nodes, float)
+    T = np.asarray(surf.tris, np.int64)[:, :3]
+    a, b, c = P[T[:, 0]], P[T[:, 1]], P[T[:, 2]]
+    area = float(0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1).sum())
+    e = np.concatenate([T[:, [0, 1]], T[:, [1, 2]], T[:, [2, 0]]])
+    fwd = {(int(i), int(j)) for i, j in e}
+    if len(fwd) == len(e) and all((j, i) in fwd for i, j in fwd):
+        return abs(float(np.einsum("ij,ij->i", a, np.cross(b, c)).sum()) / 6.0), area
+    from solverstudio.core.vtk_safe import off_thread
+    return off_thread(_volume_area_vtk, P, T)
+
+
+def _volume_area_vtk(P, T):
+    import types
+    pd = surface_polydata(types.SimpleNamespace(nodes=P, tris=T))
     pd = pd.compute_normals(auto_orient_normals=True, consistent_normals=True, split_vertices=False)
-    return abs(pd.volume), pd.area
+    return float(abs(pd.volume)), float(pd.area)
 
 
 def interior_point(surf: MeshData, rng=np.random.default_rng(1)):

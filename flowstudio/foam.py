@@ -595,7 +595,8 @@ echo "##DONE"
                     return
             if name == "convert":
                 try:
-                    n = split_polyhedra(os.path.join(case, "VTK"))
+                    from solverstudio.core.vtk_safe import off_thread     # (VTK: not in this worker thread)
+                    n = off_thread(split_polyhedra, os.path.join(case, "VTK"))
                 except Exception as e:  # noqa: BLE001
                     self._native_rc = 6
                     yield f"##FAILED convert could not split the polyhedral cells: {type(e).__name__}: {e}"

@@ -674,10 +674,12 @@ class MainWindow(QMainWindow):
                 dlg.bar.setValue(1000)
                 dlg.msg.setText("Solver finished. " + msg)
                 self.plan = holder.get("plan")
-                self._load_results()
+                quiet = getattr(self, "_queue_cb", None) is not None     # Run All: no pop-ups (2026-12-13)
+                self._load_results(quiet=quiet)
                 dlg.accept()
                 self.cross = None
-                self.show_results()
+                if self.res is not None or not quiet:
+                    self.show_results()
                 self._start_crosscheck(holder.get("surf"))
             else:
                 dlg.show_log.setChecked(True)

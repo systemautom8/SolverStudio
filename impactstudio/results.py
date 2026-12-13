@@ -243,7 +243,9 @@ def _frame_stats(path, plots):
 
 class Frames:
     def __init__(self, workdir: str, job: str = "model"):
-        self.files = sorted(glob.glob(os.path.join(workdir, f"{job}A[0-9][0-9][0-9].vtk")),
+        # (empty files - a conversion of a truncated animation file that failed - are not frames; 2026-12-13)
+        self.files = sorted((f for f in glob.glob(os.path.join(workdir, f"{job}A[0-9][0-9][0-9].vtk"))
+                             if os.path.getsize(f) > 0),
                             key=lambda f: int(re.search(r"A(\d+)\.vtk$", f).group(1)))
         self._cache = {}
         self.times = [self._read_time(f) for f in self.files]
@@ -354,17 +356,22 @@ class Frames:
         is - all that range() and peak() need. They used to read every frame again for each plot and each call (the
         frame cache holds 7): opening the results of a drop test read ~120 frame files in the window's thread and froze
         it for 13.6 s, its report 16.7 s (tests/gui_abuse_all.py). The values are the same."""
-        with self._lock:
-            if self._stats is None:
-                st = {k: [] for k in PLOTS}
-                for i in range(len(self)):
-                    # numpy only (no VTK object): scan() runs in worker threads (results reading, the impact
-                    # cross-check) - VTK there deadlocked the window (read_legacy_vtk)
+        if self._stats is None:
+            # read without holding the frame lock (the window's mesh() calls must not wait seconds for it)
+            st = {k: [] for k in PLOTS}
+            for i in range(len(self)):
+                # numpy only (no VTK object): scan() runs in worker threads (results reading, the impact
+                # cross-check) - VTK there deadlocked the window (read_legacy_vtk)
+                try:
                     fs = _frame_stats(self.files[i], PLOTS)
-                    for k in PLOTS:
-                        st[k].append(fs[k])
-                self._stats = st
-            return self._stats
+                except (ValueError, OSError, IndexError, KeyError):     # a damaged frame: no values, not a failure
+                    fs = {k: None for k in PLOTS}
+                for k in PLOTS:
+                    st[k].append(fs[k])
+            with self._lock:
+                if self._stats is None:
+                    self._stats = st
+        return self._stats
 
     def range(self, plot):
         if plot not in self._ranges:

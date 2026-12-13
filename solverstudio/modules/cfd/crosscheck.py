@@ -61,7 +61,8 @@ def su2_goals(study, workdir, plan=None):
                 out["Outlet Mach number"] = float(np.mean(m))
     if _gas(study) and getattr(study.gas, "viscous", False):
         from .su2 import friction_force
-        ff = friction_force(workdir, study)
+        from ...core.vtk_safe import off_thread           # (VTK reading: not in a worker thread, 2026-12-13)
+        ff = off_thread(friction_force, workdir, study)
         if ff is not None:
             out["Friction force on the walls (N)"] = float(np.linalg.norm(ff))
     return out

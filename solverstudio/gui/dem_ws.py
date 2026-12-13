@@ -317,7 +317,10 @@ class DemWorkspace(QMainWindow):
 
     def _tess_done(self, t, err):
         if t is None:
-            QMessageBox.warning(self, "SolverStudio", f"Could not load the geometry:\n{crash.plain(err)}")
+            if getattr(self, "_quiet", False):            # Run All: no pop-up (the run reports it)
+                self.statusBar().showMessage(f"Could not load the geometry: {crash.plain(err)}", 15000)
+            else:
+                QMessageBox.warning(self, "SolverStudio", f"Could not load the geometry:\n{crash.plain(err)}")
             return
         self.tess = t
         self.redraw(reset=True)
@@ -368,6 +371,7 @@ class DemWorkspace(QMainWindow):
         stop_button(row, lambda: self._guard)
         v.addLayout(row)
         self._dlg = dlg
+        dlg.finished.connect(dlg.deleteLater)     # closed = gone (it held the whole run log; 2026-12-13)
         g = self._guard = RunGuard(self, self.study.name, "dem")
         g.line.connect(log_view.appendPlainText)
         g.ended.connect(self._guard_ended)

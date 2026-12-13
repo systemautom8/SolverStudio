@@ -66,7 +66,8 @@ def resolve(study, mesh):
         if getattr(mesh, "quadratic", False):                              # include the faces' mid-side nodes
             from .common import face_node_ids
             nd = face_node_ids(mesh, faces)
-        p[nd] = sample_flow_pressure(src["dir"], X[nd], src.get("rho", 1000.0), src.get("p_ref", 0.0))
+        from ...core.vtk_safe import off_thread           # VTK reading: never in a worker thread (deadlock)
+        p[nd] = off_thread(sample_flow_pressure, src["dir"], X[nd], src.get("rho", 1000.0), src.get("p_ref", 0.0))
     else:
         raise RuntimeError(f"unknown pressure-field source {src.get('kind')}")
     study.pfield = [float(v) for v in p]

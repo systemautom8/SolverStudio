@@ -88,6 +88,12 @@ def surface_poly(mesh):
     return pv.PolyData(mesh.nodes, cells)
 
 
+def start_positions(study, nodes, tris):
+    """The particles' start positions and radii inside the container surface (nodes mm, triangles)."""
+    import types
+    return initial_particles(study, surface_poly(types.SimpleNamespace(nodes=nodes, tris=tris)))
+
+
 def wall_mesh(study: DemStudy, workdir):
     """Coarse wall triangulation (same CAD face ids as the picking tessellation)."""
     from ...core import mesher
@@ -97,8 +103,8 @@ def wall_mesh(study: DemStudy, workdir):
 def write_inputs(study: DemStudy, surf, workdir):
     """surf: any triangulation of the container (used for the inside test); walls use wall_mesh()."""
     os.makedirs(workdir, exist_ok=True)
-    poly = surface_poly(surf)
-    pos, rad = initial_particles(study, poly)
+    from ...core.vtk_safe import off_thread       # VTK inside test: never in a worker thread (deadlock, 2026-12-13)
+    pos, rad = off_thread(start_positions, study, np.asarray(surf.nodes, float), np.asarray(surf.tris))
     np.save(os.path.join(workdir, "pos0.npy"), pos)
     np.save(os.path.join(workdir, "rad.npy"), rad)
     wm = wall_mesh(study, workdir) if study.geometry else surf

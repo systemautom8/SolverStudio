@@ -54,6 +54,11 @@ def _alive(*objs):
         return True
 
 
+_LIVE_WORKERS = set()      # every running Worker, held until it has finished: a window closed meanwhile (an Impact
+                           # tab closed while its geometry loads) must not delete a running QThread ("QThread:
+                           # Destroyed while thread is still running" ends the program - found 2026-12-13)
+
+
 class Worker(QThread):
     ok = Signal(object)
     fail = Signal(str)
@@ -876,7 +881,9 @@ class MainWindow(QMainWindow):
         w.ok.connect(ok)
         w.fail.connect(fail)
         w.finished.connect(lambda: self._workers.remove(w) if w in self._workers else None)
+        w.finished.connect(lambda: _LIVE_WORKERS.discard(w))
         self._workers.append(w)
+        _LIVE_WORKERS.add(w)
         w.start()
 
     def create_mesh(self, then=None):
@@ -1212,8 +1219,9 @@ class MainWindow(QMainWindow):
                 return
             if ok:
                 dlg.accept()
-                self._load_results()
-                self.show_results()
+                self._load_results(quiet=bool(queue_cb))              # Run All: no pop-ups (2026-12-13)
+                if self.frames is not None or not queue_cb:
+                    self.show_results()
                 self._start_crosscheck(wd)
             else:
                 dlg.show_log.setChecked(True)
@@ -1356,7 +1364,10 @@ class MainWindow(QMainWindow):
         def fail(msg):
             self._scan_then = None
             if _alive(self):
-                QMessageBox.warning(self, APP, f"Could not read the results:\n\n{_plain(msg)}")
+                if getattr(self, "_queue_cb", None) is not None:           # Run All: no pop-ups
+                    self.statusBar().showMessage(f"Could not read the results: {_plain(msg)}", 15000)
+                else:
+                    QMessageBox.warning(self, APP, f"Could not read the results:\n\n{_plain(msg)}")
         self._start(w, ok, fail)
         return False
 

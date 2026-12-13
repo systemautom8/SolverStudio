@@ -288,3 +288,32 @@ def cross_check(out, workdir, log=None, threads=None):
         return ("unconverged", rows, worst,
                 msg + f"; SU2 did not converge (stopped at its limit of {limit} iterations)")
     return status, rows, worst, msg
+
+
+def run_coupling(study, mesh_path, workdir, solver, log=None):
+    """The whole two-way coupling of a structural run - couple() or couple_series(), then cross_check() - with plain
+    data out: dict(info (history, converged, flow_dir, solver, text, settings, series, flow_cross), pfield (nodal MPa)).
+    The flow pipeline, its result reading and SU2's meshing use VTK, so a worker thread runs this through
+    core.vtk_safe.off_thread (a child process) - VTK in a worker thread deadlocked the window (2026-12-13)."""
+    from ...core.mesher import MeshData
+    say = log or (lambda t: None)
+    m = MeshData(mesh_path)
+    series = None
+    if study.fsi.get("history"):
+        series = couple_series(study, m, workdir, solver, log=log)
+        c = series["last"]
+        say(series["text"])
+    else:
+        c = couple(study, m, workdir, solver, log=log)
+    say(c["text"])
+    info = {k: c[k] for k in ("history", "converged", "flow_dir", "solver", "text", "settings")}
+    if series is not None:
+        info["series"] = {"text": series["text"], "points": [
+            {k: v for k, v in pt.items() if k != "pfield"} for pt in series["points"]]}
+        info["converged"] = all(pt["converged"] for pt in series["points"])
+    try:
+        fc = cross_check(c, workdir, log=log)
+        info["flow_cross"] = (fc[0], [tuple(r) for r in fc[1]], float(fc[2]), str(fc[3]))
+    except Exception as e:  # noqa: BLE001 - the coupled result stands; the check is reported
+        info["flow_cross"] = ("failed", [], 0.0, f"SU2 cross-check failed: {e}")
+    return dict(info=info, pfield=[float(v) for v in c["pfield"]])

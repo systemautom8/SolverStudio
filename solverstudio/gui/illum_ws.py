@@ -850,6 +850,7 @@ class IllumWorkspace(QMainWindow):
         stop_button(row, lambda: self._guard)
         v.addLayout(row)
         self._dlg = dlg
+        dlg.finished.connect(dlg.deleteLater)     # closed = gone (it held the whole run log; 2026-12-13)
         self.results, self.verdict = [], None
         g = self._guard = RunGuard(self, st.name, "illum")
         g.line.connect(log_view.appendPlainText)

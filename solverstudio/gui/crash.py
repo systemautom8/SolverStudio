@@ -243,7 +243,10 @@ def handle(exc_type, exc, tb, where=None, thread_name=None):
         where = where or _where(txt)
         path = write_report(f"unexpected error ({exc_type.__name__})", txt, where)
         note(f"[error] {exc_type.__name__}: {str(exc)[:200]} -> {path}")
-        _autosave()
+        # the autosave reads the window's tabs: only in the window's thread (a worker's error gets it through the
+        # notifier below - found 2026-12-13: it touched the widgets from the worker and raced the timer's save)
+        if threading.current_thread() is threading.main_thread():
+            _autosave()
         last = traceback.extract_tb(tb)[-1] if tb is not None else None
         key = (exc_type.__name__, getattr(last, "filename", ""), getattr(last, "lineno", 0))
         if threading.current_thread() is threading.main_thread():
@@ -302,7 +305,7 @@ def _qt_handler(mode, context, message):
 
 def install(window, app=None):
     """Install the hooks for this window (the program's main window). Safe to call more than once."""
-    from PySide6.QtCore import QObject, Signal, QEvent, qInstallMessageHandler
+    from PySide6.QtCore import QObject, Signal, Slot, QEvent, qInstallMessageHandler
     from PySide6.QtWidgets import QApplication, QAbstractButton, QMenu, QToolButton, QTreeWidget, QTabBar
     _state["window"] = window
     if _state["installed"]:
@@ -312,6 +315,11 @@ def install(window, app=None):
 
     class Notifier(QObject):
         show = Signal(str, str, str)
+
+        @Slot(str, str, str)
+        def on_show(self, where, path, key):     # a slot of this window-thread object: queued from workers
+            _autosave()
+            _show(where, path, key)
 
         def eventFilter(self, obj, ev):     # what the user did last (named in the message)
             t = ev.type()
@@ -343,7 +351,7 @@ def install(window, app=None):
             return False
 
     n = Notifier()
-    n.show.connect(lambda where, path, key: _show(where, path, key))
+    n.show.connect(n.on_show)
     _state["notifier"] = n
     if app is not None:
         app.installEventFilter(n)

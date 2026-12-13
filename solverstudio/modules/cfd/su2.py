@@ -629,6 +629,7 @@ def crosscheck_mesh(study, plan, workdir, foam_vtk_dir=None):
     if ((FOAM_MESH_FOR_VISCOUS_GAS or turb) and gas is not None and gas.enabled and getattr(gas, "viscous", False)
             and foam_vtk_dir and os.path.isdir(foam_vtk_dir)):
         os.makedirs(workdir, exist_ok=True)
-        n, groups = mesh_from_foam(foam_vtk_dir, os.path.join(workdir, "mesh.su2"))
+        from ...core.vtk_safe import off_thread           # (VTK reading: not in a worker thread, 2026-12-13)
+        n, groups = off_thread(mesh_from_foam, foam_vtk_dir, os.path.join(workdir, "mesh.su2"))
         return f"SU2 mesh: OpenFOAM's own {n} cells, markers {sorted(groups)}"
     return make_mesh(study, plan, workdir, h_surf=crosscheck_size(study, plan))

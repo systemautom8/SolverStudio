@@ -386,11 +386,11 @@ class NonlinearPanel(Panel):
             st.plastic, st.nlgeom = False, True
             st.increments = int(self.inc.value())
             return
+        if self.plastic.isChecked() and self.et.value() >= st.material["E"] * 1000.0:     # checked before storing
+            raise ValueError("The tangent modulus must be below Young's modulus.")
         st.hyper = {}
         st.plastic, st.nlgeom = self.plastic.isChecked(), self.nlgeom.isChecked()
         st.yield_mpa, st.tangent_mpa, st.increments = self.sy.value(), self.et.value(), int(self.inc.value())
-        if st.plastic and st.tangent_mpa >= st.material["E"] * 1000.0:
-            raise ValueError("The tangent modulus must be below Young's modulus.")
 
 
 class FatiguePanel(Panel):
@@ -486,10 +486,10 @@ class FatiguePanel(Panel):
         method = self.method.currentData()
         if method == "soderberg" and not float(st.material.get("yield_mpa") or 0.0):
             raise ValueError("Soderberg needs the yield strength of the material.")
+        if self.S1.value() <= self.S2.value() or self.N1.value() >= self.N2.value():     # checked before storing
+            raise ValueError("Point 1 must have fewer cycles and a higher stress than point 2.")
         st.fat_history, st.fat_method = hist, method
         st.load_ratio, st.cycles = self.R.value(), self.n.value()
-        if self.S1.value() <= self.S2.value() or self.N1.value() >= self.N2.value():
-            raise ValueError("Point 1 must have fewer cycles and a higher stress than point 2.")
         st.sn_custom = {"N1": self.N1.value(), "S1": self.S1.value(), "N2": self.N2.value(), "S2": self.S2.value(),
                         "endurance": self.endu.isChecked()}
 
@@ -3294,7 +3294,10 @@ class StructuralWorkspace(QMainWindow):
 
     def _tess_done(self, t, err):
         if t is None:
-            QMessageBox.warning(self, "SolverStudio", f"Could not load the geometry:\n{crash.plain(err)}")
+            if getattr(self, "_quiet", False):            # Run All: no pop-up (the run reports it)
+                self.statusBar().showMessage(f"Could not load the geometry: {crash.plain(err)}", 15000)
+            else:
+                QMessageBox.warning(self, "SolverStudio", f"Could not load the geometry:\n{crash.plain(err)}")
             return
         self.tess = t
         if t is not None and len(getattr(t, "interfaces", [])):
@@ -3532,6 +3535,7 @@ class StructuralWorkspace(QMainWindow):
         self.results, self.verdict = [], None    # belong to the previous run
         self.convergence = None
         self.adapt_info = None
+        self.fsi_info = None
         dlg = QDialog(self)
         dlg.setWindowTitle(f"Running {self.study.name}")
         dlg.resize(760, 420)
@@ -3549,11 +3553,17 @@ class StructuralWorkspace(QMainWindow):
         stop_button(row, lambda: self._guard)
         v.addLayout(row)
         self._dlg = dlg
+        dlg.finished.connect(dlg.deleteLater)     # closed = gone (it held the whole run log; 2026-12-13)
         g = self._guard = RunGuard(self, self.study.name, "struct")
         g.line.connect(log_view.appendPlainText)
         g.ended.connect(self._guard_ended)
         self.run_status = "running"
         self._tree()
+
+        # what the worker reads is a snapshot, what it finds goes back in the payload: after a Stop the old worker
+        # can still run for a while and must not change this window's study or run state (2026-12-13)
+        import copy as _copy
+        snap, geo_snap, tess_snap, side = _copy.deepcopy(self.study), _copy.deepcopy(self.geometry), self.tess, {}
 
         def work(log):
             size = st.mesh_size or self.auto_mesh_size()
@@ -3565,24 +3575,24 @@ class StructuralWorkspace(QMainWindow):
                 from ..core import hexmesh
                 log(f"Meshing (element size {size:.3g} mm, 27-node hexahedra)...")
                 m = hexmesh.run_hexmesher(geo_run, size, 0.4, os.path.join(self.workdir, "mesh"))
-            elif self.study.adaptive and self.study.type in ("static", "fatigue") and st.type == self.study.type:
+            elif snap.adaptive and snap.type in ("static", "fatigue") and st.type == snap.type:
                 from ..modules.structural import adapt
                 log(f"Adaptive meshing (starting element size {size:.3g} mm, target "
-                                      f"{self.study.adapt_target:g} % estimated error, at most "
-                                      f"{self.study.adapt_passes} refinements)...")
+                                      f"{snap.adapt_target:g} % estimated error, at most "
+                                      f"{snap.adapt_passes} refinements)...")
                 from ..modules.structural.convergence import PREFERRED
-                a = adapt.refine(self.study, self.geometry, os.path.join(self.workdir, "adaptive"), size,
+                a = adapt.refine(snap, geo_snap, os.path.join(self.workdir, "adaptive"), size,
                                  solver=next((n for n in PREFERRED if n in names), names[0]),
-                                 target=self.study.adapt_target / 100.0, passes=self.study.adapt_passes,
+                                 target=snap.adapt_target / 100.0, passes=snap.adapt_passes,
                                  log=log)
                 m = a.pop("mesh")
-                self.adapt_info = a
+                side["adapt"] = a
                 log(a["text"])
             else:
                 geo_m = geo_run
                 if (st.ortho or {}).get("layup"):
                     from ..modules.structural import laminate
-                    geo_m = laminate.geometry_with_layup(geo_run, st.ortho, self.tess.nodes)
+                    geo_m = laminate.geometry_with_layup(geo_run, st.ortho, tess_snap.nodes)
                     thin = min(t for t, _a in laminate.plies(st.ortho))
                     if not st.mesh_size:
                         size = min(size, 2.0 * thin)      # automatic size: at most two ply thicknesses
@@ -3590,7 +3600,7 @@ class StructuralWorkspace(QMainWindow):
                                           "interfaces.")
                 if full_crack:
                     from ..modules.structural import crack_path
-                    cf = crack_path.setup(st.crack, self.tess)
+                    cf = crack_path.setup(st.crack, tess_snap)
                     geo_m = dict(geo_m, crack_surface={"polys": cf["polys"]},
                                  refine=list(geo_m.get("refine") or []) + cf["refine"])
                     log(f"Crack (full model, {st.crack['kind']}): embedded in the part, mesh "
@@ -3599,12 +3609,12 @@ class StructuralWorkspace(QMainWindow):
                     from ..modules.structural import fracture
                     if fracture.is_embedded(st.crack):
                         # a crack given by its size: the mesher cuts the crack plane along the ellipse
-                        ref = fracture.embedded_refinement(self.tess, st.crack)
+                        ref = fracture.embedded_refinement(tess_snap, st.crack)
                         geo_m = dict(geo_m, crack_cut=fracture.imprint(st.crack))
                         log("Crack: the crack plane is cut along the crack's edge (inside: free "
                                               "crack face, outside: the ligament).")
                     else:
-                        ref = fracture.refinement(self.tess, st.crack)
+                        ref = fracture.refinement(tess_snap, st.crack)
                     geo_m = dict(geo_m, refine=list(geo_m.get("refine") or []) + ref)
                     log(f"Crack: mesh refined along the front to {ref[0]['size']:.3g} mm "
                                           f"(J-integral radius {ref[0]['radius'] / 1.5:.3g} mm).")
@@ -3615,40 +3625,26 @@ class StructuralWorkspace(QMainWindow):
                                       min(mr, cf["h_tip"] / size) if full_crack else mr,
                                       os.path.join(self.workdir, "mesh"), curvature=curv)
             log(m.summary())
-            self.fsi_info = None
             if st.type == "static" and st.fsi and st.fsi.get("flow_project"):
                 # two-way coupling: flow <-> structure iterations with one solver; then every solver solves the
                 # structure under the converged wall pressure (the usual cross-check)
                 import copy
+                from ..core.vtk_safe import off_thread
                 from ..modules.structural import fsi
                 from ..modules.structural.convergence import PREFERRED
                 solver1 = next((n for n in PREFERRED if n in names), names[0])
-                series = None
-                if st.fsi.get("history"):
-                    series = fsi.couple_series(st, m, os.path.join(self.workdir, "coupling"), solver1,
-                                               log=log)
-                    c = series["last"]
-                    log(series["text"])
-                else:
-                    c = fsi.couple(st, m, os.path.join(self.workdir, "coupling"), solver1,
-                                   log=log)
-                log(c["text"])
-                self.fsi_info = {k: c[k] for k in ("history", "converged", "flow_dir", "solver", "text", "settings")}
-                if series is not None:
-                    self.fsi_info["series"] = {"text": series["text"], "points": [
-                        {k: v for k, v in pt.items() if k != "pfield"} for pt in series["points"]]}
-                    self.fsi_info["converged"] = all(pt["converged"] for pt in series["points"])
-                try:
-                    self.fsi_info["flow_cross"] = fsi.cross_check(c, os.path.join(self.workdir, "coupling"),
-                                                                  log=log)
-                except Exception as e:  # noqa: BLE001 - the coupled result stands; the check is reported
-                    self.fsi_info["flow_cross"] = ("failed", [], 0.0, f"SU2 cross-check failed: {e}")
-                fcs = self.fsi_info["flow_cross"]
+                # the flow runs, their VTK result reading and SU2's meshing: in a child process (no VTK in this
+                # worker thread - it deadlocked the window, 2026-12-13)
+                cpl = off_thread(fsi.run_coupling, copy.deepcopy(st), m.path, os.path.join(self.workdir, "coupling"),
+                                 solver1, log=log)
+                side["fsi"] = cpl["info"]
+                c = {"pfield": cpl["pfield"]}
+                fcs = side["fsi"]["flow_cross"]
                 log(f"Flow on the deformed wall, OpenFOAM vs SU2: {fcs[0]} "
                                       f"(largest difference {fcs[2] * 100:.2f} %) - {fcs[3]}")
                 st_s = copy.deepcopy(st)
                 st_s.pfield_src, st_s.fsi, st_s.pfield = {}, {}, [float(v) for v in c["pfield"]]
-                self._st_run = st_s
+                side["st_run"] = st_s
             else:
                 st_s = st
             res = []
@@ -3695,9 +3691,9 @@ class StructuralWorkspace(QMainWindow):
                             continue
                         first = fracture.evaluate(m, r.disp, st)
                         first["nodes"] = len(m.nodes)
-                        r.growth = fracture.grow(st, geo_run, self.tess, wd_g, n, size, first=first,
+                        r.growth = fracture.grow(st, geo_run, tess_snap, wd_g, n, size, first=first,
                                                  log=log)
-            return (m, res)
+            return (m, res, side)
         g.start(work)
         dlg.show()
 
@@ -3733,7 +3729,11 @@ class StructuralWorkspace(QMainWindow):
                 crash.run_failed(self, self.study.name, err, quiet=getattr(self, "_quiet", False))
             self._tree()
             return
-        self.mesh, self.results = payload
+        self.mesh, self.results, side = payload
+        self.adapt_info = side.get("adapt")
+        self.fsi_info = side.get("fsi")
+        if "st_run" in side:
+            self._st_run = side["st_run"]
         if self.study.type == "fatigue":
             for r in self.results:
                 Ct = None
@@ -4735,14 +4735,18 @@ class StructResultsPanel(QWidget):
             parent = self if isValid(self) else ws  # the results may have been closed meanwhile
             if status == "done":
                 ws.convergence = res
-                ConvergenceDialog(parent, res).exec()
+                if not getattr(ws, "_quiet", False):
+                    ConvergenceDialog(parent, res).exec()
             elif status == "failed":
-                crash.run_failed(parent, f"{ws.study.name} (mesh convergence check)", msg)
+                crash.run_failed(parent, f"{ws.study.name} (mesh convergence check)", msg,
+                                 quiet=getattr(ws, "_quiet", False))
             else:
                 ws.statusBar().showMessage("Mesh convergence check stopped", 15000)
         g.ended.connect(ended)
         size = self.base_size()
-        g.start(lambda log: cv.check(ws.study, ws.geometry, wd, size, solver=solver, log=log))
+        import copy as _copy                       # a snapshot: the study may be edited while this runs
+        st_c, geo_c = _copy.deepcopy(ws.study), _copy.deepcopy(ws.geometry)
+        g.start(lambda log: cv.check(st_c, geo_c, wd, size, solver=solver, log=log))
         dlg.show()
 
     # ------------------------------------------------------------------ export
