@@ -439,7 +439,10 @@ def key_outputs(study: StructStudy, r: StructResult) -> dict:
         fr = np.ravel(r.shock.get("rs_frac", []))
         lab = ["X", "Y", "Z"] if len(fr) == 3 else [""]
         for k, x in enumerate(fr):
-            out["effective mass captured" + (f", {lab[k]}" if lab[k] else "") + " (%)"] = 100.0 * float(x)
+            # compared where the modes carry a real share: a direction the modes hardly move in (the axial direction
+            # of a slender part, 1e-9 %) is round-off in every solver (its own relative spread would be meaningless)
+            if 100.0 * float(x) >= 5.0:
+                out["effective mass captured" + (f", {lab[k]}" if lab[k] else "") + " (%)"] = 100.0 * float(x)
         if r.freqs:
             out["mode 1 (Hz)"] = float(r.freqs[0])
     if study.type in ("frequency", "acoustic", "em_cavity") and r.freqs:

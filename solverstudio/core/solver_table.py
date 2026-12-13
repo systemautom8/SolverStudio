@@ -81,21 +81,21 @@ def rows():
     from ..modules.structural import solvers as ss
     add("Kratos Multiphysics", "Structural: static, frequency, nonlinear, contact", _where(builtin=ss.ADAPTERS["Kratos"][2]())
         if ss.ADAPTERS["Kratos"][2]() else MISSING)
-    add("scikit-fem", "Structural, thermal, acoustics, RF cavity, piezo, harmonic; magnetics", BUILTIN if _mod("skfem")
+    add("scikit-fem", "Structural, thermal, acoustics, RF cavity, piezo, harmonic, response spectrum; magnetics", BUILTIN if _mod("skfem")
         else MISSING)
     try:
         from ..modules.structural.run_elmer import available as elmer_ok
         add("Elmer", "Structural: static, frequency, thermal, electric", BUILTIN if elmer_ok() else MISSING)
     except Exception:  # noqa: BLE001
         add("Elmer", "Structural: static, frequency, thermal, electric", MISSING)
-    add("CalculiX", "Structural: static, frequency, thermal, nonlinear, contact, dynamics, creep, harmonic, hexahedra, "
+    add("CalculiX", "Structural: static, frequency, thermal, nonlinear, contact, dynamics, creep, harmonic, response spectrum, hexahedra, "
                     "laminates", _where("calculix", "calculix"))
     from . import native
     fx = _where("fenicsx", "fenicsx")
     if fx.startswith(PACK) and not native.has("gcc"):
         fx = MISSING + " (the pack has no form compiler)"
     add("FEniCSx (DOLFINx)", "Structural: frequency, buckling, nonlinear, piezo, acoustics, RF cavity, dynamics, "
-                             "harmonic, melting; magnetics", fx)
+                             "harmonic, response spectrum, melting; magnetics", fx)
     try:
         from impactstudio import solver as isol
         add("OpenRadioss (OpenCourant)", "Drop / impact", BUILTIN if isol.find_install() else MISSING)

@@ -142,6 +142,11 @@ https://ansyshelp.ansys.com/public/Views/Secured/corp/v242/en/wb_sim/ds_response
   table (Ansys 15.7.5, Abaqus 2.5.6 and COMSOL describe interpolation between points only). SolverStudio holds the end
   values and lists such modes in the results ("outside the spectrum's frequencies"); the automatic mode rule takes the
   modes up to the table's last frequency, so this only happens with a fixed mode count.
+- **Mass captured** is given as a share of the part's actual mass (density x volume of the mesh) for every solver,
+  following Irvine's "at least 90% of the actual mass". CalculiX's printed TOTAL EFFECTIVE MASS (eq. 524) was 99.8 %
+  of the part on the fixed cantilever (R2) but 93.4 % on the VM70 half beam (R3: three faces each held in one
+  direction) while its participation factor equalled the other solvers' to 5 digits - observed, not explained by the
+  manual (it reads as {R}^T [M] {R} on the free dofs); so it is not used as the denominator.
 - **ZPA** = the table's value at its last frequency (the high-frequency end of an acceleration spectrum is the rigid
   response; Ansys reads it from the user as ZPA on MMASS).
 - **Base reaction** = the force the part's elastic structure passes into the held dofs (sum of K u over them; for

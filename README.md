@@ -797,8 +797,8 @@ Fixed:
   and Result Options; the floor appears only in the results.
 Known gaps found by this comparison - closed since (2026-12-10, `docs/plan_closeout_2026-12-10.md`): rotor speed
 sweep with bearings and a Campbell diagram (B13), particle-wall friction and restitution of their own in DEM (B18),
-harmonic and random vibration (B12), thermal contact resistance between parts (B17). Still open: response-spectrum
-(shock) analysis; contact only in Static studies.
+harmonic and random vibration (B12), thermal contact resistance between parts (B17), response-spectrum (shock)
+analysis (B12, 2026-12-13). Still open: contact only in Static studies.
 
 ### Actual views (Results > View)
 * **Impact / drop test**: the parts at true scale in their material's look; elements that reached the failure strain
@@ -1315,3 +1315,54 @@ own loop does.
   pipe's SU2 check, still running, is stopped by the test before the next example, since a study is no longer
   replaced under a run), gui_smoke_drop_setup D0-D8, gui_smoke_study_tabs, gui_smoke_illumination,
   gui_smoke_impact_cross, bench_impact drop: ALL PASS; gui_smoke_param sph (whose run paused the window 4.95 s on 2026-12-12, before the background warm-up of the WSL checks): P1-P5 ALL PASS, longest pause 0.93 s (the run reused its identical finished result, so the start-up was measured, not a full solve).
+
+## Added 2026-12-13: response spectrum / shock analysis (close-out B12)
+New study **Structural > Response spectrum (shock / seismic base excitation, SRSS / CQC)**, as SOLIDWORKS "Response
+Spectrum Analysis" / Ansys "Response Spectrum". Sources with quotes: `docs/research_response_spectrum.md`.
+* **Set-up** (toolbar Response Spectrum): the fixtures are the base; it shakes along a direction (or along X, Y and Z
+  with the same spectrum, combined by SRSS - Wilson eq. 15.17); an acceleration spectrum table Sa(f) in g or m/s²
+  (straight lines on log-log axes, as the PSD table; outside the table the end values are held - not sourced, such
+  modes are listed); the damping ratio of the spectrum; modes (automatic: every mode up to the table's last
+  frequency, 6-100); SRSS or CQC (Der Kiureghian's coefficients, Wilson eq. 15.10); optional missing-mass correction
+  (the modes left out respond statically to the table's last value, combined by SRSS - Ansys theory 15.7.16). No
+  External Loads in this study (the pre-run check says so).
+* **Every solver computes its own modes and participation factors**: scikit-fem (`run_skfem.spectrum_modes`) and
+  FEniCSx (`fenicsx_wsl.spectrum`) Gamma = phi^T (M r) with the full consistent mass matrix (the free dofs' coupling to
+  the moving fixed dofs is part of the load), CalculiX (`run_calculix.spectrum_run`) the participation factors and
+  effective modal masses it prints itself for *FREQUENCY and its RF of every mode; each also gives the support
+  reaction of every mode and the static field under a unit base acceleration (three *STATIC steps with *DLOAD GRAV in
+  CalculiX). Shared post-processing (`structural/spectrum.py`): peak modal response Gamma Sa(f) / (2 pi f)², combined
+  component by component (displacement, the six stress components, the base reaction); **von Mises of the combined
+  stress components** (Ansys Mechanical: "Equivalent stress is a derived stress calculated using component
+  stresses"; all combined values are positive peaks, so this von Mises is an estimate as every combined value is).
+  The effective mass captured is a share of the part's actual mass (density x volume) for every solver - CalculiX's
+  own printed "total effective mass" was 93.4 % of the part on the VM70 half beam (three faces held in one direction
+  each; 99.8 % on the fixed cantilever) - it seems to leave out mass at held dofs - so it is kept only for reference. Below 90 % in an excited direction the results say so in red and offer more modes or the
+  missing mass (Irvine: "at least 90% of the actual mass").
+* **Results**: verdict across the solvers (tolerance 3 %, frequencies 1 %, mass captured 1 %; a direction with under
+  5 % captured is not compared - it is round-off), rows: combined displacement, von Mises, base reaction, mass
+  captured per direction, mode 1; plots: combined displacement and von Mises; a table of the modes of the solver shown
+  (f, Gamma, effective mass, its share, Sa) with the sum; the report has the set-up, the text and every solver's mode
+  table. Windows solver pack and WSL paths both run it (CalculiX 2.24 / FEniCSx 0.11 native; CalculiX 2.21 / FEniCSx
+  0.10 with `SOLVERSTUDIO_NO_NATIVE=1`: R2 and R3 identical).
+* **Benchmark** `tests/bench_response_spectrum.py` ALL PASS (2026-12-13, scikit-fem, CalculiX, FEniCSx):
+  R0 CQC coefficients vs Wilson Table 15.1 within 0.0006 (rho_35 0.1794 vs printed 0.180); R1 two close modes
+  (1.6008 / 1.6450 Hz, rho 0.931) by hand: CQC / SRSS to 2e-16, the cross term moves the answer -16 % / +39 %;
+  R2 slender cantilever 20 x 10 x 400 mm, flat 10 g: mode 1 51.08 Hz (EB 50.96, +0.22 %), mass fractions 0.6123 /
+  0.1884 / 0.0649 / 0.0333 (Irvine 0.6131 / 0.1883 / 0.06474 / 0.03306), tip participation 1.5658 (exact 1.5660),
+  SRSS tip 1.49112 mm (exact 1.49800, -0.46 %), base shear 39.736 N (39.778, -0.11 %), CQC 1.49109 / 39.774 N
+  (-0.46 / -0.10 %), CQC - SRSS 0.002 / 0.1 % (modes well apart), one mode + missing mass 1.49110 mm / 44.576 N
+  (exact 1.49798 / 44.647); verdict spread 0.001 %; R3 Ansys VM70 / Biggs (3-D half beam, nu 0): f1 6.0692 Hz
+  (target 6.0979, -0.47 % - shear deformation of the solid), deflection 0.55868 in (0.56000, -0.24 %; Ansys
+  0.56016), von Mises 19992 psi (20158, -0.82 %; Ansys 20399), mode 1 carries 80.83 % of the mass (Euler-Bernoulli
+  8/pi² = 81.06 %); R4 square cantilever shaken along the diagonal: CQC tip components 1.05665 / 1.05663 mm vs the
+  exact 1.05922 (-0.24 %), unchanged (0.002 %) when every degenerate pair is turned by 22.5 deg in its eigenspace,
+  SRSS components up to 18.4 % off (the missing cross term).
+* **GUI**: `tests/gui_smoke_shock.py` ALL PASS (catalog, toolbar without External Loads, panel round trips and
+  refusals, pre-run check, tree item, run VERIFIED along Y with SRSS (spread 0.0009 %), tip vs exact -0.5 %,
+  every view, mode table sums, second run X/Y/Z + CQC + missing mass VERIFIED, report). `tests/gui_abuse_all.py shock`:
+  165 steps, 0 crashes, 0 pauses over 2 s.
+* **Limits**: isotropic materials only (no orthotropic / laminate); tetrahedra only; one spectrum for all directions;
+  no rigid-response (Gupta / Lindley-Yow), absolute-sum or NRL combinations; the base moves as one (all fixtures
+  together, no multi-point excitation); spectrum curves for several damping values are not interpolated (the table is
+  the one for the study's damping).

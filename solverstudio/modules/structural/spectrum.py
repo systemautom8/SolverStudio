@@ -125,6 +125,19 @@ def combine(R, f, zeta, method):
     return np.sqrt(np.sum(R * R, axis=0))
 
 
+def part_mass(study, mesh):
+    """Mass of the part (t): density x volume of every tetrahedron (straight-edged: the corner volume), each body
+    with its own material. The effective mass captured is given as a share of this ("at least 90% of the actual
+    mass", Irvine, RS 1) - the same denominator for every solver."""
+    from .model import body_material, has_body_materials
+    X = mesh.nodes[mesh.tets[:, :4]]
+    vol = np.abs(np.einsum("mi,mi->m", X[:, 1] - X[:, 0], np.cross(X[:, 2] - X[:, 0], X[:, 3] - X[:, 0]))) / 6.0
+    if not has_body_materials(study):
+        return float(vol.sum()) * study.material["density"] * 1e-12
+    rho = np.array([body_material(study, int(b))["density"] for b in mesh.tet_body], float) * 1e-12
+    return float(np.sum(vol * rho))
+
+
 def _groups(study, mesh):
     """(tets, E MPa, nu) per material: the whole mesh, or one group per body with its own material."""
     from .model import body_material, has_body_materials
@@ -166,7 +179,8 @@ def finish(study, mesh, r):
     phi = np.asarray(s["rs_phi"], float)                          # (n, N, 3)
     gam = np.asarray(s["rs_gam"], float).reshape(n, 3)
     meff = np.asarray(s["rs_meff"], float).reshape(n, 3)
-    mtot = float(np.mean(np.ravel(s["rs_mtot"])[:3]))
+    msolver = np.ravel(s["rs_mtot"])[:3].copy()                  # the solver's own total (CalculiX: as printed)
+    mtot = part_mass(study, mesh)
     react = np.asarray(s["rs_react"], float).reshape(n, 3)
     tab = table(study)
     sc = scale(study)
@@ -214,7 +228,7 @@ def finish(study, mesh, r):
     r.vm = vm
     s.pop("rs_phi", None)                                        # the mode shapes are not kept after the combination
     s.pop("rs_static", None)
-    s.update(rs_sa=sa, rs_q=np.array(q_all), rs_frac=np.array(frac), rs_mtot=np.array([mtot]),
+    s.update(rs_sa=sa, rs_q=np.array(q_all), rs_frac=np.array(frac), rs_mtot=np.array([mtot]), rs_msolver=msolver,
              rs_mm=np.array(mm_share), rs_zpa=np.array([zpa]),
              rs_out=np.array([float(x) for x in f if x < tab[0, 0] or x > tab[-1, 0]]))
     return r

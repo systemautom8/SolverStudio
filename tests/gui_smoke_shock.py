@@ -27,6 +27,7 @@ L, B, H = 120.0, 10.0, 6.0
 
 def main():
     import numpy as np
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")      # the table headers carry Greek letters
     QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
     app = QApplication(sys.argv)
     msgs = []
@@ -205,7 +206,7 @@ def main():
     check("G7 second run: X, Y and Z (SRSS of the directions), CQC, missing mass - verdict and three-direction table",
           status2 == "verified" and fr3 == [3] * len(ws.results) and "Γ X" in heads and "share Z (%)" in heads
           and all(x > 0 for x in mmx) and "missing" in rp.rs_lab.text(),
-          f"{status2} ({worst2 * 100:.2g} %); directions per solver {fr3}; table {heads}; missing-mass terms {mmx}")
+          f"{status2} ({worst2 * 100:.2g} %; rows {[(k, [None if v is None else round(v, 6) for v in vs]) for k, vs, sp in rows2]}); directions per solver {fr3}; table {heads}; missing-mass terms {mmx}")
     if QApplication.platformName() == "offscreen":
         print("G8 report: not on the offscreen platform (the 3-D view cannot be captured)", flush=True)
     else:

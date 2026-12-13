@@ -31,8 +31,11 @@ R3  Ansys VM70 / Biggs (RS 3): simply supported beam, both supports moving verti
 R4  Close modes in a 3-D model: square cantilever 10 x 10 x 400 mm, base along (1, 1, 0)/sqrt 2. Every bending mode is
     a near-degenerate pair (X and Y) whose orientation the eigen solver picks; CQC (rho -> 1 for the pair) gives the
     pair's algebraic sum, so the combined tip displacement equals the 1-D cantilever answer along the diagonal (exact,
-    as in R2) whatever the pair's orientation - within 1 %. SRSS of the same modes is printed: it depends on the
-    orientation the solver chose (below the exact value unless the pair is aligned with X and Y).
+    as in R2) whatever the pair's orientation: |u| and each of its X, Y components (|u| / sqrt 2) within 1 %; the same
+    data with every pair turned by 22.5 deg in its eigenspace (equally valid eigenvectors) gives the same components
+    within 0.1 %. SRSS of the same modes is printed: each component gets both modes of a pair and SRSS adds them as if
+    independent, so the components are off by the missing cross term (their resultant happens to be right: the two
+    shapes of a pair are orthogonal at the tip).
 Every 3-D case: verdict VERIFIED across the solvers (spectrum study tolerance).
 """
 import copy
@@ -269,6 +272,28 @@ def case_r3():
     return ok and good
 
 
+def rotate_pairs(r, tol=1e-3):
+    """A copy of a solver's modal data with every near-degenerate pair (frequencies within tol) turned by 22.5 degrees
+    in its eigenspace - (c phi_a + s phi_b, -s phi_a + c phi_b), still mass-normalised eigenvectors.
+    Participation factors, reactions and static fields follow linearly; effective masses = Gamma^2."""
+    r2 = copy.copy(r)
+    s = {k: np.asarray(v, float).copy() for k, v in r.shock.items()}
+    f = s["rs_f"]
+    i = 0
+    while i < len(f) - 1:
+        if abs(f[i + 1] / f[i] - 1) < tol:
+            for k in ("rs_phi", "rs_gam", "rs_react"):
+                a_, b_ = s[k][i].copy(), s[k][i + 1].copy()
+                c_, s_ = np.cos(np.pi / 8), np.sin(np.pi / 8)
+                s[k][i], s[k][i + 1] = c_ * a_ + s_ * b_, -s_ * a_ + c_ * b_
+            i += 2
+        else:
+            i += 1
+    s["rs_meff"] = s["rs_gam"] ** 2
+    r2.shock = s
+    return r2
+
+
 def case_r4():
     L, a, sa_g, z = 400.0, 10.0, 10.0, 0.05
     m = mesher.run_mesher({"kind": "box", "path": "", "dims": {"x": a, "y": a, "z": L}, "scale_to_mm": 1.0},
@@ -283,16 +308,27 @@ def case_r4():
     for name, r, sec in raw_runs(st, m, "r4"):
         rc = finish(st, m, r)
         rs = finish(st, m, r, rs_comb="srss")
-        uc, us = (float(np.max(np.linalg.norm(x.disp[tips], axis=1))) for x in (rc, rs))
+        rcr = finish(st, m, rotate_pairs(r))     # the same eigenspaces, each pair turned by 22.5 degrees
+
+        def comps(x):                             # combined tip displacement: |u| and its X, Y components
+            u = x.disp[tips]
+            return float(np.max(np.linalg.norm(u, axis=1))), float(np.max(u[:, 0])), float(np.max(u[:, 1]))
+        (uc, ucx, ucy), (us, usx, usy), (ur, urx, ury) = comps(rc), comps(rs), comps(rcr)
+        exc = ex["cqc_u"] / np.sqrt(2)            # each component of the 1-D answer along the diagonal
         f = np.asarray(r.shock["rs_f"])
         split = float(np.abs(f[1] / f[0] - 1))
-        good = abs(pct(uc, ex["cqc_u"])) <= 1.0
+        e_c = max(abs(pct(x, exc)) for x in (ucx, ucy))
+        e_s = max(abs(pct(x, exc)) for x in (usx, usy))
+        e_r = max(abs(pct(a_, b_)) for a_, b_ in ((urx, ucx), (ury, ucy)))
+        good = abs(pct(uc, ex["cqc_u"])) <= 1.0 and e_c <= 1.0 and e_r <= 0.1
         ok &= good
         rc.freqs = list(f)
         res.append(rc)
-        print(f"R4 {name:10s} first pair {f[0]:.4f} / {f[1]:.4f} Hz (split {split * 100:.3g} %); CQC tip {uc:.5f} mm "
-              f"(exact 1-D {ex['cqc_u']:.5f}, {pct(uc, ex['cqc_u']):+.2f} %); SRSS {us:.5f} ({pct(us, ex['cqc_u']):+.1f} "
-              f"%: depends on the pair's orientation) [{sec:.0f} s]  {'PASS' if good else 'FAIL'}")
+        print(f"R4 {name:10s} first pair {f[0]:.4f} / {f[1]:.4f} Hz (split {split * 100:.3g} %); CQC tip |u| {uc:.5f} mm "
+              f"(exact 1-D {ex['cqc_u']:.5f}, {pct(uc, ex['cqc_u']):+.2f} %), X / Y {ucx:.5f} / {ucy:.5f} (exact "
+              f"{exc:.5f} each, largest {e_c:.2f} %); pair turned by 22.5 deg: CQC X / Y change {e_r:.4f} %; SRSS X / Y "
+              f"{usx:.5f} / {usy:.5f} (up to {e_s:.1f} % off - the missing cross term; |u| {us:.5f})  "
+              f"[{sec:.0f} s]  {'PASS' if good else 'FAIL'}")
     v = solvers.verdict(st, res)
     good = len(res) >= 2 and v[0] == "verified"
     print(f"R4 verdict {v[0]} ({len(res)} solvers, worst spread {v[3] * 100:.3f} %)  {'PASS' if good else 'FAIL'}")
