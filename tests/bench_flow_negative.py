@@ -197,7 +197,7 @@ def main(args):
                 status, rows, worst = crosscheck.compare(st, rr, wd2, pl)
                 dp = next((r for r in rows if "ressure" in str(r[0])), None)
                 check("N7 SU2 cross-check on the extracted fluid:", status == "verified",
-                      f"{status}, largest difference {worst * 100:.2f} % of the tolerance; rows {rows}")
+                      f"{status}, largest difference {worst * 100:.2f} % (tolerance 5 %); rows {rows}")
             else:
                 check("N7 SU2 cross-check on the extracted fluid:", False, "SU2 not installed")
     print("ALL PASS" if ok else "SOME FAIL")
