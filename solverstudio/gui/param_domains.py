@@ -817,11 +817,14 @@ class OptimiseSpec(SystemsSpec):
 # ======================================================================= antennas
 class AntennaSpec(SystemsSpec):
     key, short, icon, study_name = "antenna", "Antenna", "settings", "Antenna 1"
-    names = {"ant_nec": ("NEC-2", "NEC-2 method of moments (thin wire): every antenna type"),
-             "ant_meep": ("Meep", "Meep FDTD in cylindrical coordinates: dipole and monopole"),
+    names = {"ant_nec": ("NEC-2", "NEC-2 method of moments (thin wire): every antenna type (Windows solver pack, or "
+                                  "WSL)"),
+             "ant_meep": ("Meep", "Meep FDTD in cylindrical coordinates: dipole and monopole (needs WSL - no Windows "
+                                  "build)"),
              "ant_openems": ("openEMS", "openEMS FDTD, Cartesian grid: on a dipole, shown for reference only"),
-             "ant_mom": ("Wire MoM (own)", "Method of moments for parallel wires written for this app (Galerkin, "
-                                           "triangle currents): the Yagi-Uda's second solver"),
+             "ant_mom": ("Wire MoM (own)", "Method of moments for wires written for this app (Galerkin, triangle "
+                                           "currents): the Yagi-Uda's second solver, and the dipole's and monopole's "
+                                           "on any PC (runs in SolverStudio itself)"),
              "ant_nec_gap": ("NEC-2, one feed gap", "A small loop fed at one gap (a real loop) - shown for reference")}
 
     def __init__(self):
@@ -870,7 +873,9 @@ class AntennaSpec(SystemsSpec):
         if kind == "monopole":
             return ("The ground plane is infinite and perfectly conducting (NEC-2's perfect ground; in Meep a conducting "
                     "plane that runs into the absorbing boundary). By image theory a monopole has half the impedance "
-                    "of the dipole twice its height (Nikolova, Lecture 9, Eq. 9.66).")
+                    "of the dipole twice its height (Nikolova, Lecture 9, Eq. 9.66) - that is how this app's own wire "
+                    "method of moments solves it. Without WSL the pair is NEC-2 and the own wire method of moments; "
+                    "with WSL Meep joins.")
         if kind == "loop":
             return ("The textbook small loop: the same current all round (NEC-2 with an in-phase source on every side), "
                     "checked against the exact radiation resistance (Nikolova, Lecture 12, Eq. 12.28). A real loop fed "
@@ -889,8 +894,9 @@ class AntennaSpec(SystemsSpec):
                 txt += (" Published NEC-2 run of this design: 9.31 dBi, 9.03 + j28.9 ohm (University of Utah ECE 5324 "
                         "NEC lecture).")
             return txt
-        return "Checked by NEC-2 (method of moments) and Meep (FDTD in cylindrical coordinates); openEMS is shown for " \
-               "reference."
+        return ("Checked by NEC-2 (method of moments) and this app's own wire method of moments (exact thin-wire "
+                "kernel, a feed gap one wire diameter wide) - the pair that runs on any Windows PC; with WSL Meep (FDTD "
+                "in cylindrical coordinates) checks it too. openEMS is shown for reference.")
 
     def check(self, p):
         out = []
@@ -1123,9 +1129,14 @@ M_NEUTRON_MEV = 939.56542                # neutron rest energy (MeV), for the ne
 
 class RadiationSpec(SystemsSpec):
     """A gamma-ray or neutron pencil beam through a slab of one to three layers, or a 1 MeV gamma-ray point source
-    inside a medium (modules/systems/domains.py: rad_*). OpenMC and Geant4 run the same problem."""
+    inside a medium (modules/systems/domains.py: rad_*). Two codes run the same problem: Geant4 and, for gamma rays,
+    SolverStudio's own Monte Carlo (Windows solver pack) or OpenMC (WSL); for neutrons OpenMC (WSL only)."""
     key, short, icon, study_name = "radiation", "Radiation shielding", "warning", "Shield 1"
-    names = {"rad_openmc": ("OpenMC", "OpenMC 0.15 Monte Carlo, ENDF/B-VIII.0 photon and neutron data"),
+    names = {"rad_openmc": ("OpenMC", "OpenMC 0.15 Monte Carlo, ENDF/B-VIII.0 photon and neutron data - Linux only: "
+                                      "runs under WSL (gamma rays: replaced by SolverStudio MC when the Windows solver "
+                                      "pack is installed)"),
+             "rad_own": ("SolverStudio MC", "SolverStudio's own photon Monte Carlo, ENDF/B-VIII.0 photon data - runs "
+                                            "on Windows without WSL (gamma rays only)"),
              "rad_geant4": ("Geant4", "Geant4 Monte Carlo: Livermore electromagnetic physics for gamma rays, "
                                       "high-precision (HP) neutron models on G4NDL 4.7.1 (JEFF-3.3) for neutrons")}
     HALF = 1000.0                # the slab's half-width in the solvers: 100 cm
@@ -1259,10 +1270,21 @@ class RadiationSpec(SystemsSpec):
         out["notes"] = self._notes(p)
         return out
 
+    @staticmethod
+    def _pair_note(p):
+        """Which two codes this PC runs for the study, in plain words (gamma rays without WSL: SolverStudio MC + Geant4;
+        neutrons need OpenMC, which is Linux only)."""
+        if D.rad_kind(p) == "photon":
+            if D.rad_own_available():
+                return ("Codes: SolverStudio's own photon Monte Carlo (ENDF/B-VIII.0 photon data) and Geant4 (Livermore) "
+                        "- the pair that runs on Windows without WSL.")
+            return "Codes: OpenMC (ENDF/B-VIII.0, under WSL) and Geant4 (Livermore)."
+        return D.rad_without_wsl_note(p) or "Codes: OpenMC (ENDF/B-VIII.0, under WSL) and Geant4 (HP neutrons, G4NDL)."
+
     def _notes(self, p):
-        """What the banner says under the verdict: the data each code used, where they differ, what 'uncollided'
-        means for this source."""
-        notes = []
+        """What the banner says under the verdict: which codes ran, the data each code used, where they differ, what
+        'uncollided' means for this source."""
+        notes = [self._pair_note(p)]
         if D.rad_is_point(p):
             m = p["material"]
             xs = D.rad_xs_cached("photon", D.RAD_POINT_MEV, [m])
@@ -1286,11 +1308,12 @@ class RadiationSpec(SystemsSpec):
                          f"({100 * (xs[m]['g4ndl'] / xs[m]['endf'] - 1):+.2f} %)"
                          for m in dict.fromkeys(m for m, _ in lay) if "g4ndl" in xs[m]]
                 shift = D.rad_library_shift(p)
-                txt = (f"Neutron data: OpenMC ENDF/B-VIII.0, Geant4 G4NDL 4.7.1 (JEFF-3.3). Total cross sections at "
-                       f"{E:g} MeV: " + "; ".join(parts) + ".")
+                txt = (f"Neutron data: ENDF/B-VIII.0 (OpenMC's library; the exact answer), Geant4 G4NDL 4.7.1 "
+                       f"(JEFF-3.3). Total cross sections at {E:g} MeV: " + "; ".join(parts) + ".")
                 if shift is not None:
+                    other = "OpenMC's" if D.rad_openmc_available() else "the ENDF/B-VIII.0 exact answer"
                     txt += (f" So Geant4's uncollided transmission is expected {100 * (shift - 1):+.2f} % from "
-                            "OpenMC's; the tolerance allows it.")
+                            f"{other}; the tolerance allows it.")
                 notes.append(txt)
                 if abs(E - 14.0) <= 0.15:
                     jd = [f"{m} {D.JENDL5_SIGMA_T_14MEV[m]:.5g} /cm" for m in dict.fromkeys(m for m, _ in lay)
@@ -1836,8 +1859,12 @@ class RadiationSpec(SystemsSpec):
 # ======================================================================= magnetics (coil, optional core)
 class MagneticsSpec(SystemsSpec):
     key, short, icon, study_name = "magnetics", "Magnetics", "magnet", "Coil 1"
-    names = {"mag_getdp": ("GetDP", "GetDP finite elements (vector potential, first order), axisymmetric"),
-             "mag_fenicsx": ("FEniCSx", "FEniCSx finite elements (vector potential, second order), axisymmetric")}
+    names = {"mag_getdp": ("GetDP", "GetDP finite elements (vector potential, first order), axisymmetric - needs WSL "
+                                    "(no Windows build could be obtained)"),
+             "mag_fenicsx": ("FEniCSx", "FEniCSx finite elements (vector potential, second order), axisymmetric "
+                                        "(Windows solver pack, or WSL)"),
+             "mag_skfem": ("scikit-fem", "scikit-fem finite elements (vector potential, second order), axisymmetric, "
+                                         "in SolverStudio itself - with FEniCSx the pair that runs without WSL")}
 
     def __init__(self):
         mm = dict(lo=0.0, hi=1e5, dec=3)
@@ -2226,14 +2253,19 @@ class SphSpec(Spec):
         return out
 
     def solver_list(self):
-        return [("DualSPHysics", "DualSPHysics 5.4 (weakly compressible SPH, CPU)"),
-                ("PySPH", "PySPH (WCSPH scheme) - independent code")]
+        # all four engines; a new study has only the pair it will use switched on (SphWorkspace: core.default_off).
+        # The note under each says plainly which run without WSL.
+        have = set(self.core.available())
+        known = self.core.wsl_known()            # the WSL engines are only marked once WSL has been asked
+        return [(n, self.core.DESCRIBE[n] + ("" if n in have or (n in self.core.WSL_ENGINES and known is None)
+                                             else " (not installed on this PC)"))
+                for n in self.core.ENGINES]
 
     def missing(self, disabled):
-        have = self.core.available()
-        want = [n for n, _ in self.solver_list() if n not in disabled]
-        if not any(n in have for n in want):
-            return ["neither DualSPHysics nor PySPH is installed in WSL (Help > Install the solver pack)"]
+        if not self.core.plan(disabled):
+            return ["none of the free-surface engines switched on is installed. Without WSL this study runs on "
+                    "SPlisHSPlasH (Windows solver pack) and SolverStudio SPH; DualSPHysics and PySPH need WSL "
+                    "(Help > Install the solver pack)"]
         return []
 
     def study(self, p):
@@ -2242,11 +2274,8 @@ class SphSpec(Spec):
     def solve(self, p, workdir, disabled, progress):
         import os
         st = self.study(p)
-        have = self.core.available()
         res, errs = [], []
-        for nm in self.core.SOLVERS:
-            if nm in disabled or nm not in have:
-                continue
+        for nm in self.core.plan(disabled):               # the first two installed engines that are switched on
             progress(f"Running {nm} ...")
             try:
                 res.append(self.core.SOLVERS[nm](st, os.path.join(workdir, nm)))
@@ -2602,8 +2631,10 @@ class MagnetSpec(Spec):
 # ======================================================================= radio through a wall
 class RfWallSpec(SystemsSpec):
     key, short, icon, study_name = "rf_wall", "Radio through a wall", "settings", "Wall 1"
-    names = {"rf_meep": ("Meep", "Meep FDTD, a 1-D plane wave"),
-             "rf_openems": ("openEMS", "openEMS FDTD, a plane wave in a TEM cell")}
+    names = {"rf_meep": ("Meep", "Meep FDTD, a 1-D plane wave (needs WSL - no Windows build)"),
+             "rf_openems": ("openEMS", "openEMS FDTD, a plane wave in a TEM cell (Windows solver pack, or WSL)"),
+             "rf_fdtd": ("Own FDTD", "1-D FDTD written for this app (Yee scheme), in SolverStudio itself - with "
+                                     "openEMS the pair that runs without WSL")}
 
     def __init__(self):
         super().__init__({"freq_GHz": dict(lo=0.1, hi=100.0, dec=3, step=0.1),

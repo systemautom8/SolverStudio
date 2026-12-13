@@ -1,5 +1,5 @@
 """Geant4 (geant4_pybind): mono-energetic pencil beam of photons or neutrons through a slab of one to three layers -
-runs INSIDE WSL, 'rad' conda env.
+runs with the Windows solver pack's Python (core/native.py sets the data-set paths) or INSIDE WSL, 'rad' conda env.
     python geant4_slab.py job.json out.json
 photon:  Livermore low-energy EM physics with fluorescence (also below the production cut, as OpenMC makes it);
          electrons are stopped where they are born (local deposition, no bremsstrahlung) and positrons annihilate
@@ -46,26 +46,37 @@ HY = DY / 2
 XE = np.linspace(X0, X1, NX + 1)
 ZE = np.linspace(-ZW, ZW, NZ + 1)
 YE = np.array([-DY / 2, DY / 2])
+SEGS = []                                     # this history's steps that touch the map's plane: p0, p1, length
+EVID = [0]                                    # this history's number (set when it starts)
 
 
-def _score(p0, p1, length):
-    """Track length of a straight segment p0 -> p1 (cm) into the mesh cells it crosses: the segment is cut exactly
-    where it crosses a cell wall (x, y or z), and each piece goes to the cell holding its middle - the same
-    track-length estimate as OpenMC's mesh tally."""
-    d = p1 - p0
-    cuts = [np.array([0.0, 1.0])]
-    for ax, edges in ((0, XE), (1, YE), (2, ZE)):
-        if d[ax] != 0.0:
-            t = (edges - p0[ax]) / d[ax]
-            cuts.append(t[(t > 0.0) & (t < 1.0)])
-    t = np.unique(np.concatenate(cuts))
-    mid = 0.5 * (t[:-1] + t[1:])
-    pts = p0[None, :] + mid[:, None] * d[None, :]
+def _score_event():
+    """Track length of every recorded straight segment p0 -> p1 (cm) into the mesh cells it crosses, all segments of
+    the history at once: each segment is cut exactly where it crosses a cell wall (x, y or z), and each piece goes to
+    the cell holding its middle - the same track-length estimate as OpenMC's mesh tally."""
+    if not SEGS:
+        return
+    A = np.asarray(SEGS, float)
+    SEGS.clear()
+    P0, P1, L = A[:, 0:3], A[:, 3:6], A[:, 6]
+    d = P1 - P0
+    cols = [np.zeros((len(A), 1)), np.ones((len(A), 1))]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        for ax, edges in ((0, XE), (1, YE), (2, ZE)):
+            t = (edges[None, :] - P0[:, ax:ax + 1]) / d[:, ax:ax + 1]
+            t[~((t > 0.0) & (t < 1.0))] = np.nan              # no crossing inside the segment (or d = 0)
+            cols.append(t)
+    T = np.sort(np.concatenate(cols, axis=1), axis=1)       # every crossing in order; NaN last
+    dt = np.diff(T, axis=1)
+    valid = np.isfinite(dt) & (dt > 0.0)                      # repeated crossings (a corner) give no piece
+    r, c = np.nonzero(valid)
+    mid = 0.5 * (T[r, c] + T[r, c + 1])
+    pts = P0[r] + mid[:, None] * d[r]
     ok = (np.abs(pts[:, 1]) < DY / 2) & (pts[:, 0] > X0) & (pts[:, 0] < X1) & (np.abs(pts[:, 2]) < ZW)
     if ok.any():
         ix = np.searchsorted(XE, pts[ok, 0]) - 1
         iz = np.searchsorted(ZE, pts[ok, 2]) - 1
-        np.add.at(EV_MAP, (np.clip(iz, 0, NZ - 1), np.clip(ix, 0, NX - 1)), np.diff(t)[ok] * length)
+        np.add.at(EV_MAP, (np.clip(iz, 0, NZ - 1), np.clip(ix, 0, NX - 1)), dt[r[ok], c[ok]] * L[r[ok]])
 
 
 def _material(L, nist):
@@ -164,22 +175,18 @@ class Step(G4UserSteppingAction):
             return
         a, b = pre.GetPosition(), post.GetPosition()
         ya, yb = a.y / cm, b.y / cm
-        p0 = p1 = None
         ln = step.GetStepLength() / cm
         if not ((ya > HY and yb > HY) or (ya < -HY and yb < -HY)):     # the step touches the map's thin plane
-            p0 = np.array([a.x, a.y, a.z]) / cm
-            p1 = np.array([b.x, b.y, b.z]) / cm
-            _score(p0, p1, ln)
+            SEGS.append((a.x / cm, ya, a.z / cm, b.x / cm, yb, b.z / cm, ln))   # scored at the end of the history
         # inside a layer: every layer is a real material and the world is vacuum (geant4_pybind's G4StepPoint has no
         # GetPhysicalVolume)
         in_slab = pre.GetMaterial().GetName() != "G4_Galactic"
         if in_slab:
             PATH[2] += ln
-        ev = G4RunManager.GetRunManager().GetCurrentEvent().GetEventID()
+        ev = EVID[0]
         if ev < NTR:
-            if p0 is None:
-                p0 = np.array([a.x, a.y, a.z]) / cm
-                p1 = np.array([b.x, b.y, b.z]) / cm
+            p0 = np.array([a.x, a.y, a.z]) / cm
+            p1 = np.array([b.x, b.y, b.z]) / cm
             key = (ev, track.GetTrackID())
             tr = TRACKS.setdefault(key, {"p": [p0.round(5).tolist()], "E": [pre.GetKineticEnergy() / eV],
                                          "t": [pre.GetGlobalTime() / ns]})
@@ -203,6 +210,8 @@ class Event(G4UserEventAction):
 
     def BeginOfEventAction(self, event):
         EVC[0] = EVC[1] = 0
+        EVID[0] = event.GetEventID()
+        SEGS.clear()
         if not FIRST_ONLY:
             EV_MAP[:] = 0.0
         PATH[2] = 0.0
@@ -213,6 +222,7 @@ class Event(G4UserEventAction):
         COUNT["sca"] += EVC[1]
         COUNT["sca2"] += EVC[1] ** 2
         if not FIRST_ONLY:
+            _score_event()
             MAP[:] += EV_MAP
             MAP2[:] += EV_MAP ** 2
         PATH[0] += PATH[2]

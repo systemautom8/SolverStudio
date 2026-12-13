@@ -1,5 +1,6 @@
-"""Granular (DEM) workspace: container + outlets + particles, run on LIGGGHTS and Yade from identical
-initial particles, outcomes cross-checked, animated results."""
+"""Granular (DEM) workspace: container + outlets + particles, run on two independent DEM engines from identical
+initial particles, outcomes cross-checked, animated results. Engines (modules/dem/run_dem.engines()): LAMMPS + Kratos DEM
+from the Windows solver pack (no WSL needed), else LIGGGHTS + Yade in WSL."""
 from __future__ import annotations
 
 import os
@@ -24,11 +25,16 @@ from ..modules.dem import model as dm, run_dem
 from . import crash
 from .runguard import RunGuard, stop_button
 
-ENGINES = ("LIGGGHTS", "Yade")
+ENGINES = run_dem.NATIVE_ENGINES + run_dem.WSL_ENGINES
 
 
 def engines_available():
-    return [e for e, prog in (("LIGGGHTS", "liggghts"), ("Yade", "yade")) if wsl.has(prog)]
+    """The engines a run uses: LAMMPS + Kratos DEM (Windows solver pack), else LIGGGHTS + Yade (WSL)."""
+    return run_dem.engines()
+
+
+NO_ENGINE = ("No DEM engine is installed. The Windows solver pack brings LAMMPS and Kratos DEM (no WSL needed); "
+             "with WSL, the solver pack's Linux distro brings LIGGGHTS and Yade.")
 
 
 class _Bridge(QObject):
@@ -246,7 +252,7 @@ class DemWorkspace(QMainWindow):
         it = QTreeWidgetItem(root, [f"Outlets: {len(st.outlets)} open face(s)"])
         it.setIcon(0, icon("velocity"))
         it.setData(0, Qt.UserRole, "outlets")
-        it = QTreeWidgetItem(root, [f"Engines: {', '.join(engines_available()) or 'none installed'}"])
+        it = QTreeWidgetItem(root, [f"Engines: {run_dem.engines_text()}"])
         it.setIcon(0, icon("settings"))
         lab = {"verified": " - VERIFIED", "disagree": " - UNVERIFIED (engines disagree)",
                "single": " - single engine"}.get(self.verdict[0], "") if self.verdict else \
@@ -336,7 +342,11 @@ class DemWorkspace(QMainWindow):
             return
         engines = engines_available()
         if not engines:
-            QMessageBox.warning(self, "SolverStudio", "Neither LIGGGHTS nor Yade is installed in WSL.")
+            if getattr(self, "_quiet", False):            # Run All: no pop-up, the queue lists the reason
+                self._dlg = QDialog(self)
+                self.bridge.done.emit(None, NO_ENGINE)
+            else:
+                QMessageBox.warning(self, "SolverStudio", NO_ENGINE)
             return
         self.close_panel()
         self.close_results()
@@ -345,7 +355,8 @@ class DemWorkspace(QMainWindow):
         dlg.setWindowTitle(f"Running {self.study.name}")
         dlg.resize(720, 380)
         v = QVBoxLayout(dlg)
-        v.addWidget(QLabel(f"{self.study.count} particles, {self.study.end_time:g} s, engines: {', '.join(engines)}"))
+        v.addWidget(QLabel(f"{self.study.count} particles, {self.study.end_time:g} s, engines: "
+                           f"{run_dem.engines_text(engines)}"))
         bar = QProgressBar()
         bar.setRange(0, 0)
         v.addWidget(bar)
@@ -394,6 +405,13 @@ class DemWorkspace(QMainWindow):
         self.bridge.done.emit(payload if status == "done" else None, msg or "unknown error")
 
     def _run_done(self, res, err):
+        import warnings
+        with warnings.catch_warnings():               # nothing connected (no engine: the run never started)
+            warnings.simplefilter("ignore", RuntimeWarning)
+            try:
+                self.bridge.line.disconnect()
+            except (RuntimeError, TypeError):
+                pass
         if self._dlg is not None:
             self._dlg.close()
             self._dlg = None
@@ -455,15 +473,17 @@ class DemResultsPanel(QWidget):
         self.ws = ws
         lay = QVBoxLayout(self)
         status, names, rows = ws.verdict
-        txt = {"verified": f"VERIFIED: {len(names)} DEM engines agree on the outcomes (from identical start).",
-               "disagree": "UNVERIFIED: the engines disagree on an outcome beyond its tolerance. Do not use "
+        pair = run_dem.engines_text([next((k for k in run_dem.FOLDER if n.startswith(k)), n) for n in names])
+        txt = {"verified": f"VERIFIED: {len(names)} DEM engines agree on the outcomes (from identical start): {pair}.",
+               "disagree": f"UNVERIFIED: the engines ({pair}) disagree on an outcome beyond its tolerance. Do not use "
                            "these numbers until the cause is found.",
-               "single": "NOT CROSS-CHECKED: only one DEM engine is installed."}[status]
+               "single": f"NOT CROSS-CHECKED: only one DEM engine is installed ({pair})."}[status]
         col = {"verified": "#1e7d32", "disagree": "#c62828", "single": "#b26a00"}[status]
         ban = QLabel(f"<b>{txt}</b>")
         ban.setWordWrap(True)
         ban.setStyleSheet(f"color:white;background:{col};padding:8px;border-radius:4px;")
         lay.addWidget(ban)
+        self.ban = ban
         tbl = QTableWidget(len(rows), len(names) + 2)
         tbl.setHorizontalHeaderLabels(["Outcome"] + [n.split(" ")[0] for n in names] + ["Difference / tol."])
         for i, (k, vals, spread, tol) in enumerate(rows):

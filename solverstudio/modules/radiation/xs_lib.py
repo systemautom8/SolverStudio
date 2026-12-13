@@ -29,7 +29,7 @@ E = float(job["energy_mev"]) * 1e6                      # eV
 xs_path = os.path.expanduser(job["cross_sections"])
 openmc.config["cross_sections"] = xs_path
 LIB = openmc.data.DataLibrary.from_xml(xs_path)
-N_AVOGADRO = 0.6022140857                               # 1e24 / mol, OpenMC's constants.h
+N_AVOGADRO = 0.602214076                                # 1e24 / mol, OpenMC 0.15.3 constants.h (CODATA 2018)
 MASS_NEUTRON = 1.00866491595                            # amu, OpenMC's constants.h
 G4_NAMES = {1: "Hydrogen", 6: "Carbon", 8: "Oxygen", 13: "Aluminum", 26: "Iron", 82: "Lead"}
 

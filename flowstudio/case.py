@@ -332,7 +332,45 @@ subsetFeatures
         pl["gas_run"] = _gas.write_esi_case(study, pl, groups, case_dir, threads, surf)
     else:
         _esi_case(study, pl, groups, case_dir, fl, turb, threads, shear_ref)
+    _esi_mesh(study, pl, groups, case_dir)
     return pl
+
+
+def _esi_mesh(study, pl, groups, case_dir):
+    """The meshing dictionaries of esi_case in OpenFOAM v2412's own dialect, for a run where v2412 also meshes (the
+    Windows-native ESI build, flowstudio/foam.py): the same background block, snappyHexMesh settings and feature
+    edges as the OpenFOAM 13 case; v2412 reads its surfaces from constant/triSurface, calls the feature extraction
+    surfaceFeatureExtract, a surface 'triSurfaceMesh', a box 'searchableBox', the seed point 'locationInMesh' and the
+    layer setting 'minMedialAxisAngle'. Its standard mesh-quality set is the same as OpenFOAM 13's except minVol
+    (1e-13 against -1e30) and two entries it does not have (nSmoothScale, errorReduction), which are set to OpenFOAM
+    13's values here. Unused by the WSL path (it meshes with 13)."""
+    e = os.path.join(case_dir, "esi_case")
+    tri = os.path.join(e, "constant", "triSurface")
+    os.makedirs(tri, exist_ok=True)
+    for name in groups:
+        shutil.copyfile(os.path.join(case_dir, "constant", "geometry", name + ".stl"), os.path.join(tri, name + ".stl"))
+    os.makedirs(os.path.join(e, "system"), exist_ok=True)
+    with open(os.path.join(case_dir, "system", "blockMeshDict"), encoding="ascii") as fh:
+        bm = fh.read()
+    with open(os.path.join(e, "system", "blockMeshDict"), "w", encoding="ascii", newline="\n") as fh:
+        fh.write(bm.replace("convertToMeters 1;", "scale 1;"))       # v2412's name (it warns on the old one)
+    _snappy(study, pl, groups, e, esi=True)
+    _write(os.path.join(e, "system", "surfaceFeatureExtractDict"), "dictionary", "surfaceFeatureExtractDict",
+           "\n".join(f"""{n}.stl
+{{
+    extractionMethod    extractFromSurface;
+    includedAngle       150;
+    subsetFeatures
+    {{
+        nonManifoldEdges no;
+        openEdges       yes;
+    }}
+    writeObj            no;
+}}""" for n in groups))
+    # v2412's set lacks the two snapping-relaxation entries (its templates put them in snappyHexMeshDict): OpenFOAM
+    # 13's values, so both builds snap alike
+    _write(os.path.join(e, "system", "meshQualityDict"), "dictionary", "meshQualityDict",
+           '#includeEtc "caseDicts/meshQualityDict"\nminVol -1e30;\nnSmoothScale 4;\nerrorReduction 0.75;')
 
 
 def _block_mesh(study, pl, case_dir):
@@ -377,12 +415,14 @@ boundary
 );""")
 
 
-def _snappy(study, pl, groups, case_dir):
+def _snappy(study, pl, groups, case_dir, esi=False):
+    """snappyHexMeshDict; esi=True: OpenFOAM v2412's names for the same settings (see _esi_mesh)."""
     ext = study.type == "external"
     lv = pl["surf_level"] if ext else 0
     geom, surfs, feats = [], [], []
+    surf_type, box_type = ("triSurfaceMesh", "searchableBox") if esi else ("triSurface", "box")
     for name, g in groups.items():
-        geom.append(f'    {name} {{ type triSurface; file "{name}.stl"; }}')
+        geom.append(f'    {name} {{ type {surf_type}; file "{name}.stl"; }}')
         # only no-slip walls are of type wall: the turbulence models take the distance to the nearest WALL-type
         # patch, and a frictionless (slip) wall has no boundary layer. With slip walls typed 'wall' the two sides
         # of a one-cell-thick slab put every cell 0.04 mm from a "wall" and k-omega SST blew up (2026-12-09).
@@ -402,8 +442,12 @@ def _snappy(study, pl, groups, case_dir):
                 blo[ax], bhi[ax] = lo[ax] - up * L, hi_[ax] + down * L
             else:
                 blo[ax], bhi[ax] = lo[ax] - down * L, hi_[ax] + up * L
-            geom.append(f"    {name} {{ type box; min {_v(blo * 1e-3)}; max {_v(bhi * 1e-3)}; }}")
-            boxes.append(f"        {name} {{ mode inside; level {max(level, 0)}; }}")
+            geom.append(f"    {name} {{ type {box_type}; min {_v(blo * 1e-3)}; max {_v(bhi * 1e-3)}; }}")
+            # v2412 takes an inside region's level as a (distance level) list - its annotated snappyHexMeshDict:
+            # "inside. 'levels' is only one entry and only the level is used", "levels ((1.0 4));" - where OpenFOAM
+            # 13 takes "level 4;"
+            boxes.append(f"        {name} {{ mode inside; levels ((1e15 {max(level, 0)})); }}" if esi else
+                         f"        {name} {{ mode inside; level {max(level, 0)}; }}")
         # a skin of surface-size cells around the part, thick enough for the boundary layer
         Lf = pl["Lf_mm"] * 1e-3
         for name, g in groups.items():
@@ -454,7 +498,7 @@ castellatedMeshControls
     {{
 {regions}
     }}
-    insidePoint {_v(np.asarray(pl["inside_mm"]) * 1e-3)};
+    {"locationInMesh" if esi else "insidePoint"} {_v(np.asarray(pl["inside_mm"]) * 1e-3)};
     allowFreeStandingZoneFaces true;
 }}
 snapControls
@@ -484,7 +528,7 @@ addLayersControls
     nSmoothThickness 10;
     maxFaceThicknessRatio 0.5;
     maxThicknessToMedialRatio 0.3;
-    minMedianAxisAngle 90;
+    {"minMedialAxisAngle" if esi else "minMedianAxisAngle"} 90;
     nBufferCellsNoExtrude 0;
     nLayerIter 50;
 }}

@@ -1,4 +1,10 @@
-"""Radiation shielding B9 benchmarks (OpenMC + Geant4): neutrons, slabs of several layers, a point source.
+"""Radiation shielding B9 benchmarks: neutrons, slabs of several layers, a point source.
+
+The two codes: Geant4 and OpenMC (WSL) - or, with the Windows solver pack (C1, always with SOLVERSTUDIO_NO_WSL=1),
+Geant4 and SolverStudio's own photon Monte Carlo for gamma rays. OpenMC exists for Linux only: without WSL the checks
+of OpenMC itself (N1a-N4a, L2a) are skipped (said so), and a neutron study runs on Geant4 alone - then "d" / "c"
+check that it is honestly 'not cross-checked' (never VERIFIED) and says that OpenMC needs WSL, while every exact answer
+(Sigma_t of ENDF/B-VIII.0 and G4NDL, read natively) and Geant4's own checks run as before.
 
 Exact and published references (quoted with their URLs in docs/research_closeout_em_radiation.md, "B9 implementation"):
 N1-N4  14.1 MeV neutron pencil beam on 20 cm water, 20 cm polyethylene, 10 cm iron, 10 cm lead.
@@ -73,11 +79,21 @@ def study(p):
     return st, res, rows
 
 
+OMC = D.rad_openmc_available()          # OpenMC (Linux only) can run: the WSL solver distro is there
+SKIPS = []
+
+
+def skip(name, why):
+    SKIPS.append(name)
+    print(f"{name}: SKIP - {why}", flush=True)
+
+
 def g4_uncollided(p, n):
-    """Geant4's uncollided transmission from n histories, each stopped at its first interaction."""
+    """Geant4's uncollided transmission from n histories, each stopped at its first interaction (the Windows solver
+    pack's Geant4 when it has one, else WSL's)."""
     job = D._rad_job(p)
     job.update(particles=int(n), uncollided_only=True, tracks=0)
-    d = D._wsl_job(D.RAD_PY, os.path.join("radiation", "geant4_slab.py"), job, "geant4_unc")
+    d = D._solver_job("geant4", D.RAD_PY, os.path.join("radiation", "geant4_slab.py"), job, "geant4_unc")
     return d["uncollided"], d["uncollided_sd"], d.get("timing_s", {})
 
 
@@ -88,6 +104,11 @@ def omc_uncollided(p, n):
     t0 = time.time()
     d = D._wsl_job(D.RAD_PY, os.path.join("radiation", "openmc_slab.py"), job, "openmc_unc")
     return d["uncollided"], d["uncollided_sd"], time.time() - t0
+
+
+def single_ok(st, p):
+    """Without OpenMC a neutron study runs on Geant4 alone: it must say 'single' (not cross-checked), with the note."""
+    return st == "single" and "only under WSL" in D.rad_without_wsl_note(p)
 
 
 def neutron_case(tag, mat, x):
@@ -106,9 +127,12 @@ def neutron_case(tag, mat, x):
     st, res, rows = study(p)
     by = {r["name"].split(" (")[0]: r for r in res if "error" not in r}
     n_unc = 50000 if QUICK else 1000000
-    o, osd, ot = omc_uncollided(p, n_unc)
-    check(f"{tag}a OpenMC uncollided ({n_unc:,} histories) = exp(-Sigma_t x) (ENDF/B-VIII.0), 3 sigma + 0.1 %",
-          within(o, T_e, osd, 1e-3), f"{o:.6f} +- {osd:.6f} vs {T_e:.6f} ({100 * (o / T_e - 1):+.3f} %), {ot:.0f} s")
+    if OMC:
+        o, osd, ot = omc_uncollided(p, n_unc)
+        check(f"{tag}a OpenMC uncollided ({n_unc:,} histories) = exp(-Sigma_t x) (ENDF/B-VIII.0), 3 sigma + 0.1 %",
+              within(o, T_e, osd, 1e-3), f"{o:.6f} +- {osd:.6f} vs {T_e:.6f} ({100 * (o / T_e - 1):+.3f} %), {ot:.0f} s")
+    else:
+        skip(f"{tag}a OpenMC uncollided", "OpenMC exists for Linux only and WSL is not available")
     u, usd, tim = g4_uncollided(p, n_unc)
     check(f"{tag}b Geant4 uncollided ({n_unc:,} histories) = exp(-Sigma_G4NDL x), 3 sigma + 0.1 %",
           within(u, T_g, usd, 1e-3),
@@ -117,8 +141,12 @@ def neutron_case(tag, mat, x):
           "+ 3 sigma + 0.1 %", within(u, T_e, usd, lib + 1e-3),
           f"{u:.6f} vs {T_e:.6f} ({100 * (u / T_e - 1):+.3f} %)")
     tot = {k: r["total"] for k, r in by.items()}
-    check(f"{tag}d study VERIFIED (OpenMC + Geant4; totals > 1 eV within {100 * D.RAD_N_TOTAL_TOL:g} %)",
-          st == "verified", f"{st}; totals {tot}")
+    if OMC:
+        check(f"{tag}d study VERIFIED (OpenMC + Geant4; totals > 1 eV within {100 * D.RAD_N_TOTAL_TOL:g} %)",
+              st == "verified", f"{st}; totals {tot}")
+    else:
+        check(f"{tag}d without WSL: Geant4 alone, the study is 'not cross-checked' (never VERIFIED) and says that "
+              "OpenMC needs WSL", single_ok(st, p) and list(by) == ["Geant4"], f"{st}; codes {list(by)}; totals {tot}")
 
 
 def main(sel):
@@ -165,14 +193,16 @@ def main(sel):
               f"exp(-{D.NIST_MU['lead'][2.0]} x 11.35 x 5) = {ex:.6f}", flush=True)
         st, res, rows = study(p)
         by = {r["name"].split(" (")[0]: r for r in res if "error" not in r}
-        om, g4 = by.get("OpenMC 0.15"), by.get("Geant4")
+        g4 = by.get("Geant4")
+        om_nm = next((k for k in by if k != "Geant4"), None)          # OpenMC 0.15 (WSL) or SolverStudio MC (pack)
+        om = by.get(om_nm) if om_nm else None
         if om and g4:
             sd = math.hypot(om["_sd"]["total"], g4["_sd"]["total"])
-            check("L3a totals (with the annihilation photons) agree, 3 sigma + 0.5 %",
+            check(f"L3a totals (with the annihilation photons) agree, {om_nm} vs Geant4, 3 sigma + 0.5 %",
                   abs(g4["total"] - om["total"]) <= 3 * sd + 0.005 * om["total"],
-                  f"OpenMC {om['total']:.5f}, Geant4 {g4['total']:.5f} ({100 * (g4['total'] / om['total'] - 1):+.2f} %, "
+                  f"{om_nm} {om['total']:.5f}, Geant4 {g4['total']:.5f} ({100 * (g4['total'] / om['total'] - 1):+.2f} %, "
                   f"sigma {100 * sd / om['total']:.2f} %)")
-            for nm, r in (("OpenMC", om), ("Geant4", g4)):
+            for nm, r in ((om_nm, om), ("Geant4", g4)):
                 check(f"L3b {nm} uncollided = exact with NIST mu, 3 % + 3 sigma",
                       within(r["uncollided"], ex, r["_sd"]["uncollided"], 0.03),
                       f"{r['uncollided']:.6f} vs {ex:.6f} ({100 * (r['uncollided'] / ex - 1):+.2f} %)")
@@ -192,14 +222,21 @@ def main(sel):
         ex_g = math.exp(-(xs['polyethylene']['g4ndl'] * 10 + xs['iron']['g4ndl'] * 5 + xs['lead']['g4ndl'] * 5))
         st, res, rows = study(p)
         n_unc = 50000 if QUICK else 1000000
-        o, osd, ot = omc_uncollided(p, n_unc)
-        check(f"L2a OpenMC uncollided ({n_unc:,} histories) = exact (ENDF/B-VIII.0), 3 sigma + 0.1 %",
-              within(o, ex, osd, 1e-3), f"{o:.6f} +- {osd:.6f} vs {ex:.6f} ({100 * (o / ex - 1):+.3f} %), {ot:.0f} s")
+        if OMC:
+            o, osd, ot = omc_uncollided(p, n_unc)
+            check(f"L2a OpenMC uncollided ({n_unc:,} histories) = exact (ENDF/B-VIII.0), 3 sigma + 0.1 %",
+                  within(o, ex, osd, 1e-3), f"{o:.6f} +- {osd:.6f} vs {ex:.6f} ({100 * (o / ex - 1):+.3f} %), {ot:.0f} s")
+        else:
+            skip("L2a OpenMC uncollided", "OpenMC exists for Linux only and WSL is not available")
         u, usd, tim = g4_uncollided(p, n_unc)
         check(f"L2b Geant4 uncollided ({n_unc:,} histories, stopped at the first collision) = exp(-sum Sigma_G4NDL t), "
               "3 sigma + 0.1 %", within(u, ex_g, usd, 1e-3),
               f"{u:.6f} +- {usd:.6f} vs {ex_g:.6f} ({100 * (u / ex_g - 1):+.3f} %), {tim.get('transport', 0):.0f} s")
-        check("L2c study VERIFIED", st == "verified", st)
+        if OMC:
+            check("L2c study VERIFIED", st == "verified", st)
+        else:
+            check("L2c without WSL: Geant4 alone, 'not cross-checked' (never VERIFIED), says that OpenMC needs WSL",
+                  single_ok(st, p), st)
     for tag, mat in (("P1", "water"), ("P2", "iron"), ("P3", "lead")):
         if tag.lower() not in sel:
             continue
@@ -239,6 +276,8 @@ def main(sel):
                       f"B = {B:.4g} +- {Bsd:.2g} ({100 * (B / ref - 1):+.2f} %)"
                       + (f"; Goldstein-Wilkins 1954: {gw:g}" if gw else ""))
     print(f"total {time.time() - t_all:.0f} s")
+    if SKIPS:
+        print(f"not run here (OpenMC needs WSL): {', '.join(SKIPS)}")
     print("ALL PASS" if ok else "SOME FAIL")
     sys.exit(0 if ok else 1)
 

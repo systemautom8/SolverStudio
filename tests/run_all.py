@@ -53,7 +53,8 @@ CASES = [
     ("Flow: SU2 pipe (0.4 mm)", "tests/bench_su2.py", ["pipe"], ROOT, 7200),
     ("ImpactStudio verification (OpenRadioss)", os.path.join(DOCS, "ImpactStudio", "tests", "verify_all.py"), [],
      os.path.join(DOCS, "ImpactStudio"), 7200),
-    # Flow now solves with OpenFOAM v2412 (OpenFOAM 13 only meshes); the old stand-alone FlowStudio suite, which
+    # Flow solves with OpenFOAM v2412: the Windows build of the solver pack (meshing too) when it is installed, else
+    # v2412 in WSL on a mesh made by OpenFOAM 13; the old stand-alone FlowStudio suite, which
     # solves with OpenFOAM 13 and fails the sphere case by +14 %, is no longer part of this run.
     ("Flow: pipe, Hagen-Poiseuille (OpenFOAM v2412)", "tests/verify_flow_pipe.py", [], ROOT, 3600),
     ("Flow: power-law pipe (OpenFOAM v2412)", "tests/verify_flow_powerlaw.py", [], ROOT, 3600),
@@ -63,7 +64,9 @@ CASES = [
      7200),
     ("Gas flow: Mach 2 ramp vs oblique-shock theory (OpenFOAM v2412 + SU2)", "tests/verify_flow_wedge.py", [], ROOT,
      3600),
-    ("Gas flow: Mach 2 cone vs Taylor-Maccoll (OpenFOAM v2412 + SU2)", "tests/verify_flow_cone.py", [], ROOT, 3600),
+    # time limits of the gas cases: OpenFOAM for Windows runs as one process (C1) - the cone takes 58 min there
+    # (17 min with 12 processes in WSL), the viscous plate 3.7 h for OpenFOAM alone (21 min in WSL)
+    ("Gas flow: Mach 2 cone vs Taylor-Maccoll (OpenFOAM v2412 + SU2)", "tests/verify_flow_cone.py", [], ROOT, 7200),
     ("Gas flow: Laval nozzle, fully expanded and with a normal shock (OpenFOAM v2412 + SU2)",
      "tests/verify_flow_nozzle.py", [], ROOT, 7200),
     ("GUI: gas flow (supersonic ramp example, panels, plots, cross-check, report)", "tests/gui_smoke_gas.py", [], ROOT,
@@ -119,7 +122,7 @@ CASES = [
     ("Laminates wound on a cylinder vs the exact layered thick-tube solution; angle-ply and frequency cross-check",
      "tests/bench_laminate_tube.py", [], ROOT, 5400),
     ("Viscous gas: Mach 2 laminar flat plate vs the boundary-layer similarity solution (OpenFOAM v2412 + SU2)",
-     "tests/verify_flow_plate.py", [], ROOT, 7200),
+     "tests/verify_flow_plate.py", [], ROOT, 21600),
     ("Two-way fluid-structure coupling: flow through an elastic tube vs the analytic compliant-tube result",
      "tests/bench_fsi.py", [], ROOT, 5400),
     ("GUI: two-way coupling (Flow Pressure panel, iterations, banner, verdict)", "tests/gui_smoke_fsi.py", [], ROOT,
@@ -177,7 +180,8 @@ CASES = [
      "exact beam fluence", "tests/gui_smoke_radiation_actual.py", [], ROOT, 3600),
     ("Radiation B9: 14.1 MeV neutrons through water / polyethylene / iron / lead vs exp(-Sigma_t x) (ENDF/B-VIII.0; "
      "Geant4 G4NDL library difference measured), slabs of three layers (gamma + neutron), 1 MeV point source: exact "
-     "uncollided flux and NUREG/CR-5740 buildup (OpenMC + Geant4)", "tests/bench_radiation_b9.py", [], ROOT, 10800),
+     "uncollided flux and NUREG/CR-5740 buildup (Geant4 + OpenMC under WSL, or SolverStudio MC for gamma rays "
+     "without WSL)", "tests/bench_radiation_b9.py", [], ROOT, 10800),
     ("GUI: radiation B9 - particle and source choices, up to three layers, neutron / gamma / point-source runs VERIFIED, "
      "refusals, views, graphs, exports", "tests/gui_smoke_radiation_b9.py", [], ROOT, 3600),
     ("Johnson-Cook on OpenRadioss vs its exact formulas: failure strain at three stress states (sign of sigma*), rate "
@@ -203,7 +207,8 @@ CASES = [
     ("Impact prescribed velocity drives only the chosen direction (axis and oblique skew frame) on OpenRadioss",
      "tests/bench_impvel_dir.py", [], ROOT, 1800),
     ("DEM particle-wall restitution and friction of their own: rebound, rolling and sliding on an incline, exact, "
-     "LIGGGHTS + Yade", "tests/bench_dem_wall_friction.py", [], ROOT, 1800),
+     "on the program's DEM pair (LAMMPS + Kratos DEM without WSL, LIGGGHTS + Yade in WSL)",
+     "tests/bench_dem_wall_friction.py", [], ROOT, 1800),
     ("Combustion: adiabatic flame temperature on NASA CEA vs Cantera (4 fuels x 5 equivalence ratios, pressure, "
      "preheat); study VERIFIED", "tests/bench_combustion_cea.py", [], ROOT, 600),
     ("Rotor with bearings and speed: whirl frequencies (forward / backward) and critical speeds on own FE and ROSS "
@@ -224,8 +229,9 @@ CASES = [
      "view and graph", "tests/gui_smoke_antenna_types.py", [], ROOT, 7200),
     ("GUI abuse, parametric studies: every panel at minimum / maximum / last choice / nonsense, OK, Run - no crash",
      "tests/gui_abuse_param.py", [], ROOT, 1800),
-    ("DEM on several cores: the settled bed the same on 1 and 4 cores (Yade OpenMP, LIGGGHTS MPI), 2000 beads",
-     "tests/perf_dem_threads.py", ["count=2000", "cores=1,4"], ROOT, 3600),    ("Thermal contact resistance between parts: 1-D series resistances exact (equal and different metals, ~bonded, "
+    ("DEM on several cores: the settled bed the same on 1 and 4 cores (Yade OpenMP, LIGGGHTS MPI), 2000 beads - a "
+     "measurement of the WSL engines (SKIPPED: when WSL is hidden or missing)",
+     "tests/perf_dem_threads.py", ["count=2000", "cores=1,4", "engines=LIGGGHTS,Yade"], ROOT, 3600),    ("Thermal contact resistance between parts: 1-D series resistances exact (equal and different metals, ~bonded, "
      "~insulating) on scikit-fem and CalculiX (*GAP CONDUCTANCE)", "tests/bench_thermal_contact.py", [], ROOT, 1800),
     ("Illumination with polarisation: s and p followed through glass (Stokes / Mueller) on the own tracer and the "
      "Mitsuba light loop vs the exact per-polarisation slab transmission (0, 45, 60 deg) and crossed analysers",
@@ -252,6 +258,15 @@ CASES = [
     ("GUI abuse, every study type of New Study (C3): every panel and tree item with empty / zero / negative / huge / "
      "last / nonsense input, every toolbar action while loading, ready, running and with results, the tab closed "
      "while it runs - no unhandled exception, no pause over 2 s", "tests/gui_abuse_all.py", [], ROOT, 6 * 3600),
+    ("Free surface without WSL: SPlisHSPlasH + SolverStudio SPH in the study's tab (GUI)", "tests/gui_smoke_sph_native.py",
+     [], ROOT, 3600),
+    ("Radiation: SolverStudio's own photon Monte Carlo and the native ENDF/B-VIII.0 / G4NDL reading (C1) - data = "
+     "OpenMC's API to 1e-15, samplers vs exact distributions, uncollided / buildup vs exact and NUREG/CR-5740",
+     "tests/bench_radiation_own_mc.py", [], ROOT, 1800),
+    ("No WSL (C1): every study type with WSL hidden on the Windows solver pack - one exact case each, VERIFIED by two "
+     "independent solvers (or one solver + the exact answer of every output)", "tests/bench_no_wsl.py", [], ROOT, 14400),
+    ("GUI: Help > Solvers - where each solver runs (built in, Windows solver pack, WSL); no Linux-pack prompt when the "
+     "Windows pack is there", "tests/gui_smoke_solver_status.py", [], ROOT, 900),
 ]
 BAD = re.compile(r"\bFAIL\b|NOT VERIFIED|Traceback|SOME FAIL|RUN FAILED|TIMEOUT")
 KEEP = re.compile(r"PASS|FAIL|VERIFIED|verdict|agree|exact|theory|Cd |dp/dz|status|OK\b|summary|ERROR|Error")

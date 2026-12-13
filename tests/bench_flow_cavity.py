@@ -8,6 +8,8 @@ L = 0.1 m, lid speed 1 m/s, nu = 1e-3 m^2/s -> Re = 100. 128 x 128 uniform cells
 References: Ghia, Ghia & Shin, J. Comput. Phys. 48 (1982) Table I (u on the vertical centreline, 129 x 129 grid);
 Botella & Peyret, Computers & Fluids 27 (1998): spectral minimum u = -0.2140424.
 Checks: |u - Ghia| < 0.01 at the 15 interior table points; u_min within 1 % of Botella & Peyret.
+Runs on the Windows-native OpenFOAM v2412 (Windows solver pack) when it is installed, otherwise in WSL - the same case
+files either way (native_case writes SCRIPT's files from Python).
 """
 import os
 import re
@@ -101,6 +103,35 @@ cp "$t/U" "__W__/U" && cp log.run "__W__/log.run" && echo "##DONE $t"
 """
 
 
+def native_case(inst, n):
+    """The same case on the Windows-native OpenFOAM v2412 (Windows solver pack): the files of SCRIPT written from
+    Python, blockMesh + simpleFoam run in tests/_out/flow_cavity/case. Returns the console text as SCRIPT prints it."""
+    import shutil
+    case = os.path.join(OUT, "case")
+    shutil.rmtree(case, ignore_errors=True)
+    files = re.findall(r"\{ H (\w+) ([\w/]+); (?:cat <<'EOF'\n(.*?)\nEOF\s*|echo '([^']*)';\s*)\}\s*>\s*([\w/]+)",
+                       SCRIPT, re.S)
+    if len(files) != 8:
+        return f"##FAILED could not read the case from SCRIPT ({len(files)} files)"
+    for cls, obj, body, line, target in files:
+        p = os.path.join(case, *target.split("/"))
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="ascii", newline="\n") as fh:
+            fh.write(f"FoamFile\n{{\n    version 2.0;\n    format ascii;\n    class {cls};\n    object {obj};\n}}\n")
+            fh.write((body or line).replace("__N__", str(n)) + "\n")
+    rc, out = foam.native_run(inst, ["blockMesh"], case, timeout=600, log=os.path.join(case, "log.bm"))
+    if rc != 0:
+        return "##FAILED blockMesh\n" + "\n".join(out.splitlines()[-5:])
+    rc, out = foam.native_run(inst, ["simpleFoam"], case, timeout=3000, log=os.path.join(case, "log.run"))
+    if rc != 0:
+        return "##FAILED simpleFoam\n" + "\n".join(out.splitlines()[-15:])
+    shown = [l for l in out.splitlines() if l.startswith("Build") or "SIMPLE solution converged" in l]
+    t = max((d for d in os.listdir(case) if re.fullmatch(r"[0-9.]+", d)), key=float)
+    shutil.copyfile(os.path.join(case, t, "U"), os.path.join(OUT, "U"))
+    shutil.copyfile(os.path.join(case, "log.run"), os.path.join(OUT, "log.run"))
+    return "\n".join(shown + [f"##DONE {t}"])
+
+
 def centre_u(path, n):
     raw = open(path, "rb").read()
     i = raw.index(b"internalField")
@@ -116,24 +147,31 @@ def main():
     inst = foam.find_install()
     env = foam.esi_env(inst)
     if not env:
-        print("OpenFOAM v2412 is not installed (conda create -n of2412 -c conda-forge openfoam=2412) - cannot run")
+        print("OpenFOAM v2412 is not installed (the Windows solver pack, or in WSL: conda create -n of2412 -c "
+              "conda-forge openfoam=2412) - cannot run")
         print("SOME FAIL")
         return 1
     os.makedirs(OUT, exist_ok=True)
     for f in ("U", "log.run"):
         if os.path.exists(os.path.join(OUT, f)):
             os.remove(os.path.join(OUT, f))
-    sh = os.path.join(OUT, "run.sh")
-    with open(sh, "w", encoding="ascii", newline="\n") as fh:
-        fh.write(SCRIPT.replace("__ENV__", env).replace("__N__", str(N)).replace("__W__", foam.wsl_path(OUT)))
-    r = subprocess.run(["wsl.exe", "-d", inst["distro"], "--exec", "bash", foam.wsl_path(sh)], capture_output=True,
-                       text=True, errors="replace", timeout=3000, creationflags=foam.NOWIN)
-    print(r.stdout.strip())
-    if "##DONE" not in r.stdout:
-        print(r.stderr[-800:])
+    if inst.get("native"):
+        print(f"solver: {foam.describe(inst)}")
+        stdout = native_case(inst, N)
+        err = ""
+    else:
+        sh = os.path.join(OUT, "run.sh")
+        with open(sh, "w", encoding="ascii", newline="\n") as fh:
+            fh.write(SCRIPT.replace("__ENV__", env).replace("__N__", str(N)).replace("__W__", foam.wsl_path(OUT)))
+        r = subprocess.run(["wsl.exe", "-d", inst["distro"], "--exec", "bash", foam.wsl_path(sh)], capture_output=True,
+                           text=True, errors="replace", timeout=3000, creationflags=foam.NOWIN)
+        stdout, err = r.stdout, r.stderr
+    print(stdout.strip())
+    if "##DONE" not in stdout:
+        print(err[-800:])
         print("SOME FAIL")
         return 1
-    converged = "SIMPLE solution converged" in r.stdout
+    converged = "SIMPLE solution converged" in stdout
     y, uc = centre_u(os.path.join(OUT, "U"), N)
     worst = max(abs(float(np.interp(yy, y, uc)) - uu) for yy, uu in GHIA)
     # minimum of the parabola through the three lowest cell values (cell centres straddle the true minimum)

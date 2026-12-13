@@ -8,7 +8,8 @@ Topic 1).
   A2 monopole 0.25 m, radius 10 mm, on an infinite perfect ground: NEC-2 and Meep each equal half their own dipole
      of twice the height (image theory, Nikolova Lecture 9 Eq. 9.66): resonance within 1 %, resistance at
      resonance within 3 %; NEC-2's average power gain over the ground is 2 (NEC-2 manual: "should be 2", its own
-     example 1.5 % off); the study's verdict (NEC-2 vs Meep) is VERIFIED
+     example 1.5 % off); the study's verdict is VERIFIED (NEC-2 vs Meep, and the own wire MoM; without WSL - no
+     Meep on Windows - NEC-2 vs the own wire MoM, which models the monopole as half its image dipole)
   A3 small loop 30 mm, wire 0.5 mm, 200-400 MHz: NEC-2 with the same current all round against the exact
      radiation resistance (Nikolova Lecture 12 Eq. 12.28) within 0.5 % at every frequency of the sweep; the study's
      verdict (one solver + exact) is VERIFIED. Information: NEC-2 with one feed gap reads higher - a real loop's
@@ -30,7 +31,6 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from solverstudio.modules.systems import domains as D  # noqa: E402
 
-NEC_PY = "~/miniconda3/envs/em/bin/python"
 OK = [True]
 FAILS = [0]
 
@@ -47,7 +47,7 @@ def case_end(name, n0):
 
 
 def nec(job):
-    return D._wsl_job(NEC_PY, os.path.join("antenna", "nec_antenna.py"), job, "nec")
+    return D.nec_job(job)            # the Windows solver pack's PyNEC, else the 'em' environment in WSL
 
 
 def params(**kw):
@@ -86,7 +86,12 @@ def a2():
     pm = params(kind="monopole", h_m=0.25, radius_mm=10.0)
     pd = params(kind="dipole", L_m=0.5, radius_mm=10.0)
     m = verdict("A2", pm)
-    for fn, nm in (("ant_nec", "NEC-2"), ("ant_meep", "Meep")):
+    second = ("ant_meep", "Meep") if "ant_meep" in m else ("ant_mom", "own wire MoM")     # Meep: WSL only
+    for fn, nm in (("ant_nec", "NEC-2"), second):
+        if fn == "ant_mom":     # it solves the monopole AS half its image dipole: no separate check there
+            print("      (information) the own wire MoM models the monopole as half its image dipole - the same by "
+                  "construction; it is checked against NEC-2 by the study verdict above", flush=True)
+            continue
         dip = getattr(D, fn)(pd)
         mono = m.get(fn)
         if mono is None or "error" in mono or "error" in dip or "f_res" not in mono or "f_res" not in dip:

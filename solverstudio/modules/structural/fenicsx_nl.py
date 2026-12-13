@@ -1,4 +1,4 @@
-"""FEniCSx nonlinear statics (runs INSIDE WSL, imported by fenicsx_wsl.py).
+"""FEniCSx nonlinear statics (imported by fenicsx_wsl.py, in WSL or with the Windows solver pack's Python).
 
 * nlgeom, elastic: Saint Venant-Kirchhoff, total Lagrangian, Newton per load increment.
 * plastic, small strain: J2 (von Mises) with linear isotropic hardening; radial return at the
@@ -12,8 +12,7 @@ def solve_nonlinear(st, msh, tags, dsum, area, bcs, bdofs, V, out, X, to_nodes):
     import ufl
     import basix.ufl
     from dolfinx import fem
-    from dolfinx.fem.petsc import assemble_matrix, assemble_vector, apply_lifting, set_bc
-    from petsc4py import PETSc
+    from fenicsx_la import assemble_matrix, assemble_vector, apply_lifting, set_bc, PETSc, xvec
 
     E = st["material"]["E"] * 1000.0
     nu = st["material"]["nu"]
@@ -135,19 +134,19 @@ def solve_nonlinear(st, msh, tags, dsum, area, bcs, bdofs, V, out, X, to_nodes):
             A.assemble()
             b = assemble_vector(Rf)
             b.scale(-1.0)
-            apply_lifting(b, [Jf], bcs=[bcs], x0=[u.x.petsc_vec], alpha=1.0)
+            apply_lifting(b, [Jf], bcs=[bcs], x0=[xvec(u)], alpha=1.0)
             b.ghostUpdate(addv=PETSc.InsertMode.ADD, mode=PETSc.ScatterMode.REVERSE)
-            set_bc(b, bcs, u.x.petsc_vec, 1.0)
+            set_bc(b, bcs, xvec(u), 1.0)
             res = b.norm()
             if fnorm is None:
                 fnorm = max(res, 1e-30)
             if it > 0 and res < 1e-9 * fnorm:
                 break
             ksp.setOperators(A)
-            ksp.solve(b, dU.x.petsc_vec)
+            ksp.solve(b, xvec(dU))
             dU.x.scatter_forward()
             u.x.array[:] += dU.x.array
-            if dU.x.petsc_vec.norm() < 1e-12 * max(u.x.petsc_vec.norm(), 1e-30):
+            if xvec(dU).norm() < 1e-12 * max(xvec(u).norm(), 1e-30):
                 if constitutive:
                     constitutive(False)
                 break

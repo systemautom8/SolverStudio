@@ -37,6 +37,8 @@ def prepare(study: Study, workdir: str, install: dict, tess=None, log=None, rank
     pl = case.plan(study, surf)
     # explicit time-marching (gas) needs tens of thousands of cheap steps: use many more processes per cell
     n = ranks or study.solve.threads or foam.default_ranks(install, pl["est_cells"] * (5 if study.gas.enabled else 1))
+    if install.get("native"):
+        n = 1               # the Windows build runs as one process, whatever the study asks (foam.SERIAL_NOTE)
     pl = case.write_case(study, surf, os.path.join(workdir, "case"), n)
     return surf, pl, n
 
@@ -51,10 +53,10 @@ def run_blocking(study: Study, workdir: str, log=print, tess=None, deform=None):
     import threading
     inst = foam.find_install()
     if not inst:
-        raise RuntimeError("OpenFOAM was not found in WSL")
+        raise RuntimeError("OpenFOAM was not found (neither the Windows solver pack nor WSL has it)")
     surf, pl, n = prepare(study, workdir, inst, tess=tess, deform=deform)
     log(f"plan: cell {pl['cell_mm']:.3g} mm, est. {pl['est_cells']:,.0f} cells, Re {pl['Re']:.4g}, "
-        f"{pl['regime']}, {n} ranks")
+        f"{pl['regime']}, {n} ranks, {foam.describe(inst)}")
     done, res = threading.Event(), {}
     job = make_job(study, workdir, inst, n, on_done=lambda ok, m: (res.update(ok=ok, msg=m), done.set()))
     job.start()

@@ -1,5 +1,10 @@
-"""Free-surface flow (2-D, vertical plane) with two SPH engines: DualSPHysics 5.4 (CPU build) and PySPH (WCSPH).
+"""Free-surface flow (2-D, vertical plane) on two independent SPH engines.
 
+Engines (two run; the first two of available() that are not switched off):
+  Windows-native, no WSL:  SPlisHSPlasH 3.0 (pySPlisHSPlasH, DFSPH - incompressible; in the Windows solver pack,
+                           splish_case.py) and SolverStudio SPH (the program's own weakly compressible SPH, own_sph.py)
+  through WSL:             DualSPHysics 5.4 (CPU build) and PySPH (WCSPH) - used when the Windows solver pack is not
+                           installed (SOLVERSTUDIO_NO_WSL=1 hides them)
 Study: rectangular tank (length x height, m) with a block of water released from rest at t = 0 (dam break /
 column collapse / sloshing start). Both engines get the same geometry, particle spacing and end time.
 Outputs compared: surge-front position history (front = farthest fluid particle that has at least two
@@ -8,8 +13,11 @@ Reference (tests/bench_sph.py): Martin & Moyce (1952) Table 2, n^2 = 2.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import subprocess
+import sys
 import time
 from dataclasses import dataclass, asdict
 
@@ -19,6 +27,14 @@ from ...core import wsl
 
 DSPH = "~/DualSPHysics/bin/linux"
 PYSPH_PY = "~/miniconda3/envs/sph/bin/python"
+SPLISH = "SPlisHSPlasH"
+OWN = "SolverStudio SPH"
+NATIVE_ENGINES = (SPLISH, OWN)                  # Windows-native: the pair that runs without WSL
+WSL_ENGINES = ("DualSPHysics", "PySPH")
+ENGINES = NATIVE_ENGINES + WSL_ENGINES
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))       # folder holding the solverstudio package
+NOWIN = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 
 def _distro():
@@ -226,11 +242,100 @@ def run_pysph(st: SphStudy, workdir, log=None, threads=0):
             "seconds": time.time() - t0}
 
 
-SOLVERS = {"DualSPHysics": run_dualsphysics, "PySPH": run_pysph}
+# ------------------------------------------------------------------------------ Windows-native engines
+def _threads(threads):
+    """Cores for one engine: as asked (never more than the PC has), else all but two."""
+    n = os.cpu_count() or 2
+    return max(1, min(int(threads), n)) if threads else max(n - 2, 1)
 
 
-def available():
-    """The SPH engines installed in WSL (each check remembered: it is asked by the window's pre-run check)."""
+def _reuse(workdir, job):
+    """A finished run of the identical job (inputs + engine code + engine version) is reused."""
+    jp, fr = os.path.join(workdir, "job.json"), os.path.join(workdir, "frames.npz")
+    try:
+        old = json.load(open(jp, encoding="utf-8")) if os.path.exists(jp) else None
+    except ValueError:
+        old = None
+    if old == job and os.path.exists(fr):
+        return True
+    if os.path.exists(fr):
+        os.remove(fr)
+    json.dump(job, open(jp, "w", encoding="utf-8"))
+    return False
+
+
+def _frames(workdir, name, seconds):
+    z = np.load(os.path.join(workdir, "frames.npz"), allow_pickle=True)
+    return {"solver": name, "t": np.asarray(z["t"], float), "x": list(z["x"]), "z": list(z["y"]), "seconds": seconds}
+
+
+def _fail(name, workdir, out, logname):
+    p = os.path.join(workdir, logname)
+    tail = "".join(open(p, errors="replace").readlines()[-20:]) if os.path.exists(p) else out[-1500:]
+    raise RuntimeError(f"{name} failed:\n{tail}")
+
+
+def run_splishsplash(st: SphStudy, workdir, log=None, threads=0):
+    """SPlisHSPlasH (DFSPH) in the Windows solver pack's Python (splish_case.py)."""
+    from ...core import native
+    os.makedirs(workdir, exist_ok=True)
+    code = open(os.path.join(HERE, "splish_case.py"), "rb").read()
+    ver = native.version("splishsplash") or "3"
+    name = f"SPlisHSPlasH {ver} (DFSPH)"
+    job = dict(st.to_dict(), outdir=os.path.abspath(workdir), code=hashlib.sha1(code).hexdigest()[:12], engine=ver)
+    if _reuse(workdir, job):
+        return _frames(workdir, name, 0.0)
+    t0 = time.time()
+    r = native.run_python(os.path.join(HERE, "splish_case.py"), [os.path.join(os.path.abspath(workdir), "job.json")],
+                          cwd=workdir, timeout=24 * 3600, extra_env={"OMP_NUM_THREADS": _threads(threads)})
+    out = (r.stdout or "") + (r.stderr or "")
+    with open(os.path.join(workdir, "splish.log"), "w", encoding="utf-8", errors="replace") as fh:
+        fh.write(out)
+    if r.returncode != 0 or not os.path.exists(os.path.join(workdir, "frames.npz")):
+        _fail("SPlisHSPlasH", workdir, out, "splish.log")
+    return _frames(workdir, name, time.time() - t0)
+
+
+def run_own(st: SphStudy, workdir, log=None, threads=0):
+    """SolverStudio's own weakly compressible SPH (own_sph.py) in a child process of this program's Python."""
+    os.makedirs(workdir, exist_ok=True)
+    code = open(os.path.join(HERE, "own_sph.py"), "rb").read()
+    name = "SolverStudio SPH (WCSPH)"
+    job = dict(st.to_dict(), outdir=os.path.abspath(workdir), code=hashlib.sha1(code).hexdigest()[:12])
+    if _reuse(workdir, job):
+        return _frames(workdir, name, 0.0)
+    env = dict(os.environ, NUMBA_NUM_THREADS=str(_threads(threads)), PYTHONIOENCODING="utf-8")
+    t0 = time.time()
+    r = subprocess.run([sys.executable, "-m", "solverstudio.modules.sph.own_sph",
+                        os.path.join(os.path.abspath(workdir), "job.json")], cwd=ROOT, env=env, capture_output=True,
+                       text=True, errors="replace", timeout=24 * 3600, creationflags=NOWIN, stdin=subprocess.DEVNULL)
+    out = (r.stdout or "") + (r.stderr or "")
+    with open(os.path.join(workdir, "own_sph.log"), "w", encoding="utf-8", errors="replace") as fh:
+        fh.write(out)
+    if r.returncode != 0 or not os.path.exists(os.path.join(workdir, "frames.npz")):
+        _fail(name, workdir, out, "own_sph.log")
+    return _frames(workdir, name, time.time() - t0)
+
+
+SOLVERS = {SPLISH: run_splishsplash, OWN: run_own, "DualSPHysics": run_dualsphysics, "PySPH": run_pysph}
+DESCRIBE = {
+    SPLISH: "SPlisHSPlasH 3.0 - divergence-free SPH (DFSPH, incompressible), volume-map walls. Windows-native: "
+            "Windows solver pack, no WSL",
+    OWN: "SolverStudio SPH - the program's own weakly compressible SPH (Wendland kernel, Tait equation of state, "
+         "density diffusion, mirrored free-slip walls). Windows-native, no WSL",
+    "DualSPHysics": "DualSPHysics 5.4 (weakly compressible SPH, CPU) - Linux program, through WSL",
+    "PySPH": "PySPH (WCSPH scheme) - Linux program, through WSL",
+}
+_WSL_CACHE: dict = {}
+
+
+def _wsl_engines():
+    """The WSL engines that are installed (asked once a minute at most; none while WSL is hidden or missing)."""
+    if wsl.disabled():
+        return []
+    hit = _WSL_CACHE.get("v")
+    if hit is not None and time.time() - hit[0] < 60:
+        return list(hit[1])
     out = []
     try:
         d = _distro()
@@ -239,9 +344,56 @@ def available():
             out.append("DualSPHysics")
         if wsl.remembered(f"{d}:pysph", lambda: _sh(f"{PYSPH_PY} -c 'import pysph'", 120)[0] == 0):
             out.append("PySPH")
+    except Exception:  # noqa: BLE001 - no WSL on this PC
+        pass
+    _WSL_CACHE["v"] = (time.time(), out)
+    return out
+
+
+def _native_engines():
+    out = []
+    try:
+        from ...core import native
+        if native.has("splishsplash"):
+            out.append(SPLISH)
     except Exception:  # noqa: BLE001
         pass
+    try:
+        import numba  # noqa: F401 - the own engine's only requirement
+        out.append(OWN)
+    except ImportError:
+        pass
     return out
+
+
+def wsl_known():
+    """The WSL engines found by the last look (None: not looked yet) - never starts WSL."""
+    hit = _WSL_CACHE.get("v")
+    return None if hit is None else list(hit[1])
+
+
+def available(wsl_too=False):
+    """Installed engines, in the order they are used: the Windows-native pair first when the Windows solver pack has
+    SPlisHSPlasH, otherwise the WSL pair first (as before the pack existed); the others fill any gap.
+    With both native engines present WSL is not asked (it costs seconds) unless wsl_too."""
+    nat = _native_engines()
+    if SPLISH in nat and OWN in nat and not wsl_too:
+        ws = wsl_known() or []
+    else:
+        ws = _wsl_engines()
+    return nat + ws if SPLISH in nat else ws + nat
+
+
+def plan(disabled=()):
+    """The engines a run uses: the first two installed ones that are not switched off."""
+    off = set(disabled)
+    return [n for n in available(wsl_too=any(n not in off for n in WSL_ENGINES)) if n not in off][:2]
+
+
+def default_off():
+    """Engines switched off in a new study: every one that is not among the two used first."""
+    p = available()[:2]
+    return [n for n in ENGINES if n not in p]
 
 
 # ------------------------------------------------------------------------------ post-processing

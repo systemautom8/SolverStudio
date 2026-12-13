@@ -1,4 +1,5 @@
-"""FEniCSx piezoelectric / pyroelectric solver (static), mixed P2 (u) x P2 (phi) - runs INSIDE WSL.
+"""FEniCSx piezoelectric / pyroelectric solver (static), mixed P2 (u) x P2 (phi) - in WSL or with the Windows solver
+pack's Python.
 Called from fenicsx_wsl.main for study type "piezo" (same mesh / facet tags). Independent of the scikit-fem
 implementation: one monolithic mixed variational form assembled by UFL / PETSc.
     int [C eps(u) + e^T grad(phi) - s0] : eps(v) dx  -  int [e : eps(u) - kappa grad(phi) + d0] . grad(q) dx  =  int t . v ds
@@ -10,8 +11,7 @@ def solve(st, msh, tags, dsum, area, deg, X, out):
     import basix.ufl
     import ufl
     from dolfinx import fem
-    from dolfinx.fem.petsc import LinearProblem, assemble_vector
-    from petsc4py import PETSc
+    from fenicsx_la import LinearProblem, assemble_vector, PETSc
     from scipy.spatial import cKDTree
     tdim = 3
     T = st["piezo_t"]

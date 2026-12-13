@@ -18,10 +18,11 @@ for f in files:
         bad += 1
         print("SYNTAX ERROR", f, str(e)[:300])
 print(f"{len(files)} files compiled, {bad} with errors")
+# scripts that run with their own interpreter - in WSL, or the Python of the Windows solver pack (core/native.py) -
+# and import that interpreter's solver packages (dolfinx, meep, PyNEC, CSXCAD, openmc, geant4_pybind ...) at the top
 WSL_ONLY = ("fenicsx_wsl", "fenicsx_nl", "fenicsx_axi", "getdp_axi", "pysph_case", "meep_dipole", "nec_dipole", "openems_dipole",
             "openmc_slab", "geant4_slab", "meep_wall", "openems_wall",
-            "openmc_point", "geant4_point", "xs_lib",
-            "nec_antenna", "meep_monopole")    # run inside WSL with their own interpreters
+            "openmc_point", "geant4_point", "xs_lib", "meep_monopole", "nec_antenna")
 mods = []
 for f in glob.glob("solverstudio/**/*.py", recursive=True):
     m = f[:-3].replace(os.sep, ".").replace("/", ".")

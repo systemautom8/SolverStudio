@@ -1,13 +1,18 @@
 """SPH benchmarks: 2-D collapse of a water column 1 m wide x 2 m high (n^2 = 2) in a 4 m tank, dp = 0.02 m.
 
-S1 DualSPHysics vs PySPH: surge-front positions agree within 5 % up to the far wall; wall-arrival time within 5 %.
+The two engines the program uses on this PC (sph/core.plan): without WSL SPlisHSPlasH (DFSPH, Windows solver pack) and
+SolverStudio SPH (own WCSPH); with WSL and no Windows solver pack DualSPHysics and PySPH.
+S1 the two engines: surge-front positions agree within 5 % up to the far wall; wall-arrival time within 5 %.
 S2 both vs Martin & Moyce (1952), Table 2 (n^2 = 2, a = 2 1/4 in., mean column), Z = z/a vs T = n t sqrt(g/a)
    with the paper's normalisation (T shifted so that T = 1.19 at Z = 1.44). Read from the scanned table:
       Z  1.67 1.89 2.11 2.33 2.56 2.78 3.00 3.22 3.44 3.67
       T  1.43 1.63 1.83 1.98 2.20 2.32 2.51 2.65 2.83 2.97
-   Tolerance 10 % on T (the individual a = 2 1/4 in. runs in the table spread by up to ~0.2 in T). Result 2026-12-06:
-   both engines 1-4 % BEHIND the experiment; engines agree 1.2 % (front) / 0.11 % (wall arrival).
-   PySPH's block generator includes both edges (5151 particles) vs DualSPHysics 5000 - same spacing.
+   Tolerance 10 % on T (the individual a = 2 1/4 in. runs in the table spread by up to ~0.2 in T). Result 2026-12-06
+   (DualSPHysics + PySPH): both engines 1-4 % BEHIND the experiment; engines agree 1.2 % (front) / 0.11 % (wall
+   arrival). PySPH's block generator includes both edges (5151 particles) vs DualSPHysics 5000 - same spacing.
+   Without WSL (2026-12-11, SOLVERSTUDIO_NO_WSL=1, SPlisHSPlasH 3.0.0 DFSPH + SolverStudio SPH): fronts agree within
+   1.60 %, wall arrival 0.6574 / 0.6594 s (0.30 %); vs Martin & Moyce worst 3.1 % / 3.4 % (both behind, as the WSL pair).
+    python tests/bench_sph.py [engine | compare]      (no argument: the two engines of the plan)
 """
 import os
 import sys
@@ -35,15 +40,17 @@ def run_engine(name, st, threads=8):
 
 
 def main(only=None):
-    """only: None = run both engines; 'DualSPHysics' / 'PySPH' = run that engine and exit;
-    'compare' = compare the cached results of both."""
+    """only: None = run the two engines of the plan; an engine name = run that engine and exit;
+    'compare' = compare the cached results of the plan's two."""
     import pickle
     st = core.SphStudy()
     if only in core.SOLVERS:
         run_engine(only, st)
         return 0
     res = []
-    for name in core.available():
+    names = core.plan()
+    print("engines:", ", ".join(names) or "none", "(WSL hidden)" if os.environ.get("SOLVERSTUDIO_NO_WSL") else "")
+    for name in names:
         cache = os.path.join(OUT, f"{name}_result.pkl")
         if only == "compare" and os.path.exists(cache):
             with open(cache, "rb") as fh:

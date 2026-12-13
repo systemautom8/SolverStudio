@@ -9,9 +9,11 @@ neutrons, slabs of up to three layers and a point source - every changed panel o
      lists the layers
   B3 refusals: neutrons through aluminium, a point source of neutrons, a point source in polyethylene - OK refuses
      with a message and the old values stay
-  B4 neutron beam through 10 cm polyethylene + 5 cm iron + 5 cm lead, 14.1 MeV, 20,000 neutrons: VERIFIED; the table
-     speaks of neutrons; reference exp(-sum Sigma_i t_i) of ENDF/B-VIII.0; the banner names both neutron libraries;
-     neutron tracks in slow motion, neutron fluence map, uncollided beam, model; every graph; CSV and report
+  B4 neutron beam through 10 cm polyethylene + 5 cm iron + 5 cm lead, 14.1 MeV, 20,000 neutrons: VERIFIED (OpenMC under
+     WSL + Geant4) - or, where OpenMC cannot run (no WSL, SOLVERSTUDIO_NO_WSL=1), Geant4 alone: 'not cross-checked'
+     and the banner says plainly that OpenMC needs WSL; the table speaks of neutrons; reference exp(-sum Sigma_i t_i)
+     of ENDF/B-VIII.0; the banner names both neutron libraries; neutron tracks in slow motion, neutron fluence map,
+     uncollided beam, model; every graph; CSV and report
   B5 gamma beam through 3 cm iron + 1 cm lead: VERIFIED; the halving ticks run across both layers; views and graphs
   B6 1 MeV point source in lead, results at 2 mean free paths, 100,000 photons: VERIFIED; references: the exact
      uncollided flux and the published NUREG/CR-5740 buildup 1.68; 'Flux around the source' (shells as rings, a ring
@@ -218,14 +220,20 @@ def main():
     xs = D.rad_xs_cached("neutron", 14.1, ["polyethylene", "iron", "lead"]) or {}
     ex = math.exp(-sum(xs[m]["endf"] * t for m, t in (("polyethylene", 10.0), ("iron", 5.0), ("lead", 5.0)))) \
         if xs else None
-    good = (st == "verified" and rp is not None and any("per source neutron" in r for r in rows)
+    omc = D.rad_openmc_available()
+    # with OpenMC (WSL) the two neutron codes agree; without it Geant4 runs alone and the study says so (never VERIFIED)
+    st_ok = st == "verified" if omc else (st == "single" and "only under WSL" in banner)
+    good = (st_ok and rp is not None and any("per source neutron" in r for r in rows)
             and ex is not None and ref and abs(float(ref[0]) / ex - 1) < 1e-4 and "G4NDL" in banner
             and "JEFF-3.3" in banner and any(x.startswith("Neutron tracks - actual") for x in views)
             and any(x.startswith("Neutron fluence map - computed") for x in views)
             and "Transmission through the layers" in graphs and "exports ok" in txt)
-    check("B4 neutron beam through 3 layers: VERIFIED, neutron rows, reference exp(-sum Sigma t), libraries named, "
-          "neutron tracks + map, graphs, exports", good,
-          f"{st}; rows {rows[:2]}; ref {ref[:1]} vs {ex}; views {views}; graphs {graphs}; {txt}")
+    check("B4 neutron beam through 3 layers: " + ("VERIFIED (OpenMC + Geant4)" if omc else
+                                                  "Geant4 alone, 'not cross-checked', OpenMC-needs-WSL note") +
+          ", neutron rows, reference exp(-sum Sigma t), libraries named, neutron tracks + map, graphs, exports", good,
+          f"{st}; rows {rows[:2]}; ref {ref[:1]} vs {ex}; views {views}; graphs {graphs}; {txt}; banner "
+          f"'{banner[:160]}'")
+    first_n = next((r["name"].split(" (")[0] for r in (ws.out or {}).get("res", []) if "error" not in r), "?")
     rep = open(os.path.join(OUT, "b4_neutron_report.html"), encoding="utf-8").read() if rp else ""
     check("B4 report lists the values that apply, under their labels (layer 3, neutron energy; no photon energy, no "
           "distance from a point source)",
@@ -238,7 +246,8 @@ def main():
             pump(0.4)
             cap, ft = rp.caption.text(), rp.frame_lab.text()
             check("B4 neutron tracks: caption says who computed them and what is not drawn; time on a log scale",
-                  "Computed by OpenMC" in cap and "Not drawn" in cap and "log scale" in ft, f"'{cap[:110]}'; '{ft[:90]}'")
+                  f"Computed by {first_n}" in cap and "Not drawn" in cap and "log scale" in ft,
+                  f"'{cap[:110]}'; '{ft[:90]}'")
         ws.close_results()
         pump(0.3)
     # ---------------------------------------------------------------- B5 gamma beam, two layers
@@ -314,7 +323,9 @@ def main():
            for i in range(rp.tbl.rowCount())} if rp else {}
     b_ref = next((x for k, x in ref.items() if k.startswith("Exposure buildup")), "-")
     u_ref = next((x for k, x in ref.items() if k.startswith("Uncollided flux")), "-")
-    i_disc = next((i for i, x in enumerate(views) if x.startswith("Flux around the source - computed (OpenMC")), -1)
+    first_p = next((r["name"].split(" (")[0] for r in (ws.out or {}).get("res", []) if "error" not in r), "?")
+    i_disc = next((i for i, x in enumerate(views) if x.startswith(f"Flux around the source - computed ({first_p}")),
+                  -1)
     good = (st == "verified" and b_ref.strip() == "1.68" and u_ref not in ("-", "") and i_disc >= 0
             and "Exposure buildup factor vs distance (both codes, published)" in graphs
             and "Flux vs distance (both codes, exact uncollided)" in graphs and "exports ok" in txt)
@@ -324,7 +335,7 @@ def main():
         pump(0.4)
         rings = [n for n in ws.viewer.renderer.actors if str(n) in ("flux", "distance")]
         cap = rp.caption.text()
-        good &= len(rings) == 2 and "buildup" in cap and "Computed by OpenMC" in cap
+        good &= len(rings) == 2 and "buildup" in cap and f"Computed by {first_p}" in cap
         w.grab().save(os.path.join(OUT, "b6_flux_disc.png"))
     check("B6b point source run: VERIFIED, exact uncollided flux and NUREG/CR-5740 buildup 1.68 as references, the "
           "flux disc with the distance ring, both graphs, exports", good,
@@ -347,7 +358,7 @@ def main():
     warn = [m for m in msgs if m[0] in ("warning", "critical")]
     check("no unexpected warnings", not warn, str(warn)[:300])
     check("no crashes", not crashes, str(crashes)[:300])
-    print("ALL PASS" if ok else "SOME FAIL")
+    print("ALL PASS" if ok else "SOME FAIL", flush=True)          # os._exit below does not flush
     os._exit(0 if ok else 1)
 
 
