@@ -173,14 +173,14 @@ def run_dualsphysics(st: SphStudy, workdir, log=None, threads=0):
     open(os.path.join(workdir, "pack.py"), "w").write(pack)
     # a finished simulation with the identical case file is reused (only the conversion is redone)
     cmd = (f"set -e; {omp} mkdir -p {run}; "
-           f"if ! (cmp -s '{w}/Case_Def.xml' {run}/Case_Def.xml && grep -q 'Finished execution' {run}/dsph.log); then "
-           f"rm -rf {run}; mkdir -p {run}; cp '{w}/Case_Def.xml' {run}/; cd {run}; "
+           f"if ! (cmp -s {__import__('shlex').quote(w + '/Case_Def.xml')} {run}/Case_Def.xml && grep -q 'Finished execution' {run}/dsph.log); then "
+           f"rm -rf {run}; mkdir -p {run}; cp {__import__('shlex').quote(w + '/Case_Def.xml')} {run}/; cd {run}; "
            f"export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:{DSPH}; "
            f"{DSPH}/GenCase_linux64 Case_Def out/Case -save:all > gencase.log 2>&1; "
            f"{DSPH}/DualSPHysics5.4CPU_linux64 out/Case out -svres > dsph.log 2>&1; fi; "
-           f"cp '{w}/pack.py' {run}/; cd {run}; export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:{DSPH}; rm -rf out/csv; "
+           f"cp {__import__('shlex').quote(w + '/pack.py')} {run}/; cd {run}; export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:{DSPH}; rm -rf out/csv; "
            f"{DSPH}/PartVTK_linux64 -dirdata out/data -savecsv out/csv/Fluid -onlytype:-all,+fluid -vars:-all "
-           f"> partvtk.log 2>&1; python3 pack.py; cp frames.npz *.log '{w}/'")
+           f"> partvtk.log 2>&1; python3 pack.py; cp frames.npz *.log {__import__('shlex').quote(w + '/')}")
     t0 = time.time()
     rc, out = _sh(cmd, 24 * 3600)
     if rc != 0:
@@ -229,8 +229,8 @@ def run_pysph(st: SphStudy, workdir, log=None, threads=0):
     json.dump(job, open(jp, "w"))
     script = wsl.path(os.path.join(os.path.dirname(os.path.abspath(__file__)), "pysph_case.py"))
     omp = f"export OMP_NUM_THREADS={threads or max(_nproc() - 2, 1)}; "
-    cmd = (f"set -e; {omp} cd '{wsl.path(workdir)}'; rm -rf pysph_db; "
-           f"{PYSPH_PY} '{script}' '{wsl.path(jp)}' > pysph.log 2>&1")
+    cmd = (f"set -e; {omp} cd {wsl.q(workdir)}; rm -rf pysph_db; "
+           f"{PYSPH_PY} {__import__('shlex').quote(script)} {wsl.q(jp)} > pysph.log 2>&1")
     t0 = time.time()
     rc, out = _sh(cmd, 24 * 3600)
     if rc != 0:
@@ -306,7 +306,8 @@ def run_own(st: SphStudy, workdir, log=None, threads=0):
         return _frames(workdir, name, 0.0)
     env = dict(os.environ, NUMBA_NUM_THREADS=str(_threads(threads)), PYTHONIOENCODING="utf-8")
     t0 = time.time()
-    r = subprocess.run([sys.executable, "-m", "solverstudio.modules.sph.own_sph",
+    from ...core import runctl                 # Stop ends it; its output is a sign of life (2026-12-13)
+    r = runctl.run([sys.executable, "-m", "solverstudio.modules.sph.own_sph",
                         os.path.join(os.path.abspath(workdir), "job.json")], cwd=ROOT, env=env, capture_output=True,
                        text=True, errors="replace", timeout=24 * 3600, creationflags=NOWIN, stdin=subprocess.DEVNULL)
     out = (r.stdout or "") + (r.stderr or "")
@@ -450,7 +451,12 @@ def compare(results, st: SphStudy):
             sp = abs(wa - wb) / max(wa, wb)
             worst = max(worst, sp / TOL["wall"])
             rows.append(("Front reaches the far wall (s)", wa, wb, sp, TOL["wall"]))
-        status = "verified" if worst <= 1 else "disagree"
+        elif np.isfinite(wa) != np.isfinite(wb):
+            # one engine's front reached the wall, the other's did not: they disagree (it was skipped; 2026-12-13)
+            worst = max(worst, 2.0)
+            rows.append(("Front reaches the far wall (s)", wa, wb, None, TOL["wall"]))
+        # nothing compared (a run shorter than 0.05 s, no front reached the wall): not cross-checked, never verified
+        status = ("verified" if worst <= 1 else "disagree") if rows else "single"
     else:
         status = "single"
     return status, rows, hist

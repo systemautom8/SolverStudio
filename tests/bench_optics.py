@@ -6,6 +6,9 @@ O1 biconvex singlet N-BK7 (n_d = 1.5168), R1 = 50, R2 = -50, t = 5 mm, EPD 10 mm
 O2 same lens: RMS spot at the paraxial focus (spherical aberration) - the two tracers must agree within 2 %.
 O3 plano-convex, flat side first, ideal glass n = 1.5, R2 = -100, t = 4: EFL = R/(n-1) = 200 mm (thin: 200; thick
    correction zero for a flat first surface: EFL = -R2/(n-1) = 200 exactly).
+O4 the O1 lens at a 10 deg field: both tracers trace that field point - the RMS spots agree within 2 % and the
+   off-axis spot is larger than the on-axis one (coma, astigmatism). Regression for 2026-12-13: Optiland traced on
+   axis whatever the field, so the comparison mixed an on-axis and an off-axis spot.
 """
 import math
 import os
@@ -40,6 +43,15 @@ def main():
         good = abs(r["efl"] - 200.0) / 200 < 1e-4
         ok &= good
         print(f"O3 {r['solver']:10s} EFL {r['efl']:.5f} (theory 200.00000)  {'PASS' if good else 'FAIL'}")
+    st4 = core.OpticsStudy(field_deg=10.0)
+    r4 = [f(st4) for f in core.SOLVERS.values()]
+    s4 = [r["rms_spot_um"] for r in r4]
+    sp4 = (max(s4) - min(s4)) / max(s4)
+    on = min(r["rms_spot_um"] for r in res)
+    good = sp4 < 0.02 and min(s4) > 1.5 * on
+    ok &= good
+    print(f"O4 10 deg field: RMS spots {', '.join(f'{r['solver']} {r['rms_spot_um']:.3f}' for r in r4)} um "
+          f"(on axis {on:.3f}), agreement {sp4 * 100:.3f} %  {'PASS' if good else 'FAIL'}")
     print("ALL PASS" if ok else "SOME FAIL")
     return 0 if ok else 1
 

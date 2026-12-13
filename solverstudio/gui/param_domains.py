@@ -2288,7 +2288,7 @@ class SphSpec(Spec):
         for r in res:
             r["name"] = r["solver"]
         rows2 = [(k, [a, b], sp, tol, None) for k, a, b, sp, tol in rows]
-        worst = [sp / tol for *_x, sp, tol in rows]
+        worst = [sp / tol for *_x, sp, tol in rows if sp is not None]      # (a one-sided wall arrival has none)
         return {"status": status, "res": res, "rows": rows2, "names": names, "notes": errs, "hist": hist,
                 "detail": ", ".join(names) + (f"; largest difference / tolerance {max(worst):.2g}" if worst else "")}
 

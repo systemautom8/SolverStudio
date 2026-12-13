@@ -25,11 +25,14 @@ from .runguard import RunGuard
 
 BASE = os.path.join(os.path.expanduser("~"), "Documents", "SolverStudio Projects")
 STATUS_COLOUR = {"verified": "#1e7d32", "same_package": "#b26a00", "disagree": "#c62828", "single": "#b26a00",
+                 "partial": "#b26a00",
                  "error": "#c62828", "standard": "#37474f"}
 STATUS_TEXT = {"verified": "VERIFIED: independent solvers agree.",
                "same_package": "CONSISTENT: two models of the same package agree (not fully independent).",
                "disagree": "UNVERIFIED: the solvers disagree - do not use this result.",
                "single": "NOT CROSS-CHECKED: only one solver gave a result.",
+               "partial": "PARTLY CROSS-CHECKED: the solvers agree where both gave a value; some results came from "
+                          "one solver only (see the table).",
                "error": "The run failed.",
                "stopped": "The run was stopped.",
                "standard": "STANDARD'S MODEL: a formula from a standard, not a simulation."}
@@ -585,6 +588,7 @@ class ParamWorkspace(QMainWindow):
         st = self.out.get("status") if self.out else None
         txt = {"verified": " - VERIFIED", "disagree": " - UNVERIFIED (solvers disagree)",
                "single": " - one solver (not cross-checked)", "same_package": " - consistent (same package)",
+               "partial": " - partly cross-checked",
                "error": " - run failed", "standard": " - the standard's model"}.get(st, "") if self.out else (
                    " (running...)" if self._job else {"stopped": " - stopped", "error": " - run failed"}.get(
                        (self.outcome or ("",))[0], " (not run)"))

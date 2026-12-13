@@ -328,7 +328,7 @@ def _wsl_job(python, script_rel, job, tag, timeout=6 * 3600):
     jp, op = os.path.join(wd, "job.json"), os.path.join(wd, "out.json")
     json.dump(job, open(jp, "w"))
     distro = wsl.distro_for("ccx") or "Ubuntu"
-    cmd = (f"cd '{wsl.path(wd)}' && {python} '{wsl.path(os.path.join(here, script_rel))}' job.json out.json "
+    cmd = (f"cd {wsl.q(wd)} && {python} {wsl.q(os.path.join(here, script_rel))} job.json out.json "
            f"> run.log 2>&1")
     r = wsl.run(distro, cmd, timeout=timeout)
     if r.returncode != 0 or not os.path.exists(op):
@@ -367,7 +367,8 @@ def _child_json(module, payload, what):
     import sys
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-    r = subprocess.run([sys.executable, "-m", module], input=json.dumps(payload), capture_output=True, text=True,
+    from ...core import runctl                 # Stop ends it; its output is a sign of life (2026-12-13)
+    r = runctl.run([sys.executable, "-m", module], input=json.dumps(payload), capture_output=True, text=True,
                        cwd=root, creationflags=flags)
     line = next((ln for ln in r.stdout.splitlines()[::-1] if ln.startswith("{")), None)
     if r.returncode != 0 or line is None:
@@ -847,7 +848,8 @@ def _own_job(job, tag="own_mc", timeout=6 * 3600):
         json.dump(job, fh)
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-    r = subprocess.run([sys.executable, "-m", "solverstudio.modules.radiation.own_mc", jp, op], cwd=root,
+    from ...core import runctl                 # Stop ends it; its output is a sign of life (2026-12-13)
+    r = runctl.run([sys.executable, "-m", "solverstudio.modules.radiation.own_mc", jp, op], cwd=root,
                        capture_output=True, text=True, errors="replace", timeout=timeout, creationflags=flags,
                        stdin=subprocess.DEVNULL)
     with open(os.path.join(wd, "run.log"), "w", encoding="utf-8", errors="replace") as fh:
@@ -1056,7 +1058,16 @@ def _mag_dir(p):
         raise ValueError("The coil needs 0 < inner radius < outer radius and a positive height")
     if job["core_r"] > 0 and job["core_h"] > 0 and job["core_r"] >= job["r1"]:
         raise ValueError("The core radius must be smaller than the coil's inner radius")
-    key = hashlib.sha1(json.dumps(job, sort_keys=True).encode()).hexdigest()[:12]
+    # the probe must lie in the meshed air (mesh.py: radius 12 x the coil's size) - outside it a solver read 0 or
+    # failed (found 2026-12-13)
+    rout = 12.0 * max(job["r2"], job["h"] / 2, job["core_h"] / 2)
+    if abs(job["z_probe"]) >= 0.9 * rout:
+        raise ValueError(f"The probe point must be within {0.9 * rout * 1000:.4g} mm of the coil centre (the "
+                         "computed air region)")
+    # the mesher's own code is part of the key: a changed mesher must not reuse an old mesh (2026-12-13)
+    here_mesh = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "magnetics", "mesh.py")
+    code = hashlib.sha1(open(here_mesh, "rb").read()).hexdigest()[:8]
+    key = hashlib.sha1((json.dumps(job, sort_keys=True) + code).encode()).hexdigest()[:12]
     wd = os.path.join(os.path.expanduser("~"), ".solverstudio_runs", f"mag_{key}")
     if not (os.path.exists(os.path.join(wd, "mesh.npz")) and os.path.exists(os.path.join(wd, "mesh.msh"))):
         os.makedirs(wd, exist_ok=True)
@@ -1072,9 +1083,18 @@ def _mag_dir(p):
     return wd
 
 
+_MAG_LOCK = __import__("threading").RLock()
+
+
 def _mag_run(p, script, out_name, component=None):
     """Run a magnetics script in the mesh folder: with the Windows solver pack's Python when the pack has
-    `component`, else with python3 in WSL."""
+    `component`, else with python3 in WSL. One at a time: two studies with the same values share the folder (Run
+    All runs studies side by side; found 2026-12-13 they rewrote each other's files)."""
+    with _MAG_LOCK:
+        return _mag_run_locked(p, script, out_name, component)
+
+
+def _mag_run_locked(p, script, out_name, component=None):
     import json
     from ...core import native, wsl
     wd = _mag_dir(p)
@@ -1088,7 +1108,7 @@ def _mag_run(p, script, out_name, component=None):
             fh.write((r.stdout or "") + (r.stderr or ""))
     else:
         distro = wsl.distro_for("ccx") or "Ubuntu"
-        r = wsl.run(distro, f"cd '{wsl.path(wd)}' && python3 '{wsl.path(os.path.join(here, 'magnetics', script))}' "
+        r = wsl.run(distro, f"cd {wsl.q(wd)} && python3 {wsl.q(os.path.join(here, 'magnetics', script))} "
                             f"job.json {out_name} > {out_name}.log 2>&1", timeout=3600)
     if r.returncode != 0 or not os.path.exists(op):
         lp = op + ".log"
@@ -1128,7 +1148,7 @@ def mag_exact(p):
         return None
     mu0 = 4e-7 * math.pi
     r1, r2, h = j["r1"], j["r2"], j["h"]
-    J = j["NI"] / ((r2 - r1) * h)
+    J = abs(j["NI"]) / ((r2 - r1) * h)      # the solvers report the field of |NI| (found 2026-12-13: sign mismatch)
 
     def B(z):
         t = 0.0
@@ -1162,6 +1182,9 @@ DOMAINS = {
         # the flame temperature is checked by two independent codes (Cantera and NASA CEA); the flame speed is
         # Cantera's alone (CEA has no flame model) and is shown as information, never as verified
         "solvers": [comb_gibbs, comb_vcs, comb_cea], "exact": comb_exact,
+        # which package each solver is: two Cantera solvers alone are one package (found 2026-12-13: with CEA off
+        # or failed they were called "verified")
+        "package": {"comb_gibbs": "Cantera", "comb_vcs": "Cantera", "comb_cea": "NASA CEA"},
         "outputs": {"Tad": ("Adiabatic flame temperature", "K", 0.001),
                     "SL": ("Laminar flame speed (Cantera only - not cross-checked)", "m/s", None)},
     },
@@ -1312,6 +1335,10 @@ def run(key, p, skip=()):
                 vs_exact.append(abs(v[0] - ex) / (max(abs(v[0]), abs(ex)) or 1) / tol)
             else:
                 unchecked += 1
+        elif len(v) >= 2 and tol and ex is not None:
+            # with an exact answer every solver is held to it too: two solvers that share a weak form can agree
+            # with each other and both be wrong (found 2026-12-13: that was only looked at with one solver)
+            vs_exact.append(max(abs(x - ex) / (max(abs(x), abs(ex)) or 1) for x in v) / tol)
         rows.append((f"{lab} [{unit}]" if unit else lab, vals, sp, tol, ex))
     if len(ok) < 2:
         # the project's rule: two independent solvers, or one solver and an exact answer for EVERY scored output
@@ -1319,8 +1346,14 @@ def run(key, p, skip=()):
             status = "verified" if max(vs_exact) <= 1 else "disagree"
         else:
             status = "single"
-    elif worst <= 1:
-        status = "same_package" if dom.get("same_package") else "verified"
-    else:
+    elif worst > 1 or (vs_exact and max(vs_exact) > 1):
         status = "disagree"
+    elif dom.get("same_package") or len({dom.get("package", {}).get(r.get("_fn"), r.get("_fn")) for r in ok}) < 2:
+        status = "same_package"
+    elif unchecked:
+        # a scored output that only one solver gave (and no exact answer) is not cross-checked: never "verified"
+        # (found 2026-12-13: a critical speed found by one rotor model, an antenna resonance crossed by one sweep)
+        status = "partial"
+    else:
+        status = "verified"
     return status, res, rows

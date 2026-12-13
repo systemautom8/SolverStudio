@@ -10,6 +10,9 @@ R3 WSL: a run's Linux processes (one in its own session via setsid, which outliv
 R4 Watchdog: a silent, idle child is stopped as hung (limit 3 s here); a child that computes without printing and a
    child that prints are not.
 R5 A stopped run refuses to start a new process (Stopped), and its worker's log calls raise Stopped.
+R6 Watchdog after a long stage: a child computes silently for 5 s and ends, then a second child computes silently -
+   it is not stopped as hung (the processor-time baseline follows the ended child down; 2026-12-13 it stayed at the
+   first child's total, so the second looked idle until it had used as much).
     python tests/check_runctl.py
 """
 import os
@@ -189,6 +192,24 @@ st, res = watched("import time\nt=time.time()\nx=0\nwhile time.time()-t<8: x+=1"
 check("R4 a child that computes without printing is not hung", st == "running", st)
 st, res = watched("import time\nfor i in range(16): print(i, flush=True); time.sleep(0.5)", 7)
 check("R4 a child that prints is not hung", st == "running", st)
+burn = "import time\nt=time.time()\nx=0\nwhile time.time()-t<{}: x+=1"
+run6 = runctl.Run("R6", "test")
+res6 = {}
+
+
+def two_stages():
+    try:
+        runctl.run([PY, "-c", burn.format(5)], capture_output=True, text=True, timeout=60)
+        res6["second"] = runctl.run([PY, "-c", burn.format(8)], capture_output=True, text=True, timeout=60).returncode
+    except runctl.Stopped as e:
+        res6["stopped"] = str(e)
+th6 = runctl.thread(two_stages, run6)
+while th6.is_alive():
+    runctl.look(run6)
+    time.sleep(0.5)
+check("R6 a silent second stage after a long first one is not hung", res6.get("second") == 0 and run6.state == "running",
+      f"{run6.state}, {res6}")
+run6.end()
 runctl.HANG_LIMITS.clear()
 runctl.HANG_LIMITS.update(old_limits)
 

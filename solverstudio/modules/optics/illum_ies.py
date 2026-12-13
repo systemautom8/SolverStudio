@@ -49,6 +49,12 @@ class Photometry:
             ph = np.where(ph > 90, 180 - ph, ph)
         elif abs(last - 180) < 1e-9:
             ph = np.where(ph > 180, 360 - ph, ph)
+        H, CD = self.h, self.cd
+        if len(H) > 1 and abs(last) > 1e-9 and abs(last - 90) > 1e-9 and abs(last - 180) > 1e-9 and last < 360 - 1e-9:
+            # full-turn data ending before 360 (e.g. 0..345): wrap back to the 0 plane rather than extrapolating the
+            # last interval (found 2026-12-13: 0..345 gave 213-219 cd at 355-359.5 where 100..200 cd belong; a falling
+            # trend went negative)
+            H, CD = np.append(H, 360.0), np.vstack([CD, CD[:1]])
         # vertical: outside the file's range the lamp gives no light
         inside = (th >= self.v[0] - 1e-9) & (th <= self.v[-1] + 1e-9)
         thc = np.clip(th, self.v[0], self.v[-1])
@@ -56,11 +62,11 @@ class Photometry:
             out = np.interp(thc, self.v, self.cd[0])
         else:
             # bilinear on the (phi, theta) grid
-            jh = np.clip(np.searchsorted(self.h, ph, side="right") - 1, 0, len(self.h) - 2)
-            h0, h1 = self.h[jh], self.h[jh + 1]
+            jh = np.clip(np.searchsorted(H, ph, side="right") - 1, 0, len(H) - 2)
+            h0, h1 = H[jh], H[jh + 1]
             t = np.where(h1 > h0, (ph - h0) / np.where(h1 > h0, h1 - h0, 1.0), 0.0)
-            a = np.array([np.interp(x, self.v, self.cd[j]) for x, j in zip(np.ravel(thc), np.ravel(jh))]).reshape(thc.shape)
-            b = np.array([np.interp(x, self.v, self.cd[j + 1]) for x, j in zip(np.ravel(thc), np.ravel(jh))]).reshape(thc.shape)
+            a = np.array([np.interp(x, self.v, CD[j]) for x, j in zip(np.ravel(thc), np.ravel(jh))]).reshape(thc.shape)
+            b = np.array([np.interp(x, self.v, CD[j + 1]) for x, j in zip(np.ravel(thc), np.ravel(jh))]).reshape(thc.shape)
             out = (1 - t) * a + t * b
         return np.where(inside, out, 0.0)
 

@@ -128,8 +128,8 @@ def main(job_path):
     if not distro:
         raise SystemExit("FEniCSx is not installed: neither the Windows solver pack nor WSL has it")
     here = wsl.path(os.getcwd())
-    cmd = (f"cd '{here}' && OMP_NUM_THREADS=4 python3 '{wsl.path(script)}' '{wsl.path(job_path)}' "
-           f"'{wsl.path(job['mesh'])}' '{wsl.path(job['out'])}' > fenicsx.log 2>&1; echo rc=$?")
+    cmd = (f"cd {__import__('shlex').quote(here)} && OMP_NUM_THREADS=4 python3 {wsl.q(script)} {wsl.q(job_path)} "
+           f"{wsl.q(job['mesh'])} {wsl.q(job['out'])} > fenicsx.log 2>&1; echo rc=$?")
     r = wsl.run(distro, cmd)
     if "rc=0" not in r.stdout:
         log = open("fenicsx.log", encoding="utf-8", errors="replace").read() if os.path.exists("fenicsx.log") else ""

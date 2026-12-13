@@ -291,7 +291,9 @@ def run(engine, study: DemStudy, workdir, threads=None):
         res.seconds = time.time() - t0
         res.threads = nt
         return res
-    distro = wsl.distro_for("liggghts")
+    # each WSL engine in the distro that has it (found 2026-12-13: Yade was run in the LIGGGHTS distro - None
+    # without LIGGGHTS, "yade: command not found" when they live in different distros)
+    distro = wsl.distro_for("liggghts" if engine == "LIGGGHTS" else "yade")
     if engine == "LIGGGHTS":
         for f in glob.glob(os.path.join(d, "dump*.txt")):
             os.remove(f)
@@ -308,13 +310,13 @@ def run(engine, study: DemStudy, workdir, threads=None):
         # several cores = MPI processes on a split box (WSL runs as root: OpenMPI must be told that is fine)
         mpi = "" if nt == 1 else (f"OMPI_ALLOW_RUN_AS_ROOT=1 OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1 "
                                   f"mpirun -np {nt} --oversubscribe ")
-        cmd = f"cd '{wsl.path(d)}' && OMP_NUM_THREADS=1 {mpi}liggghts -in in.dem > log.txt 2>&1; echo rc=$?"
+        cmd = f"cd {wsl.q(d)} && OMP_NUM_THREADS=1 {mpi}liggghts -in in.dem > log.txt 2>&1; echo rc=$?"
     else:
         with open(os.path.join(d, "run.py"), "w") as fh:
             fh.write(YADE.format(E=E, nu=study.poisson, rho=study.density, mu=study.friction, e=study.restitution,
                                  ew=study.e_wall(), muw=study.mu_wall(),
                                  dt=dt, g=g, gx=gd[0], gy=gd[1], gz=gd[2], every=every, frames=frames))
-        cmd = f"cd '{wsl.path(d)}' && yade -n -j {nt} -x run.py > log.txt 2>&1; echo rc=$?"
+        cmd = f"cd {wsl.q(d)} && yade -n -j {nt} -x run.py > log.txt 2>&1; echo rc=$?"
     r = wsl.run(distro, cmd)
     if "rc=0" not in r.stdout:
         raise RuntimeError(f"{engine} failed:\n" + open(os.path.join(d, "log.txt"), errors="replace").read()[-2000:])

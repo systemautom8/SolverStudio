@@ -12,6 +12,12 @@ S4 ImpactStudio's "ramp" reaches full value at the end of the run (it ended 0.67
 S5 a flow / impact cross-check with no value from both solvers is "unsupported", not "verified".
 S6 published Johnson-Cook sets apply only to unchanged library materials (edits are used as entered).
 S7 a project on a network share is refused with a plain message (no IndexError) for OpenFOAM in WSL.
+S8 IES lamp data over 0..345 deg wraps back to the 0 plane at 345..360 (it was extrapolated, 213-219 cd).
+S9 lead photoelectric cross section at 50 keV leaves out the K shell (edge 88 keV) - it was clamped in (4479 b).
+S10 domain verdicts: two Cantera solvers alone are "same_package"; a lone value with no exact answer among two
+    solvers makes it "partial"; two solvers that agree but miss the exact answer "disagree".
+S11 the coil's exact field uses |NI| as the solvers do (a negative NI gave the opposite sign).
+S12 a free-surface comparison with nothing to compare is "single", not "verified".
 """
 import glob
 import os
@@ -170,6 +176,91 @@ def s7():
     check("S7 network-share project refused in plain words", good)
 
 
+def s8():
+    from solverstudio.modules.optics.illum_ies import Photometry
+    P = Photometry(np.array([0.0, 90.0]), np.array([0, 90, 180, 270, 345.0]),
+                   np.array([[100, 100], [100, 100], [100, 100], [100, 100], [200, 200]], float), 1000, 1, 1)
+    v = P.intensity(np.array([45.0, 45.0]), np.array([355.0, 359.5]))
+    check("S8 IES 0..345: 355 / 359.5 deg between 200 and 100 cd",
+          np.allclose(v, [200 - 100 * 10 / 15, 200 - 100 * 14.5 / 15]), str(np.round(v, 2)))
+
+
+def s9():
+    from solverstudio.modules.radiation import endf_data as E
+    path = E.default_library()
+    if not path:
+        print("SKIP  S9 (no ENDF/B-VIII.0 data on this PC)")
+        return
+    L = E.Library(path)
+    a = L.photon_parts("Pb", 50e3)["photoelectric"]
+    lo, hi = L.photon_parts("Pb", 87e3)["photoelectric"], L.photon_parts("Pb", 89e3)["photoelectric"]
+    check("S9 Pb photoelectric at 50 keV without the K shell, jump at the K edge", 2000 < a < 3000 and hi > 4 * lo,
+          f"50 keV {a:.1f} b, 87 keV {lo:.1f} b, 89 keV {hi:.1f} b")
+
+
+def s10():
+    from solverstudio.modules.systems import domains as D
+    dom = D.DOMAINS["combustion"]
+    saved = dom["solvers"], dom["exact"]
+
+    def comb_gibbs(p):
+        return {"name": "gibbs", "Tad": 2225.0}
+
+    def comb_vcs(p):
+        return {"name": "vcs", "Tad": 2225.5}
+
+    def comb_cea(p):
+        return {"name": "cea", "Tad": 2226.0}
+    try:
+        dom["exact"] = lambda p: None
+        dom["solvers"] = [comb_gibbs, comb_vcs]
+        st = D.run("combustion", D.defaults("combustion"))[0]
+        check("S10 two Cantera solvers alone: same_package", st == "same_package", st)
+        dom["solvers"] = [comb_gibbs, comb_vcs, comb_cea]
+        st = D.run("combustion", D.defaults("combustion"))[0]
+        check("S10 Cantera + NASA CEA agreeing: verified", st == "verified", st)
+        dom["exact"] = lambda p: {"Tad": 2400.0}
+        st = D.run("combustion", D.defaults("combustion"))[0]
+        check("S10 solvers agree but miss the exact answer: disagree", st == "disagree", st)
+    finally:
+        dom["solvers"], dom["exact"] = saved
+    rot = D.DOMAINS["rotor"]
+    saved = rot["solvers"], rot["exact"]
+
+    def a(p):
+        return {"name": "a", "f1": 39.64, "f2": 158.57, "Nc1": 2400.0}
+
+    def b(p):
+        return {"name": "b", "f1": 39.64, "f2": 158.57}
+    try:
+        rot["solvers"], rot["exact"] = [a, b], (lambda p: None)
+        st = D.run("rotor", D.defaults("rotor"))[0]
+        check("S10 a critical speed from one of two solvers: partial", st == "partial", st)
+    finally:
+        rot["solvers"], rot["exact"] = saved
+
+
+def s11():
+    from solverstudio.modules.systems import domains as D
+    p = dict(D.defaults("magnetics"), NI=-1000.0)
+    q = dict(D.defaults("magnetics"), NI=1000.0)
+    check("S11 coil exact field with NI < 0 = that of |NI|", D.mag_exact(p)["B0"] == D.mag_exact(q)["B0"] > 0,
+          f"{D.mag_exact(p)['B0']:.4f} mT")
+
+
+def s12():
+    from solverstudio.modules.sph import core as sc
+    st = sc.SphStudy(tf=0.04)
+    r = [{"solver": n, "t": np.array([0.0, 0.02, 0.04])} for n in ("A", "B")]
+    orig = sc.front_history
+    sc.front_history = lambda res, st_, relative=True: np.array([1.0, 1.01, 1.02])
+    try:
+        status = sc.compare(r, st)[0]
+    finally:
+        sc.front_history = orig
+    check("S12 free surface, nothing to compare: single", status == "single", status)
+
+
 if __name__ == "__main__":
     s1()
     s2()
@@ -178,5 +269,10 @@ if __name__ == "__main__":
     s5()
     s6()
     s7()
+    s8()
+    s9()
+    s10()
+    s11()
+    s12()
     print("ALL PASS" if ok else "SOME FAIL")
     sys.exit(0 if ok else 1)

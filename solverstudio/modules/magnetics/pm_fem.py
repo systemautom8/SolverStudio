@@ -49,7 +49,13 @@ def build_mesh(job):
     tetrahedra, magnet flag per tetrahedron, outer boundary triangles."""
     import gmsh
     s = magnet_size(job)
-    R = 6.0 * s
+    # the air sphere holds every point the field is asked at (found 2026-12-13: a 5 x 2 mm magnet with the default
+    # 50 mm axis range asked for points outside it and the FEM failed)
+    za = [abs(float(z)) for z in (job.get("z_axis") or [])]
+    gr = job.get("grid") or {}
+    far = max([job["t"] / 2 + max(za, default=0.0)] + [abs(float(v)) for k in ("x", "z") for v in gr.get(k, [])]
+              + [0.0])
+    R = max(6.0 * s, 1.25 * far)
     lev = int(job.get("level", 2))
     h_mag = min(smallest_feature(job) / {1: 4.0, 2: 7.0, 3: 11.0}[lev], s / {1: 8.0, 2: 14.0, 3: 22.0}[lev])
     gmsh.initialize(interruptible=False)

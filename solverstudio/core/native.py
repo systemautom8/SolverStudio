@@ -182,9 +182,15 @@ def env(extra=None) -> dict:
 
 
 def run(args, cwd=None, timeout=None, extra_env=None, **kw):
-    """subprocess.run of a program of the pack (no console window); returns the CompletedProcess."""
-    return subprocess.run(args, cwd=cwd, env=env(extra_env), capture_output=True, text=True, errors="replace",
-                          timeout=timeout, creationflags=NOWIN, stdin=subprocess.DEVNULL, **kw)
+    """Run a program of the pack (no console window); returns the CompletedProcess. Through core.runctl: inside a
+    run the process belongs to it - Stop ends its tree, its output and processor time are the watchdog's signs of
+    life (found 2026-12-13: subprocess.run here was invisible to both). Output decoded as UTF-8 (the pack's Python
+    is told PYTHONIOENCODING=utf-8)."""
+    from . import runctl
+    kw.setdefault("encoding", "utf-8")
+    kw.setdefault("errors", "replace")
+    return runctl.run(args, cwd=cwd, env=env(extra_env), capture_output=True, text=True, timeout=timeout,
+                      creationflags=NOWIN, stdin=subprocess.DEVNULL, **kw)
 
 
 def run_python(script, args=(), cwd=None, timeout=None, extra_env=None):

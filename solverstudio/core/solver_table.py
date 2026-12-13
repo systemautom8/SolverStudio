@@ -117,7 +117,9 @@ def rows():
         except Exception:  # noqa: BLE001
             pass
     add("OpenFOAM", "Flow (meshing and solving); fluid-structure coupling", of)
-    add("LAMMPS", "Granular (DEM); with Kratos DEM the pair without WSL", _where("lammps"))
+    from ..modules.dem.run_dem import lammps_exe     # the same lookup the Granular study uses (2026-12-13)
+    add("LAMMPS", "Granular (DEM); with Kratos DEM the pair without WSL",
+        _where("lammps") if native.has("lammps") or not lammps_exe() else PACK)
     add("Kratos DEMApplication", "Granular (DEM)", _where("kratos_dem"))
     add("LIGGGHTS", "Granular (DEM)", _where(None, "liggghts"))
     add("Yade", "Granular (DEM)", _where(None, "yade"))

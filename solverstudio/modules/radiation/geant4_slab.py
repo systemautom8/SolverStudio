@@ -146,6 +146,10 @@ class Stack(G4UserStackingAction):
             return (G4ClassificationOfNewTrack.fUrgent if d == DEF and track.GetParentID() == 0
                     else G4ClassificationOfNewTrack.fKill)
         if d == DEF:
+            if PART == "photon" and track.GetKineticEnergy() < CUT * MeV:
+                # born below the cut (Fe K-alpha 6.4 keV, Pb M lines): never transported, as OpenMC and own_mc never
+                # make it (found 2026-12-13: it was stepped once and scored before being stopped)
+                return G4ClassificationOfNewTrack.fKill
             return G4ClassificationOfNewTrack.fUrgent
         if PART == "photon" and d == POSITRON:
             # as OpenMC's local deposition: the positron annihilates where it is born - with no kinetic energy it

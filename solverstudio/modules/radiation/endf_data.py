@@ -126,6 +126,9 @@ class Library:
             for sh in g["subshells"].values():
                 ds = sh["xs"]
                 thr = int(ds.attrs.get("threshold_idx", 0))
+                if thr > 0 and e_ev < E[thr]:
+                    continue                  # below this subshell's edge it has no cross section (as OpenMC's
+                    #                           transport and own_mc; found 2026-12-13: clamped to its edge value)
                 part["photoelectric"] += _loglog(E[thr:thr + len(ds)], ds[()], e_ev)
             for k in ("pair_production_electron", "pair_production_nuclear"):
                 if k in g:

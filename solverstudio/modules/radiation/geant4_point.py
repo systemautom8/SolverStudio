@@ -119,6 +119,8 @@ class Stack(G4UserStackingAction):
     def ClassifyNewTrack(self, track):
         d = track.GetDefinition()
         if d == GAMMA:
+            if track.GetKineticEnergy() < CUT * MeV:    # born below the cut: never transported (as OpenMC / own_mc)
+                return G4ClassificationOfNewTrack.fKill
             return G4ClassificationOfNewTrack.fUrgent
         if d == POSITRON:            # as OpenMC: annihilates where it is born (at rest: two 0.511 MeV photons)
             track.SetKineticEnergy(0.0)

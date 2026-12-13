@@ -39,9 +39,11 @@ def build(job, outdir):
         c = occ.getCenterOfMass(2, t)
         return x0 < c[0] < x1 and y0 < c[1] < y1
     s_coil = [t for t in surf if inside(t, r1, r2, -h / 2, h / 2) and abs(occ.getMass(2, t) - (r2 - r1) * h) < 1e-9 * max((r2 - r1) * h, 1e-12) + 1e-15]
-    s_core = [t for t in surf if rc > 0 and inside(t, 0, rc, -hc / 2, hc / 2) and abs(occ.getMass(2, t) - rc * hc) < 1e-6 * rc * hc]
+    s_core = [t for t in surf if rc > 0 and hc > 0 and inside(t, 0, rc, -hc / 2, hc / 2) and abs(occ.getMass(2, t) - rc * hc) < 1e-6 * rc * hc]
     s_air = [t for t in surf if t not in s_coil and t not in s_core]
-    if len(s_coil) != 1 or (rc > 0 and len(s_core) != 1):
+    # (an iron core needs both a radius and a length - "radius or length 0 = air core"; found 2026-12-13: a radius
+    # with length 0 failed here)
+    if len(s_coil) != 1 or (rc > 0 and hc > 0 and len(s_core) != 1):
         raise SystemExit(f"region detection failed: coil {s_coil}, core {s_core} (do the coil and core overlap?)")
     gmsh.model.addPhysicalGroup(2, s_core, 1) if s_core else None
     gmsh.model.addPhysicalGroup(2, s_coil, 2)

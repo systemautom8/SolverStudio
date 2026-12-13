@@ -21,6 +21,10 @@ Physics (sources in docs/research_no_wsl_radiation.md):
                 0.511 MeV photons back to back in an isotropic direction (as OpenMC's local deposition and this study's
                 Geant4 runs)
   photons below the cut (10 keV) are stopped; electrons are not followed (no bremsstrahlung), as in the other codes.
+  Known difference from OpenMC and Geant4 Livermore (both have it): incoherent scattering here has no Doppler
+  broadening and leaves no shell vacancy, so it makes no fluorescence - a small shift in the scattered / total dose
+  and buildup in high-Z shields (e.g. lead K x-rays after Compton ionisation), inside the study's tolerances on the
+  benchmarks (tests/bench_radiation_own_mc.py); noted 2026-12-13.
 Tallies (track-length and surface-crossing estimates, per source photon), as the OpenMC scripts:
   beam   uncollided / scattered photons leaving the back face of the last layer, mean path inside the slab, the
          fluence on a thin x-z plane through the beam (a regular mesh one cell thick in y), the tracks of the first

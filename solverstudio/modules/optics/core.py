@@ -59,7 +59,10 @@ def run_optiland(st: OpticsStudy, n_rings=12):
     efl = float(L.paraxial.f2())
     L.image_solve()                                     # image plane at the paraxial focus
     bfl = float(L.surfaces[len(st.surfaces)].thickness)
-    # real rays over the pupil (uniform rings), on axis
+    # real rays over the pupil (uniform rings) at the study's field angle - the same field point ray-optics traces
+    # (found 2026-12-13: Optiland traced on axis, ray-optics at field_deg, so an off-axis spot was compared with an
+    # on-axis one). Normalised field: the only field is field_deg, so Hy = 1 there (0 on axis).
+    Hy = 1.0 if abs(st.field_deg) > 0 else 0.0
     hy, hx = [], []
     for k in range(1, n_rings + 1):
         rr = k / n_rings
@@ -69,13 +72,13 @@ def run_optiland(st: OpticsStudy, n_rings=12):
             hx.append(rr * math.cos(a))
             hy.append(rr * math.sin(a))
     hx, hy = np.array([0.0] + hx), np.array([0.0] + hy)
-    L.trace_generic(Hx=0.0, Hy=0.0, Px=hx, Py=hy, wavelength=st.wavelength_nm / 1000.0)
+    L.trace_generic(Hx=0.0, Hy=Hy, Px=hx, Py=hy, wavelength=st.wavelength_nm / 1000.0)
     x = np.asarray(L.surface_group.x[-1]).ravel()
     y = np.asarray(L.surface_group.y[-1]).ravel()
     rms = float(np.sqrt(np.mean((x - x.mean()) ** 2 + (y - y.mean()) ** 2)))
     # meridional fan for the plot
     py = np.linspace(-1, 1, 11)
-    L.trace_generic(Hx=0.0, Hy=0.0, Px=np.zeros_like(py), Py=py, wavelength=st.wavelength_nm / 1000.0)
+    L.trace_generic(Hx=0.0, Hy=Hy, Px=np.zeros_like(py), Py=py, wavelength=st.wavelength_nm / 1000.0)
     zs = np.asarray(L.surface_group.z)[1:]
     ys = np.asarray(L.surface_group.y)[1:]
     return {"solver": "Optiland", "efl": efl, "bfl": bfl, "rms_spot_um": rms * 1000.0, "fan_z": zs, "fan_y": ys}

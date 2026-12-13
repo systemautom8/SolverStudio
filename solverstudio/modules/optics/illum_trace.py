@@ -465,7 +465,7 @@ def _trace_all(nphot, seed, nchunks, w0, V0, E1, E2, N, kind, refl, nglass, face
                     s_ies, ies_cdf, ies_nc, ies_ce, ies_pe, s_frame, t_kind, tcell)
             for k in range(ntgt):
                 tsq[c, k] += tsum[k] * tsum[k]
-    return (bins.sum(axis=0), bins2.sum(axis=0), fabs.sum(axis=0), tsq.sum(axis=0), out.sum(axis=0),
+    return (bins.sum(axis=0), bins, fabs.sum(axis=0), tsq.sum(axis=0), out.sum(axis=0),
             binsX.sum(axis=0), binsZ.sum(axis=0), txyz)
 
 
@@ -546,7 +546,13 @@ def run(scene, nphot=2_000_000, seed=1, record_paths=300, log=None, polarized=Fa
             a["sell"],
             a["s_ies"], a["ies_cdf"], int(a["ies_nc"]), a["ies_ce"], a["ies_pe"], a["s_frame"], a["t_kind"],
             a["tcell"])
-    bins, bins2, fabs, tsq, out, bX, bZ, txyz = _trace_all(int(nphot), int(seed), int(nchunks), float(w0), *args)
+    bins, chunk_bins, fabs, tsq, out, bX, bZ, txyz = _trace_all(int(nphot), int(seed), int(nchunks), float(w0), *args)
+    # the map's standard error from the spread of the independent chunks (batch means): a photon that lands in the
+    # same cell twice (diffuse bounces in a room) counts once per batch - summing w^2 per hit made the error look
+    # smaller than it is (found 2026-12-13). Handed on as the equivalent second moment (se^2 + b^2 / n).
+    nb = chunk_bins.shape[0]
+    se2 = nb / max(nb - 1, 1) * ((chunk_bins - bins / nb) ** 2).sum(axis=0)
+    bins2 = se2 + bins * bins / nphot
     paths, npath = (np.zeros((0, 1, 4)), np.zeros(0, np.int64))
     if record_paths:
         paths, npath = _trace_paths(int(record_paths), int(nphot), int(seed), float(w0), *args, 40)

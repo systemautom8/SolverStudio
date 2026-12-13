@@ -170,7 +170,9 @@ class Run:
                 continue
         with self._lock:
             for p in live:
-                self._seen.setdefault(p.pid, p)
+                old = self._seen.get(p.pid)
+                if old is None or not _alive(old):       # a reused PID: the live process replaces the ended one
+                    self._seen[p.pid] = p
             return [p for p in self._seen.values() if _alive(p)]
 
     def cpu_seconds(self):
@@ -242,6 +244,10 @@ class Run:
         for d in sorted(self.distros | distros_of(self.tag)):
             kill_wsl_tag(d, self.tag)
         self._kill_windows()                 # anything a cancel started meanwhile
+        for d in sorted(self.distros | distros_of(self.tag)):
+            # again: a wsl.exe that passed its stop check just before Stop may have noted its distro only now
+            # (found 2026-12-13: its Linux child could survive the first pass)
+            kill_wsl_tag(d, self.tag)
         _forget(self.tag)
         with _active_lock:
             _stopping.discard(self)
@@ -475,7 +481,9 @@ def popen(args, run=None, **kw):
 def _decode(b, text, encoding, errors):
     if b is None or not text:
         return b
-    s = b.decode(encoding or locale.getpreferredencoding(False), errors or "strict")
+    # (errors="replace" by default: a program printing UTF-8 - Gmsh with a CAD path like "Łożysko.step" - must not
+    # turn a finished run into a UnicodeDecodeError; found 2026-12-13)
+    s = b.decode(encoding or locale.getpreferredencoding(False), errors or "replace")
     return s.replace("\r\n", "\n").replace("\r", "\n")
 
 
@@ -611,6 +619,11 @@ def look(r, now=None):
         return
     now = now or time.time()
     cpu = r.cpu_seconds()                    # keeps the descendant snapshots fresh as well
+    if cpu < r._cpu:
+        # a process that had used processor time has ended (the total counts live processes only): the baseline
+        # follows it down, so the next stage's own computing counts again (found 2026-12-13: a quiet stage after a
+        # long one stayed below the old total and was stopped as hung)
+        r._cpu = cpu
     if cpu > r._cpu + 0.5:                    # its Windows processes are computing (quietly)
         r._cpu = cpu
         r.touch()
@@ -632,6 +645,9 @@ def look(r, now=None):
                 known = True
         if not known:                         # the question itself failed: no evidence either way, ask later
             return
+        if r._wsl_cpu is not None and tot < r._wsl_cpu:      # an earlier Linux process ended (as above)
+            r._wsl_cpu = tot
+            return                            # measure the new baseline's progress at the next look
         if r._wsl_cpu is not None and tot > r._wsl_cpu + 1:
             r._wsl_cpu = tot
             r.touch()

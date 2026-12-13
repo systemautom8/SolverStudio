@@ -139,6 +139,13 @@ def path(win_path):
     return f"/mnt/{drive[0].lower()}" + rest.replace("\\", "/")
 
 
+def q(win_path):
+    """The WSL path of a Windows path, quoted for a bash command line (a name such as C:\\Users\\O'Neil broke every
+    '...'-quoted path; 2026-12-13)."""
+    import shlex
+    return shlex.quote(path(win_path))
+
+
 def nproc(distro):
     if disabled():
         return max(1, os.cpu_count() or 2)
@@ -157,8 +164,9 @@ def native_run(distro, here, command, inputs=("job.inp",), timeout=None):
     the inputs are copied to ~/.solverstudio_tmp/<random>, the job runs there, and the results come back.
     `here` is the WSL path of the Windows folder. The scratch folder is always removed.
     """
-    cp_in = " ".join(f"'{here}/{f}'" for f in inputs)
+    import shlex
+    cp_in = " ".join(shlex.quote(f"{here}/{f}") for f in inputs)
     script = (f"t=$(mktemp -d \"$HOME/.solverstudio_tmp.XXXXXXXX\") || exit 97; "
               f"cp {cp_in} \"$t/\" && cd \"$t\" && {{ {command}; }}; "
-              f"cp -f \"$t\"/* '{here}/' 2>/dev/null; cd /; rm -rf \"$t\"")
+              f"cp -f \"$t\"/* {shlex.quote(here + '/')} 2>/dev/null; cd /; rm -rf \"$t\"")
     return run(distro, script, timeout=timeout)
