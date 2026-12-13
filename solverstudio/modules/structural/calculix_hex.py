@@ -66,6 +66,23 @@ def _n8(x, y):
     return N, d
 
 
+def body_load_nodal(X20, rho, g):
+    """Consistent nodal forces of a body force rho g on 20-node bricks (3 x 3 x 3 Gauss on the 20-node geometry, as
+    the element integrates): (K, 20, 3)."""
+    h = 1e-6
+    out = np.zeros(X20.shape[:2] + (3,))
+    for gx, wx in _G3:
+        for gy, wy in _G3:
+            for gz, wz in _G3:
+                p = np.array([gx, gy, gz])
+                N = n20(p)
+                dN = np.stack([(n20(p + h * e) - n20(p - h * e)) / (2 * h) for e in np.eye(3)], axis=1)   # (20, 3)
+                J = np.einsum("kai,aj->kij", X20, dN)
+                det = np.abs(np.linalg.det(J))
+                out += (wx * wy * wz * det)[:, None, None] * N[None, :, None] * (rho * g)[None, None, :]
+    return out
+
+
 def face_integrals(mesh, faces):
     """For the boundary quads of `faces`: 8-node connectivity (K, 8), per-node area weights (K, 8) and per-node
     integrals of N * outward-area-vector (K, 8, 3). Sum of the weights = face area."""
@@ -171,12 +188,14 @@ def run(st, mesh, out):
         if st.fixtures:
             nset("FALL", np.unique(np.concatenate([mesh.face_all_nodes(fx.faces) for fx in st.fixtures])))
         nf = np.zeros((len(P), 3))
+        fg = np.zeros((len(P), 3))                        # consistent nodal self-weight (for the reaction only)
         dl = []
         for ld in st.loads:
             if ld.kind == "gravity":
                 d = np.asarray(ld.direction, float)
                 d = d / np.linalg.norm(d)
                 dl.append(f"EALL, GRAV, {ld.value * 1000.0:.9e}, {d[0]:.9e}, {d[1]:.9e}, {d[2]:.9e}")
+                np.add.at(fg, H20, body_load_nodal(P[H20], rho, d * ld.value * 1000.0))
                 continue
             q8, w, nv = face_integrals(mesh, ld.faces)
             if ld.kind == "force":
@@ -217,6 +236,12 @@ def run(st, mesh, out):
     hm = np.zeros((nmax, 3), bool)
     hm[cid[used] - 1] = held[used]
     res = parse_dat("job.dat", nmax, hm)
+    if not thermal and st.type == "static" and "reaction" in res:
+        # CalculiX's RF at a held dof is the internal force only: loads lumped onto held nodes (self-weight, a face
+        # load meeting a fixed edge) reach the support without appearing in RF (as run_calculix._load_on_held;
+        # found 2026-12-13: -0.42 % under gravity on the X1 beam)
+        corr = ((nf + fg) * held).sum(axis=0)
+        res["reaction"] = np.asarray(res["reaction"], float) - corr
     ver = re.search(r"Version\s+(\S+)", log)
     result = {"solver": f"CalculiX C3D20 ({ver.group(1) if ver else '2.x'})", "nodes": P}
     # the 7 extra nodes of each 27-node brick: serendipity interpolation from its 20 nodes

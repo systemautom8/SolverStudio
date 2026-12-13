@@ -106,7 +106,7 @@ def _load_on_held(st, mesh, held, nf):
     Consistent nodal forces: 6-node face - a third of the face load on each mid-side node, none on the corners;
     3-node face - a third on each corner; 10-node tetrahedron body force - corners -1/20, mid-side nodes 1/5 of the
     element's weight; 4-node - a quarter each. `nf` holds the nodal forces of the "force" loads (already built)."""
-    if getattr(mesh, "is_hex", False) or st.type != "static":
+    if getattr(mesh, "is_hex", False) or st.type not in ("static", "contact"):
         return None                                  # tetrahedra, linear static only (the case the verdict compares)
     P = mesh.nodes
     quad = mesh.quadratic
@@ -932,7 +932,7 @@ def main(job_path):
     res["nodes"] = mesh.nodes
     if st.type == "contact":
         res["notes"] = np.array(["CalculiX surface-to-surface penalty contact (linear pressure-overclosure)."])
-    if st.type == "static":
+    if st.type in ("static", "contact"):
         corr = HELD.get("load")
         if corr is not None and "reaction" in res and np.abs(corr).sum() > 0:
             res["reaction"] = np.asarray(res["reaction"], float) - corr
@@ -941,6 +941,9 @@ def main(job_path):
                                      f"RF leaves out: {np.linalg.norm(corr):.4g} N here)."])
         else:
             res["notes"] = np.array(["CalculiX reaction = sum of RF over the held directions of the fixture nodes."])
+        if st.type == "contact":
+            res["notes"] = np.array(["CalculiX surface-to-surface penalty contact (linear pressure-overclosure). " +
+                                     str(res["notes"][0])])
     if st.type == "creep":
         fr, ft = parse_frd_history("job.frd", len(mesh.nodes))
         if not len(fr):

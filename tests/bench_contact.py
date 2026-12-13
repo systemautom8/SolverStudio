@@ -5,6 +5,9 @@ C1 two 10 x 10 x 10 mm blocks stacked (non-matching meshes), lower nu = 0.3, upp
    uniaxial stress: top settles 2 x sigma L / E = 1.0e-3 mm, lateral u_x(+5) = nu sigma L / E -> 1.5e-4 mm
    (lower), 0 (upper). A bonded interface would make the upper block bulge - so u_x of the upper block checks
    that the interface really slides. Tolerance 2 % (penalty penetration / mesh).
+C3 the same stack under its own weight only (g = 1e5 m/s^2 along -z, rho 7850): uniaxial sigma(z) = rho g (2L - z),
+   top settles rho g (2L)^2 / 2E = 7.85e-4 mm, base reaction rho g 2L A = 1570 N. Regression for 2026-12-13: Kratos
+   contact dropped gravity loads (solved with no load).
 """
 import os
 import sys
@@ -50,6 +53,36 @@ def c1():
               f"  {'PASS' if good else 'FAIL'}")
     status = solvers.verdict(st, res)[0] if len(res) >= 2 else "single"
     print("C1 verdict", status, [r.solver for r in res])
+    return ok and status == "verified"
+
+
+def c3():
+    ok = True
+    g = {"kind": "parts", "path": "", "scale_to_mm": 1.0, "dims": {"parts": [
+        {"kind": "box", "p0": [-5, -5, 0], "size": [10, 10, 10]}, {"kind": "box", "p0": [-5, -5, 10], "size": [10, 10, 10]}]}}
+    m = mesher.run_mesher(g, "mesh", 1.5, 0.5, os.path.join(OUT, "stack"))
+    b1, b2 = m.bodies
+    f = lambda p, b: m.find_face(p, body=b)
+    rho_g = 7850e-12 * 1e5 * 1e3                     # t/mm^3 x mm/s^2 = N/mm^3
+    top_ex, R_ex = rho_g * 20.0 ** 2 / (2 * 200e3), rho_g * 20.0 * 100.0
+    st = model.StructStudy(type="contact", material=mat(0.3), body_materials={str(b2): mat(0.0)},
+                           fixtures=[model.Fixture("fix_z", [f([0, 0, 0], b1)]),
+                                     model.Fixture("fix_x", [f([-5, 0, 5], b1), f([-5, 0, 15], b2)]),
+                                     model.Fixture("fix_y", [f([0, -5, 5], b1), f([0, -5, 15], b2)])],
+                           loads=[model.Load("gravity", [], 1e5, [0, 0, -1])],
+                           contact_pairs=[{"slave": [f([0, 0, 10], b2)], "master": [f([0, 0, 10], b1)]}])
+    res = []
+    for name in solvers.available_for(st):
+        r = solvers.run(name, st, m, os.path.join(OUT, f"C3_{name}"))
+        top = -r.disp[m.face_nodes([f([0, 0, 20], b2)]), 2].mean()
+        R = abs(r.reaction[2]) if r.reaction is not None else 0.0
+        good = abs(top / top_ex - 1) < 0.02 and abs(R / R_ex - 1) < 0.02
+        ok &= good
+        res.append(r)
+        print(f"C3 {name:10s} top settles {top:.5e} mm (exact {top_ex:.5e}), base reaction {R:.2f} N (exact {R_ex:.2f})"
+              f"  {'PASS' if good else 'FAIL'}")
+    status = solvers.verdict(st, res)[0] if len(res) >= 2 else "single"
+    print("C3 verdict", status, [r.solver for r in res])
     return ok and status == "verified"
 
 
@@ -132,5 +165,6 @@ def c2():
 if __name__ == "__main__":
     ok = c1()
     ok &= c2()
+    ok &= c3()
     print("ALL PASS" if ok else "SOME FAIL")
     sys.exit(0 if ok else 1)

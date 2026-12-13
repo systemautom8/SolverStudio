@@ -115,6 +115,14 @@ def run(st, mesh, out):
                       "Parameters": {"model_part_name": f"Structure.LOAD_{i}", "variable_name": "SURFACE_LOAD",
                                      "modulus": f"{mag:.12e}*t", "direction": [float(x) for x in d],
                                      "interval": [0.0, "End"]}})
+    for ld in st.loads:                       # self-weight, ramped with the other loads (found 2026-12-13: dropped)
+        if ld.kind == "gravity":
+            g = np.asarray(ld.direction, float)
+            g = g / np.linalg.norm(g) * ld.value * 1000.0          # m/s^2 -> mm/s^2
+            loads.append({"python_module": "assign_vector_variable_process", "kratos_module": "KratosMultiphysics",
+                          "Parameters": {"model_part_name": "Structure", "variable_name": "VOLUME_ACCELERATION",
+                                         "constrained": [False] * 3, "value": [f"{float(x):.12e}*t" for x in g],
+                                         "interval": [0.0, "End"]}})
     mortar = "ALMContactFrictional" if st.friction > 0 else "ALMContactFrictionless"
     cps = []
     for i in range(len(st.contact_pairs)):

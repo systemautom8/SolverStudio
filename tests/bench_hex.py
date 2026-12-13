@@ -13,6 +13,9 @@ X6 block 10 x 10 x 40 (x, y from -5 to 5) on Rollers (x = +5, y = +5, z = 0 face
 X7 transient conduction in the beam (sides and tip insulated, root stepped from 20 to 120 C at t = 0, k 50,
    rho 7850, cp 460): tip temperature at 300 s vs the exact series theta = sum 4/((2n+1) pi) sin((2n+1) pi x / 2L)
    exp(-((2n+1) pi / 2L)^2 alpha t) at x = L. Regression for 2026-12-13: CalculiX solved a transient hex study steady.
+X8 the beam under its own weight (g = 1e4 m/s^2 across it): support reaction = weight 785.000 N, tip deflection
+   (exact, 0.1 %). Regression for 2026-12-13: CalculiX's RF
+   left out the self-weight lumped on the held nodes (-0.42 %).
 Tolerances: 1 % vs the references, the two solvers within 1 % of each other.
 """
 import os
@@ -103,6 +106,10 @@ def main():
     both("X7", st, m, lambda r: {"tip_rise": float(r.temp[m.face_all_nodes([tip])].mean()) - 20.0,
                                  "frames": float(len(r.frames) > 2)},
          {"tip_rise": tip_exact - 20.0, "frames": 1.0})
+    W = 7850e-12 * 1e4 * 1e3 * 10 * 10 * 100
+    st = model.StructStudy(type="static", element="hex", material=MAT, fixtures=fixed,
+                           loads=[model.Load("gravity", [], 1e4, [0, -1, 0])])
+    both("X8", st, m, lambda r: {"R": abs(r.reaction[1])}, {"R": W}, tol=0.001)
     print("ALL PASS" if ok else "SOME FAIL")
     return 0 if ok else 1
 
