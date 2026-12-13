@@ -249,7 +249,9 @@ class MainWindow(QMainWindow):
         a.triggered.connect(lambda: self.mass_properties())
         t.addAction(a)
         h = self.menuBar().addMenu("&Help")
-        h.addAction(QAction("Solvers and verification status", self, triggered=self.solver_status))
+        # through a lambda: 'triggered' hands its 'checked' flag (False) to a slot that takes an argument, which
+        # solver_status would read as show=False - the menu item then built the dialog and never showed it
+        h.addAction(QAction("Solvers and verification status", self, triggered=lambda: self.solver_status()))
         h.addAction(QAction("Install the solver pack (Linux solvers)...", self,
                             triggered=lambda: self.solver_pack(ask=True)))
         h.addAction(QAction("About", self, triggered=lambda: QMessageBox.about(
@@ -455,7 +457,14 @@ class MainWindow(QMainWindow):
             self._discard_window(w)
             return
         from flowstudio import foam as _foam
-        if _foam.esi_env(_foam.find_install()):
+        _inst = _foam.find_install()
+        if _inst and _inst.get("native"):
+            wrap = Banner(w, "Flow: meshed and solved by OpenFOAM v2412 for Windows (Windows solver pack, one process) "
+                             "+ SU2 cross-check. Benchmarks on this build: pipe -0.5 %, power-law pipe -0.4 %, sphere "
+                             "drag Re 100 +3.7 %, lid-driven cavity Re 100 within 0.005 of Ghia. Parallel runs need "
+                             "Microsoft MPI (administrator): large studies take 8-10 times as long as in WSL. Trust "
+                             "results marked VERIFIED.", "#2e7d32")
+        elif _foam.esi_env(_inst):
             wrap = Banner(w, "Flow: solved by OpenFOAM v2412 (mesh by OpenFOAM 13 snappyHexMesh) + SU2 cross-check. "
                              "Benchmarks on this solver: pipe -0.2 %, power-law pipe -0.3 %, sphere drag Re 100 +3 %, "
                              "lid-driven cavity Re 100 within 0.005 of Ghia. Trust results marked VERIFIED.", "#2e7d32")
@@ -566,7 +575,7 @@ class MainWindow(QMainWindow):
             if ws.tess is None:
                 return ["the geometry is still loading"]
             if not ws._check_openfoam(quiet=True, refresh=True):
-                return ["OpenFOAM was not found in WSL"]
+                return ["OpenFOAM was not found (neither the Windows solver pack nor WSL has it)"]
             return list(ws._preflight())
         if kind == "impact":
             if ws.mesh_for_picking() is None:

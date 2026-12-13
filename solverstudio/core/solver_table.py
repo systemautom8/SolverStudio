@@ -108,6 +108,8 @@ def rows():
     except Exception:  # noqa: BLE001
         add("SU2", "Flow: second solver; gas flow", MISSING)
     of = _where("openfoam")
+    if of.startswith(PACK):
+        of += " - one process (parallel runs need Microsoft MPI)"
     if of == MISSING:
         try:
             from flowstudio import foam

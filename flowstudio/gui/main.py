@@ -286,21 +286,25 @@ class MainWindow(QMainWindow):
     def _check_openfoam(self, refresh=False, quiet=True):
         inst = foam.find_install(refresh=refresh)
         if inst:
-            self.statusBar().showMessage(("Solver OpenFOAM v2412, mesher " if foam.esi_env(inst) else "") +
-                                         f"OpenFOAM {inst['version']} in WSL '{inst['distro']}', "
-                                         f"{inst['cores']} cores")
+            self.statusBar().showMessage(foam.describe(inst))
         elif not quiet or not refresh:
-            QMessageBox.warning(self, APP, "OpenFOAM was not found in WSL.\n\nInstall it in a WSL Ubuntu "
-                                "distribution (packages from dl.openfoam.org), then use Tools > Find OpenFOAM again.")
+            QMessageBox.warning(self, APP, "OpenFOAM was not found.\n\nSolverStudio's Windows solver pack carries "
+                                "OpenFOAM v2412 for Windows (Help > Solvers and verification status shows whether the "
+                                "pack was found); without the pack, OpenFOAM can run in a WSL Ubuntu distribution. "
+                                "Then use Tools > Find OpenFOAM again.")
         return inst
 
     def _about(self):
         inst = foam.find_install()
+        if inst and inst.get("native"):
+            solver = (f"OpenFOAM {inst['version']} (openfoam.com, GPL), Windows-native build (ESI MinGW), meshing "
+                      f"and solving")
+        else:
+            solver = (f"{'OpenFOAM v2412 (openfoam.com, GPL); mesher: ' if foam.esi_env(inst) else ''}OpenFOAM "
+                      f"{inst['version'] if inst else '(not found)'} (openfoam.org, GPL) in WSL")
         QMessageBox.about(self, APP, f"<h3>FlowStudio {__version__}</h3><p>Incompressible CFD with a SOLIDWORKS "
-                          f"Flow Simulation-style interface. Solver: "
-                          f"{'OpenFOAM v2412 (openfoam.com, GPL); mesher: ' if foam.esi_env(inst) else ''}OpenFOAM "
-                          f"{inst['version'] if inst else '(not found)'} (openfoam.org, GPL) in WSL; meshing: "
-                          f"snappyHexMesh; geometry: Gmsh/OpenCASCADE.</p>")
+                          f"Flow Simulation-style interface. Solver: {solver}; meshing: snappyHexMesh; geometry: "
+                          f"Gmsh/OpenCASCADE.</p>")
 
     # ================================================================== tree
     def _rebuild_tree(self):
@@ -628,7 +632,8 @@ class MainWindow(QMainWindow):
                 holder["plan"] = pl
                 holder["surf"] = surf
                 br.line.emit(f"Plan: cell {pl['cell_mm']:.3g} mm, about {pl['est_cells']:,.0f} cells, "
-                             f"Re {pl['Re']:.4g} ({pl['regime']}), {n} parallel processes")
+                             f"Re {pl['Re']:.4g} ({pl['regime']}), "
+                             + (f"{n} parallel processes" if n > 1 else "one process") + f"; {foam.describe(inst)}")
                 job = pipeline.make_job(st, wd, inst, n, on_line=br.line.emit, on_progress=br.progress.emit,
                                         on_iter=br.iteration.emit, on_goals=br.goals.emit, on_done=br.done.emit)
                 holder["job"] = job
@@ -851,7 +856,7 @@ class MainWindow(QMainWindow):
         doc = f"""<!DOCTYPE html><html><head><meta charset='utf-8'><title>{html.escape(st.name)} - FlowStudio report</title>
 <style>body{{font-family:Segoe UI,Arial;margin:30px;color:#1d232b}}table{{border-collapse:collapse}}
 td,th{{border:1px solid #ccd;padding:4px 8px}}th{{background:#eef1f5}}.warn{{color:#7a4b00}}</style></head><body>
-<h1>{html.escape(st.name)}</h1><p>FlowStudio {__version__}, solver {'OpenFOAM v2412, mesher ' if foam.esi_env(foam.find_install()) else ''}OpenFOAM {foam.find_install()['version'] if foam.find_install() else ''},
+<h1>{html.escape(st.name)}</h1><p>FlowStudio {__version__}, {html.escape(foam.describe(foam.find_install()))},
 {time.strftime('%Y-%m-%d %H:%M')}</p>
 <h2>Study</h2><p>{study_line}</p>
 <p>{fluid_line}</p>{ext}

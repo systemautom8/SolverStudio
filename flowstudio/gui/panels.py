@@ -405,6 +405,11 @@ class SolvePanel(Panel):
         self.threads.setValue(s.threads)
         self.threads.setSpecialValueText("Automatic")
         p.addRow("Parallel processes", self.threads)
+        from flowstudio import foam as _foam
+        _inst = _foam.find_install()
+        if _inst and _inst.get("native"):
+            self.threads.setEnabled(False)          # kept in the study (a PC with WSL's OpenFOAM uses it)
+            self.body.addWidget(note(_foam.SERIAL_NOTE))
         self.body.addWidget(note("Steady-state, incompressible, isothermal. The run stops when every goal "
                                  "(pressures, flow rates, forces) has settled, or at the iteration limit."))
 

@@ -53,7 +53,8 @@ CASES = [
     ("Flow: SU2 pipe (0.4 mm)", "tests/bench_su2.py", ["pipe"], ROOT, 7200),
     ("ImpactStudio verification (OpenRadioss)", os.path.join(DOCS, "ImpactStudio", "tests", "verify_all.py"), [],
      os.path.join(DOCS, "ImpactStudio"), 7200),
-    # Flow now solves with OpenFOAM v2412 (OpenFOAM 13 only meshes); the old stand-alone FlowStudio suite, which
+    # Flow solves with OpenFOAM v2412: the Windows build of the solver pack (meshing too) when it is installed, else
+    # v2412 in WSL on a mesh made by OpenFOAM 13; the old stand-alone FlowStudio suite, which
     # solves with OpenFOAM 13 and fails the sphere case by +14 %, is no longer part of this run.
     ("Flow: pipe, Hagen-Poiseuille (OpenFOAM v2412)", "tests/verify_flow_pipe.py", [], ROOT, 3600),
     ("Flow: power-law pipe (OpenFOAM v2412)", "tests/verify_flow_powerlaw.py", [], ROOT, 3600),
@@ -63,7 +64,9 @@ CASES = [
      7200),
     ("Gas flow: Mach 2 ramp vs oblique-shock theory (OpenFOAM v2412 + SU2)", "tests/verify_flow_wedge.py", [], ROOT,
      3600),
-    ("Gas flow: Mach 2 cone vs Taylor-Maccoll (OpenFOAM v2412 + SU2)", "tests/verify_flow_cone.py", [], ROOT, 3600),
+    # time limits of the gas cases: OpenFOAM for Windows runs as one process (C1) - the cone takes 58 min there
+    # (17 min with 12 processes in WSL), the viscous plate 3.7 h for OpenFOAM alone (21 min in WSL)
+    ("Gas flow: Mach 2 cone vs Taylor-Maccoll (OpenFOAM v2412 + SU2)", "tests/verify_flow_cone.py", [], ROOT, 7200),
     ("Gas flow: Laval nozzle, fully expanded and with a normal shock (OpenFOAM v2412 + SU2)",
      "tests/verify_flow_nozzle.py", [], ROOT, 7200),
     ("GUI: gas flow (supersonic ramp example, panels, plots, cross-check, report)", "tests/gui_smoke_gas.py", [], ROOT,
@@ -119,7 +122,7 @@ CASES = [
     ("Laminates wound on a cylinder vs the exact layered thick-tube solution; angle-ply and frequency cross-check",
      "tests/bench_laminate_tube.py", [], ROOT, 5400),
     ("Viscous gas: Mach 2 laminar flat plate vs the boundary-layer similarity solution (OpenFOAM v2412 + SU2)",
-     "tests/verify_flow_plate.py", [], ROOT, 7200),
+     "tests/verify_flow_plate.py", [], ROOT, 21600),
     ("Two-way fluid-structure coupling: flow through an elastic tube vs the analytic compliant-tube result",
      "tests/bench_fsi.py", [], ROOT, 5400),
     ("GUI: two-way coupling (Flow Pressure panel, iterations, banner, verdict)", "tests/gui_smoke_fsi.py", [], ROOT,

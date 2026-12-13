@@ -5,7 +5,7 @@
     --geant4-from <folder>    copy the Geant4 data sets from this folder (e.g. an existing ~/.geant4_pybind) instead
                               of downloading them from CERN
     --openems-from <folder>   use this unpacked official openEMS Windows package instead of downloading it
-    --openfoam                also install ESI OpenFOAM v2412 for Windows (official MinGW build, user mode)
+    --no-openfoam             leave out ESI OpenFOAM v2412 for Windows (the Flow studies then need WSL)
     --endf-from <folder>      make the ENDF/B-VIII.0 subset (radiation/endf_subset.py, 35 MB) from an unpacked
                               official OpenMC HDF5 library (https://openmc.org/data/; e.g. WSL's ~/nucdata copy - HDF5
                               cannot open \\\\wsl.localhost paths, so copy the folder to a Windows path first)
@@ -22,7 +22,8 @@ What goes in (every version and URL is quoted with its source in docs/research_n
   geant4-data\\  the Geant4 data sets geant4_pybind 0.1.3 expects (G4NDL 4.7.1, G4EMLOW 8.8, ...; 10 of 12, 2.0 GB)
   lammps\\       official LAMMPS 30Sep2026_update1 Windows build (serial, GRANULAR + GRANSURF), unpacked, 201 MB
   nucdata\\      (with --endf-from) the ENDF/B-VIII.0 subset of OpenMC's HDF5 library the radiation study reads, 35 MB
-  openfoam\\     (with --openfoam) ESI OpenFOAM v2412 Windows MinGW build
+  openfoam\\     ESI OpenFOAM v2412 for Windows (official MinGW build; unpacked with 7-Zip, not installed; its
+                serial Pstream library selected - parallel runs would need Microsoft MPI and an administrator), 634 MB
   manifest.json what the program reads (solverstudio/core/native.py)
 The pack is used in place: copy the folder next to SolverStudio-AllInOne.exe as "SolverStudio-WindowsPack", or to
 %LOCALAPPDATA%\\SolverStudio\\native. Downloads are deleted after unpacking.
@@ -164,15 +165,40 @@ def get_geant4_data(pack, src):
     return dst
 
 
+OPENFOAM_SUB = r"msys64\home\ofuser\OpenFOAM\OpenFOAM-v2412"
+
+
 def get_openfoam(pack):
-    """ESI's installer runs in user mode ("The installer can be run directly under user mode", openfoam.com MinGW
-    page); /S = silent, /D = target folder (NSIS)."""
+    """ESI OpenFOAM v2412 for Windows (official MinGW build) for the Flow studies. Its NSIS installer is taken apart
+    with 7-Zip instead of being run (no installer logic, no Microsoft MPI set-up, no registry): msys64.7z holds the
+    MSYS2 terminal and, in home\\ofuser\\OpenFOAM\\OpenFOAM-v2412, the programs (platforms\\win64MingwDPInt32Opt\\bin:
+    .exe and .dll), etc and bin; only that folder is kept (634 MB). The package's libPstream.dll is its Microsoft MPI
+    build (needs msmpi.dll, which needs an administrator to install); its serial stand-in libPstream.dll-dummy is
+    copied over it, so every program runs as one process (docs/research_no_wsl_flow.md section 1)."""
     dst = os.path.join(pack, "openfoam")
     if glob.glob(os.path.join(dst, "**", "simpleFoam.exe"), recursive=True):
         return dst
-    exe = download(OPENFOAM_URL, os.path.join(pack, "OpenFOAM-v2412-windows-mingw.exe"))
-    subprocess.run([exe, "/S", f"/D={dst}"], check=True)
+    if not os.path.isfile(SEVEN_ZIP):
+        raise SystemExit("7-Zip is needed to unpack OpenFOAM (" + SEVEN_ZIP + ")")
+    tmp = tempfile.mkdtemp(prefix="of_", dir=pack)
+    exe = download(OPENFOAM_URL, os.path.join(tmp, "OpenFOAM-v2412-windows-mingw.exe"))
+    subprocess.run([SEVEN_ZIP, "x", "-y", f"-o{tmp}", exe, "msys64.7z", "README.txt", r"licenses\License.txt",
+                    "setEnvVariables-v2412.bat"], check=True, stdout=subprocess.DEVNULL)
     os.remove(exe)
+    arc = os.path.join(tmp, "msys64.7z")
+    subprocess.run([SEVEN_ZIP, "x", "-y", f"-o{tmp}", arc, "-r"] +
+                   [os.path.join(OPENFOAM_SUB, d) for d in ("platforms", "etc", "bin", "COPYING", "README.md")],
+                   check=True, stdout=subprocess.DEVNULL)
+    os.remove(arc)
+    src = os.path.join(tmp, OPENFOAM_SUB)
+    shutil.rmtree(os.path.join(src, "tutorials"), ignore_errors=True)   # -r also matches names inside tutorials
+    os.makedirs(dst, exist_ok=True)
+    shutil.move(src, os.path.join(dst, "OpenFOAM-v2412"))
+    for f in ("README.txt", "licenses", "setEnvVariables-v2412.bat"):
+        shutil.move(os.path.join(tmp, f), os.path.join(dst, f))
+    b = os.path.join(dst, "OpenFOAM-v2412", "platforms", "win64MingwDPInt32Opt", "bin")
+    shutil.copyfile(os.path.join(b, "libPstream.dll-dummy"), os.path.join(b, "libPstream.dll"))
+    shutil.rmtree(tmp, ignore_errors=True)
     return dst
 
 
@@ -276,7 +302,8 @@ def main():
     ap.add_argument("pack")
     ap.add_argument("--geant4-from")
     ap.add_argument("--openems-from")
-    ap.add_argument("--openfoam", action="store_true")
+    ap.add_argument("--openfoam", action="store_true", help="(accepted for old command lines; it is the default)")
+    ap.add_argument("--no-openfoam", action="store_true")
     ap.add_argument("--endf-from")
     ap.add_argument("--manifest-only", action="store_true")
     a = ap.parse_args()
@@ -288,7 +315,7 @@ def main():
         pip_wheels(envd, oe)
         get_geant4_data(pack, a.geant4_from)
         get_lammps(pack)
-        if a.openfoam:
+        if not a.no_openfoam:
             get_openfoam(pack)
         if a.endf_from:
             sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

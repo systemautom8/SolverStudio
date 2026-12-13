@@ -1,9 +1,13 @@
-"""Run OpenFOAM inside WSL from Windows.
+"""Run OpenFOAM: Windows-native (ESI OpenFOAM v2412, MinGW build, from SolverStudio's Windows solver pack) when it is
+installed, otherwise inside WSL.
 
-The case is written on the Windows side (<project>_results/<study>/case), copied into the
-Linux file system (~/.flowstudio/runs/<id>, much faster than /mnt/c for OpenFOAM's many
-small files), meshed and solved in parallel there, and the results (VTK, postProcessing,
-logs) are copied back. Progress lines are parsed from the streamed console output.
+WSL: the case is written on the Windows side (<project>_results/<study>/case), copied into the Linux file system
+(~/.flowstudio/runs/<id>, much faster than /mnt/c for OpenFOAM's many small files), meshed (OpenFOAM 13) and solved
+(OpenFOAM v2412 when installed) in parallel there, and the results (VTK, postProcessing, logs) are copied back.
+Windows-native: the same v2412 meshes, solves and converts, one program after another in <workdir>/native/esi (the
+case's esi_case, which case.py writes in v2412's dialect), serially (parallel runs need Microsoft MPI, which needs an
+administrator to install), and the results are copied up to <workdir>. Progress lines are parsed from the streamed
+console output in both cases.
 """
 from __future__ import annotations
 
@@ -11,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -76,8 +81,148 @@ def list_distros() -> list[str]:
     return [l.strip().strip("\x00") for l in txt.splitlines() if l.strip().strip("\x00")]
 
 
+# ---------------------------------------------------------------------------------- Windows-native OpenFOAM
+NATIVE_ARCH = "win64MingwDPInt32Opt"     # the platform folder of ESI's Windows (MinGW) build
+
+
+def native_install(refresh=False) -> dict | None:
+    """ESI OpenFOAM v2412 for Windows from SolverStudio's Windows solver pack (solverstudio/core/native.py, component
+    'openfoam': its manifest path is the simpleFoam.exe of the build), or None. Nothing is remembered in
+    ~/.flowstudio.json: that file holds the WSL install only. refresh: read the pack's manifest again."""
+    try:
+        from solverstudio.core import native as _native
+    except Exception:  # noqa: BLE001 - FlowStudio on its own, without SolverStudio: no pack
+        return None
+    if refresh:
+        _native.refresh()
+    c = _native.component("openfoam")
+    if not c or not os.path.isfile(c.get("path", "")):
+        return None
+    bin_dir = os.path.dirname(c["path"])
+    project = os.path.dirname(os.path.dirname(os.path.dirname(bin_dir)))     # .../OpenFOAM-v2412
+    return {"native": True, "distro": None, "bashrc": None, "version": str(c.get("version") or "v2412"),
+            "bin": bin_dir, "project": project, "cores": os.cpu_count() or 2, "mpi": False}
+
+
+def native_env(install: dict) -> dict:
+    """Environment of a native OpenFOAM program: as ESI's setEnvVariables-v2412.bat (the build's folder first on PATH,
+    WM_PROJECT_DIR, WM_PROJECT, WM_PROJECT_VERSION, FOAM_SIGFPE=1), nothing of SolverStudio's Python passed on."""
+    e = dict(os.environ)
+    for k in ("PYTHONPATH", "PYTHONHOME"):
+        e.pop(k, None)
+    e["PATH"] = install["bin"] + os.pathsep + e.get("PATH", "")
+    e.update(WM_PROJECT_DIR=install["project"], WM_PROJECT="OpenFOAM", WM_PROJECT_VERSION="v2412", FOAM_SIGFPE="1")
+    return e
+
+
+def split_polyhedra(vtk_dir) -> int:
+    """Split the polyhedral cells (VTK type 42) of the volume files in a foamToVTK folder into tetrahedra, in place:
+    every face is fanned into triangles and each triangle joined to the centre of its cell (OpenFOAM's own tet
+    decomposition of a cell). The cell values are copied to its tetrahedra; the new centre point gets the mean of the
+    cell's corner values. OpenFOAM 13's foamToVTK splits polyhedra itself; the Windows build's -poly-decomp stops with an
+    access violation, and VTK's probe gave wrong values inside snappyHexMesh's non-convex polyhedra (found 2026-12-11:
+    the coupled-tube wall pressure read 718 Pa, the inlet value, at points near the outlet). Returns the number split."""
+    import glob as _glob
+    import numpy as np
+    import pyvista as pv
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+    total = 0
+    for path in _glob.glob(os.path.join(vtk_dir, "*.vtk")):
+        m = pv.read(path)
+        if not isinstance(m, pv.UnstructuredGrid):
+            continue
+        ct = np.asarray(m.celltypes)
+        poly = np.nonzero(ct == 42)[0]
+        if not len(poly):
+            continue
+        off = np.asarray(m.cell_offsets if hasattr(m, "cell_offsets") else m.offset)
+        conn = np.asarray(m.cell_connectivity)
+        fa, fl = m.GetPolyhedronFaces(), m.GetPolyhedronFaceLocations()
+        f_off, f_conn = vtk_to_numpy(fa.GetOffsetsArray()), vtk_to_numpy(fa.GetConnectivityArray())
+        l_off, l_conn = vtk_to_numpy(fl.GetOffsetsArray()), vtk_to_numpy(fl.GetConnectivityArray())
+        pts = np.asarray(m.points, float)
+        n0 = len(pts)
+        cen, tets, parent = [], [], []
+        for c in poly:
+            vids = conn[off[c]:off[c + 1]]
+            k = n0 + len(cen)
+            cen.append(pts[vids].mean(axis=0))
+            for f in l_conn[l_off[c]:l_off[c + 1]]:
+                fp = f_conn[f_off[f]:f_off[f + 1]]
+                for j in range(1, len(fp) - 1):
+                    tets.append((fp[0], fp[j], fp[j + 1], k))
+                    parent.append(c)
+        tets, parent = np.asarray(tets, np.int64), np.asarray(parent, np.int64)
+        allp = np.vstack([pts, np.asarray(cen)])
+        a, b, cc, d = (allp[tets[:, i]] for i in range(4))
+        neg = np.einsum("ij,ij->i", b - a, np.cross(cc - a, d - a)) < 0
+        tets[neg] = tets[neg][:, [0, 2, 1, 3]]                 # positive volume, as VTK expects
+        keep = np.nonzero(ct != 42)[0]
+        sizes = off[keep + 1] - off[keep]
+        blocks, order, types = [], [], []
+        for s in np.unique(sizes):                             # the other cells as they are, grouped by size
+            ks = keep[sizes == s]
+            idx = off[ks][:, None] + np.arange(s)[None, :]
+            blocks.append(np.column_stack([np.full(len(ks), s), conn[idx]]).ravel())
+            order.append(ks)
+            types.append(ct[ks])
+        blocks.append(np.column_stack([np.full(len(tets), 4), tets]).ravel())
+        order.append(parent)
+        types.append(np.full(len(tets), 10))
+        order = np.concatenate(order)
+        g = pv.UnstructuredGrid(np.concatenate(blocks).astype(np.int64), np.concatenate(types).astype(np.uint8), allp)
+        for name in m.cell_data.keys():
+            g.cell_data[name] = np.asarray(m.cell_data[name])[order]
+        for name in m.point_data.keys():
+            v = np.asarray(m.point_data[name])
+            extra = np.array([v[conn[off[c]:off[c + 1]]].mean(axis=0) for c in poly])
+            g.point_data[name] = np.concatenate([v, extra.reshape((len(poly),) + v.shape[1:])])
+        for name in m.field_data.keys():
+            g.field_data[name] = m.field_data[name]
+        g.save(path, binary=True)
+        total += len(poly)
+    return total
+
+
+# said wherever the user chooses or reads the number of processes (Solve panel, Flow banner, Help > Solvers, report)
+SERIAL_NOTE = ("OpenFOAM for Windows runs as one process: its parallel runs need Microsoft MPI, which only an "
+               "administrator can install. Small studies take about as long as before; large ones (gas flow, "
+               "100,000 cells and more) take 8-10 times as long as a 10-12 process run in WSL.")
+
+
+def native_exe(install: dict, program: str) -> str:
+    return os.path.join(install["bin"], program + ".exe")
+
+
+def native_run(install: dict, args, cwd, timeout=None, log=None):
+    """Run one native OpenFOAM program to the end (tests, small jobs): args[0] is its name without .exe. The output is
+    written to `log` (a path) when given. Returns (exit code, output text)."""
+    r = subprocess.run([native_exe(install, args[0]), *[str(a) for a in args[1:]]], cwd=cwd, env=native_env(install),
+                       capture_output=True, text=True, errors="replace", timeout=timeout, creationflags=NOWIN,
+                       stdin=subprocess.DEVNULL)
+    out = (r.stdout or "") + (r.stderr or "")
+    if log:
+        with open(log, "w", encoding="utf-8", errors="replace") as fh:
+            fh.write(out)
+    return r.returncode, out
+
+
+def describe(install: dict | None) -> str:
+    """One line for status bars and reports: which OpenFOAM build meshes and solves, and where."""
+    if not install:
+        return "OpenFOAM not found (neither the Windows solver pack nor WSL has it)"
+    if install.get("native"):
+        return f"OpenFOAM {install['version']} (ESI, Windows-native: meshing and solving, one process)"
+    return (("Solver OpenFOAM v2412, mesher " if esi_env(install) else "") +
+            f"OpenFOAM {install['version']} in WSL '{install['distro']}', {install['cores']} cores")
+
+
 def find_install(refresh=False) -> dict | None:
-    """{'distro': name, 'bashrc': path, 'version': str, 'cores': n} for the newest OpenFOAM found."""
+    """The OpenFOAM to use: the Windows-native build when the Windows solver pack has it (native_install), otherwise
+    {'distro': name, 'bashrc': path, 'version': str, 'cores': n} for the newest OpenFOAM found in WSL."""
+    nat = native_install(refresh)
+    if nat:
+        return nat
     if _no_wsl():                                                         # test switch: as on a PC without WSL
         return None
     cfg = load_config()
@@ -110,9 +255,12 @@ def esi_env(install: dict | None, refresh=False) -> str | None:
     and settings: +3 %, measured 2026-12-07), so when v2412 is installed it does the solving and OpenFOAM 13 is
     used for meshing and for converting the results only.
     Install without admin rights:  conda create -n of2412 -c conda-forge openfoam=2412
+    The Windows-native install is v2412 itself (its project folder is returned).
     """
     if not install:
         return None
+    if install.get("native"):
+        return install["project"]
     cfg = load_config()
     if not refresh and "esi" in cfg:
         return cfg["esi"] or None
@@ -134,7 +282,10 @@ def default_ranks(install: dict, est_cells: float) -> int:
     """Number of MPI processes. `cores` is the number of logical processors WSL reports. More processes than
     physical cores is ruinous with MPI (every process spins while it waits): measured 2026-12-07 on a 16-core /
     22-thread hybrid CPU with 114,000 cells - 8 and 12 processes 0.065 s per step, 16 processes 0.11 s, 20 processes
-    1.11 s. Above 8 logical processors at most half of them plus one are used."""
+    1.11 s. Above 8 logical processors at most half of them plus one are used.
+    The Windows-native build runs serially (its parallel layer needs Microsoft MPI): always 1."""
+    if install.get("native"):
+        return 1
     cores = max(int(install.get("cores", 2)), 1)
     cap = cores - 2 if cores > 4 else cores
     if cores > 8:
@@ -198,6 +349,9 @@ class Job:
     def __init__(self, install, workdir, ranks, max_iter, on_line=None, on_progress=None, on_iter=None,
                  on_done=None, mesh_only=False, goal_tol=1e-3, on_goals=None):
         self.install, self.workdir, self.ranks, self.max_iter = install, workdir, int(ranks), int(max_iter)
+        self.native = bool(install.get("native"))
+        if self.native:
+            self.ranks = 1                  # the Windows build runs serially (no Microsoft MPI without an admin)
         self.on_line = on_line or (lambda s: None)
         self.on_progress = on_progress or (lambda f, msg: None)
         self.on_iter = on_iter or (lambda it, res: None)
@@ -212,6 +366,7 @@ class Job:
         self.run_id = hashlib.sha1(os.path.abspath(workdir).lower().encode()).hexdigest()[:12]
         self.esi = esi_env(install)
         self.solver_name = "OpenFOAM v2412" if self.esi else f"OpenFOAM {install.get('version', '')}"
+        self._native_rc = 0
         self.gas = None                     # compressible run parameters written by gas.write_esi_case
         try:
             with open(os.path.join(workdir, "case", "gas_run.json"), encoding="utf-8") as fh:
@@ -299,6 +454,11 @@ echo "##DONE"
 
     def cancel(self):
         self._cancel = True
+        if self.native:                     # only the program this job started (one at a time) is stopped
+            p = self._proc
+            if p and p.poll() is None:
+                p.kill()
+            return
         pidf = os.path.join(self.workdir, "run.pid")
         try:
             pid = open(pidf).read().strip()
@@ -311,14 +471,144 @@ echo "##DONE"
         if p and p.poll() is None:
             p.kill()
 
+    # ------------------------------------------------------------------ Windows-native run
+    def _native_steps(self):
+        """(log name, program and arguments) in order; the same steps as the WSL script, all on v2412."""
+        vtk = ["foamToVTK", "-legacy", "-ascii"]
+        # -legacy: the layout results.py reads (VTK/<case>_<time>.vtk, VTK/<patch>/<patch>_<time>.vtk); -ascii: the
+        # MinGW build writes its binary VTK through a text-mode stream (every LF byte becomes CR LF), which VTK's
+        # reader cannot read (it crashed, 2026-12-11). This build's -poly-decomp (split polyhedra as OpenFOAM 13's
+        # foamToVTK does) stops with an access violation, so the polyhedra are split afterwards (split_polyhedra).
+        steps = [("features", ["surfaceFeatureExtract"]), ("background", ["blockMesh"]),
+                 ("snappy", ["snappyHexMesh", "-overwrite"]), ("check", ["checkMesh", "-latestTime"])]
+        if self.mesh_only:
+            return steps + [("convert", vtk + ["-constant"])]
+        if not self.gas:
+            steps.append(("init", ["potentialFoam"]))
+        steps.append(("solve", [self.gas["app"] if self.gas else "simpleFoam"]))
+        return steps + [("convert", vtk + ["-latestTime"])]
+
+    @staticmethod
+    def _native_scoped_names(case):
+        """Windows file names cannot hold ':', so the Windows build joins scoped field names with '_': the
+        thermophysics' compressibility is 'thermo_psi' there, 'thermo:psi' on Linux (found 2026-12-11: "failed lookup
+        of thermo:psi ... available objects of type volScalarField: ... thermo_psi"). The gas cases name it in their
+        boundary conditions (totalPressure, totalTemperature, waveTransmissive); rename it in the run's copy only."""
+        pat = re.compile(r"(?<![:\w])thermo:(?!:)(\w+)")
+        for sub in ("0", "system", "constant"):
+            d = os.path.join(case, sub)
+            if not os.path.isdir(d):
+                continue
+            for f in os.listdir(d):
+                p = os.path.join(d, f)
+                if not os.path.isfile(p) or os.path.getsize(p) > 5_000_000:
+                    continue
+                with open(p, encoding="ascii", errors="surrogateescape") as fh:
+                    txt = fh.read()
+                new = pat.sub(r"thermo_\1", txt)
+                if new != txt:
+                    with open(p, "w", encoding="ascii", errors="surrogateescape", newline="\n") as fh:
+                        fh.write(new)
+
+    def _native_root(self):
+        """Run folder: <workdir>/native, the case in native/esi (so the cases' "$FOAM_CASE/../stop" is native/stop)."""
+        return os.path.join(self.workdir, "native")
+
+    def _native_fetch(self, case, results=True):
+        """Copy the logs (and the VTK and postProcessing folders) up to the study folder, as the WSL run does."""
+        for f in os.listdir(case):
+            if f.startswith("log."):
+                shutil.copyfile(os.path.join(case, f), os.path.join(self.workdir, f))
+        if results:
+            for d in ("VTK", "postProcessing"):
+                dst = os.path.join(self.workdir, d)
+                shutil.rmtree(dst, ignore_errors=True)
+                if os.path.isdir(os.path.join(case, d)):
+                    shutil.copytree(os.path.join(case, d), dst)
+
+    def _native_lines(self):
+        """Run every step natively and yield the console lines with the WSL script's ##STEP / ##FAILED / ##DONE
+        markers, so _run parses both kinds of run the same way. Sets self._native_rc."""
+        self._native_rc = 0
+        root = self._native_root()
+        case = os.path.join(root, "esi")
+        yield "##STEP copy"
+        shutil.rmtree(root, ignore_errors=True)
+        try:
+            shutil.copytree(os.path.join(self.workdir, "case", "esi_case"), case)
+            self._native_scoped_names(case)
+        except OSError as e:
+            self._native_rc = 3
+            yield f"##FAILED copy {e}"
+            return
+        with open(os.path.join(root, "run.pid"), "w") as fh:
+            fh.write(str(os.getpid()))
+        env = native_env(self.install)
+        for name, args in self._native_steps():
+            if self._cancel:
+                self._native_rc = 1
+                return
+            yield f"##STEP {name}"
+            with open(os.path.join(case, f"log.{name}"), "w", encoding="utf-8", errors="replace") as log:
+                try:
+                    self._proc = subprocess.Popen([native_exe(self.install, args[0]), *args[1:]], cwd=case, env=env,
+                                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                                  errors="replace", creationflags=NOWIN, stdin=subprocess.DEVNULL)
+                except OSError as e:
+                    self._native_rc = 2
+                    yield f"##FAILED {name} cannot start {args[0]}: {e}"
+                    self._native_fetch(case, results=False)
+                    return
+                for line in self._proc.stdout:
+                    log.write(line)
+                    yield line
+                rc = self._proc.wait()
+            if rc != 0:
+                self._native_rc = rc or 1
+                yield f"##FAILED {name} rc={rc}"
+                self._native_fetch(case, results=False)
+                return
+            if name == "solve":
+                times = [float(t) for t in os.listdir(case) if re.fullmatch(r"[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?", t)
+                         and os.path.isdir(os.path.join(case, t))]
+                if not times or max(times) <= 0:
+                    self._native_rc = 5
+                    yield "##FAILED solve no result time"
+                    self._native_fetch(case, results=False)
+                    return
+            if name == "convert":
+                try:
+                    n = split_polyhedra(os.path.join(case, "VTK"))
+                except Exception as e:  # noqa: BLE001
+                    self._native_rc = 6
+                    yield f"##FAILED convert could not split the polyhedral cells: {type(e).__name__}: {e}"
+                    self._native_fetch(case, results=False)
+                    return
+                yield f"FlowStudio: {n} polyhedral cells split into tetrahedra for the result files"
+        yield "##STEP fetch"
+        self._native_fetch(case)
+        yield "##DONE"
+
+    def _request_stop(self):
+        """Goals settled: ask the solver to write and stop (its stopAtFile / abort function object)."""
+        if self.native:
+            with open(os.path.join(self._native_root(), "stop"), "w") as fh:
+                fh.write("stop\n")
+        else:
+            _wsl(self.install["distro"], f'touch "$HOME/.flowstudio/runs/{self.run_id}/stop"')
+
     def _run(self):
         try:
-            path = os.path.join(self.workdir, "run.sh")
-            with open(path, "w", encoding="ascii", newline="\n") as fh:
-                fh.write(self.script())
-            cmd = ["wsl.exe", "-d", self.install["distro"], "--exec", "setsid", "--wait", "bash", wsl_path(path)]
-            self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                          errors="replace", creationflags=NOWIN, stdin=subprocess.DEVNULL)
+            if self.native:
+                lines = self._native_lines()
+            else:
+                path = os.path.join(self.workdir, "run.sh")
+                with open(path, "w", encoding="ascii", newline="\n") as fh:
+                    fh.write(self.script())
+                cmd = ["wsl.exe", "-d", self.install["distro"], "--exec", "setsid", "--wait", "bash", wsl_path(path)]
+                self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                              errors="replace", creationflags=NOWIN, stdin=subprocess.DEVNULL)
+                lines = self._proc.stdout
             step, done, failed, last_err = "copy", False, None, []
             weights = {"copy": 0.01, "features": 0.02, "background": 0.03, "decompose": 0.05, "snappy": 0.10,
                        "check": 0.25, "meshjoin": 0.26, "decompose2": 0.265, "init": 0.27, "solve": 0.28,
@@ -326,13 +616,14 @@ echo "##DONE"
             res = {}
             goals, fp = {}, None
             it = 0
-            for line in self._proc.stdout:
+            for line in lines:
                 line = line.rstrip()
                 self.on_line(line)
                 m = _STEP.match(line)
                 if m:
                     step = m.group(1)
-                    self.on_progress(weights.get(step, 0.0), _LABEL.get(step, step))
+                    last_err = []                # a warning of a step that went on is not the reason of a failure
+                    self.on_progress(weights.get(step, 0.0), self._label(step))
                     continue
                 if line.startswith("##FAILED"):
                     failed = line
@@ -358,7 +649,7 @@ echo "##DONE"
                                 self.stopped_on_goals = True
                                 self.on_line(f"FlowStudio: all goals changed less than {self.monitor.tol * 100:g} % "
                                              f"over the last iterations - stopping at iteration {it}")
-                                _wsl(self.install["distro"], f'touch "$HOME/.flowstudio/runs/{self.run_id}/stop"')
+                                self._request_stop()
                             goals = {}
                         it = int(float(m.group(1)))
                         self.steps = it
@@ -385,18 +676,25 @@ echo "##DONE"
                                 goals["F"] = sum(x * x for x in tot) ** 0.5
             if res:
                 self.on_iter(it, dict(res))
-            rc = self._proc.wait()
+            rc = self._native_rc if self.native else self._proc.wait()
             if self._cancel:
                 return self.on_done(False, "Stopped by user")
             if not done or rc != 0:
-                msg = f"OpenFOAM stopped at step '{_LABEL.get(step, step)}'"
+                msg = f"OpenFOAM stopped at step '{self._label(step)}'"
                 if last_err:
                     msg += ":\n" + "\n".join(last_err[:12])
+                elif failed:
+                    msg += f" ({failed[len('##FAILED '):]})"
                 return self.on_done(False, msg)
             self.on_done(True, f"Finished ({self.cells or '?'} cells, {it} iterations)" if not self.mesh_only
                          else f"Mesh created ({self.cells or '?'} cells)")
         except Exception as e:  # noqa: BLE001
             self.on_done(False, f"{type(e).__name__}: {e}")
+
+    def _label(self, step):
+        if self.native and step == "copy":
+            return "Preparing the run folder"
+        return _LABEL.get(step, step)
 
 
 _LABEL = {"copy": "Copying the case into WSL", "features": "Extracting feature edges",

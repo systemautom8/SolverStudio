@@ -12,7 +12,9 @@ With a Windows solver pack (third argument; packaging/build_windows_pack.py) the
 that has the pack next to the program: no other pack is looked at (SOLVERSTUDIO_NATIVE_PACK points at it); the static
 cantilever then runs on five solvers (CalculiX and FEniCSx from the pack); buckling on FEniCSx + scikit-fem, a monopole
 on NEC-2 + the own wire method of moments, a wall on openEMS + the own 1-D FDTD, a coil on FEniCSx + scikit-fem - each
-VERIFIED and against its exact answer; the solver table shows no solver running in WSL."""
+VERIFIED and against its exact answer; a pipe flow is meshed and solved by the pack's OpenFOAM for Windows (one
+process) and matches Hagen-Poiseuille (pressure gradient, centreline velocity, mass balance); the solver table shows no
+solver running in WSL."""
 import os
 import subprocess
 import sys
@@ -122,6 +124,35 @@ if pack:
     eg = D.mag_exact(pg)
     dom("coil on FEniCSx (pack) + scikit-fem, against the exact solenoid field", "magnetics", pg,
         {"B0": (eg["B0"], 0.01), "Bz": (eg["Bz"], 0.01)})
+    if native.has("openfoam"):
+        # Flow: D 10 mm, L 200 mm, rho 1000, mu 0.01, U 0.05 m/s (Re 50; tests/verify_flow_pipe.py) - developed flow
+        # dp/dz = 32 mu U / D^2 = 160 Pa/m, centreline 2 U; one solver against the exact answer of every output
+        from flowstudio import model as fmodel, fluids as ffluids, pipeline as fpipe, results as fres, foam  # noqa: E402
+        inst = foam.find_install(refresh=True)
+        fs = fmodel.Study(name="pipe", type="internal")
+        fs.geometry = fmodel.Geometry(kind="cylinder", dims={"r": 5, "h": 200})
+        fs.fluid = ffluids.Fluid("test", 1000.0, 0.01).to_dict()
+        fs.mesh.level = 4
+        fs.solve.max_iterations = 2000
+        fs.solve.convergence = 1e-5
+        fwd = os.path.join(scratch, "flow pipe")                    # a folder name with a space, as users have
+        ft = fpipe.tessellate(fs, fwd)
+        fs.boundaries = [fmodel.Boundary("inlet_velocity", [ft.find_face([0, 0, 0])], 0.05, "Inlet"),
+                         fmodel.Boundary("outlet_pressure", [ft.find_face([0, 0, 200])], 0.0, "Outlet")]
+        t0 = time.time()
+        _pl, fr, fjob = fpipe.run_blocking(fs, fwd, log=lambda t: None, tess=ft)
+        good, text = False, str(fr.get("msg"))
+        if fr.get("ok"):
+            rr = fres.Results(fwd, fs)
+            g = (rr.section_average("p", [0, 0, 80], [0, 0, 1]) - rr.section_average("p", [0, 0, 180], [0, 0, 1])) / 0.1
+            uc = float(rr.probe("U", [0, 0, 150])[2])
+            qi, qo = abs(rr.flow_rate("bc0")), abs(rr.flow_rate("bc1"))
+            good = abs(g - 160) / 160 < 0.05 and abs(uc - 0.1) / 0.1 < 0.05 and abs(qo - qi) / qi < 0.005
+            text = (f"dp/dz {g:.2f} Pa/m (exact 160.00), centreline {uc:.4f} m/s (exact 0.1000), out - in "
+                    f"{(qo - qi) / qi * 100:+.3f} %; {rr.n_cells:,} cells, {time.time() - t0:.0f} s; {foam.describe(inst)}")
+        check("pipe flow on OpenFOAM for Windows (pack), against Hagen-Poiseuille",
+              good and bool(inst) and inst.get("native") and fjob.ranks == 1
+              and os.path.normcase(inst["bin"]).startswith(os.path.normcase(pack)), text)
     trows = solver_table.rows()
     check("solver table: nothing runs in WSL", not any(w == solver_table.WSL for _n, _u, w in trows),
           ", ".join(n for n, _u, w in trows if w.startswith(solver_table.PACK)))

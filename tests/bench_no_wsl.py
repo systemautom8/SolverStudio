@@ -386,6 +386,56 @@ def c_dem():
 EXTRA["dem"] = c_dem
 
 
+def c_flow():
+    """Flow: sphere at Re 100 (the case of tests/verify_flow_sphere.py and tests/bench_su2.py) - OpenFOAM v2412 for
+    Windows from the pack meshes and solves (one process), SU2 solves the same study on its own body-fitted mesh (the
+    332,000 tetrahedra of bench_su2.py; the Flow tab's cross-check mesh is finer, 1.5 million - too large for this
+    quick pass), and the application's cross-check (cfd/crosscheck.compare, 5 %) compares the drag. Published drag
+    coefficient: Clift, Grace & Weber's correlation 24 / Re (1 + 0.15 Re^0.687) = 1.0917 (Johnson & Patel 1999:
+    1.08-1.09). OpenFOAM within 5 % (verify_flow_sphere.py's tolerance), SU2 within 2 % (bench_su2.py's), verdict
+    VERIFIED."""
+    from flowstudio import model as fm, fluids, pipeline, results, foam
+    from solverstudio.modules.cfd import su2, crosscheck
+    inst = foam.find_install(refresh=True)
+    if not inst or not inst.get("native"):
+        return record("flow", False, "OpenFOAM for Windows is not in the Windows solver pack")
+    if not su2.find_su2():
+        return record("flow", False, "SU2 is not installed")
+    D, U, rho, mu = 0.020, 0.05, 1000.0, 0.01
+    st = fm.Study(name="sphere", type="external")
+    st.geometry = fm.Geometry(kind="sphere", dims={"r": 10})
+    st.fluid = fluids.Fluid("test", rho, mu).to_dict()
+    st.external = fm.ExternalFlow(direction=[1, 0, 0], speed=U, upstream=3, downstream=8, sides=5)
+    st.mesh.level = 5
+    st.solve.max_iterations = 3000
+    wd = os.path.join(OUT, "flow_sphere")
+    t0 = time.time()
+    pl, res, job = pipeline.run_blocking(st, wd, log=lambda t: None)
+    if not res.get("ok"):
+        return record("flow", False, f"OpenFOAM run did not finish: {res.get('msg')}")
+    t_of = time.time() - t0
+    r = results.Results(wd, st)
+    sd = os.path.join(wd, "su2")
+    su2.make_mesh(st, pl, sd)
+    su2.write_cfg(st, pl, sd, iters=3000)
+    t_su2 = su2.run(sd, threads=8)
+    status, rows, worst = crosscheck.compare(st, r, sd, pl)
+    cd = {k: (a, b) for k, a, b, _ in rows}.get("Drag coefficient", (float("nan"), float("nan")))
+    q = 0.5 * rho * U ** 2 * math.pi * D ** 2 / 4
+    cd_of = {k: v for k, v, _ in r.goal_table(pl)}["Drag force"] / q          # on the exact frontal area
+    ref = 24 / 100 * (1 + 0.15 * 100 ** 0.687)
+    e_of, e_su2 = (cd_of - ref) / ref, (cd[1] - ref) / ref
+    ok = (status == "verified" and abs(e_of) < 0.05 and abs(e_su2) < 0.02 and job.native and job.ranks == 1
+          and "wsl" not in foam.describe(inst).lower())
+    return record("flow", ok, f"sphere Re 100, drag coefficient: {job.solver_name} for Windows {cd_of:.4f} "
+                              f"({e_of * 100:+.2f} %, {r.n_cells:,} cells, one process, {t_of:.0f} s), SU2 {cd[1]:.4f} "
+                              f"({e_su2 * 100:+.2f} %, {t_su2:.0f} s); published {ref:.4f}; cross-check {status}, "
+                              f"largest difference {worst * 100:.2f} %")
+
+
+EXTRA["flow"] = c_flow
+
+
 def cases():
     c = [("static", c_static), ("frequency", c_frequency), ("buckling", c_buckling), ("thermal", c_thermal),
          ("electric", c_electric), ("nonlinear", c_nonlinear), ("fatigue", c_fatigue), ("composite", c_composite),

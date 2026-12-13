@@ -1,12 +1,18 @@
 """GUI smoke (close-out C1, no WSL dependency): Help > Solvers and verification status lists every solver and where it
 runs. With WSL hidden (SOLVERSTUDIO_NO_WSL=1, set here) and the Windows solver pack installed:
 
+  S0 the menu item itself (Help > Solvers and verification status, triggered as a click does) opens the dialog
+     (found 2026-12-12 with the real program: the item was wired so that Qt's 'checked' flag arrived as show=False -
+     nothing appeared)
   S1 the dialog builds and shows (no exception, no message box), the header names the pack folder and says WSL is
      switched off
   S2 the solvers with a Windows build read "Windows (solver pack)" (CalculiX, FEniCSx, NEC-2, openEMS, Geant4,
      Kratos DEM, SPlisHSPlasH, OpenFOAM - each when the pack has it) and the built-in ones "Windows (built in)"
   S3 the Linux-only codes (Meep, GetDP, OpenMC, LIGGGHTS, Yade, DualSPHysics, PySPH) read "needs WSL"
   S4 the start-up check does not offer the Linux pack when the Windows pack is there (it would nag on a clean PC)
+  S5 Flow on the pack's OpenFOAM for Windows says plainly that it runs as one process: the OpenFOAM row of the dialog,
+     the banner of a new Flow tab, and the Solve panel (its "Parallel processes" box is switched off, with the reason:
+     parallel runs need Microsoft MPI, which an administrator must install)
 Skipped (SKIPPED: line) when no Windows solver pack is installed on this PC.
 """
 import os
@@ -44,6 +50,21 @@ def main():
         ok &= bool(good)
         print(f"{tag} {text}  {'PASS' if good else 'FAIL'}", flush=True)
 
+    from PySide6.QtCore import QTimer
+    seen = []
+
+    def close_modal():
+        m = QApplication.activeModalWidget()
+        if m is not None:
+            seen.append(m.windowTitle())
+            m.accept()
+    QTimer.singleShot(1500, close_modal)
+    QTimer.singleShot(6000, close_modal)
+    act = next(a for m in w.menuBar().actions() if m.text().replace("&", "") == "Help" for a in m.menu().actions()
+               if a.text().startswith("Solvers"))
+    act.trigger()                                  # returns when the modal dialog has been closed (or at once: the bug)
+    app.processEvents()
+    check("S0", seen[:1] == ["Solvers and where they run"], f"Help > '{act.text()}' opened: {seen}")
     t0 = time.time()
     d = w.solver_status(show=False)
     d.show()
@@ -75,6 +96,34 @@ def main():
         time.sleep(0.05)
     app.processEvents()
     check("S4", not offered, "start-up check with the Windows pack installed: the Linux pack is not offered")
+    if native.has("openfoam"):
+        from PySide6.QtWidgets import QSpinBox
+        from flowstudio.gui import main as fm
+        from flowstudio.gui.panels import SolvePanel
+        fm.MainWindow.new_study = lambda self: self.load_example("pipe")     # no New Study dialog in the test
+        w._new_flow()
+        app.processEvents()
+        wrap = w.tabs.currentWidget()
+        banner = " ".join(l.text() for l in wrap.findChildren(QLabel)[:1])
+        fw = wrap.inner
+        t1 = time.time()
+        while fw.tess is None and time.time() - t1 < 300:
+            app.processEvents()
+            time.sleep(0.05)
+        fw.edit_solve()
+        app.processEvents()
+        pan = fw.panel
+        notes = " ".join(l.text() for l in pan.findChildren(QLabel)) if pan is not None else ""
+        spin_off = isinstance(pan, SolvePanel) and isinstance(pan.threads, QSpinBox) and not pan.threads.isEnabled()
+        pan.apply() if pan is not None else None
+        fw.close_panel()
+        fw.dirty = False
+        check("S5", "one process" in rows.get("OpenFOAM", "") and "OpenFOAM v2412 for Windows" in banner
+              and "one process" in banner and "Microsoft MPI" in banner and spin_off and "Microsoft MPI" in notes
+              and "administrator" in notes and not errs,
+              f"OpenFOAM row '{rows.get('OpenFOAM', '')}'; Flow banner names the Windows build and one process; Solve "
+              f"panel: Parallel processes switched off = {spin_off}, reason shown = {'Microsoft MPI' in notes}; "
+              f"errors {errs[:2]}")
     d.close()
     w.close()
     print("ALL PASS" if ok else "SOME FAIL")

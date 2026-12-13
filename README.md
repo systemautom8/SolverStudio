@@ -973,7 +973,9 @@ compared with the exact answer for the nuclear data it loads (sources and deriva
 
 Every study type now runs on a Windows PC without WSL, still checked by two independent solvers (or one solver and
 the exact answer of every scored output) - with one exception, neutron shielding, which runs on Geant4 alone without
-WSL and says so (see "What still needs WSL"). The solvers that used to need WSL come from the **Windows solver pack**, or
+WSL and says so (see "What still needs WSL"). Flow is meshed and solved by OpenFOAM v2412's own Windows build, as one
+process - large flow studies take 7 to 11 times as long as in WSL (see "Flow without WSL"). The solvers that used to
+need WSL come from the **Windows solver pack**, or
 are replaced by a Windows-native second solver where no Windows build exists. With WSL present nothing is lost: a
 solver with a Windows build runs from the pack, and the Linux-only codes (Meep, GetDP, OpenMC, LIGGGHTS, Yade,
 DualSPHysics, PySPH) still join as extra cross-checks.
@@ -983,7 +985,8 @@ DualSPHysics, PySPH) still join as extra cross-checks.
 made with micromamba - Python 3.13, FEniCSx (DOLFINx 0.11.0), CalculiX 2.24, GCC 16 (MinGW-w64; FEniCSx compiles its
 forms with it), SciPy - plus Windows wheels from PyPI (PyNEC 2.4.1 = NEC-2, geant4_pybind 0.1.3 = Geant4 11.4, Kratos
 10.4.4 with DEMApplication, pySPlisHSPlasH 3.0.0), the official openEMS 0.37.0 package, the Geant4 data sets, ESI
-OpenFOAM v2412 for Windows and the other parts listed below; a `manifest.json` says what is inside. The program
+OpenFOAM v2412 for Windows (the official MinGW build, unpacked with 7-Zip - its installer is not run; 661 MB), the
+official LAMMPS Windows build and the ENDF/B-VIII.0 subset; a `manifest.json` says what is inside. The program
 (`solverstudio/core/native.py`) looks for it in `SolverStudio-WindowsPack` next to `SolverStudio-AllInOne.exe`, in
 `%LOCALAPPDATA%\SolverStudio\native`, or where `SOLVERSTUDIO_NATIVE_PACK` points. It is used in place - copy the
 folder, nothing is installed. **Help > Solvers and verification status** lists every solver and where it runs on this
@@ -1001,6 +1004,7 @@ wsl.exe did not exist (the clean-PC test on a PC that has WSL); `SOLVERSTUDIO_NO
 | Radio through a wall | openEMS (pack) + the app's own 1-D FDTD | Meep |
 | Magnetics (coil, core) | FEniCSx (pack) + scikit-fem | GetDP |
 | Free surface (dam break, 2-D) | SPlisHSPlasH 3.0.0 (pack, DFSPH) + SolverStudio's own weakly compressible SPH | DualSPHysics + PySPH (used when the pack is missing) |
+| Flow: laminar, turbulent, non-Newtonian, compressible gas; flow -> structure pressure; two-way coupling | OpenFOAM v2412 for Windows (pack; meshing, solving and result conversion, **one process**) + SU2 8.6.0 (built in) | the same v2412 in WSL on an OpenFOAM 13 mesh, in parallel - used only when the pack has no OpenFOAM |
 | Granular (DEM) | LAMMPS 30Sep2026 (official Windows build, STL walls by `fix surface/global`) + Kratos DEMApplication 10.4.4 (pack) | LIGGGHTS + Yade (used when the pack is missing) |
 | Radiation: gamma rays (beam, layers, point source) | Geant4 11.4 (pack) + SolverStudio MC (own photon Monte Carlo on the pack's ENDF/B-VIII.0 data) | OpenMC when the pack is missing |
 | Radiation: neutrons | Geant4 alone + the exact uncollided answer: **not cross-checked without WSL** (said so in the study) | OpenMC (Linux only) |
@@ -1040,6 +1044,44 @@ wsl.exe did not exist (the clean-PC test on a PC that has WSL); `SOLVERSTUDIO_NO
   OpenMC itself (WSL, 2-8 million histories) it agrees within 0.3 % except lead buildup, 0.2-0.4 % low (unexplained,
   well inside the 3 % tolerance). Geant4 natively gives the WSL run's numbers to the last digit.
 
+### Flow without WSL (2026-12-12)
+`flowstudio/foam.py` runs ESI's own Windows build of OpenFOAM v2412 from the pack
+(`openfoam\OpenFOAM-v2412\platforms\win64MingwDPInt32Opt\bin`): `surfaceFeatureExtract`, `blockMesh`,
+`snappyHexMesh`, `checkMesh`, `potentialFoam`, `simpleFoam` or `rhoCentralFoam`, `foamToVTK`, one after another in
+`<study>\native\esi`. In WSL OpenFOAM 13 meshes and v2412 solves; here v2412 does both, so `flowstudio/case.py` also
+writes the meshing dictionaries in v2412's dialect (`_esi_mesh`). The solver files are the ones the WSL run uses.
+The Stop button ends the job's own program; "goals settled" stops the solver through its stop file.
+
+**One process.** The Windows build's parallel layer needs Microsoft MPI, and that needs an administrator to install
+(ESI's page and the package's README say so - quoted in `docs/research_no_wsl_flow.md`), so the pack selects the
+package's serial library and every run is one process. The program says so where it matters: the Flow tab's banner,
+Flow > Calculation Control ("Parallel processes" is switched off with the reason), Help > Solvers, the run log and
+the report. Measured cost (the solver's own clock, same version and settings; WSL with 10-12 processes):
+
+| Study | Cells | Windows, 1 process | WSL | Ratio |
+|---|---|---|---|---|
+| Pipe, laminar | 49,551 | 19.7 s | 4.0 s (2 processes) | 4.9 |
+| Sphere Re 100 | 57,837 | 33.2 s | 3.3 s | 10.0 |
+| Mach 2 ramp | 89,131 | 1049 s | 122 s | 8.6 |
+| Mach 2 cone | 114,384 | 2271 s | 223 s | 10.2 |
+| Laval nozzle (two cases) | 60,806 | 1255 / 1834 s | 167 / 264 s | 7.5 / 6.9 |
+| Viscous Mach 2 plate | 223,893 | 13,316 s (3.7 h) | 1253 s | 10.6 |
+
+A small study is as quick as before (the pipe benchmark as a whole: 82 s against 41 s; the WSL run also copies,
+splits and joins the case); a gas study or a mesh of 100,000 cells and more takes 7 to 11 times as long. On a PC
+that has both the pack and WSL the pack's build is used (the rule for every solver: Windows-native when installed);
+`SOLVERSTUDIO_NO_NATIVE=1` makes the program ignore the pack and run the flow in WSL in parallel as before.
+
+**Found on the way** (each with its evidence in `docs/research_no_wsl_flow.md`): the Windows build's binary VTK
+output goes through a text-mode stream and VTK's reader crashes on it (ASCII is written instead); its
+`foamToVTK -poly-decomp` stops with an access violation, and VTK's probe gave wrong values inside snappyHexMesh's
+non-convex polyhedra (the coupled tube's wall pressure read the inlet value near the outlet, and the coupling
+diverged), so the runner splits every polyhedron into tetrahedra itself (`foam.split_polyhedra`); the Windows build
+names the gas compressibility field `thermo_psi` where Linux has `thermo:psi` (file names cannot hold a colon); a
+study folder with spaces in its path works; **Help > Solvers and verification status did not open from the menu**
+(Qt handed the menu item's "checked" flag to the dialog's `show` argument - found by starting the real program,
+fixed, and now tested through the menu item itself, `gui_smoke_solver_status.py` S0).
+
 ### Found on the way
 * **FEniCSx for Windows needs a C compiler** (FFCx builds every form with CFFI; the conda package expects Visual
   Studio). The pack carries GCC and `structural/ss_jit.py` points CFFI at it. DOLFINx itself is built with Microsoft's
@@ -1061,6 +1103,8 @@ checked against the exact answer); an own neutron transport code good to 3 % at 
 energy-angle data) was not built. Otherwise WSL adds the Linux-only codes as extra cross-checks only: Meep (no Windows
 build), GetDP (its Windows binaries are on getdp.info only, which refused every connection on 2026-12-11), OpenMC,
 LIGGGHTS and Yade, DualSPHysics (the Windows executable is behind a registration form) and PySPH (compiles at run time).
+And one thing WSL does faster: **parallel flow runs** - OpenFOAM for Windows is one process without Microsoft MPI
+(administrator), so large flow studies take 7 to 11 times as long as in WSL (table under "Flow without WSL").
 
 ### Source on GitHub
 The program's source (no Python environment, no test outputs) is in a private GitHub repository; the work still to

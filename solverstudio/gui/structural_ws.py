@@ -2895,7 +2895,8 @@ class StructuralWorkspace(QMainWindow):
                                      "refinement, hexahedra, crack and layup for this study.")
                 from flowstudio import foam as _foam
                 if not _foam.find_install():
-                    raise ValueError("Two-way coupling needs OpenFOAM (in WSL) to re-run the flow.")
+                    raise ValueError("Two-way coupling needs OpenFOAM to re-run the flow (the Windows solver pack, "
+                                     "or OpenFOAM in WSL).")
             except ValueError as e:
                 issues.append(str(e))
         if st.mesh_size and st.mesh_size > 0:
