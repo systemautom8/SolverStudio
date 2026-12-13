@@ -236,7 +236,15 @@ def main():
     ws4.run()
     g = ws4._guard
     run = g.run if g is not None else None
-    wsl_solver = any(n in solvers.available_for(ws4.study) for n in ("CalculiX", "FEniCSx"))
+    # Linux processes exist only when CalculiX / FEniCSx run in WSL; with the Windows solver pack (close-out C1) they
+    # run on Windows and the Windows-tree check covers them (check_runctl R3 covers Stop of tagged WSL processes).
+    from solverstudio.core import native as _native
+    from solverstudio.modules.structural import run_fenicsx as _rfx
+    _avail = solvers.available_for(ws4.study)
+    wsl_solver = (("CalculiX" in _avail and not _native.has("calculix")) or
+                  ("FEniCSx" in _avail and not _rfx.use_native()))
+    if not wsl_solver:
+        print("NOTE  R4 Linux-process check not applicable: CalculiX and FEniCSx run on Windows (solver pack)")
     target = "Solving with CalculiX" if "CalculiX" in solvers.available_for(ws4.study) else "Solving with"
     pump(until=lambda: target in log_text(ws4) or not ws4.is_running(), limit=600)
     pump(3.0)
