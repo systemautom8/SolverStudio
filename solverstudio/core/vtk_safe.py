@@ -119,9 +119,9 @@ def _child(job, out):
     with open(job, "rb") as fh:
         modname, qual, args, kw, want_log = pickle.load(fh)
     if modname.startswith("path:"):
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("_ss_vtkjob_script", modname[5:])
-        obj = importlib.util.module_from_spec(spec)
+        import importlib.util as _ilu          # (a bare 'import importlib.util' here made importlib a local name)
+        spec = _ilu.spec_from_file_location("_ss_vtkjob_script", modname[5:])
+        obj = _ilu.module_from_spec(spec)
         spec.loader.exec_module(obj)
     else:
         obj = importlib.import_module(modname)

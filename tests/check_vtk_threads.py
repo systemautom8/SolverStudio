@@ -64,6 +64,13 @@ def main():
                 box["r"] = vtk_safe.off_thread(sphere_stats, f, log=lines.append)
             except Exception as e:  # noqa: BLE001
                 box["e"] = e
+            try:                                  # a function of an importable module (the program's own case)
+                from flowstudio import case
+                P = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1.0]])
+                T = np.array([[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]])
+                box["mod"] = vtk_safe.off_thread(case._volume_area_vtk, P, T)
+            except Exception as e:  # noqa: BLE001
+                box["mod"] = repr(e)
             try:
                 vtk_safe.off_thread(sphere_mesh, f)
                 box["refused"] = False
@@ -79,6 +86,9 @@ def main():
         check("V1 off_thread: the child's result equals the result here", good, str(box.get("r", box.get("e")))[:120])
         check("V1 off_thread: the child's log lines arrive", any("read" in l for l in lines), str(lines[:2]))
         check("V1 off_thread: a VTK object as result is refused", box.get("refused") is True)
+        m = box.get("mod")
+        check("V1 off_thread: a module function (flowstudio.case) runs in the child",
+              isinstance(m, tuple) and abs(m[0] - 1 / 6) < 1e-12, str(m)[:120])
         check("V1 no VTK object was made in the worker thread", not vtk_safe.violations(), str(vtk_safe.violations()))
     from pyvistaqt import QtInteractor
     plotter = QtInteractor()
