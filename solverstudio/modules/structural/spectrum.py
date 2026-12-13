@@ -35,8 +35,7 @@ UNITS = {"g": ("g", G_MM), "ms2": ("m/s²", 1000.0)}
 MODES_MIN, MODES_MAX, MODES_LIMIT = 6, 100, 200
 MASS_WARN = 0.90                                  # effective mass captured below this: warn, offer more modes (Irvine)
 SOLVER_KEYS = ("rs_f", "rs_phi", "rs_gam", "rs_meff", "rs_mtot", "rs_react", "rs_static", "rs_sreact")
-COMBINE = {"srss": "SRSS (square root of the sum of the squares)",
-           "cqc": "CQC (complete quadratic combination, Der Kiureghian)"}
+COMBINE = {"srss": "SRSS (square root of the sum of the squares)", "cqc": "CQC (Der Kiureghian)"}
 
 
 def table(study):

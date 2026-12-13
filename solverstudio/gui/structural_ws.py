@@ -1965,7 +1965,9 @@ class ShockPanel(Panel):
         b = self.group("Base excitation (the fixtures shake)")
         self.dir = DirectionPicker(st.rs_dir or [0.0, 1.0, 0.0])
         b.addRow("Direction", self.dir)
-        self.three = QCheckBox("The same spectrum along X, Y and Z (combined by SRSS)")
+        self.three = QCheckBox("Along X, Y and Z (SRSS of the three)")
+        self.three.setToolTip("The same spectrum shakes the base along X, Y and Z; the three results are combined by "
+                              "SRSS (the directions are independent)")
         self.three.setChecked(bool(st.rs_three))
         b.addRow(self.three)
         s = self.group("Acceleration spectrum Sa(f)")
@@ -1980,12 +1982,13 @@ class ShockPanel(Panel):
         t = rs.table(st)
         if t is not None:
             self.table.setPlainText("\n".join(f"{a:g}, {c:g}" for a, c in t))
-        s.addRow(QLabel("One 'frequency (Hz), acceleration' pair per line (straight lines on log-log axes between "
-                        "them):"))
+        hint = QLabel("One 'frequency (Hz), acceleration' pair per line (straight lines on log-log axes between them):")
+        hint.setWordWrap(True)
+        s.addRow(hint)
         s.addRow(self.table)
         d = self.group("Damping, modes and combination")
         self.zeta = dspin(st.rs_zeta * 100.0, 0.0, 99.0, 3, "%", 0.5)
-        d.addRow("Damping ratio (of the spectrum)", self.zeta)
+        d.addRow("Damping ratio", self.zeta)
         self.modes = dspin(st.rs_modes, 0, rs.MODES_LIMIT, 0, "", 1)
         self.modes.setSpecialValueText("Automatic")
         d.addRow("Number of modes", self.modes)
@@ -1993,9 +1996,10 @@ class ShockPanel(Panel):
         for k, lab in rs.COMBINE.items():
             self.comb.addItem(lab, k)
         self.comb.setCurrentIndex(max(self.comb.findData(st.rs_comb), 0))
-        d.addRow("Mode combination", self.comb)
-        self.missing = QCheckBox("Missing-mass correction (the modes left out respond statically to the spectrum's "
-                                 "last value)")
+        d.addRow("Combination", self.comb)
+        self.missing = QCheckBox("Missing-mass correction")
+        self.missing.setToolTip("The modes left out respond statically to the spectrum's last value (zero-period "
+                                "acceleration); combined with the modal result by SRSS")
         self.missing.setChecked(bool(st.rs_missing))
         d.addRow(self.missing)
         self.info = QLabel("")
