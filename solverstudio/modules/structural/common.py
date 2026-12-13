@@ -38,6 +38,37 @@ def face_node_ids(mesh: MeshData, faces) -> np.ndarray:
     return np.unique(face_tri6(mesh, faces).ravel())
 
 
+def face_corner_tris(mesh: MeshData, faces) -> np.ndarray:
+    """(K,3) corner triangles of the faces; a hexahedral mesh's boundary quads are split in two."""
+    if getattr(mesh, "is_hex", False):
+        q = mesh.face_quads(faces)[:, :4]
+        return np.concatenate([q[:, [0, 1, 2]], q[:, [0, 2, 3]]])
+    return mesh.face_tris(faces)[:, :3]
+
+
+def roller_axis(mesh: MeshData, faces, strict=True, tol=0.999):
+    """The global axis (0/1/2) normal to a roller face. The faces must be flat (every triangle's normal within
+    ~2.6 deg of the mean) and normal to an axis; a curved face whose summed normal happens to lie on an axis (a
+    half-cylinder bore) is NOT a roller on that axis. strict: raise SystemExit otherwise; else return None."""
+    P = mesh.nodes
+    t = face_corner_tris(mesh, faces)
+    nv = np.cross(P[t[:, 1]] - P[t[:, 0]], P[t[:, 2]] - P[t[:, 0]])
+    s = nv.sum(0)
+    ns = np.linalg.norm(s)
+    ok = len(t) > 0 and ns > 0
+    ax = 0
+    if ok:
+        u = s / ns
+        each = nv / np.maximum(np.linalg.norm(nv, axis=1), 1e-300)[:, None]
+        ax = int(np.argmax(np.abs(u)))
+        ok = abs(u[ax]) > tol and float((each @ u).min()) > 0.999
+    if ok:
+        return ax
+    if strict:
+        raise SystemExit("Roller fixtures are supported on flat axis-aligned faces only")
+    return None
+
+
 def tri_area_normal(P, tris):
     """Area-weighted outward normals (corner triangles), (K,3); outward because mesher orients them."""
     a, b, c = P[tris[:, 0]], P[tris[:, 1]], P[tris[:, 2]]

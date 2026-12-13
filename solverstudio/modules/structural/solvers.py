@@ -158,8 +158,8 @@ def available_for(study):
             return []
         return [n for n in available(study.type) if n in LAYUP_SOLVERS and LIMITS.get(n, lambda st: True)(study)]
     if getattr(study, "element", "tet") == "hex":
-        if study.type not in HEX_TYPES:
-            return []
+        if study.type not in HEX_TYPES or (study.type == "thermal" and getattr(study, "phase_change", False)):
+            return []                         # (melting / solidification is built on tetrahedra only)
         return [n for n in available(study.type) if n in HEX_SOLVERS and LIMITS.get(n, lambda st: True)(study)]
     return [n for n in available(study.type) if LIMITS.get(n, lambda st: True)(study)]
 

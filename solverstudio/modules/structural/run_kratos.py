@@ -74,13 +74,8 @@ def fixture_components(st, mesh, f):
         return [True, True, True]
     if f.kind in ("fix_x", "fix_y", "fix_z"):
         return [f.kind == "fix_x", f.kind == "fix_y", f.kind == "fix_z"]
-    P = mesh.nodes
-    t = mesh.face_tris(f.faces)
-    n = np.cross(P[t[:, 1]] - P[t[:, 0]], P[t[:, 2]] - P[t[:, 0]]).sum(0)
-    n = np.abs(n / np.linalg.norm(n))
-    ax = int(np.argmax(n))
-    if n[ax] < 0.999:
-        raise SystemExit("Roller fixtures are supported on axis-aligned faces only")
+    from .common import roller_axis
+    ax = roller_axis(mesh, f.faces)
     return [ax == 0, ax == 1, ax == 2]
 
 

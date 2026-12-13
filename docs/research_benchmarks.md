@@ -934,3 +934,10 @@ All "derived" values above are closed-form or fine-grid consistency checks compu
 - 11.1 room modes: (1,0,1) = 74.35 Hz, (1,1,1) = 85.82 Hz, (3,0,0) = 102.9 Hz with c = 343 m/s.
 - 11.3 pulsating sphere SPL: 114.160 / 122.246 / 123.311 dB at r = 1 m and 90.638 / 98.724 / 99.789 dB at r = 15 m (20 / 100 / 500 Hz).
 Other "derived" values were computed by the research passes and are labelled as such in their sections.
+
+### Filled rectangular cavity (tests/bench_em.py E2 / E3) - read 2026-12-13
+Source: https://en.wikipedia.org/wiki/Microwave_cavity (section on rectangular cavities), Equation 1, verbatim:
+f_mnl = c / (2 pi sqrt(mu_r epsilon_r)) k_mnl = c / (2 sqrt(mu_r epsilon_r)) sqrt((m/a)^2 + (n/b)^2 + (l/d)^2),
+"where k_mnl is the wavenumber, with m, n, l being the mode numbers and a, b, d being the corresponding dimensions";
+c is the speed of light in vacuum, mu_r and epsilon_r the relative permeability and permittivity of the filling.
+Use: the E1 vacuum frequencies divided by sqrt(mu_r eps_r) (E2 eps_r 4: half; E3 eps_r 80: / 8.944).

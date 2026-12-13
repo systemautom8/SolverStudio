@@ -96,9 +96,8 @@ def run(st, mesh, out):
             Du.append(dofs.all())
         else:
             if fx.kind == "roller":
-                t = mesh.face_tris(fx.faces)
-                nrm = np.abs(np.cross(P[t[:, 1]] - P[t[:, 0]], P[t[:, 2]] - P[t[:, 0]]).sum(0))
-                ax = int(np.argmax(nrm))
+                from .common import roller_axis
+                ax = roller_axis(mesh, fx.faces)
             else:
                 ax = "xyz".index(fx.kind[-1])
             Du.append(dofs.all(f"u^{ax + 1}"))

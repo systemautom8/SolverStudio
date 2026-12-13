@@ -108,7 +108,7 @@ def main(job_path, mesh_path, out_path):
         from fenicsx_la import SLEPc
         C0 = 299792458.0e3
         Lb = np.sort(X.max(0) - X.min(0))[::-1]
-        sig = 0.7 * np.pi ** 2 * (1 / Lb[0] ** 2 + 1 / Lb[1] ** 2)
+        sig = 0.7 * np.pi ** 2 * (1 / Lb[0] ** 2 + 1 / Lb[1] ** 2) / (st["eps_r"] * st["mu_r"])   # = model.em_shift
         V = fem.functionspace(msh, ("N1curl", 2))
         Et, Ev = ufl.TrialFunction(V), ufl.TestFunction(V)
         bfac = dmesh.exterior_facet_indices(msh.topology)
@@ -148,7 +148,7 @@ def main(job_path, mesh_path, out_path):
                 break
             extra *= 3
         o = np.argsort(vals)[:nev]
-        out["freqs"] = C0 * np.sqrt(np.array(vals)[o]) / (2 * np.pi * np.sqrt(st["eps_r"] * st["mu_r"]))
+        out["freqs"] = C0 * np.sqrt(np.array(vals)[o]) / (2 * np.pi)    # lambda = k0^2 (eps_r, mu_r are in A and B)
         out["solver"] = "FEniCSx N1curl-2"
         # |E| of each mode at our nodes (interpolated into vector P2)
         W = fem.functionspace(msh, ("Lagrange", 2, (3,)))
@@ -458,12 +458,19 @@ def main(job_path, mesh_path, out_path):
                 bdofs.append((c, dc))
         else:
             if fx["kind"] == "roller":
-                t = tris[np.isin(tri_face, fx["faces"])]
-                nn = np.cross(X[t[:, 1]] - X[t[:, 0]], X[t[:, 2]] - X[t[:, 0]]).sum(0)
-                nn = np.abs(nn / np.linalg.norm(nn))
-                c = int(np.argmax(nn))
-                if nn[c] < 0.999:
-                    raise SystemExit("Roller fixtures are supported on axis-aligned faces only")
+                # (= common.roller_axis: flat and axis-aligned; a hex mesh's quads are split in two)
+                if is_hex:
+                    q = z["quads"][np.isin(z["quad_face"], fx["faces"])][:, :4]
+                    t = np.concatenate([q[:, [0, 1, 2]], q[:, [0, 2, 3]]])
+                else:
+                    t = tris[np.isin(tri_face, fx["faces"])]
+                nv_ = np.cross(X[t[:, 1]] - X[t[:, 0]], X[t[:, 2]] - X[t[:, 0]])
+                nn = nv_.sum(0)
+                nn = nn / np.linalg.norm(nn)
+                each_ = nv_ / np.maximum(np.linalg.norm(nv_, axis=1), 1e-300)[:, None]
+                c = int(np.argmax(np.abs(nn)))
+                if abs(nn[c]) < 0.999 or float((each_ @ nn).min()) < 0.999:
+                    raise SystemExit("Roller fixtures are supported on flat axis-aligned faces only")
             else:
                 c = "xyz".index(fx["kind"][-1])
             Vc, _ = V.sub(c).collapse()

@@ -117,6 +117,9 @@ def run(st, mesh, out):
     L += ["*MATERIAL, NAME=M1"]
     L += ["*CONDUCTIVITY", f"{st.conductivity * 1e-3:.9e}"] if thermal else \
         ["*ELASTIC", f"{E:.9e}, {nu:.9e}", "*DENSITY", f"{rho:.9e}"]
+    if thermal and st.transient:
+        # as run_calculix: heat in W, conductivity W/(mm K), so rho c in J/(mm^3 K) -> cp x 1e3 with rho in t/mm^3
+        L += ["*DENSITY", f"{st.material['density'] * 1e-12:.9e}", "*SPECIFIC HEAT", f"{st.cp * 1e3:.9e}"]
     L += ["*SOLID SECTION, ELSET=EALL, MATERIAL=M1"]
 
     def nset(name, ids):
@@ -143,6 +146,12 @@ def run(st, mesh, out):
             loads.append("*CFLUX")
             loads += [f"{cid[n]}, 11, {fl[n]:.12e}" for n in np.nonzero(fl)[0]]
         step = ["*STEP", "*HEAT TRANSFER, STEADY STATE", "1., 1."]
+        if st.transient:                       # (found 2026-12-13: a transient study on bricks was solved steady)
+            if getattr(st, "phase_change", False):
+                raise SystemExit("Hex meshes: melting / solidification is not available (use tetrahedra)")
+            nst = max(int(st.n_steps), 1)
+            L += ["*INITIAL CONDITIONS, TYPE=TEMPERATURE", f"NALL, {st.t_init:.9e}"]
+            step = [f"*STEP, INC={nst + 10}", "*HEAT TRANSFER, DIRECT", f"{st.t_end / nst:.9e}, {st.t_end:.9e}"]
         prints = ["*NODE PRINT, NSET=NALL", "NT"] + sum(([f"*NODE PRINT, NSET={s_}, TOTALS=ONLY", "RFL"] for s_ in sets), [])
     else:
         for i, fx in enumerate(st.fixtures):
@@ -153,11 +162,8 @@ def run(st, mesh, out):
                 held[ids] = True
             else:
                 if fx.kind == "roller":
-                    _, _, nv = face_integrals(mesh, fx.faces)
-                    n = np.abs(nv.sum(axis=(0, 1)))
-                    ax = int(np.argmax(n))
-                    if n[ax] < 0.999 * np.linalg.norm(n):
-                        raise SystemExit("Roller fixtures are supported on axis-aligned faces only")
+                    from .common import roller_axis
+                    ax = roller_axis(mesh, fx.faces)
                 else:
                     ax = "xyz".index(fx.kind[-1])
                 bc.append(f"F{i}, {ax + 1}, {ax + 1}")
@@ -228,6 +234,16 @@ def run(st, mesh, out):
         result["disp"] = full(res["disp"])
     if "temp" in res:
         result["temp"] = full(res["temp"])
+    if thermal and st.transient:
+        from .run_calculix import parse_dat_temp_history
+        fr, tm = parse_dat_temp_history("job.dat", nmax)
+        if not len(tm):
+            raise SystemExit("CalculiX wrote no temperature history")
+        nst = max(int(st.n_steps), 1)
+        keep = [i for i in range(len(tm)) if (i + 1) % max(nst // 60, 1) == 0 or i == len(tm) - 1]
+        result["frames"] = np.vstack([np.full((1, len(P)), st.t_init)] + [full(fr[i])[None] for i in keep])
+        result["times"] = np.concatenate([[0.0], tm[keep]])
+        result["temp"] = full(fr[-1])
     for k in ("reaction", "heat", "freqs"):
         if k in res:
             result[k] = res[k]

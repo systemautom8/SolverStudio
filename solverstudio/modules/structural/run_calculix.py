@@ -321,12 +321,8 @@ def write_inp(st, mesh, path):
                 held[ids_fx] = True
             else:
                 if fx.kind == "roller":
-                    t = mesh.face_tris(fx.faces)
-                    n = np.cross(P[t[:, 1]] - P[t[:, 0]], P[t[:, 2]] - P[t[:, 0]]).sum(0)
-                    n = np.abs(n / np.linalg.norm(n))
-                    ax = int(np.argmax(n))
-                    if n[ax] < 0.999:
-                        raise SystemExit("Roller fixtures are supported on axis-aligned faces only")
+                    from .common import roller_axis
+                    ax = roller_axis(mesh, fx.faces)
                 else:
                     ax = "xyz".index(fx.kind[-1])
                 bc.append(f"F{i}, {ax + 1}, {ax + 1}")

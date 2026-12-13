@@ -311,7 +311,8 @@ def em_shift(nodes, eps_r=1.0, mu_r=1.0):
     """k^2 target (1/mm^2) for the eigen solvers: 0.7 x the lowest mode of the bounding box (TE101 of the
     two largest dimensions) - keeps shift-invert away from the huge null space of gradient fields."""
     L = np.sort(nodes.max(0) - nodes.min(0))[::-1]
-    return 0.7 * np.pi ** 2 * (1 / L[0] ** 2 + 1 / L[1] ** 2)
+    # the eigenvalue is k0^2 = k^2 / (eps_r mu_r): a filled cavity resonates lower by sqrt(eps_r mu_r)
+    return 0.7 * np.pi ** 2 * (1 / L[0] ** 2 + 1 / L[1] ** 2) / (float(eps_r) * float(mu_r))
 
 
 def mm_units(material: dict):

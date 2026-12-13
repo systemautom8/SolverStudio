@@ -532,7 +532,7 @@ def main(job_path):
             last = max(found) if found else last
             sig = max(sig * 1.25, last * 1.02) if found else sig * 1.25
         lam_ = np.array(sorted(found)[:n])
-        res["freqs"] = C0_MM * np.sqrt(lam_) / (2 * np.pi * np.sqrt(st.eps_r * st.mu_r))
+        res["freqs"] = C0_MM * np.sqrt(lam_) / (2 * np.pi)        # lambda = k0^2: eps_r / mu_r are in K and M already
         res["solver"] = "scikit-fem Nedelec N1 (lower order)"
         np.savez_compressed(out, **res)
         return
@@ -805,12 +805,8 @@ def main(job_path):
             D.append(dofs.all())
         else:
             if fx.kind == "roller":
-                t = mesh.face_tris(fx.faces)
-                nrm = np.cross(P[t[:, 1]] - P[t[:, 0]], P[t[:, 2]] - P[t[:, 0]]).sum(0)
-                nrm = np.abs(nrm / np.linalg.norm(nrm))
-                ax = int(np.argmax(nrm))
-                if nrm[ax] < 0.999:
-                    raise SystemExit("Roller fixtures are supported on axis-aligned faces only")
+                from .common import roller_axis
+                ax = roller_axis(mesh, fx.faces)
             else:
                 ax = "xyz".index(fx.kind[-1])
             D.append(dofs.all(f"u^{ax + 1}"))

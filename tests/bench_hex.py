@@ -7,6 +7,12 @@ X3 same bar, thermal: 20 -> 120 C end to end, k 50: heat flow k A dT / L = 5.000
 X4 cylinder r 10, h 40 (subdivided bricks, curved faces), axial pressure 10 MPa on the top, bottom on rollers +
    one fixed: shortening sigma L / E = 2.000e-3 mm, lateral growth nu sigma r / E.
 X5 pressure load on structured bricks: 1 MPa on the side face of the cantilever -> tip 0.2 mm x (q L^4 / 8 E I) check.
+X6 block 10 x 10 x 40 (x, y from -5 to 5) on Rollers (x = +5, y = +5, z = 0 faces), 10 MPa on the top: uniaxial stress - shortening
+   sigma L / E = 2.000e-3 mm, lateral growth nu sigma a / E = 1.5e-4 mm (exact). Regression for 2026-12-13: a Roller
+   on a hex mesh crashed FEniCSx (quad faces indexed into the triangle list).
+X7 transient conduction in the beam (sides and tip insulated, root stepped from 20 to 120 C at t = 0, k 50,
+   rho 7850, cp 460): tip temperature at 300 s vs the exact series theta = sum 4/((2n+1) pi) sin((2n+1) pi x / 2L)
+   exp(-((2n+1) pi / 2L)^2 alpha t) at x = L. Regression for 2026-12-13: CalculiX solved a transient hex study steady.
 Tolerances: 1 % vs the references, the two solvers within 1 % of each other.
 """
 import os
@@ -76,6 +82,27 @@ def main():
                            loads=[model.Load("pressure", [top], 10.0)])
     both("X4", st, c, lambda r: {"shortening": -r.disp[c.face_all_nodes([top]), 2].mean(), "R": abs(r.reaction[2])},
          {"R": 10.0 * np.pi * 100.0}, tol=0.01)
+    blk = hexmesh.run_hexmesher({"kind": "box", "path": "", "dims": {"x": 10, "y": 10, "z": 40}, "scale_to_mm": 1.0},
+                                2.5, 0.4, os.path.join(OUT, "block"))
+    fx0, fy0, fz0 = blk.find_face([5, 0, 20]), blk.find_face([0, 5, 20]), blk.find_face([0, 0, 0])
+    xa, topb = blk.find_face([-5, 0, 20]), blk.find_face([0, 0, 40])      # free x = -5 face moves to -x
+    st = model.StructStudy(type="static", element="hex", material=MAT,
+                           fixtures=[model.Fixture("roller", [fx0]), model.Fixture("roller", [fy0]),
+                                     model.Fixture("roller", [fz0])],
+                           loads=[model.Load("pressure", [topb], 10.0)])
+    both("X6", st, blk, lambda r: {"shortening": -r.disp[blk.face_all_nodes([topb]), 2].mean(),
+                                   "growth": -r.disp[blk.face_all_nodes([xa]), 0].mean()},
+         {"shortening": 10.0 * 40 / 200000.0, "growth": 0.3 * 10.0 * 10 / 200000.0})
+    alpha = 50.0 / (7850.0 * 460.0) * 1e6                  # mm^2/s
+    th = sum(4 / ((2 * n + 1) * np.pi) * np.sin((2 * n + 1) * np.pi / 2) *
+             np.exp(-((2 * n + 1) * np.pi / 200.0) ** 2 * alpha * 300.0) for n in range(200))
+    tip_exact = 120.0 + (20.0 - 120.0) * th
+    st = model.StructStudy(type="thermal", element="hex", material=MAT, conductivity=50.0, transient=True,
+                           t_end=300.0, n_steps=200, t_init=20.0, cp=460.0,
+                           loads=[model.Load("temperature", [root], 120.0)])
+    both("X7", st, m, lambda r: {"tip_rise": float(r.temp[m.face_all_nodes([tip])].mean()) - 20.0,
+                                 "frames": float(len(r.frames) > 2)},
+         {"tip_rise": tip_exact - 20.0, "frames": 1.0})
     print("ALL PASS" if ok else "SOME FAIL")
     return 0 if ok else 1
 

@@ -187,12 +187,8 @@ def _sif(st, mesh, groups, roles, n_bodies):
 
 def _roller_axis(mesh, f):
     """Axis (0/1/2) normal to a flat axis-aligned roller face, else None (then Elmer's normal-tangential form)."""
-    P = mesh.nodes
-    t = mesh.face_tris(f.faces)
-    n = np.cross(P[t[:, 1]] - P[t[:, 0]], P[t[:, 2]] - P[t[:, 0]]).sum(0)
-    n = np.abs(n / (np.linalg.norm(n) or 1))
-    ax = int(np.argmax(n))
-    return ax if n[ax] > 0.999999 else None
+    from .common import roller_axis
+    return roller_axis(mesh, f.faces, strict=False, tol=0.999999)
 
 
 def _face_nodal(mesh, faces, per_area):
