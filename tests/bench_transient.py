@@ -4,6 +4,9 @@ TT1 transient conduction: steel bar 10 x 10 x 100 mm (k 50 W/mK, rho 7850, cp 46
     20 C, both ends suddenly held at 120 C, sides insulated. Exact (Fourier series, slab of thickness L):
        T_centre(t) = T1 + (T0 - T1) (4/pi) sum_n (-1)^n / (2n+1) exp(-(2n+1)^2 pi^2 alpha t / L^2)
     at t = 30 s and t = 60 s. Backward Euler, 200 steps: tolerance 1 % of the temperature rise; solvers within 1 %.
+    Heat flowing in through the two held ends at 60 s: Q = 2 A k (T1 - T0) (4/L) sum_n exp(-(2n+1)^2 pi^2 alpha t / L^2)
+    (the x-derivative of the same series at x = 0), tolerance 3 % (backward Euler + the mesh at the face).
+    Regression for 2026-12-13: the transient heat flow left out the heat stored over the last step.
 """
 import os
 import sys
@@ -23,6 +26,11 @@ def centre_exact(t, T0=20.0, T1=120.0, L=0.1, alpha=50.0 / (7850.0 * 460.0)):
     return T1 + (T0 - T1) * 4 / np.pi * s
 
 
+def heat_exact(t, T0=20.0, T1=120.0, L=0.1, alpha=50.0 / (7850.0 * 460.0), k=50.0, A=1e-4):
+    s = sum(np.exp(-(2 * n + 1) ** 2 * np.pi ** 2 * alpha * t / L ** 2) for n in range(60))
+    return 2 * A * k * (T1 - T0) * 4 / L * s
+
+
 def thermal():
     ok = True
     m = mesher.run_mesher({"kind": "box", "path": "", "dims": {"x": 10, "y": 10, "z": 100}, "scale_to_mm": 1.0},
@@ -39,6 +47,9 @@ def thermal():
         got = {tt: float(np.interp(tt, t, cmin)) for tt in (30.0, 60.0)}
         errs = [abs(got[tt] - centre_exact(tt)) / 100.0 for tt in got]
         good = max(errs) < 0.01 and len(r.frames) >= 20 and abs(t[-1] - 60.0) < 1e-6
+        eq = abs(float(r.heat) - heat_exact(60.0)) / heat_exact(60.0)
+        good &= eq < 0.03
+        print(f"TT1 {name:10s} heat in at 60 s {float(r.heat):.3f} W (exact {heat_exact(60.0):.3f}, {eq * 100:.2f} %)")
         ok &= good
         res.append(r)
         print(f"TT1 {name:10s} centre T(30 s) {got[30.0]:.3f} C (exact {centre_exact(30.0):.3f})  T(60 s) {got[60.0]:.3f} C "

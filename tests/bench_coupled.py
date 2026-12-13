@@ -124,6 +124,28 @@ def prestressed_frequency():
         v = solvers.verdict(st, res)[0] if len(res) >= 2 else "single"
         ok &= v == "verified"
         print(f"S1 {tag:20s} verdict {v} ({len(res)} solvers)")
+    # S2 the same beam in unidirectional CFRP, fibres along the beam (E1 = 135 GPa along z): bending and the axial
+    # pre-stress follow E1. Regression for 2026-12-13: scikit-fem built the pre-stress from the isotropic E, nu.
+    cf = dict(E1=135, E2=10, E3=10, nu12=0.3, nu13=0.3, nu23=0.45, G12=5.0, G13=5.0, G23=3.45,
+              dir1=[0, 0, 1], dir2=[1, 0, 0])
+    Pc = np.pi ** 2 * 135000.0 * (10 ** 4 / 12) / (4 * 200.0 ** 2)
+    rho_c = MAT["density"] * 1e-12 * 100.0
+    ratio = beam_axial_f1(135000.0, 10 ** 4 / 12, rho_c, 200.0, Pc) / beam_axial_f1(135000.0, 10 ** 4 / 12, rho_c, 200.0, 0.0)
+    basec = dict(base, ortho=cf)
+    st = model.StructStudy(prestress=True, loads=[model.Load("force", [tip], Pc, [0, 0, 1.0])], **basec)
+    res, got = [], {}
+    for name in solvers.available_for(st):
+        f0c = solvers.run(name, model.StructStudy(**basec), m, os.path.join(OUT, f"S2_{name}_0")).freqs[0]
+        r = solvers.run(name, st, m, os.path.join(OUT, f"S2_{name}_t"))
+        got[name] = r.freqs[0] / f0c
+        res.append(r)
+        good = abs(got[name] - ratio) / ratio < 0.01
+        ok &= good
+        print(f"S2 CFRP tension +Pcr  {name:10s} f1 {r.freqs[0]:.2f} Hz (unloaded {f0c:.2f}) ratio {got[name]:.4f} "
+              f"(exact beam theory {ratio:.4f})  {'PASS' if good else 'FAIL'}")
+    v = solvers.verdict(st, res)[0] if len(res) >= 2 else "single"
+    ok &= v == "verified" and len(res) >= 2
+    print(f"S2 CFRP verdict {v} ({len(res)} solvers)")
     return ok
 
 

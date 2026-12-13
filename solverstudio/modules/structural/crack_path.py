@@ -202,6 +202,11 @@ def grow(study, geometry, paths, axis, kind, solver, size, h_tip, steps, da, wor
     lead = int(np.argmax([max(kk["Keq"], 0.0) for kk in hist[0]["K"]]))
     a = np.array([h["lengths"][lead] for h in hist])
     keq = np.array([max(h["K"][lead]["Keq"], 1e-30) * mixed.MPA_SQRT_M for h in hist])
+    # the leading tip stops when its K_eq drops to 0 (its path then repeats its length): the life counts up to there
+    # (found 2026-12-13: a repeated length made the Paris integration raise "x must be strictly increasing")
+    grows = np.concatenate([[True], np.diff(a) > 1e-12])
+    stop = int(np.argmin(grows)) if not grows.all() else len(a)
+    a, keq = a[:stop], keq[:stop]
     cycles = None
     if paris and paris.get("C") and paris.get("m") and len(a) >= 2:
         cycles, _a_end, _why = fracture.paris_cycles(a, keq, float(paris["C"]), float(paris["m"]),

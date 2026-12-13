@@ -312,9 +312,11 @@ def main(job_path, mesh_path, out_path):
                                   petsc_options_prefix="tt", petsc_options={"ksp_type": "preonly", "pc_type": "lu"})
             every = max(nst // 60, 1)
             fr, tm = [_to_nodes(V, Told.x.array.copy(), 1, X)], [0.0]
+            Tprev = fem.Function(V)
             for kk in range(1, nst + 1):
                 Tn = probt.solve()
                 Tn = Tn[0] if isinstance(Tn, tuple) else Tn
+                Tprev.x.array[:] = Told.x.array
                 Told.x.array[:] = Tn.x.array
                 if kk % every == 0 or kk == nst:
                     fr.append(_to_nodes(V, Told.x.array.copy(), 1, X))
@@ -327,7 +329,10 @@ def main(job_path, mesh_path, out_path):
             Th = prob.solve()
             Th = Th[0] if isinstance(Th, tuple) else Th
         # heat through held faces: residual of the unconstrained system
-        r = assemble_vector(fem.form(ufl.action(a, Th) - Lf))
+        if st.get("transient"):     # + the heat stored over the last step (found 2026-12-13: left out)
+            r = assemble_vector(fem.form(ufl.action(a, Th) - Lf + rc / dt * (Th - Tprev) * w * ufl.dx))
+        else:
+            r = assemble_vector(fem.form(ufl.action(a, Th) - Lf))
         rr = r.array
         flows = [float(rr[g].sum()) for g in groups]
         out["heat"] = float(sum(x for x in flows if x > 0))

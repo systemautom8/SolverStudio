@@ -209,9 +209,7 @@ def thermal_phase_change(fe, st, mesh, mat_e):
     Kt = (K + rob).tocsr()
     n = max(int(st.n_steps), 1)
     dt = st.t_end / n
-    A = (sp.diags(C / dt) + Kt).tocsr()
-    free = np.setdiff1d(np.arange(N), D)
-    lu = spla.splu(A[free][:, free].tocsc())
+    # (each step's Newton iteration factorises its own Jacobian: no factorisation of C/dt + K here)
     T = np.full(N, float(st.t_init))
     T[D] = Tval[D]
     fl = F(T)
@@ -790,7 +788,7 @@ def main(job_path):
                 rhs = Mc @ T / dt + f
                 T_new = T.copy()
                 T_new[free] = lu.solve(rhs[free] - A[free][:, D] @ T[D])
-                T = T_new
+                T_prev, T = T, T_new
                 if k % every == 0 or k == n:
                     frames.append(to_nodes(b, T, 1))
                     times.append(k * dt)
@@ -800,6 +798,8 @@ def main(job_path):
         res["temp"] = to_nodes(b, T, 1)
         if len(D):
             r = K @ T - f                             # = heat leaving the body through each held dof
+            if st.transient:                          # + the heat stored over the last step (consistent capacity)
+                r = r + Mc @ (T - T_prev) / dt
             flows = [float(r[g].sum()) for g in groups]
             res["heat"] = float(sum(x for x in flows if x > 0))   # W passing through (entering at hot faces)
         np.savez_compressed(out, **res)
@@ -962,10 +962,16 @@ def main(job_path):
             # stress stiffening: static solution under the loads -> geometric stiffness K_g(sigma0); modes of K + K_g
             u0 = solve_static(fe, b, K, f, D)
 
+            C0 = C_tensor(st.ortho) if st.ortho else None      # composite: the pre-stress is C : eps(u0)
+            # (found 2026-12-13: an isotropic stress from E, nu was used on the orthotropic strain)
+
             @fe.BilinearForm
             def geo_pre(u, v, w):
                 E0 = sym_grad(w["u0"])
-                S = w["lam"] * eye(trace(E0), 3) + 2 * w["mu"] * E0
+                if C0 is not None:
+                    S = np.einsum("ijkl,kl...->ij...", C0, np.asarray(E0))
+                else:
+                    S = w["lam"] * eye(trace(E0), 3) + 2 * w["mu"] * E0
                 gu, gv = grad(u), grad(v)
                 return sum(dot(mul(S, gu[i]), gv[i]) for i in range(3))
             K = K + geo_pre.assemble(b, u0=b.interpolate(u0), lam=lamf, mu=muf)
@@ -1037,10 +1043,11 @@ def main(job_path):
         # (K + lambda Kg) phi = 0  ->  -Kg phi = (1/lambda) K phi ; largest positive 1/lambda first
         mu_, V = sla.eigsh(-Gc, k=n + 2, M=Kc, which="LA")
         order = np.argsort(-mu_)
-        facs = [1.0 / x for x in mu_[order] if x > 1e-14][:n]
+        pos = [j for j in order if mu_[j] > 1e-14][:n]           # the modes go with their own factors
+        facs = [1.0 / mu_[j] for j in pos]
         res["factors"] = np.array(facs)
         modes = []
-        for j in order[:n]:
+        for j in pos:
             x = np.zeros(b.N)
             x[I] = V[:, j]
             modes.append(to_nodes(b, x, 3) / (np.abs(x).max() or 1))

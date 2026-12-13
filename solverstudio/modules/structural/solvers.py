@@ -149,8 +149,23 @@ LAYUP_SOLVERS = ("CalculiX", "scikit-fem", "FEniCSx")
 LAYUP_TYPES = ("static", "frequency")
 
 
+ORTHO_TYPES = ("static", "frequency", "fatigue")      # the study types that offer the Composite panel
+
+
+def without_stale_ortho(study):
+    """A composite material is offered (and shown) in Static, Frequency and Fatigue studies only. One left over from
+    before the study type was changed is not used - the study is solved with the isotropic material it shows (found
+    2026-12-13: thermal stress / harmonic used a hidden orthotropic tensor in some solvers and not in others)."""
+    if getattr(study, "ortho", None) and study.type not in ORTHO_TYPES:
+        import copy
+        study = copy.deepcopy(study)
+        study.ortho = {}
+    return study
+
+
 def available_for(study):
     """Solvers that are installed, support the study type and pass the limits above."""
+    study = without_stale_ortho(study)
     if (getattr(study, "ortho", None) or {}).get("layup"):
         # layered laminate (structural/laminate.py): static and frequency, tetrahedra, on the three solvers that
         # take a stiffness per element
@@ -172,6 +187,7 @@ def run(name, study, mesh, workdir, log=None):
 
 def _run(name, study, mesh, workdir, log=None):
     mod = ADAPTERS[name][0]
+    study = without_stale_ortho(study)
     if study.type == "fatigue":
         import copy
         study = copy.deepcopy(study)
@@ -221,8 +237,9 @@ def load_scale(study, mesh) -> float:
             total += float(p.mean()) * abs(ld.value) * mesh.face_area(ld.faces)
         elif ld.kind == "gravity" and not getattr(mesh, "is_hex", False) and len(mesh.tets):
             X = mesh.nodes[mesh.tets[:, :4]]
-            vol = np.abs(np.einsum("mi,mi->m", X[:, 1] - X[:, 0], np.cross(X[:, 2] - X[:, 0], X[:, 3] - X[:, 0]))).sum() / 6.0
-            total += study.material["density"] * 1e-12 * vol * abs(ld.value) * 1000.0
+            vol = np.abs(np.einsum("mi,mi->m", X[:, 1] - X[:, 0], np.cross(X[:, 2] - X[:, 0], X[:, 3] - X[:, 0]))) / 6.0
+            from .model import element_materials        # each body its own density (t/mm^3)
+            total += float((element_materials(study, mesh)["rho"] * vol).sum()) * abs(ld.value) * 1000.0
     return float(total)
 
 
@@ -239,6 +256,10 @@ def run_thermal_stress(name, study, mesh, workdir, log=None):
     r0, q = None, None
     if any(l.kind in ELECTRIC_LOADS for l in study.loads):
         # stage 0, Joule heating: current flow (the thermal analogue) -> heat source sigma |grad V|^2
+        from .model import has_body_materials
+        if has_body_materials(study):          # (found 2026-12-13: the other bodies' k was used as their sigma)
+            raise RuntimeError("Joule heating needs one material for all bodies (the electrical conductivity is a "
+                               "study value, not a per-body material property).")
         from . import stress
         el = copy.deepcopy(study)
         el.type = "thermal"

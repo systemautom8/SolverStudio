@@ -288,10 +288,14 @@ def write_inp(st, mesh, path):
             elif ld.kind == "convection":
                 loads.append("*FILM")
                 loads += [f"{e}, F{k}, {ld.value2:.9e}, {ld.value * 1e-6:.9e}" for e, k in faces_of(ld.faces)]
-        if st.heat_source:                               # volumetric source per element (mean of its nodes)
+        if st.heat_source:                               # volumetric source per element (its volume mean)
             qn = np.asarray(st.heat_source, float)
+            T_ = mesh.tets
+            # mean of the quadratic field over the 10-node element: corners -1/20, mid-side nodes 1/5 (the
+            # integrals of the shape functions; found 2026-12-13: an equal-weight mean of the 10 nodes was used)
+            qe = (qn[T_[:, :4]].sum(1) * -0.05 + qn[T_[:, 4:10]].sum(1) * 0.2) if T_.shape[1] == 10 else qn[T_].mean(1)
             loads.append("*DFLUX")
-            loads += [f"{e + 1}, BF, {qn[t].mean():.9e}" for e, t in enumerate(mesh.tets)]
+            loads += [f"{e + 1}, BF, {q_:.9e}" for e, q_ in enumerate(qe)]
         for i, tc in enumerate(getattr(st, "tcr", None) or []):
             # thermal contact resistance: the two sides of the split interface as a tied surface-to-surface pair
             # with a gap conductance (CalculiX 2.21 manual 7.65: with a TIED pressure-overclosure "a contact spring

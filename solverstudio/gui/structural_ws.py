@@ -892,7 +892,8 @@ def _full_crack_text(ws, frs) -> str:
                     k = s["K"][lead]
                     body += (f"<td align='right'>{s['lengths'][lead]:.4g}</td><td align='right'>{k['Keq'] * MPA_SQRT_M:.4g}</td>"
                              f"<td align='right'>{_m.degrees(k['theta']):+.1f}&deg;</td>"
-                             + (f"<td align='right'>{g['cycles'][j]:,.0f}</td>" if g["cycles"] else ""))
+                             + ((f"<td align='right'>{g['cycles'][j]:,.0f}</td>" if j < len(g["cycles"]) else
+                                 "<td align='right'>stopped</td>") if g["cycles"] else ""))
                 else:
                     body += "<td></td><td></td><td></td>" + ("<td></td>" if g["cycles"] else "")
             body += "</tr>"
@@ -3351,6 +3352,22 @@ class StructuralWorkspace(QMainWindow):
                               f"{name} (body {b}) is not known. Give that body a library material that has it "
                               "(most library materials do), or use one material for all bodies and set it in "
                               "the study.")
+            if any(l.kind in sm.ELECTRIC_LOADS for l in st.loads):
+                issues.append("Joule heating (voltage / current loads) needs one material for all bodies: the "
+                              "electrical conductivity is a study value, not a per-body material property.")
+        if st.type == "thermal" and getattr(st, "phase_change", False) and st.element == "hex":
+            issues.append("Melting (latent heat) is solved on tetrahedra only (Mesh > Element type).")
+        if self.tess is not None:
+            from ..modules.structural.common import roller_axis
+            for fx in st.fixtures:
+                if fx.kind == "roller" and fx.faces:
+                    try:
+                        roller_axis(self.tess, fx.faces)
+                    except SystemExit:
+                        issues.append(f"Roller/Slider '{fx.name or 'Roller'}': the solvers take a roller on a flat "
+                                      "face normal to X, Y or Z only - pick flat faces, or use Fixed X / Y / Z.")
+                    except Exception:  # noqa: BLE001 - the solvers check it again
+                        pass
         if st.type == "thermal" and getattr(st, "phase_change", False):
             if not st.transient:
                 issues.append("Melting (latent heat) needs the temperature over time: Transient > Solve the "
