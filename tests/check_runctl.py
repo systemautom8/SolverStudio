@@ -108,9 +108,12 @@ else:
     FIND = ("for d in /proc/[0-9]*; do if tr '\\0' '\\n' < $d/environ 2>/dev/null | grep -qx '%s'; then "
             "echo ${d#/proc/}; fi; done")
     other = "SSCHECK_OTHER_%d" % os.getpid()
-    # a Linux process of this test that does NOT belong to the run (its own marker)
-    bystander = subprocess.Popen(["wsl.exe", "-d", distro, "--exec", "env", f"SSCHECK={other}", "setsid", "sleep",
-                                  "90"], creationflags=runctl.NOWIN)
+    # a Linux process of this test that does NOT belong to the run (its own marker), with its wsl.exe kept open: a
+    # Windows process outside the run's tree too. (It used to be `setsid sleep 90`: started without a console,
+    # wsl.exe ended its session before setsid had detached the sleep, so on a loaded PC there was no bystander at all
+    # and this check failed with [] - 2026-12-13.)
+    bystander = subprocess.Popen(["wsl.exe", "-d", distro, "--exec", "env", f"SSCHECK={other}", "sleep", "300"],
+                                 creationflags=runctl.NOWIN)
     run = runctl.Run("R3", "test")
     done = {}
 
@@ -126,6 +129,9 @@ else:
         before = subprocess.run(["wsl.exe", "-d", distro, "--exec", "sh", "-c",
                                  FIND % f"{runctl.WSL_TAG}={run.tag}"], capture_output=True, text=True,
                                 creationflags=runctl.NOWIN).stdout.split()
+    other_before = subprocess.run(["wsl.exe", "-d", distro, "--exec", "sh", "-c", FIND % f"SSCHECK={other}"],
+                                  capture_output=True, text=True, creationflags=runctl.NOWIN).stdout.split()
+    check("R3 the bystander (no tag) is running before Stop", len(other_before) >= 1, f"{other_before}")
     run.stop("test stop")
     th.join(30)
     run.wait_stopped(90)
@@ -136,7 +142,8 @@ else:
     check("R3 the run's Linux processes were found by their tag (shell + 3)", len(before) >= 4, f"{before}")
     check("R3 Stop ended all of them (also the setsid one)", not after, f"left {after}")
     check("R3 the worker saw Stopped", done.get("stopped", False))
-    check("R3 a Linux process without the tag is untouched", len(other_alive) >= 1, f"{other_alive}")
+    check("R3 a Linux process without the tag is untouched (and its wsl.exe)",
+          len(other_alive) >= 1 and bystander.poll() is None, f"{other_alive}, wsl.exe alive {bystander.poll() is None}")
     # clean up the bystander (this test's own process, found by its own marker)
     subprocess.run(["wsl.exe", "-d", distro, "--exec", "sh", "-c",
                     (FIND % f"SSCHECK={other}") + " | xargs -r kill -9"], capture_output=True,
