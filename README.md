@@ -1080,3 +1080,67 @@ formula, cycles 979,064 / 943,950 (direct integration 948,080: +3.27 % / -0.44 %
 gui_smoke_fracture cycles 90,404 / 90,408, K_I at 9 mm 19.208 / 19.207 (formula 19.069).
 gui_smoke_result_tools fails before and after in the same place: it calls the Results panel's `sec_axis`, `sec_pos`
 and `_section`, which went when the section view moved to the bar above the 3-D view - a stale test, not touched here.
+
+## Added 2026-12-13: a robust GUI (close-out C3)
+
+### What the user sees
+* **No traceback ever.** One hook (Python's and threads' exception hooks and Qt's message handler,
+  `solverstudio/gui/crash.py`) turns an unexpected error into one plain sentence - "Something went wrong in
+  <action>; your studies are safe; a report was saved to <path>" - and a report file in
+  `%LOCALAPPDATA%\SolverStudio\reports` (traceback, program version, the open study, the last 400 lines of the
+  program's log; the oldest beyond 200 reports are deleted). The open studies are autosaved first, so the sentence is
+  true, and the program keeps running. A solver that fails is reported the same way: the reason, never a traceback.
+  FlowStudio and ImpactStudio tabs use the same hook. If the main window itself cannot be built, a plain message says
+  so and where the report is (never a silent exit).
+* **Autosave and recovery** (`gui/recovery.py`): every 3 minutes, before every run and after an error, each open
+  study's set-up is written to `%LOCALAPPDATA%\SolverStudio\recovery\<session>`, in the form Save already uses (a
+  Flow or Impact study as its project file, a structural study as its job record, granular and parametric studies as
+  their value sets). After a crash, a forced close or a power cut, the next start asks once: Restore or Discard. A
+  clean exit leaves no recovery files. Results are not part of it: they are re-read from the study's work folder or
+  re-run.
+* **Stop that stops only this run** (`core/runctl.py`, `gui/runguard.py`): Stop in each run dialog, Stop in the
+  parametric toolbar, Study > Stop This Study's Run and Stop All Runs, and closing a running study (it asks first).
+  Every solver process a run starts is recorded: on Windows the process trees it started, by PID (psutil; a reused
+  PID is refused), never by program name; in WSL the run's tag in the Linux environment, which every process it
+  starts inherits - Stop ends exactly those, and never shuts WSL down. The study shows "stopped" at once; the window
+  does not wait for the worker. At exit the program waits up to 20 s for the processes of runs it stopped.
+* **A hung solver is stopped and the study marked failed with the reason**: a run whose processes have neither
+  printed nor used processor time for the limit of the solver that is running (30-60 minutes - a big direct solve can
+  be silent that long) is stopped as hung. A solver that computes without printing is not hung.
+* **No pause over 2 s**, found and fixed with the abuse test below: the first study (study windows now import in the
+  background at start; the first 3-D view imports six VTK classes instead of all of VTK, 2.0-2.6 s -> 0.5 s); the
+  "is it installed in WSL" checks are asked once in the background and remembered, and Run does not wait for them;
+  preparing a Flow run (VTK's interior-point filters run in a child process, bit-identical results); the Drop-test
+  results (13.6 s) and report (16.7 s) - each frame file is read once, in a worker, before the results open; the
+  illumination scene's orientation walk (up to 7.8 s at Run) now runs while the geometry loads.
+
+### Crashes and faults the abuse test found (fixed at their cause)
+Measure closed with Esc left the 3-D view measuring instead of selecting faces; the mesh convergence check did not
+count as the study's run (Stop and closing the tab missed it); a late report of the Impact cross-check, arriving after
+its watchdog had stopped it, overwrote the stopped state; the crash hook's re-entry guard was shared between threads;
+the abuse test itself kept every closed study alive (3.8 GB) until deferred deletions were processed as the program's
+own loop does.
+
+### Tests
+* `tests/check_runctl.py` - Stop ends a run's whole process tree and nothing else; a silent idle child is hung, a
+  busy or printing one is not; a stopped run starts no new process: ALL PASS.
+* `tests/gui_smoke_robust.py` - a run stopped from its dialog, a hung solver stopped and the study marked failed with
+  the reason, Run All stopped (the running study stopped, the rest "not run", no pop-ups), a running study closed
+  (asked, stopped, closed), autosave of every open study, recovery of a dead session only (6 of 6 set-ups back,
+  identical), a clean exit with no recovery files, a deliberate error shown as a plain message: ALL PASS, longest
+  pause 0.70 s.
+* `tests/gui_abuse_all.py` (in `run_all`, up to 6 h) - every New Study type created the user's way, every panel and
+  tree item with empty / zero / negative / huge / last-choice / nonsense input, OK and Cancel, every toolbar action
+  while loading, ready, running and with results, the tab closed while it runs; a hook records every unhandled
+  exception and a 50 ms heartbeat names every pause over 2 s. Full pass 2026-12-12: 35 study types, 6,573 actions,
+  0 unhandled exceptions, 0 error reports, the program answering at the end; 14 pauses over 2 s in three types
+  (illumination 7.8 s, battery 2.7 s, thermal-stress 2.0-2.6 s) - fixed, and those types re-run: 883 actions, 0
+  pauses over 2 s, ALL PASS.
+* Real program (2026-12-12): window up in 16 s, no dialog at start, a structural study run VERIFIED, a second run
+  stopped from its dialog in 0.09 s with none of its processes left, a forced close, then the next start offered both
+  open studies back and restored them identical; a deliberate error showed the plain message with a report naming
+  the study, and the program kept answering.
+* GUI tests re-run on the branch after the last changes (2026-12-13): gui_smoke_flow (pipe and blood examples; the
+  pipe's SU2 check, still running, is stopped by the test before the next example, since a study is no longer
+  replaced under a run), gui_smoke_drop_setup D0-D8, gui_smoke_study_tabs, gui_smoke_illumination,
+  gui_smoke_impact_cross, bench_impact drop: ALL PASS; gui_smoke_param sph (whose run paused the window 4.95 s on 2026-12-12, before the background warm-up of the WSL checks): P1-P5 ALL PASS, longest pause 0.93 s (the run reused its identical finished result, so the start-up was measured, not a full solve).
