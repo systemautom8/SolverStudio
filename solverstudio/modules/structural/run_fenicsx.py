@@ -60,6 +60,14 @@ def main(job_path):
         job["study"].update(_probe=dyn_probe_node(st, mesh), _rule=[float(x) for x in hm.mode_rule(st)])
         job_path = job_path.replace(".json", "_hm.json")
         json.dump(job, open(job_path, "w", encoding="utf-8"))
+    if job["study"]["type"] == "shock":
+        # the mode count rule is the study's (applied to FEniCSx's own modes)
+        from .common import load_job
+        from . import spectrum as sp
+        st, _mesh, _ = load_job(job_path)
+        job["study"].update(_rule=[float(x) for x in sp.mode_rule(st)])
+        job_path = job_path.replace(".json", "_rs.json")
+        json.dump(job, open(job_path, "w", encoding="utf-8"))
     if job["study"]["type"] == "nonlinear":
         # same plasticity parameters as the other adapters
         from .common import load_job

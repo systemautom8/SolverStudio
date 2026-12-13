@@ -222,7 +222,13 @@ CASES = [
      "the exact single-mode SDOF (Ansys VM86) on scikit-fem, FEniCSx and CalculiX", "tests/bench_harmonic.py", [], ROOT,
      3600),
     ("GUI: harmonic / random vibration - Harmonic panel and PSD, run VERIFIED, response curve, PSD graph, every view, "
-     "one-cycle video, report", "tests/gui_smoke_harmonic.py", [], ROOT, 2700),    ("Antennas beyond the dipole: NEC-2 manual example, monopole = half the dipole (NEC-2, Meep), small loop vs the "
+     "one-cycle video, report", "tests/gui_smoke_harmonic.py", [], ROOT, 2700),
+    ("Response spectrum (shock): CQC coefficients vs Wilson Table 15.1, two close modes by hand, slender cantilever vs "
+     "exact Euler-Bernoulli (mass fractions, tip participation, SRSS / CQC, missing mass), Ansys VM70 / Biggs, close "
+     "modes in 3-D (CQC = exact) on scikit-fem, FEniCSx and CalculiX", "tests/bench_response_spectrum.py", [], ROOT, 3600),
+    ("GUI: response spectrum - panel round trips and refusals, tree, run VERIFIED (Y SRSS; X, Y, Z CQC + missing "
+     "mass), every view, mode table, report", "tests/gui_smoke_shock.py", [], ROOT, 2700),
+    ("Antennas beyond the dipole: NEC-2 manual example, monopole = half the dipole (NEC-2, Meep), small loop vs the "
      "exact radiation resistance, Yagi-Uda vs the published NEC-2 run and the NBS measured gain (NEC-2 + own MoM)",
      "tests/bench_antennas.py", [], ROOT, 7200),
     ("GUI: antenna types - each type's values only, tree, model, and a loop, monopole and Yagi run VERIFIED with every "

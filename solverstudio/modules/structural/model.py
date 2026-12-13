@@ -26,6 +26,7 @@ STUDY_TYPES = {
     "electric": "Electric field / current (DC conduction, electrostatics)",
     "creep": "Creep over time (Norton, load held at a high temperature)",
     "harmonic": "Harmonic response (frequency sweep, modal damping; random vibration)",
+    "shock": "Response spectrum (shock: base acceleration spectrum, SRSS / CQC)",
 }
 ELECTRIC = {"voltage": "Voltage (V)", "current": "Current into the face (A) / charge (C, electrostatics)"}
 EPS0 = 8.8541878128e-12
@@ -166,6 +167,18 @@ class StructStudy:
     # the loads above are multiplied by a stationary random factor with this spectrum, fully correlated, so the force
     # PSD is (load)^2 x S. [] = no random analysis
     harm_psd: list = field(default_factory=list)
+    # response spectrum (shock, structural/spectrum.py): the fixtures are the base, shaken along rs_dir (or along X, Y
+    # and Z with the same spectrum, combined by SRSS, rs_three) with the acceleration spectrum rs_table [[f Hz, Sa], ...]
+    # (log-log between points) in rs_unit ("g" | "ms2") for the damping ratio rs_zeta; modes combined by rs_comb
+    # ("srss" | "cqc"); rs_modes 0 = every mode up to the spectrum's last frequency; rs_missing: missing-mass term
+    rs_table: list = field(default_factory=list)
+    rs_unit: str = "g"
+    rs_dir: list = field(default_factory=lambda: [0.0, 1.0, 0.0])
+    rs_three: bool = False
+    rs_zeta: float = 0.05
+    rs_comb: str = "cqc"
+    rs_modes: int = 0
+    rs_missing: bool = False
     # creep: the loads are applied at t = 0 and held; Norton creep rate A q^n t^m (q = von Mises stress in MPa,
     # time in hours, A at the study's temperature); creep_src says where the constants came from
     creep_A: float = 0.0                                 # 1/h per MPa^n
@@ -223,6 +236,10 @@ class StructResult:
     # h_peak [f, amplitude], complex field at the peak h_field (N, 3), h_probe; random: psd_f, psd_u (mm^2/Hz),
     # psd_rms (mm), psd_peak [f, PSD]. disp is then the real field at the worst phase, vm its von Mises stress.
     harm: dict | None = None
+    # response spectrum (structural/spectrum.py): the solver's own modal data (rs_f, rs_gam (n, 3), rs_meff (n, 3),
+    # rs_mtot, rs_react (n, 3)) and, after spectrum.finish, the spectrum values rs_sa, the peak modal coordinates rs_q,
+    # the effective mass captured rs_frac; disp / vm / reaction are then the combined results
+    shock: dict | None = None
     notes: list = field(default_factory=list)
     seconds: float = 0.0
 
@@ -413,6 +430,22 @@ def key_outputs(study: StructStudy, r: StructResult) -> dict:
         if r.harm.get("psd_rms") is not None:
             out["RMS displacement at the probe, random (mm)"] = float(np.ravel(r.harm["psd_rms"])[0])
             out["peak response PSD at the probe (mm²/Hz)"] = float(np.ravel(r.harm["psd_peak"])[1])
+    if study.type == "shock" and r.shock and r.disp is not None:
+        # each solver's own modes and participation factors, combined the same way (structural/spectrum.finish)
+        out["max displacement, combined (mm)"] = float(np.linalg.norm(r.disp, axis=1).max())
+        if r.vm is not None:
+            out["max von Mises stress of the combined components (MPa)"] = float(np.max(r.vm))
+        if r.reaction is not None:
+            out["base reaction, combined (N)"] = float(np.linalg.norm(r.reaction))
+        fr = np.ravel(r.shock.get("rs_frac", []))
+        lab = ["X", "Y", "Z"] if len(fr) == 3 else [""]
+        for k, x in enumerate(fr):
+            # compared where the modes carry a real share: a direction the modes hardly move in (the axial direction
+            # of a slender part, 1e-9 %) is round-off in every solver (its own relative spread would be meaningless)
+            if 100.0 * float(x) >= 5.0:
+                out["effective mass captured" + (f", {lab[k]}" if lab[k] else "") + " (%)"] = 100.0 * float(x)
+        if r.freqs:
+            out["mode 1 (Hz)"] = float(r.freqs[0])
     if study.type in ("frequency", "acoustic", "em_cavity") and r.freqs:
         for i, f in enumerate(r.freqs):
             out[f"mode {i + 1} (Hz)"] = float(f)

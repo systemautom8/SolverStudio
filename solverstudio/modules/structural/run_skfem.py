@@ -436,6 +436,76 @@ def harmonic_response(fe, st, mesh, b, K, f, D, rhof, to_nodes, cmap):
     return out
 
 
+def spectrum_modes(fe, st, b, K, D, rhof, to_nodes):
+    """Response spectrum (structural/spectrum.py), scikit-fem's own side: shift-invert Lanczos modes on K, M with the
+    fixtures removed (as harmonic_response), each scaled to phi^T M phi = 1; participation factors along X, Y, Z
+    Gamma = phi^T (M r)_I with the FULL consistent mass matrix (r = 1 in every dof of that component, the fixtures
+    included: the free dofs' coupling to the moving base); effective masses Gamma^2; total mass r^T M r; the support
+    reaction of every mode shape (sum of K phi over the held dofs, per component); and the static field under a unit
+    base acceleration along X, Y, Z (K_II u = (M r)_I) with its support reaction - for the missing mass."""
+    import scipy.sparse.linalg as spla
+    from skfem.helpers import dot
+    from . import spectrum as sp
+
+    @fe.BilinearForm
+    def mass(u, v, w):
+        return w["rho"] * dot(u, v)
+    M = mass.assemble(b, rho=rhof)
+    I = b.complement_dofs(D)
+    Kc, Mc = K[I][:, I].tocsc(), M[I][:, I].tocsc()
+    try:
+        lu = spla.splu(Kc)
+    except RuntimeError as e:
+        raise SystemExit("scikit-fem: the stiffness matrix is singular - the fixtures must stop every rigid-body "
+                         "motion of the part") from e
+    opinv = spla.LinearOperator(Kc.shape, matvec=lu.solve, dtype=float)
+    fixed, _cut, _lo, hi = sp.mode_rule(st)
+    k = fixed or 20
+    while True:
+        k = max(1, min(k, len(I) - 2))
+        lam, V = spla.eigsh(Kc, k=k, M=Mc, sigma=0.0, which="LM", OPinv=opinv)
+        o = np.argsort(lam)
+        lam, V = lam[o], V[:, o]
+        fr = np.sqrt(np.maximum(lam, 0.0)) / (2 * np.pi)
+        n, more = sp.modes_to_use(fr, st)
+        if not more or k >= min(fixed or hi, len(I) - 2):
+            break
+        k = min(2 * k, hi)
+    lam, V, fr = lam[:n], V[:, :n], fr[:n]
+    V = V / np.sqrt(np.einsum("ij,ij->j", V, Mc @ V))              # mass-normalised: phi^T M phi = 1
+    Dm = np.zeros(b.N, bool)
+    Dm[D] = True
+    rv = np.zeros((3, b.N))
+    for c in range(3):                                              # rigid translation along X, Y, Z
+        rv[c, np.concatenate([b.nodal_dofs[c], b.edge_dofs[c]])] = 1.0
+    Mr = np.array([M @ rv[c] for c in range(3)])                    # (3, N): full mass x rigid motion
+    gam = V.T @ Mr[:, I].T                                          # (n, 3)
+    mtot = np.array([float(rv[c] @ Mr[c]) for c in range(3)])
+    held = [np.intersect1d(np.concatenate([b.nodal_dofs[c], b.edge_dofs[c]]), D) for c in range(3)]
+
+    def reaction(x_full):
+        kr = K @ x_full
+        return np.array([kr[held[c]].sum() for c in range(3)])
+    phis, react = [], []
+    x = np.zeros(b.N)
+    for i in range(n):
+        x[:] = 0.0
+        x[I] = V[:, i]
+        phis.append(to_nodes(b, x, 3))
+        react.append(reaction(x))
+    stat, sreact = [], []
+    for c in range(3):
+        x = np.zeros(b.N)
+        x[I] = lu.solve(Mr[c, I])
+        stat.append(to_nodes(b, x, 3))
+        sreact.append(reaction(x))
+    out = dict(freqs=fr, rs_f=fr, rs_phi=np.array(phis), rs_gam=gam, rs_meff=gam ** 2, rs_mtot=mtot,
+               rs_react=np.array(react), rs_static=np.array(stat), rs_sreact=np.array(sreact))
+    out["notes"] = np.array([f"scikit-fem: {n} modes ({fr[0]:.5g} to {fr[-1]:.5g} Hz, shift-invert Lanczos); "
+                             "participation factors phi^T M r with its consistent mass matrix."])
+    return out
+
+
 def assembly_threads() -> int:
     """Threads for scikit-fem's assembly: half the logical CPUs, at most 8 (measured 2026-12-10 on 104 445 dofs of P2
     elasticity: 51.7 s on 1 thread, 20.1 s on 4, 15.4 s on 8, 14.3 s on 12 - the same matrix to the last bit). The
@@ -945,6 +1015,8 @@ def main(job_path):
         res.update(disp=nd, frames=np.array(frames), times=np.array(times), hist_t=tt, hist_u=np.array(hist))
     elif st.type == "harmonic":
         res.update(harmonic_response(fe, st, mesh, b, K, f, D, rhof, to_nodes, cmap))
+    elif st.type == "shock":
+        res.update(spectrum_modes(fe, st, b, K, D, rhof, to_nodes))
     elif st.type == "creep":
         res.update(creep_steps(fe, st, b, K, f, D, lam_e, mu_e, to_nodes))
     elif st.type == "buckling":

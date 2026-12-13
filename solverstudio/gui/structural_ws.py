@@ -30,7 +30,8 @@ from .runguard import RunGuard, stop_button
 TYPE_ICON = {"static": "load", "frequency": "graph", "buckling": "pressure", "thermal": "settings",
              "nonlinear": "contact", "fatigue": "graph", "acoustic": "velocity", "em_cavity": "settings",
              "electric": "settings", "acoustic_harm": "velocity", "contact": "contact",
-             "thermal_stress": "load", "piezo": "settings", "dynamic": "graph", "creep": "graph", "harmonic": "graph"}
+             "thermal_stress": "load", "piezo": "settings", "dynamic": "graph", "creep": "graph", "harmonic": "graph",
+             "shock": "graph"}
 
 
 def _load_types(st):
@@ -1901,6 +1902,175 @@ class HarmonicPanel(Panel):
         st.harm_psd = psd
 
 
+def shock_summary(st) -> str:
+    """One line for the study tree: direction, spectrum, damping, combination, modes."""
+    from ..modules.structural import spectrum as rs
+    t = rs.table(st)
+    fixed, cut, _lo, _hi = rs.mode_rule(st)
+    unit = rs.UNITS.get(st.rs_unit, rs.UNITS["g"])[0]
+    spec = (f"{len(t)} points {t[0, 0]:g} - {t[-1, 0]:g} Hz, up to {float(np.max(t[:, 1])):g} {unit}"
+            if t is not None else "no spectrum yet")
+    return (f"Response spectrum: base along {rs.direction_label(st)}; {spec}; damping {st.rs_zeta * 100:g} %; "
+            f"{st.rs_comb.upper()}; " + (f"{fixed} modes" if fixed else f"modes up to {cut:.4g} Hz")
+            + ("; missing mass" if st.rs_missing else ""))
+
+
+def shock_text(ws) -> str:
+    """Per solver: modes used, effective mass captured, missing-mass share, modes outside the spectrum (results panel,
+    report); a warning when less than 90 % of the mass is captured."""
+    from ..modules.structural import spectrum as rs
+    st = ws.study
+    lines, low = [], False
+    dl = ["X", "Y", "Z"] if st.rs_three else [rs.direction_label(st)]
+    for r in ws.results:
+        s = r.shock or {}
+        if "rs_frac" not in s:
+            continue
+        fr = [float(x) for x in np.ravel(s["rs_frac"])]
+        low |= any(x < rs.MASS_WARN for x in fr)
+        f = np.ravel(s["rs_f"])
+        txt = (f"<b>{r.solver.split(' ')[0]}</b>: {len(f)} modes ({f[0]:.5g} to {f[-1]:.5g} Hz); effective mass "
+               "captured " + ", ".join(f"{d} {x * 100:.1f} %" for d, x in zip(dl, fr)))
+        if len(np.ravel(s.get("rs_mm", []))):
+            txt += "; missing-mass term up to " + ", ".join(f"{x:.4g} mm" for x in np.ravel(s["rs_mm"]))
+        if len(np.ravel(s.get("rs_out", []))):
+            txt += (f"; {len(np.ravel(s['rs_out']))} mode(s) outside the spectrum's frequencies (the end value is "
+                    "used)")
+        lines.append(txt)
+    unit = rs.UNITS.get(st.rs_unit, rs.UNITS["g"])[0]
+    warn = ("<br><span style='color:#c62828'><b>Less than 90 % of the mass is captured</b> in an excited direction: "
+            "raise the number of modes (Response Spectrum in the toolbar) or switch the missing-mass correction on - "
+            "the modes left out carry the rest of the mass.</span>" if low else "")
+    return ("<br>".join(lines) + warn + f"<br><span style='color:#555'>Base acceleration spectrum in {unit}, damping "
+            f"{st.rs_zeta * 100:g} %, {rs.COMBINE.get(st.rs_comb, st.rs_comb)}; every solver uses its own modes and "
+            "participation factors. Peak modal response = participation factor x Sa(f) / (2 pi f)^2 x mode shape; "
+            "displacement, stress components and reactions are combined component by component; the von Mises "
+            "stress is that of the combined components (all combined values are positive peaks).</span>")
+
+
+def shock_mode_rows(ws, r):
+    """Mode table of one solver (results panel, report)."""
+    from ..modules.structural import spectrum as rs
+    return rs.mode_table(ws.study, r)
+
+
+class ShockPanel(Panel):
+    """Response spectrum (shock): the base direction(s), the acceleration spectrum table, the damping, the modes, the
+    combination method and the missing-mass option."""
+
+    def __init__(self, ws):
+        from ..modules.structural import spectrum as rs
+        super().__init__("Response Spectrum (shock)", "graph", ws)
+        st = ws.study
+        b = self.group("Base excitation (the fixtures shake)")
+        self.dir = DirectionPicker(st.rs_dir or [0.0, 1.0, 0.0])
+        b.addRow("Direction", self.dir)
+        self.three = QCheckBox("Along X, Y and Z (SRSS of the three)")
+        self.three.setToolTip("The same spectrum shakes the base along X, Y and Z; the three results are combined by "
+                              "SRSS (the directions are independent)")
+        self.three.setChecked(bool(st.rs_three))
+        b.addRow(self.three)
+        s = self.group("Acceleration spectrum Sa(f)")
+        self.unit = QComboBox()
+        for k, (lab, _sc) in rs.UNITS.items():
+            self.unit.addItem(lab, k)
+        self.unit.setCurrentIndex(max(self.unit.findData(st.rs_unit), 0))
+        s.addRow("Unit", self.unit)
+        self.table = QPlainTextEdit()
+        self.table.setPlaceholderText("10, 1\n100, 10\n2000, 10")
+        self.table.setFixedHeight(110)
+        t = rs.table(st)
+        if t is not None:
+            self.table.setPlainText("\n".join(f"{a:g}, {c:g}" for a, c in t))
+        hint = QLabel("One 'frequency (Hz), acceleration' pair per line (straight lines on log-log axes between them):")
+        hint.setWordWrap(True)
+        s.addRow(hint)
+        s.addRow(self.table)
+        d = self.group("Damping, modes and combination")
+        self.zeta = dspin(st.rs_zeta * 100.0, 0.0, 99.0, 3, "%", 0.5)
+        d.addRow("Damping ratio", self.zeta)
+        self.modes = dspin(st.rs_modes, 0, rs.MODES_LIMIT, 0, "", 1)
+        self.modes.setSpecialValueText("Automatic")
+        d.addRow("Number of modes", self.modes)
+        self.comb = QComboBox()
+        for k, lab in rs.COMBINE.items():
+            self.comb.addItem(lab, k)
+        self.comb.setCurrentIndex(max(self.comb.findData(st.rs_comb), 0))
+        d.addRow("Combination", self.comb)
+        self.missing = QCheckBox("Missing-mass correction")
+        self.missing.setToolTip("The modes left out respond statically to the spectrum's last value (zero-period "
+                                "acceleration); combined with the modal result by SRSS")
+        self.missing.setChecked(bool(st.rs_missing))
+        d.addRow(self.missing)
+        self.info = QLabel("")
+        self.info.setWordWrap(True)
+        self.body.addWidget(self.info)
+        lab = QLabel("<span style='color:#555'>The fixtures are the base: it shakes along the direction with the "
+                     "acceleration spectrum (the peak response of a single oscillator with this damping at each "
+                     "frequency, e.g. a shock or seismic design spectrum). Every mode responds with its participation "
+                     "factor x Sa(f) / (2&pi;f)&sup2;; the modal peaks are combined by SRSS or CQC (CQC accounts for "
+                     "modes with close frequencies, which SRSS treats as independent). Results: combined displacement, "
+                     "von Mises stress of the combined stress components, base reaction, and a table of the modes "
+                     "with their effective masses (aim for 90 % or more of the mass). No External Loads in this "
+                     "study. Solvers: scikit-fem, FEniCSx, CalculiX (each with its own modes and participation "
+                     "factors).</span>")
+        lab.setWordWrap(True)
+        self.body.addWidget(lab)
+        self.three.toggled.connect(self._sync)
+        self.table.textChanged.connect(self._sync)
+        self.modes.valueChanged.connect(self._sync)
+        self._sync()
+
+    def _rows(self):
+        """The table [[f, Sa], ...] from the text. Raises ValueError with a message."""
+        rows = []
+        for i, line in enumerate(self.table.toPlainText().splitlines(), 1):
+            parts = [x for x in line.replace(";", " ").replace(",", " ").replace("\t", " ").split() if x]
+            if not parts:
+                continue
+            try:
+                if len(parts) != 2:
+                    raise ValueError
+                fq, a = float(parts[0]), float(parts[1])
+                if not (np.isfinite(fq) and np.isfinite(a)):
+                    raise ValueError
+            except ValueError:
+                raise ValueError(f"Response spectrum, line {i}: write 'frequency, acceleration' (two numbers).") from None
+            rows.append([fq, a])
+        if len(rows) < 2 or any(b_[0] <= a_[0] for a_, b_ in zip(rows, rows[1:])) or rows[0][0] <= 0 or \
+                any(a < 0 for _f, a in rows) or not any(a > 0 for _f, a in rows):
+            raise ValueError("Response spectrum: give at least two lines with rising frequencies above 0 Hz and "
+                             "accelerations of 0 or more (not all 0).")
+        return rows
+
+    def _sync(self, *_):
+        from ..modules.structural import spectrum as rs
+        self.dir.setEnabled(not self.three.isChecked())
+        try:
+            top = self._rows()[-1][0]
+            modes = (f"{int(self.modes.value())} modes" if self.modes.value() else
+                     f"automatic: every mode up to {top:g} Hz (the spectrum's last frequency), at least "
+                     f"{rs.MODES_MIN}, at most {rs.MODES_MAX}")
+            self.info.setText(f"<b>Modes:</b> {modes}. The results list the share of the mass the modes capture.")
+        except ValueError as e:
+            self.info.setText(f"<span style='color:#c62828'>{e}</span>")
+
+    def apply(self):
+        st = self.main.study
+        if not self.zeta.value() > 0:
+            raise ValueError("Response spectrum: enter the damping ratio the spectrum is given for (above 0 %).")
+        rows = self._rows()
+        d = self.dir.get()
+        if not self.three.isChecked() and not np.linalg.norm(d) > 0:
+            raise ValueError("Response spectrum: give a direction for the base excitation.")
+        st.rs_table, st.rs_unit = rows, self.unit.currentData()
+        if not self.three.isChecked():
+            st.rs_dir = [float(x) for x in d]
+        st.rs_three = self.three.isChecked()
+        st.rs_zeta, st.rs_modes = self.zeta.value() / 100.0, int(self.modes.value())
+        st.rs_comb, st.rs_missing = self.comb.currentData(), self.missing.isChecked()
+
+
 class ResponsePlot(QWidget):
     """Response against frequency: one line per solver, the natural frequencies as dashed lines, the peak marked.
     logx / logy: logarithmic axes (a PSD is drawn on log-log axes)."""
@@ -2644,6 +2814,8 @@ class StructuralWorkspace(QMainWindow):
             act("Dynamics", "graph", lambda: self.show_panel(DynamicsPanel(self)))
         if self.study.type == "harmonic":
             act("Harmonic", "graph", lambda: self.show_panel(HarmonicPanel(self)))
+        if self.study.type == "shock":
+            act("Response Spectrum", "graph", lambda: self.show_panel(ShockPanel(self)))
         if self.study.type == "creep":
             act("Creep", "graph", lambda: self.show_panel(CreepPanel(self)))
         if self.study.type in ("static", "thermal_stress"):
@@ -2652,7 +2824,7 @@ class StructuralWorkspace(QMainWindow):
             act("Conductivity" if self.study.type == "thermal" else "Electrical", "settings",
                 lambda: self.show_panel(ConductionPanel(self)))
         lb = QToolButton()
-        lb.setVisible(self.study.type not in ("acoustic", "em_cavity"))
+        lb.setVisible(self.study.type not in ("acoustic", "em_cavity", "shock"))
         lb.setText(_load_title(self.study))
         lb.setIcon(icon("load"))
         lb.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
@@ -2661,7 +2833,7 @@ class StructuralWorkspace(QMainWindow):
         for k, v in _load_types(self.study).items():
             m.addAction(v, lambda _=False, kk=k: self.show_panel(LoadPanel(self, None, kk)))
         lb.setMenu(m)
-        if self.study.type not in ("acoustic", "em_cavity"):
+        if self.study.type not in ("acoustic", "em_cavity", "shock"):     # shock: the base motion is the load
             tb.addWidget(lb)
         if self.study.type in ("static", "frequency", "fatigue"):
             act("Composite", "material", lambda: self.show_panel(CompositePanel(self)))
@@ -2721,6 +2893,10 @@ class StructuralWorkspace(QMainWindow):
             it = QTreeWidgetItem(root, [harmonic_summary(st)])
             it.setIcon(0, icon("graph"))
             it.setData(0, Qt.UserRole, ("harmonic", None))
+        if st.type == "shock":
+            it = QTreeWidgetItem(root, [shock_summary(st)])
+            it.setIcon(0, icon("graph"))
+            it.setData(0, Qt.UserRole, ("shock", None))
         if st.type == "creep":
             it = QTreeWidgetItem(root, [f"Creep: {st.creep_hours:g} h at {st.creep_T:g} °C, rate {st.creep_A:.3g} "
                                         f"q^{st.creep_n:g}" + (f" t^{st.creep_m:g}" if st.creep_m else "")])
@@ -2858,6 +3034,8 @@ class StructuralWorkspace(QMainWindow):
             self.show_panel(DynamicsPanel(self))
         elif k == "harmonic":
             self.show_panel(HarmonicPanel(self))
+        elif k == "shock":
+            self.show_panel(ShockPanel(self))
         elif k == "contact":
             self.show_panel(ContactPanel(self, i))
         elif k == "crack":
@@ -3223,6 +3401,9 @@ class StructuralWorkspace(QMainWindow):
                 if any(not (lo[i] - 1e-9 <= st.dyn_probe[i] <= hi[i] + 1e-9) for i in range(3)):
                     issues.append("Harmonic: the response point is outside the part's bounding box (set it in "
                                   "Harmonic, or choose Automatic).")
+        if st.type == "shock":
+            from ..modules.structural import spectrum as _rs
+            issues += _rs.issues(st)
         if st.type in ("static", "buckling", "contact", "dynamic") and not st.loads:
             issues.append("Add at least one external load.")
         if st.element == "hex":
@@ -3795,6 +3976,9 @@ class StructResultsPanel(QWidget):
             self.field.addItem("Displacement amplitude at the peak [mm]", "h_amp")
             self.field.addItem("von Mises stress at the peak, worst instant [MPa]", "vm")
             self.field.addItem("Displacement at the peak, worst instant [mm]", "disp")
+        elif st.type == "shock":
+            self.field.addItem("Displacement, combined [mm]", "rs_u")
+            self.field.addItem("von Mises stress of the combined components [MPa]", "rs_vm")
         elif st.type == "creep":
             self.field.addItem("Displacement over time [mm]", "creep_u")
             self.field.addItem("von Mises stress at the end [MPa] (after the creep)", "creep_vm")
@@ -3855,6 +4039,20 @@ class StructResultsPanel(QWidget):
             self.harm_lab = QLabel(harmonic_text(ws))
             self.harm_lab.setWordWrap(True)
             f.addRow(self.harm_lab)
+        self.rs_lab = self.rs_table = None
+        if st.type == "shock" and r0 is not None and r0.shock:
+            self.rs_lab = QLabel(shock_text(ws))
+            self.rs_lab.setWordWrap(True)
+            f.addRow(self.rs_lab)
+            f.addRow(QLabel("Modes of the solver shown (participation factor, effective mass and its share of the "
+                            "total mass, Sa):"))
+            self.rs_table = QTableWidget()
+            self.rs_table.setMinimumHeight(180)
+            self.rs_table.verticalHeader().setVisible(False)
+            self.rs_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+            f.addRow(self.rs_table)
+            self.solver.currentIndexChanged.connect(self._fill_modes)
+            self._fill_modes()
         self.kplot = None
         if st.type == "static" and st.crack and st.crack.get("model") != "full":
             cv = crack_front_curves(ws)
@@ -4145,6 +4343,35 @@ class StructResultsPanel(QWidget):
         self._tree_cache = None
         self._overlays()
 
+    def _fill_modes(self, *_):
+        """The mode table of the solver chosen above (response spectrum)."""
+        from ..modules.structural import spectrum as rs
+        ws = self.ws
+        i = max(self.solver.currentIndex(), 0)
+        if self.rs_table is None or i >= len(ws.results):
+            return
+        rows = shock_mode_rows(ws, ws.results[i])
+        dl = ["X", "Y", "Z"] if ws.study.rs_three else [rs.direction_label(ws.study)]
+        unit = rs.UNITS.get(ws.study.rs_unit, rs.UNITS["g"])[0]
+        heads = ["Mode", "f (Hz)"] + [f"Γ {d}" for d in dl] + [f"m_eff {d} (t)" for d in dl] + \
+            [f"share {d} (%)" for d in dl] + [f"Sa ({unit})"]
+        t = self.rs_table
+        t.clear()
+        t.setColumnCount(len(heads))
+        t.setRowCount(len(rows) + 1)
+        t.setHorizontalHeaderLabels(heads)
+        tot = [0.0] * len(dl)
+        for k, (m, fq, g, me, sh, sa) in enumerate(rows):
+            vals = [str(m), f"{fq:.5g}"] + [f"{x:.4g}" for x in g] + [f"{x:.4g}" for x in me] + \
+                [f"{x:.2f}" for x in sh] + [f"{sa:.4g}"]
+            for j, v in enumerate(vals):
+                t.setItem(k, j, QTableWidgetItem(v))
+            tot = [a + b for a, b in zip(tot, sh)]
+        t.setItem(len(rows), 0, QTableWidgetItem("sum"))
+        for j, x in enumerate(tot):
+            t.setItem(len(rows), 2 + 2 * len(dl) + j, QTableWidgetItem(f"{x:.2f}"))
+        t.resizeColumnsToContents()
+
     def redraw(self, *_, reset=False):
         import pyvista as pv
         if getattr(self, "view", None) is not None and self.view.currentData() == "actual":
@@ -4191,6 +4418,15 @@ class StructResultsPanel(QWidget):
             label, unit = ("von Mises", "MPa") if key == "nl_vm" else ("Equivalent plastic strain", "")
             sc = 1.0 if ws.study.nlgeom else self.scale.value() / 100 * 0.08 * bb / (np.abs(u).max() or 1.0)
             grid.point_data["Displacement"] = u * sc
+        elif key in ("rs_u", "rs_vm"):
+            # response spectrum: the combined values (positive peaks, structural/spectrum.finish); the shape is drawn
+            # with the combined displacement components
+            u = np.asarray(r.disp, float)
+            if key == "rs_u":
+                vals, label, unit = np.linalg.norm(u, axis=1), "Displacement, combined", "mm"
+            else:
+                vals, label, unit = np.asarray(r.vm, float), "von Mises of combined components", "MPa"
+            grid.point_data["Displacement"] = u * (self.scale.value() / 100 * 0.08 * bb / (np.abs(u).max() or 1.0))
         elif ws.study.type == "harmonic" and key in ("h_amp", "vm", "disp") and r.harm:
             # the complex field at the peak: amplitude (largest |u| over a cycle) or the real field Re(U e^{i theta}) at
             # the worst instant (a video plays the whole cycle, theta + 2 pi x the animation factor)

@@ -416,6 +416,8 @@ def write_inp(st, mesh, path):
             from .model import dyn_probe_node
             nset("PROBE", [dyn_probe_node(st, mesh)])
             HARM["loads"] = list(loads)                  # *DLOAD (pressures) and *CLOAD (forces) lines
+        elif st.type == "shock":
+            pass                                         # the steps are added by spectrum_run (no External Loads)
         elif st.type == "frequency":
             step = ["*STEP", "*FREQUENCY", f"{int(st.n_modes)}"]
             prints = ["*NODE FILE", "U"]
@@ -424,7 +426,7 @@ def write_inp(st, mesh, path):
             step = ["*STEP", "*BUCKLE", f"{int(st.n_buckling)}"]
             prints = ["*NODE FILE", "U"]
     L += ["*BOUNDARY"] + bc if bc else []
-    if st.type == "harmonic":                        # model part only; the steps are added by harmonic_run
+    if st.type in ("harmonic", "shock"):             # model part only; the steps are added by harmonic_run / spectrum_run
         HARM["model"] = list(L)
         with open(path, "w", encoding="ascii") as fh:
             fh.write("\n".join(L) + "\n")
@@ -888,6 +890,128 @@ def harmonic_run(st, mesh, out):
     np.savez_compressed(out, **res)
 
 
+# ---------------------------------------------------------------------------------------------- response spectrum
+G_STATIC = 9806.65   # base acceleration of the static steps (mm/s^2): a size that prints well; divided out after
+
+
+def parse_participation(txt, n):
+    """CalculiX's own participation factors and effective modal masses for X, Y, Z (the first three columns of its
+    "P A R T I C I P A T I O N   F A C T O R S" and "E F F E C T I V E   M O D A L   M A S S" tables of a *FREQUENCY
+    step, ccx manual 6.9.2 eq. 522-523) and its total effective mass {R}^T [M] {R} for X, Y, Z (eq. 524)."""
+    def tab(title):
+        i = txt.find(title)
+        if i < 0:
+            raise SystemExit(f"CalculiX: no '{title}' table in the .dat file")
+        rows = []
+        for line in txt[i + len(title):].splitlines():
+            v = re.findall(_NUM, line)
+            if v and v[0].isdigit() and len(v) >= 4 and "." not in v[0]:
+                rows.append([float(x) for x in v[1:4]])
+                if len(rows) == n:
+                    break
+            elif rows and line.strip():
+                break
+        return np.array(rows, float)
+    gam = tab("P A R T I C I P A T I O N   F A C T O R S")
+    meff = tab("E F F E C T I V E   M O D A L   M A S S")
+    i = txt.find("T O T A L   E F F E C T I V E   M A S S")
+    if i < 0:
+        raise SystemExit("CalculiX: no total effective mass in the .dat file")
+    tot = [float(x) for x in re.findall(_NUM, txt[i + 40:i + 800])[:3]]
+    if len(gam) < n or len(meff) < n or len(tot) < 3:
+        raise SystemExit(f"CalculiX: participation output incomplete ({len(gam)} / {len(meff)} of {n} modes)")
+    return gam, meff, np.array(tot)
+
+
+def parse_frd_disp_blocks(path, n_nodes):
+    """Every DISP block of a .frd file in order, raw (no scaling) -> list of (N, 3)."""
+    blocks, cur = [], None
+    with open(path, encoding="latin-1") as fh:
+        for line in fh:
+            if line.startswith(" -4  "):
+                cur = np.zeros((n_nodes, 3)) if line[5:13].strip() == "DISP" else None
+            elif cur is not None and line.startswith(" -1"):
+                cur[int(line[3:13]) - 1] = [float(line[13 + 12 * k: 25 + 12 * k]) for k in range(3)]
+            elif cur is not None and line.startswith(" -3"):
+                blocks.append(cur)
+                cur = None
+    return blocks
+
+
+def parse_rf_blocks(txt, held):
+    """Every 'forces (fx,fy,fz) for set FALL' table of the .dat file in order, summed over the held dofs -> (k, 3)."""
+    out = []
+    for m in re.finditer(r"forces \(fx,fy,fz\) for set FALL and time.*?\n\s*\n(.*?)(?:\n\s*\n|\Z)", txt, re.S):
+        R = np.zeros(3)
+        for line in m.group(1).splitlines():
+            v = re.findall(_NUM, line)
+            if len(v) >= 4:
+                R += np.where(held[int(v[0]) - 1], [float(x) for x in v[1:4]], 0.0)
+        out.append(R)
+    return np.array(out).reshape(-1, 3)
+
+
+def spectrum_run(st, mesh, out):
+    """Response spectrum, CalculiX's side: *FREQUENCY (mass-normalised modes - "All output of the eigenmodes is
+    normalized by means of the mass matrix" - with its own participation factors, effective modal masses and total
+    effective mass printed in the .dat file, and the reaction forces RF of every mode at the fixture nodes), then three
+    *STATIC steps with the base acceleration as a body load (*DLOAD GRAV along X, Y, Z: the static field K u = M r for
+    the missing mass). The combination is the shared post-processing (structural/spectrum.finish)."""
+    from . import spectrum as sp
+    if not st.fixtures:
+        raise SystemExit("Response spectrum: the fixtures are the base - add at least one")
+    write_inp(st, mesh, "model.inp")
+    model_lines = open("model.inp", encoding="ascii").read().splitlines()
+    held = HELD["mask"]
+    fixed, _cut, _lo, hi = sp.mode_rule(st)
+
+    def write(name, lines):
+        with open(name, "w", encoding="ascii") as fh:
+            fh.write("\n".join(lines) + "\n")
+    sc = _Scratch()
+    try:
+        n = fixed
+        if not fixed:                      # automatic: count the modes below the cut-off on a frequency-only deck
+            k = 20
+            while True:
+                write("count.inp", model_lines + ["*STEP", "*FREQUENCY", f"{k}", "*END STEP"])
+                sc.ccx("count.inp", "count")
+                fr = np.sqrt(np.maximum(parse_eigenvalues(open("count.dat", encoding="latin-1").read()), 0)) / (2 * np.pi)
+                n, more = sp.modes_to_use(fr, st)
+                if not more or k >= hi:
+                    break
+                k = min(2 * k, hi)
+        steps = ["*STEP", "*FREQUENCY", f"{n}", "*NODE PRINT, NSET=FALL", "RF", "*NODE FILE", "U", "*END STEP"]
+        for d in np.eye(3):
+            steps += ["*STEP", "*STATIC", "*DLOAD, OP=NEW",
+                      f"EALL, GRAV, {G_STATIC:.9e}, {d[0]:.1f}, {d[1]:.1f}, {d[2]:.1f}",
+                      "*NODE PRINT, NSET=FALL", "RF", "*NODE FILE", "U", "*END STEP"]
+        write("job.inp", model_lines + steps)
+        log = sc.ccx("job.inp", "job")
+    finally:
+        sc.close()
+    txt = open("job.dat", encoding="latin-1").read()
+    lam = parse_eigenvalues(txt)
+    if len(lam) < n:
+        raise SystemExit(f"CalculiX: expected {n} modes, found {len(lam)}")
+    fr = np.sqrt(np.maximum(lam[:n], 0.0)) / (2 * np.pi)
+    gam, meff, tot = parse_participation(txt, n)
+    blocks = parse_frd_disp_blocks("job.frd", len(mesh.nodes))
+    rf = parse_rf_blocks(txt, held)
+    if len(blocks) != n + 3 or len(rf) != n + 3:
+        raise SystemExit(f"CalculiX: expected {n} mode shapes and 3 static fields, found {len(blocks)} displacement "
+                         f"and {len(rf)} reaction blocks")
+    res = dict(freqs=fr, rs_f=fr, rs_phi=np.array(blocks[:n]), rs_gam=gam, rs_meff=meff, rs_mtot=tot,
+               rs_react=rf[:n], rs_static=np.array(blocks[n:]) / G_STATIC, rs_sreact=rf[n:] / G_STATIC,
+               nodes=mesh.nodes)
+    ver = re.search(r"Version\s+(\S+)", log)
+    res["solver"] = "CalculiX " + ("C3D10" if mesh.quadratic else "C3D4") + \
+        f" ({ver.group(1).rstrip(',') if ver else '2.x'})"
+    res["notes"] = np.array([f"CalculiX: {n} modes ({fr[0]:.5g} to {fr[-1]:.5g} Hz); participation factors, effective "
+                             "modal masses and total mass as CalculiX prints them; modal reactions = its RF."])
+    np.savez_compressed(out, **res)
+
+
 def main(job_path):
     st, mesh, out = load_job(job_path)
     if getattr(mesh, "is_hex", False):
@@ -896,6 +1020,9 @@ def main(job_path):
         return
     if st.type == "harmonic":
         harmonic_run(st, mesh, out)
+        return
+    if st.type == "shock":
+        spectrum_run(st, mesh, out)
         return
     write_inp(st, mesh, "job.inp")
     thin = None
