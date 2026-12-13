@@ -11,7 +11,8 @@ Checked:
   T4 a second study (static) can be added and selected
   T5 closing a study with unsaved changes and answering Discard: the other study is shown, its 3-D view still renders,
      no 3-D view of the closed study is left behind
-  T6 a study that is still running cannot be closed
+  T6 a study that is still running is not closed without asking: "Stop the run and close the study?" - answered
+     anything but Yes, the study stays (Yes stops its run and closes it: tests/gui_smoke_robust.py R8)
   T7 closing the last study brings the Start page back
 """
 import os
@@ -104,12 +105,13 @@ def main():
     pump(0.5)
     check("T4 two studies open, each can be selected", tabs(w) == ["Impact", "Plate"] and sel0 == "Impact"
           and w.tabs.tabText(w.tabs.currentIndex()) == "Plate", str(tabs(w)))
-    # T6 first (before the close): a running study cannot be closed
+    # T6 first (before the close): a running study is not closed without asking (close-out C3: the question offers
+    # to stop the run; before, the close was refused with "still running")
     inner._job = ("busy", None)
     w.close_tab(w.tabs.indexOf(imp))
     pump(0.5)
-    check("T6 a running study cannot be closed", "Impact" in tabs(w) and any("still running" in m[1] for m in msgs),
-          str(tabs(w)))
+    check("T6 a running study is not closed without asking (answer: not Yes - it stays)", "Impact" in tabs(w) and
+          any(m[0] == "question" and "Stop the run and close the study?" in m[1] for m in msgs), str(tabs(w)))
     inner._job = None
     # T5: discard the drop test with unsaved changes
     inner.dirty = True

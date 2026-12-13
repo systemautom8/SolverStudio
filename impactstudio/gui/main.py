@@ -5,7 +5,6 @@ import html
 import os
 import sys
 import time
-import traceback
 
 os.environ.setdefault("QT_API", "pyside6")
 
@@ -1240,10 +1239,11 @@ class MainWindow(QMainWindow):
         dlg.show()
 
     # ------------------------------------------------------------- second solver (SolverStudio rule 1)
-    def _set_cross(self, cross):
+    def _set_cross(self, cross, from_thread=False):
         if not _alive(self):                           # the tab was closed meanwhile
             return
-        if cross[0] != "running" and self._run is None and self.cross is not None and self.cross[0] != "running":
+        if from_thread and cross[0] != "running" and self._run is None and self.cross is not None \
+                and self.cross[0] != "running":
             return            # a late report (the check's thread ending after the watchdog had already stopped it)
         self.cross = cross
         if self.results_panel is not None and hasattr(self.results_panel, "set_cross"):
@@ -1281,7 +1281,7 @@ class MainWindow(QMainWindow):
                 done = Signal(object)
                 line = Signal(str)
             bridge = self._cross_bridge = _B()
-            bridge.done.connect(self._set_cross)
+            bridge.done.connect(lambda c: self._set_cross(c, from_thread=True))
             bridge.line.connect(self.log)
 
         rc = _runctl()
@@ -1754,11 +1754,14 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1].lower().endswith(".impact") and os.path.exists(sys.argv[1]):
         w.open_project(sys.argv[1])
 
-    def excepthook(t, v, tb):
-        msg = "".join(traceback.format_exception(t, v, tb))
-        w.log(msg)
-        QMessageBox.critical(w, APP, f"Unexpected error:\n\n{v}\n\n(details in View > Messages)")
-    sys.excepthook = excepthook
+    try:                                    # the same hook as SolverStudio: a report file and a plain message
+        from solverstudio.gui import crash
+        crash.install(w, app)
+    except ImportError:                     # ImpactStudio on its own: the reason, no traceback
+        def excepthook(t, v, tb):
+            w.log(f"Unexpected error: {t.__name__}: {v}")
+            QMessageBox.critical(w, APP, f"Something went wrong: {v}\n\nYour study is still open.")
+        sys.excepthook = excepthook
     sys.exit(app.exec())
 
 

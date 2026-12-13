@@ -727,6 +727,18 @@ class ParamWorkspace(QMainWindow):
     def run(self):
         if self._job is not None:
             return
+        from ..core import wsl
+        if wsl.probing():                   # an "is it installed" check is still being asked in the background
+            # (the first seconds after the program starts): the window does not wait for it - Run goes on by itself
+            if not getattr(self, "_run_waits", False):
+                self._run_waits = True
+                self.statusBar().showMessage("Checking which solvers are installed ...")
+
+                def again():
+                    self._run_waits = False
+                    self.run()
+                QTimer.singleShot(200, self, again)
+            return
         iss = self.issues()
         if iss:
             if not self._quiet:

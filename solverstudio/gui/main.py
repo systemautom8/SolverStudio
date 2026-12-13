@@ -202,6 +202,19 @@ def _warm_imports():
             importlib.import_module(m)
         except Exception:  # noqa: BLE001 - the study's own import reports the problem when it is opened
             pass
+    # the slow "is it installed in WSL" checks (each starts a Linux program: seconds, far more on a busy PC) are
+    # asked here, once, so the window finds the answers ready. Found by tests/gui_abuse_all.py: the first Run of a
+    # Free surface study asked them in the window's thread and froze it for 6.4 s.
+    try:
+        from ..modules.sph import core as sph_core
+        sph_core.available()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from ..modules.structural import solvers as struct_solvers
+        struct_solvers.available("static")
+    except Exception:  # noqa: BLE001
+        pass
 
 
 class Banner(QWidget):
@@ -1096,8 +1109,14 @@ def main():
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("SolverStudio.App")
         except Exception:  # noqa: BLE001
             pass
-    w = MainWindow()
-    w.show()
+    try:
+        w = MainWindow()
+        w.show()
+    except Exception:  # noqa: BLE001 - the window could not be built: say so in plain words (never a silent exit)
+        path = crash.report_exception("starting the program")
+        QMessageBox.critical(None, APP, f"SolverStudio could not start; a report was saved to "
+                                        f"{path or crash.reports_dir()}")
+        sys.exit(1)
 
     def to_front():
         """Windows often opens a newly started program's window BEHIND the one in use (focus-stealing

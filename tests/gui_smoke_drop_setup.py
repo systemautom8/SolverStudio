@@ -147,6 +147,9 @@ def main():
         w.workdir = lambda: wd
         w._load_results()
         w.show_results()
+        t_res = time.time()                       # the frames are read in a worker first (close-out C3: the window
+        while w.results_panel is None and time.time() - t_res < 120:      # keeps answering), then the results open
+            pump(0.1)
         pump(1.0)
         g = glyphs(w)
         flat = [n for n, a in g.items() if np.ptp(np.asarray(a.GetBounds()).reshape(3, 2), axis=1).min() < 1e-6]

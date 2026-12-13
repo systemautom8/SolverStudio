@@ -7,7 +7,6 @@ import os
 import sys
 import threading
 import time
-import traceback
 
 import numpy as np
 from PySide6.QtCore import Qt, Signal, QObject, QSize, QSettings, QTimer
@@ -1191,10 +1190,14 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1].lower().endswith(".flow") and os.path.exists(sys.argv[1]):
         w.open_project(sys.argv[1])
 
-    def excepthook(t, v, tb):
-        w.log("".join(traceback.format_exception(t, v, tb)))
-        QMessageBox.critical(w, APP, f"Unexpected error:\n\n{v}\n\n(details in View > Messages)")
-    sys.excepthook = excepthook
+    try:                                    # the same hook as SolverStudio: a report file and a plain message
+        from solverstudio.gui import crash
+        crash.install(w, app)
+    except ImportError:                     # FlowStudio on its own: the reason, no traceback
+        def excepthook(t, v, tb):
+            w.log(f"Unexpected error: {t.__name__}: {v}")
+            QMessageBox.critical(w, APP, f"Something went wrong: {v}\n\nYour study is still open.")
+        sys.excepthook = excepthook
     sys.exit(app.exec())
 
 

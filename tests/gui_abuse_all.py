@@ -759,7 +759,7 @@ def main():
                 step(f"[{tag}] close the tab while it runs", lambda: w.close_tab(w.tabs.indexOf(tabw)))
                 answer["question"] = QMessageBox.No
                 if run is not None:
-                    run.wait_stopped(120)
+                    pump(until=lambda: run.wait_stopped(0), limit_s=120)    # the window is watched meanwhile
                 left = [p.pid for p in procs if p.is_running()]
                 gone = not valid(tabw) or w.tabs.indexOf(tabw) < 0
                 if left or not gone:

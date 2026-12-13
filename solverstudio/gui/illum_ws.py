@@ -557,6 +557,10 @@ class IllumWorkspace(QMainWindow):
         try:
             t = mesher.run_mesher(self.study.geometry, "tess", 1.0, MIN_RATIO, os.path.join(self.workdir, "geometry"),
                                   curvature=CURVATURE)
+            try:                                  # here, not in the window's thread at Run (seconds on a fine model)
+                t._oriented = S.orientation(t.nodes, t.tris, t.tri_face, t.face_body, t.bodies)
+            except Exception:  # noqa: BLE001 - build() then works it out itself (and reports what is wrong)
+                pass
             self.bridge.tess.emit(t, "")
         except Exception as e:  # noqa: BLE001
             self.bridge.tess.emit(None, str(e))
@@ -795,7 +799,8 @@ class IllumWorkspace(QMainWindow):
     # ------------------------------------------------------------------ run
     def build_scene(self):
         t = self.tess
-        return S.build(t.nodes, t.tris, t.tri_face, t.face_body, t.bodies, self.study, t.body_names)
+        return S.build(t.nodes, t.tris, t.tri_face, t.face_body, t.bodies, self.study, t.body_names,
+                       oriented=getattr(t, "_oriented", None))
 
     def issues(self):
         """Why the study cannot run now ([] = ready). No pop-ups (Run All)."""

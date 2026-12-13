@@ -121,6 +121,11 @@ def remembered(key, probe):
     return ok
 
 
+def probing():
+    """Is a remembered() check being asked right now (in another thread)? The window does not wait for it."""
+    return _probe_lock.locked()
+
+
 def path(win_path):
     p = os.path.abspath(win_path)
     drive, rest = os.path.splitdrive(p)

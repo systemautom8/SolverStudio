@@ -91,6 +91,28 @@ def main():
     hb.setInterval(50)
     hb.timeout.connect(tick)
     hb.start()
+    import faulthandler
+    trace = open(os.path.join(OUT, "stall.log"), "w", encoding="utf-8")
+
+    def stall_watch():
+        """During a pause (no heartbeat for 1.5 s): every thread's stack into stall.log, once per pause - what the
+        window's thread is doing, and what holds it up."""
+        dumped = None
+        while True:
+            time.sleep(0.25)
+            last = beat["last"]
+            if time.perf_counter() - last > 1.5 and dumped != last:
+                dumped = last
+                try:
+                    trace.write(f"--- {time.strftime('%H:%M:%S')} the window has not answered for 1.5 s during "
+                                f"{beat['step']}; every thread:\n")
+                    trace.flush()
+                    faulthandler.dump_traceback(file=trace, all_threads=True)
+                    trace.write("---\n")
+                    trace.flush()
+                except Exception:  # noqa: BLE001
+                    pass
+    threading.Thread(target=stall_watch, name="stall watch", daemon=True).start()
 
     def check(name, good, text=""):
         nonlocal ok
@@ -189,12 +211,21 @@ def main():
         return "\n".join(e.toPlainText() for e in d.findChildren(QPlainTextEdit))
 
     def wsl_tagged(run):
-        found = []
-        for d in runctl.distros_of(run.tag) | run.distros:
-            r = subprocess.run(runctl._wsl_cmd(d, "for p in /proc/[0-9]*; do tr '\\0' '\\n' < $p/environ 2>/dev/null "
-                                                  f"| grep -qx '{runctl.WSL_TAG}={run.tag}' && echo $p; done"),
-                               capture_output=True, text=True, creationflags=runctl.NOWIN)
-            found += r.stdout.split()
+        """The run's Linux processes (asked in a thread: the window - and its heartbeat - go on meanwhile)."""
+        found, over = [], []
+
+        def ask():
+            try:
+                for d in runctl.distros_of(run.tag) | run.distros:
+                    r = subprocess.run(runctl._wsl_cmd(
+                        d, "for p in /proc/[0-9]*; do tr '\\0' '\\n' < $p/environ 2>/dev/null "
+                           f"| grep -qx '{runctl.WSL_TAG}={run.tag}' && echo $p; done"),
+                        capture_output=True, text=True, creationflags=runctl.NOWIN)
+                    found.extend(r.stdout.split())
+            finally:
+                over.append(1)
+        threading.Thread(target=ask, name="test: wsl processes", daemon=True).start()
+        pump(until=lambda: bool(over), limit=120)
         return found
 
     # ------------------------------------------------------------------ R4 Stop while WSL solvers run
@@ -221,7 +252,7 @@ def main():
     check("R4 the study shows stopped at once", ws4.run_status == "stopped" and "stopped" in results_label(ws4) and
           not ws4.is_running() and t_stop < 2.0, f"{results_label(ws4)}, {t_stop:.2f} s")
     if run is not None:
-        run.wait_stopped(120)
+        pump(until=lambda: run.wait_stopped(0), limit=120)   # (not a blocking wait: the window is watched)
     left = [p.pid for p in procs if p.is_running()]
     check("R4 every Windows process of the run ended", bool(procs) and not left, f"{len(procs)} processes, left {left}")
     if wsl_solver:
@@ -293,7 +324,7 @@ def main():
     w.close_tab(w.tabs.indexOf(ws7b))
     pump(1.0)
     if run8 is not None:
-        run8.wait_stopped(120)
+        pump(until=lambda: run8.wait_stopped(0), limit=120)
     check("R8 asked, stopped and closed", w.tabs.count() == n_tabs - 1 and run8 is not None and run8.stopped and
           not [p.pid for p in procs8 if p.is_running()], f"{len(procs8)} processes")
 

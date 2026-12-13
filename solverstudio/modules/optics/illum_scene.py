@@ -408,9 +408,20 @@ def _inside_closed(P, T, p):
 
 
 # ------------------------------------------------------------------ build
-def build(nodes, tris, tri_face, face_body, bodies, study, body_names=None):
+def orientation(nodes, tris, tri_face, face_body, bodies):
+    """The outward-oriented triangles and the closed flag of every body: (tris, closed). It depends on the
+    tessellation only, not on the study - the window works it out once, in the thread that loads the geometry, and
+    hands it to build() (it is a triangle-by-triangle walk: seconds on a fine model, which froze the window at Run)."""
+    tri_face = np.asarray(tri_face, np.int64)
+    fb = np.asarray(face_body, np.int64).reshape(-1, 2)
+    body_faces = {int(b): sorted({int(f) for f, bb in fb if bb == b}) for b in bodies}
+    groups = [np.nonzero(np.isin(tri_face, body_faces[int(b)]))[0] for b in bodies]
+    return orient_outward(np.asarray(nodes, float), np.asarray(tris, np.int64), groups)
+
+
+def build(nodes, tris, tri_face, face_body, bodies, study, body_names=None, oriented=None):
     """Scene from a tessellation and an illum_model.IllumStudy. Raises ValueError with a plain message when the
-    set-up cannot be traced."""
+    set-up cannot be traced. oriented: the result of orientation() for this tessellation, if already known."""
     P = np.asarray(nodes, float)
     tris = np.asarray(tris, np.int64)
     tri_face = np.asarray(tri_face, np.int64)
@@ -419,7 +430,10 @@ def build(nodes, tris, tri_face, face_body, bodies, study, body_names=None):
     bname = lambda b: names.get(b, f"Body {b}")                                    # noqa: E731
     body_faces = {int(b): sorted({int(f) for f, bb in fb if bb == b}) for b in bodies}
     groups = [np.nonzero(np.isin(tri_face, body_faces[int(b)]))[0] for b in bodies]
-    tris, closed = orient_outward(P, tris, groups)
+    if oriented is not None:
+        tris, closed = np.array(oriented[0], np.int64, copy=True), list(oriented[1])
+    else:
+        tris, closed = orient_outward(P, tris, groups)
     closed_of = {int(b): c for b, c in zip(bodies, closed)}
     a, b_, c = P[tris[:, 0]], P[tris[:, 1]], P[tris[:, 2]]
     cr = np.cross(b_ - a, c - a)
