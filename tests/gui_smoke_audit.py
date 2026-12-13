@@ -5,7 +5,8 @@
      Piezo; never in Thermal, Electric, the acoustic studies or the RF cavity (no structure to fix)
   U2 time and damping only where they belong: Transient only in Thermal, Dynamics (damping) only in Dynamics
   U3 interactions: Static and Contact: Bonded / Contact / Free; Frequency, Buckling, Dynamics, Nonlinear, Fatigue,
-     Thermal stress: Bonded / Free (contact is solved in Static only); Thermal: Bonded / Insulated - and a study
+     Thermal stress: Bonded / Free (contact is solved in Static only); Thermal: Bonded / Contact resistance /
+     Insulated - and a study
      that is not Static is never turned into a static contact study
   U4 electric: only the property of the chosen analysis (conductivity for current flow, permittivity for
      electrostatics, permeability for a magnetic circuit)
@@ -68,7 +69,9 @@ def main():
     check("U2 Transient only in Thermal, Dynamics (damping) only in Dynamics", tr == ["thermal"] and dy == ["dynamic"],
           f"Transient in {tr}, Dynamics in {dy}")
     expect = {"static": ["bonded", "contact", "free"], "contact": ["bonded", "contact", "free"],
-              "thermal": ["bonded", "free"]}
+              # B17 (2026-12-10): a thermal study also takes a contact resistance between parts (SOLIDWORKS'
+              # thermal resistance interaction)
+              "thermal": ["bonded", "resistance", "free"]}
     got = {t: list(sm.connection_types(t)) for t in sm.STUDY_TYPES}
     wrong = [t for t in sm.STUDY_TYPES if got[t] != expect.get(t, ["bonded", "free"])]
     thermal_lab = sm.connection_types("thermal")["free"].split(" (")[0]
