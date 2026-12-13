@@ -264,13 +264,17 @@ def cross_check(out, workdir, log=None, threads=None):
     surf = pipeline.surface(fst, wd, None)
     surf.nodes = np.asarray(surf.nodes, float) + np.asarray(out["deform"](surf), float)
     n = threads or max(4, (os.cpu_count() or 8) // 2)
+    # The moved mesh is distorted near the wall: with Green-Gauss gradients SU2's unlimited scheme diverged on two of
+    # three deformed-tube meshes (after up to an hour), with least-squares gradients all three converged to 1e-11 in
+    # 422-425 iterations (2026-12-12) - so the incompressible run starts with them here.
+    wls = "WEIGHTED_LEAST_SQUARES"
     if fst.gas.enabled:
         su2.write_cfg(fst, pl, wd, surf=surf)
         t = su2.run(wd, threads=n)
     elif fst.type == "internal":
-        t = su2.run_calibrated(fst, pl, wd, surf, threads=n)
+        t = su2.run_calibrated(fst, pl, wd, surf, threads=n, grad=wls)
     else:
-        su2.write_cfg(fst, pl, wd)
+        su2.write_cfg(fst, pl, wd, grad=wls)
         t = su2.run(wd, threads=n)
     status, rows, worst = crosscheck.compare(fst, fres, wd, pl)
     msg = f"SU2 on its mesh moved onto the deformed wall (largest wall movement {moved:.4g} mm), {t:.0f} s"

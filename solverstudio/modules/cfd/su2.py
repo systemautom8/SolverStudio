@@ -294,7 +294,10 @@ def write_cfg_gas(study, plan, workdir, iters=4000, surf=None):
     open(os.path.join(workdir, "su2.cfg"), "w").write("\n".join(lines) + "\n")
 
 
-def write_cfg(study, plan, workdir, iters=3000, surf=None):
+def write_cfg(study, plan, workdir, iters=3000, surf=None, grad="GREEN_GAUSS"):
+    """grad: SU2's gradient method of the incompressible solver. GREEN_GAUSS is what every flow benchmark was
+    verified with; WEIGHTED_LEAST_SQUARES is for meshes moved onto a deformed wall (structural/fsi.py), where
+    Green-Gauss with unlimited reconstruction can diverge - see run()."""
     if getattr(study, "gas", None) is not None and study.gas.enabled:
         return write_cfg_gas(study, plan, workdir, iters=max(iters, 4000), surf=surf)
     fl = study.fluid_obj()
@@ -308,7 +311,7 @@ def write_cfg(study, plan, workdir, iters=3000, surf=None):
         "INC_NONDIM= DIMENSIONAL", "INC_DENSITY_MODEL= CONSTANT", f"INC_DENSITY_INIT= {fl.density:.9g}",
         "INC_ENERGY_EQUATION= NO", "VISCOSITY_MODEL= CONSTANT_VISCOSITY", f"MU_CONSTANT= {fl.viscosity:.9g}",
         "MESH_FILENAME= mesh.su2", "MESH_FORMAT= SU2",
-        "NUM_METHOD_GRAD= GREEN_GAUSS", "CONV_NUM_METHOD_FLOW= FDS", "MUSCL_FLOW= YES", "SLOPE_LIMITER_FLOW= NONE",
+        f"NUM_METHOD_GRAD= {grad}", "CONV_NUM_METHOD_FLOW= FDS", "MUSCL_FLOW= YES", "SLOPE_LIMITER_FLOW= NONE",
         "TIME_DISCRE_FLOW= EULER_IMPLICIT", "CFL_NUMBER= 50", "CFL_ADAPT= YES", "CFL_ADAPT_PARAM= ( 0.5, 1.5, 10, 1e4 )",
         "LINEAR_SOLVER= FGMRES", "LINEAR_SOLVER_PREC= ILU", "LINEAR_SOLVER_ERROR= 1e-6", "LINEAR_SOLVER_ITER= 30",
         f"ITER= {iters}", "CONV_FIELD= RMS_PRESSURE", "CONV_RESIDUAL_MINVAL= -11", "CONV_STARTITER= 10",
@@ -371,7 +374,7 @@ def write_cfg(study, plan, workdir, iters=3000, surf=None):
     open(os.path.join(workdir, "su2.cfg"), "w").write("\n".join(lines) + "\n")
 
 
-def run(workdir, threads=8, on_line=None, _retry=False):
+def run(workdir, threads=8, on_line=None, _retry=0):
     exe = find_su2()
     if not exe:
         raise RuntimeError("SU2 not found (expected in %USERPROFILE%\\SU2\\v8.6.0\\bin)")
@@ -389,20 +392,35 @@ def run(workdir, threads=8, on_line=None, _retry=False):
         tail = open(os.path.join(workdir, "su2.log"), errors="replace").read()[-2500:]
         cfg_path = os.path.join(workdir, "su2.cfg")
         cfg = open(cfg_path).read()
-        if "diverged" in tail and "SLOPE_LIMITER_FLOW= NONE" in cfg and not _retry:
-            # Unlimited second-order reconstruction can run away on a distorted mesh (seen 2026-12-09 on a pipe mesh
-            # moved onto a deformed wall: the residual stalls near 1e-8 and grows from ~iteration 300, with any CFL
-            # cap). Retry once with the Venkatakrishnan limiter; the caller still judges the result.
+        if ("diverged" in tail and "SLOPE_LIMITER_FLOW= NONE" in cfg
+                and "NUM_METHOD_GRAD= GREEN_GAUSS" in cfg and _retry < 1):
+            # Unlimited second-order reconstruction with Green-Gauss gradients can run away on a distorted mesh (seen
+            # 2026-12-09 on a pipe mesh moved onto a deformed wall: the residual stalls near 1e-8 and grows from
+            # ~iteration 300, with any CFL cap; whether it does depends on the mesh to its last digit - the release
+            # pass of 2026-12-11 diverged on a mesh whose size differed in the 10th digit from one that converged).
+            # First retry: weighted-least-squares gradients, still unlimited. On the three deformed-tube meshes at
+            # hand (one that had converged with Green-Gauss, two that had diverged) this converged to 1e-11 in 422-425
+            # iterations (2026-12-12), where the limiter below stalled near 1e-8 with the inlet pressure still
+            # creeping after 3000 iterations (and a limiter frozen after 300 iterations diverged).
+            open(cfg_path, "w").write(cfg.replace("NUM_METHOD_GRAD= GREEN_GAUSS",
+                                                  "NUM_METHOD_GRAD= WEIGHTED_LEAST_SQUARES"))
+            if on_line:
+                on_line("SU2 diverged - running again with least-squares gradients")
+            return (time.time() - t0) + run(workdir, threads, on_line, _retry=1)
+        if "diverged" in tail and "SLOPE_LIMITER_FLOW= NONE" in cfg and _retry < 2:
+            # Last resort: the Venkatakrishnan limiter; the caller still judges the result (a run that stops on its
+            # iteration limit is reported as not converged).
             open(cfg_path, "w").write(cfg.replace("SLOPE_LIMITER_FLOW= NONE",
                                                   "SLOPE_LIMITER_FLOW= VENKATAKRISHNAN\nVENKAT_LIMITER_COEFF= 0.05"))
             if on_line:
                 on_line("SU2 diverged - running again with a slope limiter")
-            return (time.time() - t0) + run(workdir, threads, on_line, _retry=True)
+            return (time.time() - t0) + run(workdir, threads, on_line, _retry=2)
         raise RuntimeError(f"SU2 failed (rc {rc}):\n{tail}")
     return time.time() - t0
 
 
-def run_calibrated(study, plan, workdir, surf, threads=8, iters=3000, on_line=None, tol=0.002):
+def run_calibrated(study, plan, workdir, surf, threads=8, iters=3000, on_line=None, tol=0.002,
+                   grad="GREEN_GAUSS"):
     """Internal flow: run, compare the delivered inlet mass flow with the specified one, rescale the
     imposed inlet speeds and rerun until they agree within tol (SU2's vertex-based scheme loses the
     flow through the inlet rim nodes that also belong to the no-slip walls)."""
@@ -416,7 +434,7 @@ def run_calibrated(study, plan, workdir, surf, threads=8, iters=3000, on_line=No
             targets[f"bc{i}"] = b.value / 60000.0 * fl.density
         elif b.kind == "inlet_mass_flow":
             targets[f"bc{i}"] = b.value
-    write_cfg(study, plan, workdir, iters=iters, surf=surf)
+    write_cfg(study, plan, workdir, iters=iters, surf=surf, grad=grad)
     total = 0.0
     for attempt in range(4):
         total += run(workdir, threads, on_line)
