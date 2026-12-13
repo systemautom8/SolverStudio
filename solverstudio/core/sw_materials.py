@@ -162,8 +162,10 @@ def family_strains(cls: str, name: str, sy: float, su: float) -> tuple[float, fl
 def _category(kind, fname, cls):
     if kind == "Custom":
         return f"Custom: {cls}"
-    tag = "SOLIDWORKS DIN" if "din" in os.path.basename(fname).lower() else "SOLIDWORKS"
-    return f"{tag}: {re.sub(r'^DIN ', '', cls)}"
+    # a material is filed under its own class (Steel, Aluminium Alloys ...), not under the program it came with
+    if "din" in os.path.basename(fname).lower():
+        return f"DIN: {re.sub(r'^DIN ', '', cls)}"
+    return cls
 
 
 def load() -> tuple[list[Material], list[str]]:
@@ -194,7 +196,7 @@ def load() -> tuple[list[Material], list[str]]:
                 if E_gpa < 0.1 or not (100 < rho < 25000):
                     log.append(f"skip {name}: E {E_gpa:.3g} GPa (elastomer/foam) or odd density")
                     continue
-                notes = [f"From {kind} library '{src}' ({cls})."]
+                notes = [f"From the {'custom' if kind == 'Custom' else 'installed'} material library on this PC ({cls})."]
                 if nu is None or not (0 < nu < 0.5):
                     nu = 0.33
                     notes.append("Poisson's ratio not given: 0.33 assumed.")

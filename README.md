@@ -31,7 +31,7 @@ SolverStudio.bat      or      .venv\Scripts\python -m solverstudio
 | Optics (lens ray tracing) | Optiland, ray-optics | O1 N-BK7 singlet EFL 49.21299 / BFL 47.53622 = thick-lens theory; O2 RMS spot 45.660 um both (0.000 %); O3 plano-convex EFL 200.00000 | **2 solvers** |
 | Illumination (lamps in lumens or from photometric files, mirrors, lenses, matte surfaces on the CAD model -> lux and colour) | SolverStudio light tracer (own forward Monte Carlo, numba) + Mitsuba 3.9.1 (its light tracer with an own thin orthographic meter; for polarisation, colour, lamp files and curved targets a light loop of this app on Mitsuba's ray tracing, Fresnel and Mueller functions) | `tests/bench_illumination.py` L1-L9 vs exact: point source over a floor +0.01 / +0.06 %, Lambertian disc -0.04 / -0.03 %, plane mirror -0.00 / +0.07 %, matte room rho 0.8 +0.01 / +0.01 %, N-BK7 slab 0 / 45 deg within 0.03 %, plano-convex lens flux -0.05 %, on-axis illuminance -0.29 / +0.10 %, parabolic reflector -0.02 / +0.02 %; `bench_illum_polarization` slab 45 / 60 deg and two slabs parallel / crossed within 0.02 %; `bench_illum_spectral` illuminant A chromaticity exact, prism spots within 7 um, dispersive slab within 0.015 %; `bench_illum_ies` three lamp files within 0.014 %; `bench_illum_curved` black sphere exact per patch, integrating sphere 5000 lm, dome +0.11 / +0.02 % | **2 solvers**; flat and curved targets; colour with dispersion (N-BK7, fused silica); polarisation optional; IES LM-63 type C lamps |
 | Flow (internal / external) | **OpenFOAM v2412 solves since 2026-12-07** (OpenFOAM 13 meshes and converts; see the 2026-12-07 section), SU2 cross-check | Poiseuille -0.2 %, power-law pipe -0.3 %, sphere Re 100 Cd +3.1 %, cavity Re 100 within 0.005 of Ghia. Without v2412 installed the old behaviour applies: **OpenFOAM 13 is inaccurate for convective flow** (Ghia cavity Re 100 u_min -0.2259 vs -0.2109; sphere Cd 1.35 on SU2's mesh vs 1.084) - red banner in the Flow tab; install a second OpenFOAM build | SU2 verdict shown on every Newtonian study |
-| Electric (DC conduction / electrostatics) | scikit-fem, CalculiX, FEniCSx (exact thermal analogue) | V1 copper bar R 1.72414e-5 ohm exact, V2 voltage drop exact, V3 slab capacitor 177.084 pF exact on all three; 423 of 429 SOLIDWORKS materials now carry thermal conductivity (KX) | **3 solvers** |
+| Electric (DC conduction / electrostatics) | scikit-fem, CalculiX, FEniCSx (exact thermal analogue) | V1 copper bar R 1.72414e-5 ohm exact, V2 voltage drop exact, V3 slab capacitor 177.084 pF exact on all three; 423 of 429 materials from the installed libraries now carry thermal conductivity (KX) | **3 solvers** |
 | Acoustic response (driven sweep) | scikit-fem, FEniCSx | H1 rigid-end duct, H2 anechoic end (0.41297 Pa = rho c v0), H3 open end: worst 0.15 % vs exact, solvers agree to 1e-11 | **2 solvers** |
 | Rotor dynamics (bearings, speed sweep, Campbell diagram, critical speeds - since 2026-12-10) | ROSS 3.0, own beam FE with the disk's gyroscopic effect | pinned shaft 39.6433 / 158.574 Hz = theory (3e-6 %); `tests/bench_rotor_bearings.py`: Jeffcott rotor on rigid / 5 kN/mm bearings and an overhung disk on rigid / 20 kN/mm bearings - forward and backward whirl at 0 / 6000 / 15000 rpm and the forward critical speeds (1784.1, 1753.8, 2627.5, 2580.1 rpm) equal the exact massless-shaft solution on both | **2 solvers**; bearing damping and shaft gyroscopics not modelled |
 | Mechanisms (multibody) | Exudyn 1.14, SciPy ODE | pendulum 10/60/150 deg: period = elliptic-integral exact (<6e-5 %) | **2 solvers** |
@@ -93,7 +93,7 @@ The ImpactStudio and FlowStudio modules keep their own verification suites in th
 ## Layout
 
 ```
-solverstudio/core          mesher (Gmsh, canonical 10-node tets), materials (+ SOLIDWORKS libraries)
+solverstudio/core          mesher (Gmsh, canonical 10-node tets), materials (+ the material libraries installed on the PC)
 solverstudio/modules/structural   model, adapters (run_kratos, run_skfem), solvers registry + verdict, stress
 solverstudio/gui           main window (study tabs), structural workspace
 impactstudio/, flowstudio/ the verified apps, embedded as modules
@@ -1315,3 +1315,12 @@ own loop does.
   pipe's SU2 check, still running, is stopped by the test before the next example, since a study is no longer
   replaced under a run), gui_smoke_drop_setup D0-D8, gui_smoke_study_tabs, gui_smoke_illumination,
   gui_smoke_impact_cross, bench_impact drop: ALL PASS; gui_smoke_param sph (whose run paused the window 4.95 s on 2026-12-12, before the background warm-up of the WSL checks): P1-P5 ALL PASS, longest pause 0.93 s (the run reused its identical finished result, so the start-up was measured, not a full solve).
+
+## Added 2026-12-13: materials named as materials
+The material tree no longer carries program names: entries read from the installed material libraries (*.sldmat)
+are filed under their own class (Steel, Aluminium Alloys, Plastics ...; DIN entries under "DIN: ..."), the curated
+entries go into the same folders (Aluminum -> Aluminium Alloys, Copper -> Copper Alloys, Titanium -> Titanium
+Alloys, Plastic -> Plastics, Magnesium -> Other Alloys), notes say "From the installed material library on this
+PC", and a library material whose name matches a curated one is listed as "<name> [installed library]". Studies
+saved earlier load with the old "SOLIDWORKS: " / "ImpactStudio: " prefix removed (materials.clean_category).
+Checked: gui_smoke_materials ALL PASS (eight study types, 1060 Alloy chosen from the tree).

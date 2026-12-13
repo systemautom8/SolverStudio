@@ -820,7 +820,7 @@ class MaterialDialog(QDialog):
         self.search.setClearButtonEnabled(True)
         left.addWidget(self.search)
         self.tree = QTreeWidget()
-        self.tree.setHeaderLabel("Materials: ImpactStudio + SOLIDWORKS libraries on this PC")
+        self.tree.setHeaderLabel("Materials: built-in + material libraries on this PC")
         cats = {}
         for name, m in materials.LIBRARY.items():
             if m.category not in cats:

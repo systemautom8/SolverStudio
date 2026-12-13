@@ -33,13 +33,13 @@ def face_tri6(mesh: MeshData, faces) -> np.ndarray:
 
 
 def face_node_ids(mesh: MeshData, faces) -> np.ndarray:
+    if getattr(mesh, "is_hex", False):          # hexahedral mesh: no triangles, every node of the boundary quads
+        return mesh.face_all_nodes(faces)
     return np.unique(face_tri6(mesh, faces).ravel())
 
 
 def tri_area_normal(P, tris):
     """Area-weighted outward normals (corner triangles), (K,3); outward because mesher orients them."""
-    if getattr(mesh, "is_hex", False):
-        return mesh.face_all_nodes(faces)
     a, b, c = P[tris[:, 0]], P[tris[:, 1]], P[tris[:, 2]]
     return 0.5 * np.cross(b - a, c - a)
 

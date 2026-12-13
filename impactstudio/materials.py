@@ -34,7 +34,9 @@ class Material:
         # ignore fields this class does not know (material dicts are shared between modules that may carry
         # extra properties, e.g. the thermal conductivity k_wmk)
         known = Material.__dataclass_fields__
-        return Material(**{k: v for k, v in d.items() if k in known})
+        m = Material(**{k: v for k, v in d.items() if k in known})
+        m.category = clean_category(m.category)        # studies saved before 2026-12-13 carry a prefix
+        return m
 
     # --- Johnson-Cook fit -------------------------------------------------
     def jc_params(self):
@@ -53,6 +55,15 @@ class Material:
         n = min(max(eps_u, 0.05), 0.9)
         B = max(sig_true_u - A, 0.0) / (eps_u ** n)
         return A, B, n
+
+
+def clean_category(cat):
+    """A material category without the program prefix older versions put on it."""
+    cat = str(cat or "")
+    for old, new in (("SOLIDWORKS DIN: ", "DIN: "), ("SOLIDWORKS: ", ""), ("ImpactStudio: ", "")):
+        if cat.startswith(old):
+            return new + cat[len(old):]
+    return cat
 
 
 def _m(name, rho, E, nu, sy, su, eu, ef, cat, note=""):
@@ -109,26 +120,29 @@ LIBRARY.update({k: _published(k, v) for k, v in _jc.FULL.items()})
 
 DEFAULT = "AISI 1020 Steel, hot rolled"
 
+# one folder per kind of material: the curated entries go into the folders the installed libraries use
+_FOLDER = {"Aluminum": "Aluminium Alloys", "Copper": "Copper Alloys", "Titanium": "Titanium Alloys",
+           "Plastic": "Plastics", "Magnesium": "Other Alloys"}
 for _mat in LIBRARY.values():
-    _mat.category = "ImpactStudio: " + _mat.category
-    _mat.note = _mat.note or "ImpactStudio curated nominal handbook values."
+    _mat.category = _FOLDER.get(_mat.category, _mat.category)
+    _mat.note = _mat.note or "Curated nominal handbook values."
 
 LOAD_LOG: list[str] = []
 
 
 def _load_installed_libraries():
-    """Add every SOLIDWORKS material library installed on this PC (read at start-up, not copied)."""
+    """Add every material library (*.sldmat) installed on this PC (read at start-up, not copied)."""
     try:
         from . import sw_materials
         mats, log = sw_materials.load()
     except Exception as e:  # noqa: BLE001 - a broken library must never stop the app
-        LOAD_LOG.append(f"SOLIDWORKS libraries not loaded: {e}")
+        LOAD_LOG.append(f"installed material libraries not loaded: {e}")
         return
     LOAD_LOG.extend(log)
     for m in mats:
-        key = m.name if m.name not in LIBRARY else f"{m.name} [{m.category}]"
+        key = m.name if m.name not in LIBRARY else f"{m.name} [installed library]"
         LIBRARY[key] = m
-    LOAD_LOG.append(f"{len(mats)} materials loaded from SOLIDWORKS libraries")
+    LOAD_LOG.append(f"{len(mats)} materials loaded from the installed material libraries")
 
 
 _load_installed_libraries()
