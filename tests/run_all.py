@@ -267,6 +267,9 @@ CASES = [
      "independent solvers (or one solver + the exact answer of every output)", "tests/bench_no_wsl.py", [], ROOT, 14400),
     ("GUI: Help > Solvers - where each solver runs (built in, Windows solver pack, WSL); no Linux-pack prompt when the "
      "Windows pack is there", "tests/gui_smoke_solver_status.py", [], ROOT, 900),
+    ("Stop on a flow run of OpenFOAM for Windows (C1 + C3): the running native program (snappyHexMesh / simpleFoam) "
+     "is ended, nothing starts after it, the study shows 'stopped', a process outside the run lives on",
+     "tests/check_stop_native_flow.py", [], ROOT, 1800),
 ]
 BAD = re.compile(r"\bFAIL\b|NOT VERIFIED|Traceback|SOME FAIL|RUN FAILED|TIMEOUT")
 KEEP = re.compile(r"PASS|FAIL|VERIFIED|verdict|agree|exact|theory|Cd |dp/dz|status|OK\b|summary|ERROR|Error")
