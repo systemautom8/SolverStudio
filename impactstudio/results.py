@@ -112,6 +112,135 @@ def fragments(grid):
     return piece, share, shares
 
 
+_SOLID_TYPES = (10, 24, 12, 13, 14)          # tetra, quadratic tetra, hexa, wedge, pyramid
+
+
+def read_legacy_vtk(path):
+    """A legacy ASCII .vtk unstructured grid read with numpy only - no VTK object is made, so it is safe in a worker
+    thread. (VTK objects made outside the window's thread deadlocked the program: the worker held Python's lock
+    while waiting for VTK's garbage-collector lock, the window held that lock while a VTK observer waited for
+    Python's - ImpactStudio results froze for good, found by tests/gui_abuse_all.py 2026-12-13.)
+    Returns dict(points (n,3), offsets (m+1,), conn (k,), types (m,), point_data {name: array}, cell_data {...})."""
+    with open(path, "rb") as fh:
+        head = [fh.readline() for _ in range(4)]
+        if head[2].strip().upper() != b"ASCII":
+            raise ValueError(f"{os.path.basename(path)}: not an ASCII legacy VTK file")
+        tok = fh.read().split()
+    out = {"point_data": {}, "cell_data": {}}
+    target, n_target, i, n = None, 0, 0, len(tok)
+
+    def nums(k, dtype=float):
+        nonlocal i
+        a = np.array(tok[i:i + k], dtype=dtype)
+        i += k
+        return a
+
+    def isnum(t):
+        try:
+            float(t)
+            return True
+        except ValueError:
+            return False
+    while i < n:
+        kw = tok[i].upper()
+        if kw == b"FIELD":
+            k = int(tok[i + 2])
+            i += 3
+            for _ in range(k):
+                name, nc, nt = tok[i].decode(), int(tok[i + 1]), int(tok[i + 2])
+                i += 4
+                a = nums(nc * nt).reshape(nt, nc) if nc > 1 else nums(nt)
+                if target is not None:
+                    out[target][name] = a
+        elif kw == b"POINTS":
+            np_ = int(tok[i + 1])
+            i += 3
+            out["points"] = nums(3 * np_).reshape(-1, 3)
+        elif kw == b"CELLS":
+            nc, size = int(tok[i + 1]), int(tok[i + 2])
+            i += 3
+            raw = nums(size, np.int64)
+            off, conn, p = np.zeros(nc + 1, np.int64), [], 0
+            for c in range(nc):
+                k = int(raw[p])
+                conn.append(raw[p + 1:p + 1 + k])
+                off[c + 1] = off[c] + k
+                p += k + 1
+            out["offsets"], out["conn"] = off, (np.concatenate(conn) if conn else np.zeros(0, np.int64))
+        elif kw == b"CELL_TYPES":
+            k = int(tok[i + 1])
+            i += 2
+            out["types"] = nums(k, np.int64)
+        elif kw in (b"POINT_DATA", b"CELL_DATA"):
+            target = "point_data" if kw == b"POINT_DATA" else "cell_data"
+            n_target = int(tok[i + 1])
+            i += 2
+        elif kw == b"SCALARS":
+            name = tok[i + 1].decode()
+            i += 3
+            nc = 1
+            if i < n and isnum(tok[i]):
+                nc = int(tok[i])
+                i += 1
+            if i < n and tok[i].upper() == b"LOOKUP_TABLE":
+                i += 2
+            a = nums(nc * n_target)
+            out[target][name] = a.reshape(n_target, nc) if nc > 1 else a
+        elif kw in (b"VECTORS", b"NORMALS", b"TENSORS"):
+            name = tok[i + 1].decode()
+            i += 3
+            w = 9 if kw == b"TENSORS" else 3
+            out[target][name] = nums(w * n_target).reshape(n_target, w)
+        elif kw == b"LOOKUP_TABLE":
+            i += 3 + 4 * int(tok[i + 2])
+        else:
+            raise ValueError(f"{os.path.basename(path)}: unexpected '{tok[i].decode(errors='replace')}'")
+    return out
+
+
+def _frame_stats(path, plots):
+    """For one frame file: per plot (min, max, xyz of the max, source) over the solid cells of real parts that are not
+    eroded (as Frames.mesh keeps them) - numpy only, see read_legacy_vtk."""
+    d = read_legacy_vtk(path)
+    types, cd, pd = d["types"], d["cell_data"], d["point_data"]
+    keep = np.isin(types, _SOLID_TYPES)
+    if "PART_ID" in cd:
+        keep &= np.asarray(cd["PART_ID"]) > 0
+    if "EROSION_STATUS" in cd:
+        keep &= np.asarray(cd["EROSION_STATUS"]) != 0
+    cells = np.nonzero(keep)[0]
+    off, conn, P = d["offsets"], d["conn"], d["points"]
+    used = np.zeros(len(P), bool)
+    for c in cells:
+        used[conn[off[c]:off[c + 1]]] = True
+    pts = np.nonzero(used)[0]
+    out = {}
+    for k in plots:
+        label, unit, src, field, kind, scale = PLOTS[k]
+        data = cd if src == "cell" else pd
+        if field not in data:
+            out[k] = None
+            continue
+        a = np.asarray(data[field], float)
+        if kind == "mag":
+            a = np.linalg.norm(a, axis=1)
+        elif isinstance(kind, int):
+            a = a[:, kind]
+        sel = cells if src == "cell" else pts
+        if not len(sel):
+            out[k] = None
+            continue
+        v = a[sel] * scale
+        j = int(np.argmax(v))
+        if src == "cell":
+            c = sel[j]
+            loc = P[conn[off[c]:off[c + 1]]].mean(axis=0)
+        else:
+            loc = P[sel[j]]
+        out[k] = (float(np.min(v)), float(v[j]), np.asarray(loc, float), src)
+    return out
+
+
 class Frames:
     def __init__(self, workdir: str, job: str = "model"):
         self.files = sorted(glob.glob(os.path.join(workdir, f"{job}A[0-9][0-9][0-9].vtk")),
@@ -229,14 +358,11 @@ class Frames:
             if self._stats is None:
                 st = {k: [] for k in PLOTS}
                 for i in range(len(self)):
-                    g = self._mesh(i)
+                    # numpy only (no VTK object): scan() runs in worker threads (results reading, the impact
+                    # cross-check) - VTK there deadlocked the window (read_legacy_vtk)
+                    fs = _frame_stats(self.files[i], PLOTS)
                     for k in PLOTS:
-                        v, src = self._values_of(g, k)
-                        if v is None or not len(v):
-                            st[k].append(None)
-                            continue
-                        kmax = int(np.argmax(v))
-                        st[k].append((float(np.min(v)), float(v[kmax]), kmax, src))
+                        st[k].append(fs[k])
                 self._stats = st
             return self._stats
 
@@ -251,14 +377,10 @@ class Frames:
 
     def peak(self, plot):
         """(max value, frame index, xyz location) across all frames (the first frame that has it)."""
-        best, at = (-np.inf, 0, None), None
+        best = (-np.inf, 0, None)
         for i, s in enumerate(self.scan()[plot]):
             if s is not None and s[1] > best[0]:
-                best, at = (s[1], i, None), s
-        if at is not None:
-            g = self.mesh(best[1])
-            k = at[2]
-            best = (best[0], best[1], g.cell_centers().points[k] if at[3] == "cell" else g.points[k])
+                best = (s[1], i, s[2])                 # s[2]: where the max is (cell centre or node), mm
         return best
 
 

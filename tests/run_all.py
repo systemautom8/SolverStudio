@@ -276,6 +276,8 @@ CASES = [
     ("Stop on a flow run of OpenFOAM for Windows (C1 + C3): the running native program (snappyHexMesh / simpleFoam) "
      "is ended, nothing starts after it, the study shows 'stopped', a process outside the run lives on",
      "tests/check_stop_native_flow.py", [], ROOT, 1800),
+    ("Bug sweep 2026-12-13 regressions: ImpactStudio results scanned without VTK in worker threads (deadlock), "
+     "numpy frame reader = VTK reader; Roller faces must be flat", "tests/check_sweep_regressions.py", [], ROOT, 900),
 ]
 BAD = re.compile(r"\bFAIL\b|NOT VERIFIED|Traceback|SOME FAIL|RUN FAILED|TIMEOUT")
 KEEP = re.compile(r"PASS|FAIL|VERIFIED|verdict|agree|exact|theory|Cd |dp/dz|status|OK\b|summary|ERROR|Error")
