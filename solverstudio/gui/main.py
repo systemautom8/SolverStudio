@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import sys
 import time
-import traceback
 
 from PySide6.QtCore import Qt, QSize, QTimer, QThread, Signal
 from PySide6.QtGui import QFont, QAction
@@ -17,6 +16,7 @@ from PySide6.QtWidgets import (
 
 from .. import __version__
 from impactstudio.gui.icons import icon
+from . import crash
 
 APP = "SolverStudio"
 BASE = os.path.join(os.path.expanduser("~"), "Documents", "SolverStudio Projects")
@@ -191,6 +191,32 @@ class NewStudyDialog(QDialog):
             self._pick(hit[0])
 
 
+def _warm_imports():
+    """Import the study windows (and with them VTK, pyvista, matplotlib) in the background while the user is still
+    choosing a study. The first study used to freeze the window for 2-7 s while they loaded (found by
+    tests/gui_abuse_all.py: 2.3 s on 'create', cProfile: 7.2 s of imports on a cold start)."""
+    import importlib
+    for m in ("solverstudio.gui.structural_ws", "solverstudio.gui.param_ws", "solverstudio.gui.param_domains",
+              "solverstudio.gui.dem_ws", "solverstudio.gui.illum_ws", "flowstudio.gui.main", "impactstudio.gui.main"):
+        try:
+            importlib.import_module(m)
+        except Exception:  # noqa: BLE001 - the study's own import reports the problem when it is opened
+            pass
+    # the slow "is it installed in WSL" checks (each starts a Linux program: seconds, far more on a busy PC) are
+    # asked here, once, so the window finds the answers ready. Found by tests/gui_abuse_all.py: the first Run of a
+    # Free surface study asked them in the window's thread and froze it for 6.4 s.
+    try:
+        from ..modules.sph import core as sph_core
+        sph_core.available()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from ..modules.structural import solvers as struct_solvers
+        struct_solvers.available("static")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 class Banner(QWidget):
     """Wraps a workspace with a status line about cross-checking."""
 
@@ -217,6 +243,7 @@ class MainWindow(QMainWindow):
         self.tabs.setTabPosition(QTabWidget.South)
         self.tabs.setTabsClosable(True)
         self.tabs.tabCloseRequested.connect(self.close_tab)
+        self.tabs.currentChanged.connect(lambda _i: crash.refresh_studies())
         self.setCentralWidget(self.tabs)
         m = self.menuBar().addMenu("&File")
         a = QAction(icon("study"), "New Study...", self)
@@ -236,7 +263,19 @@ class MainWindow(QMainWindow):
                      "still uses several solvers). Same results as one after another.")
         a.triggered.connect(lambda: self.run_all(parallel=2))
         s.addAction(a)
+        s.addSeparator()
+        a = QAction(icon("stop"), "Stop This Study's Run", self)
+        a.setToolTip("Stops the run of the study shown: ends the solver processes this study started (nothing else)")
+        a.triggered.connect(lambda: self.stop_current())
+        s.addAction(a)
+        a = QAction(icon("stop"), "Stop All Runs", self)
+        a.setToolTip("Stops Run All (nothing more is started) and every study that is running; only the processes this "
+                     "program started for them are ended")
+        a.triggered.connect(lambda: self.stop_all())
+        s.addAction(a)
         self._queue = None
+        self.recovery = None                      # autosave / recovery (recovery.Recovery), set by main()
+        self._autosave_timer = None
         self.queue_rows = []                      # outcome of the last Run All: (study, status, detail, seconds)
         t = self.menuBar().addMenu("&Tools")
         a = QAction(icon("measure"), "Measure...", self)
@@ -258,6 +297,9 @@ class MainWindow(QMainWindow):
                        "results are cross-checked by independent solvers where more than one is installed.")))
         self._welcome()
         self.statusBar().showMessage("Ready - File > New Study")
+        import threading
+        self._warm = threading.Thread(target=_warm_imports, name="warm-up imports", daemon=True)
+        self._warm.start()
         self._pack_thread = None
         if os.environ.get("SOLVERSTUDIO_BUNDLE") and not os.environ.get("SOLVERSTUDIO_NO_PACK_PROMPT"):
             QTimer.singleShot(2500, self._pack_check)
@@ -309,8 +351,8 @@ class MainWindow(QMainWindow):
             elif k in ("rotor", "combustion", "battery", "multibody", "optimise", "antenna", "radiation", "magnetics",
                        "optics", "sph", "magnet", "rf_wall", "corrosion"):
                 self._new_param(k)
-        except Exception as e:  # noqa: BLE001
-            QMessageBox.warning(self, APP, f"Could not create the study:\n{e}\n\n{traceback.format_exc()[-800:]}")
+        except Exception:  # noqa: BLE001 - reported in plain words, the traceback goes into the report
+            crash.report_exception("New Study")
 
     def _new_param(self, k):
         """A parametric study (systems domains, optics, free surface): one tab with its own 3-D model."""
@@ -386,6 +428,7 @@ class MainWindow(QMainWindow):
     def _add(self, widget, title, ic):
         i = self.tabs.addTab(widget, icon(ic), title)
         self.tabs.setCurrentIndex(i)
+        crash.refresh_studies()                   # an error report from a worker thread names the open studies
         sig = getattr(getattr(widget, "inner", widget), "title_changed", None)
         if sig is not None:                       # Rename in the study tree renames the tab
             sig.connect(lambda t, w=widget: self.tabs.setTabText(self.tabs.indexOf(w), t)
@@ -441,10 +484,14 @@ class MainWindow(QMainWindow):
         if getattr(w, "study", None) is None:
             self._discard_window(w)
             return
+        self._add_impact_window(w)
+
+    def _add_impact_window(self, w):
         wrap = Banner(w, "Drop / impact: OpenRadioss (OpenCourant). One part hitting the rigid floor is cross-checked "
                          "automatically by an independent explicit solver (verdict in Results). Studies with fixtures, "
                          "loads, contact between parts or element erosion are OpenRadioss only.", "#b26a00")
         self._add(wrap, "Impact", "drop")
+        return wrap
 
     def _new_flow(self):
         from flowstudio.gui import main as fm
@@ -454,6 +501,9 @@ class MainWindow(QMainWindow):
         if getattr(w, "study", None) is None:
             self._discard_window(w)
             return
+        self._add_flow_window(w)
+
+    def _add_flow_window(self, w):
         from flowstudio import foam as _foam
         if _foam.esi_env(_foam.find_install()):
             wrap = Banner(w, "Flow: solved by OpenFOAM v2412 (mesh by OpenFOAM 13 snappyHexMesh) + SU2 cross-check. "
@@ -465,6 +515,7 @@ class MainWindow(QMainWindow):
                              "are exact. Install OpenFOAM v2412 (Help > Solvers) to fix this. Every result is "
                              "compared with SU2 - trust only results marked VERIFIED.", "#c62828")
         self._add(wrap, "Flow", "velocity")
+        return wrap
 
     def _new_dem(self):
         from .dem_ws import NewDemDialog, DemWorkspace
@@ -540,7 +591,7 @@ class MainWindow(QMainWindow):
     WORDS = {"verified": "VERIFIED", "disagree": "UNVERIFIED - solvers disagree",
              "single": "not cross-checked (one solver)", "unsupported": "not cross-checked (not supported)",
              "failed": "not cross-checked (second solver failed)", "error": "failed",
-             "noisy": "UNVERIFIED - too few rays to check"}
+             "noisy": "UNVERIFIED - too few rays to check", "stopped": "stopped"}
 
     def _queue_issues_other(self, ws, kind):
         """Why a Flow / Impact / DEM / parametric / illumination study cannot run now ([] = ready). No pop-ups."""
@@ -563,7 +614,8 @@ class MainWindow(QMainWindow):
         if kind == "flow":
             if ws.tess is None:
                 return ["the geometry is still loading"]
-            if not ws._check_openfoam(quiet=True, refresh=True):
+            from flowstudio import foam as _foam      # the remembered install: a fresh scan of every WSL distro
+            if not _foam.find_install():               # took seconds in the window's thread (no pop-up either way)
                 return ["OpenFOAM was not found in WSL"]
             return list(ws._preflight())
         if kind == "impact":
@@ -601,7 +653,8 @@ class MainWindow(QMainWindow):
                 if kind == "dem":
                     res, err = a
                     if res is None:
-                        return finish("error", (err or "unknown error").strip().splitlines()[0])
+                        return finish("stopped" if getattr(ws, "run_status", None) == "stopped" else "error",
+                                      crash.plain(err or "unknown error").splitlines()[0])
                     status, names, rows = ws.verdict
                     ratios = [sp / tol for _k, _v, sp, tol in rows if sp is not None and tol]
                     return finish(status, f"{len(names)} engine(s)" +
@@ -662,7 +715,8 @@ class MainWindow(QMainWindow):
         if kind != "struct":
             name = ws._queue_name
             try:
-                issues = self._queue_issues_other(ws, kind)
+                issues = (["it is already running"] if self._running(ws) else []) or \
+                    self._queue_issues_other(ws, kind)
             except Exception as e:  # noqa: BLE001
                 issues = [f"could not be checked: {e}"]
             if issues:
@@ -681,7 +735,9 @@ class MainWindow(QMainWindow):
             return True
         name = ws.study.name
         try:
-            if ws.tess is None:
+            if self._running(ws):
+                issues = ["it is already running"]
+            elif ws.tess is None:
                 issues = ["the geometry is still loading"]
             else:
                 issues, _names = ws.preflight()
@@ -721,8 +777,9 @@ class MainWindow(QMainWindow):
         ws._quiet = False
         name = ws.study.name
         if not ok:
-            first = (err or "").strip().splitlines()[0] if (err or "").strip() else "unknown error"
-            row = (name, "failed", first, seconds)
+            txt = crash.plain(err or "")
+            first = txt.strip().splitlines()[0] if txt.strip() else "unknown error"
+            row = (name, "stopped" if getattr(ws, "run_status", None) == "stopped" else "failed", first, seconds)
         else:
             status, names, _rows, worst = ws.verdict
             word = {"verified": "VERIFIED", "disagree": "UNVERIFIED - solvers disagree",
@@ -749,7 +806,8 @@ class MainWindow(QMainWindow):
         v = QVBoxLayout(d)
         t = QTableWidget(len(q["rows"]), 4)
         t.setHorizontalHeaderLabels(["Study", "Outcome", "Detail", "Time"])
-        col = {"VERIFIED": "#1e7d32", "failed": "#c62828", "UNVERIFIED - solvers disagree": "#c62828"}
+        col = {"VERIFIED": "#1e7d32", "failed": "#c62828", "UNVERIFIED - solvers disagree": "#c62828",
+               "stopped": "#546e7a"}
         for i, (name, status, detail, sec) in enumerate(q["rows"]):
             items = [QTableWidgetItem(name), QTableWidgetItem(status), QTableWidgetItem(detail),
                      QTableWidgetItem(f"{sec:.0f} s" if sec else "")]
@@ -769,16 +827,23 @@ class MainWindow(QMainWindow):
 
     def close_tab(self, i):
         if self._queue is not None:
-            QMessageBox.information(self, APP, "Run All is in progress - close studies when it has finished.")
+            QMessageBox.information(self, APP, "Run All is in progress - close studies when it has finished (or use "
+                                               "Study > Stop All Runs).")
             return
         w = self.tabs.widget(i)
-        inner = getattr(w, "inner", w)
-        if getattr(inner, "_job", None) is not None:
-            QMessageBox.information(self, APP, "This study is still running - stop the run (or let it finish), then "
-                                               "close the study.")
+        if w is None:
             return
+        inner = getattr(w, "inner", w)
+        if self._running(inner):
+            if QMessageBox.question(self, APP, "This study is running. Stop the run and close the study?\n\n"
+                                               "Only the solver processes this study started are ended.") \
+                    != QMessageBox.Yes:
+                return
+            inner.stop_run("Stopped: the study was closed")
+            inner._quiet = True                   # whatever the stopped run still reports, no pop-up
         if hasattr(inner, "_maybe_save") and not inner._maybe_save():
             return
+        i = self.tabs.indexOf(w)
         if self.tabs.count() > 1:                 # show another study first, then take this one away
             self.tabs.setCurrentIndex(i - 1 if i > 0 else 1)
         self.tabs.removeTab(self.tabs.indexOf(w))
@@ -793,7 +858,86 @@ class MainWindow(QMainWindow):
                                                "or press Cancel in its window first.")
             ev.ignore()
             return
+        running = [self.tabs.tabText(i) for i in range(self.tabs.count())
+                   if self._running(getattr(self.tabs.widget(i), "inner", self.tabs.widget(i)))]
+        if running:
+            if QMessageBox.question(self, APP, f"{len(running)} stud{'y is' if len(running) == 1 else 'ies are'} "
+                                               f"running ({', '.join(running[:4])}). Stop and exit?\n\nOnly the "
+                                               "solver processes this program started are ended.") \
+                    != QMessageBox.Yes:
+                ev.ignore()
+                return
+            self.stop_all(quiet=True)
+            from ..core import runctl
+            self.statusBar().showMessage("Stopping the runs...")
+            QApplication.processEvents()
+            runctl.wait_all_stopped(20.0)         # their processes are ended before the program goes
+        if self._autosave_timer is not None:
+            self._autosave_timer.stop()
+        if self.recovery is not None:             # a clean exit: nothing to offer back next time
+            self.recovery.clean_exit()
         super().closeEvent(ev)
+
+    # ------------------------------------------------------------------ Stop, autosave
+    @staticmethod
+    def _running(ws):
+        f = getattr(ws, "is_running", None)
+        try:
+            return bool(f()) if callable(f) else False
+        except Exception:  # noqa: BLE001
+            return False
+
+    def stop_current(self):
+        """Study > Stop This Study's Run."""
+        ws = self._current_ws()
+        if self._running(ws):
+            ws.stop_run("Stopped by the user")
+            self.statusBar().showMessage("Stopped", 10000)
+        else:
+            self.statusBar().showMessage("This study is not running", 10000)
+
+    def stop_all(self, quiet=False):
+        """Study > Stop All Runs: Run All starts nothing more, and every running study is stopped (only the
+        processes this program started for them are ended)."""
+        q = self._queue
+        if q is not None:
+            while q["nxt"] < len(q["jobs"]):      # the studies not started yet are listed as not run
+                i = q["nxt"]
+                q["nxt"] += 1
+                ws = q["jobs"][i]
+                name = getattr(ws, "_queue_name", None) or getattr(getattr(ws, "study", None), "name", "") or "Study"
+                q["rows"][i] = (name, "not run", "Run All was stopped", 0.0)
+        n = 0
+        for i in range(self.tabs.count()):
+            ws = getattr(self.tabs.widget(i), "inner", self.tabs.widget(i))
+            if self._running(ws):
+                ws.stop_run("Stopped by the user")
+                n += 1
+        if q is not None and q["running"] == 0:
+            self._queue_next()
+        if not quiet:
+            self.statusBar().showMessage(f"Stopped {n} run(s)" if n else "Nothing was running", 10000)
+        return n
+
+    def enable_recovery(self, rec):
+        """Autosave every few minutes, before every run and after an unexpected error (recovery.Recovery)."""
+        from ..core import runctl
+        from .recovery import AUTOSAVE_MS
+        self.recovery = rec
+        t = QTimer(self)
+        t.setInterval(AUTOSAVE_MS)
+        t.timeout.connect(self.autosave)
+        t.start()
+        self._autosave_timer = t
+        runctl.on_start.append(lambda _run: self.autosave() if self.recovery is rec else None)
+
+    def autosave(self):
+        if self.recovery is None:
+            return
+        try:
+            self.recovery.save(self)
+        except Exception:  # noqa: BLE001 - a full disk must not stop the work
+            crash.note("autosave failed")
 
     # ------------------------------------------------------------------ solver pack (Linux solvers through WSL)
     def _pack_check(self):
@@ -965,8 +1109,14 @@ def main():
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("SolverStudio.App")
         except Exception:  # noqa: BLE001
             pass
-    w = MainWindow()
-    w.show()
+    try:
+        w = MainWindow()
+        w.show()
+    except Exception:  # noqa: BLE001 - the window could not be built: say so in plain words (never a silent exit)
+        path = crash.report_exception("starting the program")
+        QMessageBox.critical(None, APP, f"SolverStudio could not start; a report was saved to "
+                                        f"{path or crash.reports_dir()}")
+        sys.exit(1)
 
     def to_front():
         """Windows often opens a newly started program's window BEHIND the one in use (focus-stealing
@@ -987,26 +1137,16 @@ def main():
     QTimer.singleShot(200, to_front)
     QTimer.singleShot(1500, to_front)
 
-    def _log_error(text):
-        """Every unexpected error is appended to %LOCALAPPDATA%/SolverStudio/errors.log (never raises)."""
-        try:
-            d = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "SolverStudio")
-            os.makedirs(d, exist_ok=True)
-            import datetime
-            with open(os.path.join(d, "errors.log"), "a", encoding="utf-8") as fh:
-                fh.write(f"--- {datetime.datetime.now():%Y-%m-%d %H:%M:%S}\n{text}\n")
-        except Exception:  # noqa: BLE001
-            pass
-
-    def hook(t, v, tb):
-        # an error in one action must never close the program: log it, report it, keep running
-        txt = "".join(traceback.format_exception(t, v, tb))
-        _log_error(txt)
-        try:
-            QMessageBox.critical(w, APP, f"Unexpected error (the program keeps running):\n\n{v}\n\n{txt[-1200:]}")
-        except Exception:  # noqa: BLE001
-            pass
-    sys.excepthook = hook
+    # one hook for every unexpected error (sys.excepthook, threading.excepthook, Qt's messages): a full report in
+    # %LOCALAPPDATA%/SolverStudio/reports, a short plain message, the program keeps running (gui/crash.py)
+    crash.install(w, app)
+    # the open studies are autosaved (every few minutes, before every run, after an error); a session that ended
+    # without a clean exit is offered back once the window is up (gui/recovery.py)
+    if not os.environ.get("SOLVERSTUDIO_NO_RECOVERY"):
+        from .recovery import Recovery
+        rec = Recovery()
+        w.enable_recovery(rec)
+        QTimer.singleShot(800, lambda: rec.offer(w))
     # a crash inside a native library (Qt, VTK, a solver binding) cannot be caught - but its Python call stack is
     # written to %LOCALAPPDATA%/SolverStudio/crash.log, so it can be found and fixed
     try:
@@ -1017,11 +1157,6 @@ def main():
         faulthandler.enable(app._crash_log)
     except Exception:  # noqa: BLE001
         pass
-    import threading
-    # errors in background threads (solver runs) are logged; message boxes may only be shown from the GUI thread
-    threading.excepthook = lambda a: _log_error(
-        f"thread {a.thread.name if a.thread else '?'}\n"
-        + "".join(traceback.format_exception(a.exc_type, a.exc_value, a.exc_traceback)))
     sys.exit(app.exec())
 
 

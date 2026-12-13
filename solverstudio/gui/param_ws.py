@@ -7,8 +7,6 @@ from __future__ import annotations
 
 import csv
 import os
-import threading
-import traceback
 
 import numpy as np
 from PySide6.QtCore import Qt, QSize, QObject, Signal, QTimer
@@ -22,6 +20,8 @@ from PySide6.QtWidgets import (
 from impactstudio.gui.icons import icon
 from impactstudio.gui.panels import Panel, dspin
 from impactstudio.gui.viewer import Viewer
+from . import crash
+from .runguard import RunGuard
 
 BASE = os.path.join(os.path.expanduser("~"), "Documents", "SolverStudio Projects")
 STATUS_COLOUR = {"verified": "#1e7d32", "same_package": "#b26a00", "disagree": "#c62828", "single": "#b26a00",
@@ -31,6 +31,7 @@ STATUS_TEXT = {"verified": "VERIFIED: independent solvers agree.",
                "disagree": "UNVERIFIED: the solvers disagree - do not use this result.",
                "single": "NOT CROSS-CHECKED: only one solver gave a result.",
                "error": "The run failed.",
+               "stopped": "The run was stopped.",
                "standard": "STANDARD'S MODEL: a formula from a standard, not a simulation."}
 
 
@@ -556,6 +557,9 @@ class ParamWorkspace(QMainWindow):
         act("Solvers", "settings", lambda: self.show_panel(SolversPanel(self)), "Which solvers run this study")
         tb.addSeparator()
         self.a_run = act("Run", "run", self.run, "Run every solver and compare the answers")
+        self.a_stop = act("Stop", "stop", self.stop_run, "Stop the run: ends the solver processes this study started "
+                                                         "(nothing else)")
+        self.a_stop.setEnabled(False)
         act("Results", "results", self.show_results)
         tb.addSeparator()
         tb.addAction(self.viewer.section_action(self))
@@ -582,7 +586,8 @@ class ParamWorkspace(QMainWindow):
         txt = {"verified": " - VERIFIED", "disagree": " - UNVERIFIED (solvers disagree)",
                "single": " - one solver (not cross-checked)", "same_package": " - consistent (same package)",
                "error": " - run failed", "standard": " - the standard's model"}.get(st, "") if self.out else (
-                   " (running...)" if self._job else " (not run)")
+                   " (running...)" if self._job else {"stopped": " - stopped", "error": " - run failed"}.get(
+                       (self.outcome or ("",))[0], " (not run)"))
         it = QTreeWidgetItem(root, ["Results" + txt])
         it.setIcon(0, icon("results"))
         it.setData(0, Qt.UserRole, ("results", None))
@@ -645,6 +650,8 @@ class ParamWorkspace(QMainWindow):
             self.title_changed.emit(self.study.name)
 
     def reset_group(self, g):
+        if self._job is not None:            # never change the values under a run
+            return
         d = self.spec.defaults()
         for k in g.params:
             self.p[k] = d[k]
@@ -653,12 +660,16 @@ class ParamWorkspace(QMainWindow):
         self._changed()
 
     def reset_all(self):
+        if self._job is not None:
+            return
         self.p = self.spec.defaults()
         self._changed()
 
     def show_panel(self, p):
         if self._job is not None:
-            QMessageBox.information(self, "SolverStudio", "The study is running - wait for it to finish.")
+            if not self._quiet:
+                QMessageBox.information(self, "SolverStudio", "The study is running - stop the run (or wait for it "
+                                                              "to finish) before changing it.")
             p.deleteLater()
             return
         self.close_results()
@@ -689,6 +700,8 @@ class ParamWorkspace(QMainWindow):
         self.redraw()
 
     def clear_results(self, redraw=True):
+        if self._job is not None:            # the run's result is on its way: keep the state as it is
+            return
         self.close_results()
         self.out = self.out_p = None
         self.outcome = None
@@ -714,6 +727,18 @@ class ParamWorkspace(QMainWindow):
     def run(self):
         if self._job is not None:
             return
+        from ..core import wsl
+        if wsl.probing():                   # an "is it installed" check is still being asked in the background
+            # (the first seconds after the program starts): the window does not wait for it - Run goes on by itself
+            if not getattr(self, "_run_waits", False):
+                self._run_waits = True
+                self.statusBar().showMessage("Checking which solvers are installed ...")
+
+                def again():
+                    self._run_waits = False
+                    self.run()
+                QTimer.singleShot(200, self, again)
+            return
         iss = self.issues()
         if iss:
             if not self._quiet:
@@ -721,34 +746,57 @@ class ParamWorkspace(QMainWindow):
             return
         self.close_panel()
         self.close_results()
-        self._job = True
-        self.a_run.setEnabled(False)
-        self._tree()
+        self.out = self.out_p = None
+        self.outcome = None
         p, off, wd = dict(self.p), set(self.disabled), self.workdir
         os.makedirs(wd, exist_ok=True)
+        g = self._job = RunGuard(self, self.study.name, self.spec.key)
+        g.line.connect(lambda s: self.statusBar().showMessage(s))
+        g.ended.connect(lambda payload, status, msg, p=p: self._guard_ended(payload, status, msg, p))
+        self.a_run.setEnabled(False)
+        self.a_stop.setEnabled(True)
+        self._tree()
         self.statusBar().showMessage("Running " + ", ".join(n for n, _ in self.spec.solver_list() if n not in off) + " ...")
+        g.start(lambda log: self.spec.solve(p, wd, off, log))
 
-        def work():
-            try:
-                out = self.spec.solve(p, wd, off, self.bridge.line.emit)
-            except Exception as e:  # noqa: BLE001
-                out = {"status": "error", "error": f"{type(e).__name__}: {e}", "trace": traceback.format_exc()}
-            out["_p"] = p
-            self.bridge.done.emit(out)
-        threading.Thread(target=work, daemon=True).start()
+    # ------------------------------------------------------------------ run state (Stop, Run All, closing the tab)
+    def is_running(self):
+        return self._job is not None and self._job.running
+
+    def stop_run(self, reason="Stopped by the user"):
+        if self._job is not None:
+            self._job.stop(reason)
+
+    def _guard_ended(self, payload, status, msg, p):
+        """The run's one end, passed on as before through bridge.done (Run All listens there too)."""
+        if status == "done":
+            out = payload
+        elif status == "stopped":
+            out = {"status": "stopped", "error": crash.plain(msg)}
+        else:
+            out = {"status": "error", "error": msg}
+        out["_p"] = p
+        self.bridge.done.emit(out)
 
     def _run_done(self, out):
         self._job = None
         self.a_run.setEnabled(True)
+        self.a_stop.setEnabled(False)
         p = out.pop("_p", dict(self.p))
+        if out.get("status") == "stopped":
+            self.out = self.out_p = None
+            self.outcome = ("stopped", out.get("error", "Stopped by the user"))
+            self._tree()
+            self.statusBar().showMessage(f"The run was stopped: {out.get('error', '')}")
+            return
         if out.get("status") == "error" and not out.get("res"):
             self.out = self.out_p = None
-            self.outcome = ("error", out.get("error", "unknown error"))
+            reason = crash.plain(out.get("error", "unknown error"))
+            self.outcome = ("error", reason.splitlines()[0])
             self._tree()
             self.statusBar().showMessage("The run failed.")
-            if not self._quiet:
-                QMessageBox.warning(self, "SolverStudio", f"The run failed:\n\n{out.get('error')}\n\n"
-                                                          f"{out.get('trace', '')[-900:]}")
+            # the reason in plain words, the full text (with any traceback) in a report; none during Run All
+            crash.run_failed(self, self.study.name, out.get("error", "unknown error"), quiet=self._quiet)
             return
         self.out, self.out_p = out, p
         self.outcome = (out.get("status", "error"), out.get("detail", ""))

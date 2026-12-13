@@ -243,6 +243,15 @@ CASES = [
      "graph along the front, report, growth", "tests/gui_smoke_crack_embedded.py", [], ROOT, 7200),
     ("Mixed mode along a curved front (B15): inclined penny crack in full, K_I / K_II / K_III round the front vs the "
      "exact solution (two solvers)", "tests/bench_crack_mixed_curved.py", [], ROOT, 3600),
+    ("Run control (C3): Stop ends exactly a run's own processes - the Windows tree (venv launcher, interpreter, "
+     "grandchild) and the Linux processes with the run's tag - never another; same results as subprocess.run; the "
+     "hang watchdog stops a silent idle solver, not a busy one", "tests/check_runctl.py", [], ROOT, 900),
+    ("GUI: robust GUI (C3) - error report + plain message (slot, thread, failed run), Stop during WSL solvers, a hung "
+     "solver marked failed, Run All stopped, a running tab closed, autosave and recovery after a crash",
+     "tests/gui_smoke_robust.py", [], ROOT, 3600),
+    ("GUI abuse, every study type of New Study (C3): every panel and tree item with empty / zero / negative / huge / "
+     "last / nonsense input, every toolbar action while loading, ready, running and with results, the tab closed "
+     "while it runs - no unhandled exception, no pause over 2 s", "tests/gui_abuse_all.py", [], ROOT, 6 * 3600),
 ]
 BAD = re.compile(r"\bFAIL\b|NOT VERIFIED|Traceback|SOME FAIL|RUN FAILED|TIMEOUT")
 KEEP = re.compile(r"PASS|FAIL|VERIFIED|verdict|agree|exact|theory|Cd |dp/dz|status|OK\b|summary|ERROR|Error")

@@ -325,13 +325,14 @@ class ResultsPanel(QWidget):
 def _cross_html(cross):
     status, rows, msg = cross
     col = {"verified": "#1e7d32", "disagree": "#c62828", "running": "#546e7a", "unsupported": "#b26a00",
-           "failed": "#b26a00"}[status]
+           "failed": "#b26a00", "stopped": "#b26a00"}.get(status, "#b26a00")
     head = {"verified": "VERIFIED: OpenRadioss and the independent explicit solver agree.",
             "disagree": "UNVERIFIED: OpenRadioss and the independent explicit solver disagree. "
                         "Do not use these numbers until the cause is found.",
             "running": "Cross-check running: " + msg,
             "unsupported": "NOT CROSS-CHECKED (OpenRadioss only): " + msg,
-            "failed": "NOT CROSS-CHECKED: " + msg}[status]
+            "stopped": "NOT CROSS-CHECKED: the cross-check was stopped.",
+            "failed": "NOT CROSS-CHECKED: " + msg}.get(status, "NOT CROSS-CHECKED: " + msg)
     tbl = "".join(f"<tr><td>{k}</td><td align=right>{a:.5g}</td><td align=right>{b:.5g}</td>"
                   f"<td align=right>{sp * 100:.2g} % / {tol * 100:g} %</td></tr>" for k, a, b, sp, tol in rows)
     html = f"<b>{head}</b>" + (f"<table cellspacing=4><tr><th></th><th>OpenRadioss</th><th>Check</th>"

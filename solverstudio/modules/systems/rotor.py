@@ -246,8 +246,9 @@ def ross_in_child(p):
     import sys
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-    r = subprocess.run([sys.executable, "-m", "solverstudio.modules.systems.rotor"], input=json.dumps(p),
-                       capture_output=True, text=True, cwd=root, creationflags=flags)
+    from ...core import runctl              # inside a run: Stop ends the child too
+    r = runctl.run([sys.executable, "-m", "solverstudio.modules.systems.rotor"], input=json.dumps(p),
+                   capture_output=True, text=True, cwd=root, creationflags=flags)
     line = next((ln for ln in r.stdout.splitlines()[::-1] if ln.startswith("{")), None)
     if r.returncode != 0 or line is None:
         tail = (r.stderr or r.stdout).strip().splitlines()[-3:]

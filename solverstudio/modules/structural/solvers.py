@@ -47,7 +47,10 @@ def _wsl_py(mod):
         try:
             from ...core import wsl
             d = wsl.distro_for("ccx")
-            _wsl_cache[key] = bool(d) and wsl.run(d, f"python3 -c 'import {mod}'", timeout=120).returncode == 0
+            # remembered across sessions: the check starts WSL's Python and imports the package (seconds), and it is
+            # asked when a study's tree is drawn in the window
+            _wsl_cache[key] = bool(d) and wsl.remembered(
+                f"{d}:{key}", lambda: wsl.run(d, f"python3 -c 'import {mod}'", timeout=120).returncode == 0)
         except Exception:  # noqa: BLE001
             _wsl_cache[key] = False
     return _wsl_cache[key]
@@ -136,6 +139,12 @@ def available_for(study):
 
 
 def run(name, study, mesh, workdir, log=None):
+    from ...core import runctl
+    with runctl.stage(name):                  # the hang watchdog's limit is this solver's
+        return _run(name, study, mesh, workdir, log)
+
+
+def _run(name, study, mesh, workdir, log=None):
     mod = ADAPTERS[name][0]
     if study.type == "fatigue":
         import copy

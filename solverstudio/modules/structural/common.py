@@ -57,8 +57,9 @@ def run_child(module: str, study, mesh_path: str, workdir: str, timeout=None, lo
     t0 = time.time()
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-    p = subprocess.run([sys.executable, "-m", module, job], capture_output=True, text=True, cwd=workdir,
-                       creationflags=flags, timeout=timeout, env={**os.environ, "PYTHONPATH": root})
+    from ...core import runctl              # the run's process: Stop ends its tree, the watchdog reads its output
+    p = runctl.run([sys.executable, "-m", module, job], capture_output=True, text=True, cwd=workdir,
+                   creationflags=flags, timeout=timeout, env={**os.environ, "PYTHONPATH": root})
     with open(os.path.join(workdir, "solver.log"), "w", encoding="utf-8", errors="replace") as fh:
         fh.write(p.stdout + "\n" + p.stderr)
     if log:

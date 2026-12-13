@@ -1,0 +1,208 @@
+"""Run control (solverstudio/core/runctl.py): Stop ends exactly the processes a run started, the hang watchdog
+notices a silent solver and leaves a busy one alone.
+
+R1 Windows: a run starts python (the venv's python.exe is a launcher stub whose child is the interpreter), which
+   starts a grandchild; Stop ends all three, and a process this test started OUTSIDE the run is still alive.
+R2 runctl.run: output read as it comes (signs of life), the same CompletedProcess as subprocess.run (text, input,
+   return code), a timeout ends the whole tree (subprocess.run ends only the top process).
+R3 WSL: a run's Linux processes (one in its own session via setsid, which outlives the end of wsl.exe) are ended
+   by the run's tag; a Linux process of the same test without the tag is left alone. Skipped without WSL.
+R4 Watchdog: a silent, idle child is stopped as hung (limit 3 s here); a child that computes without printing and a
+   child that prints are not.
+R5 A stopped run refuses to start a new process (Stopped), and its worker's log calls raise Stopped.
+    python tests/check_runctl.py
+"""
+import os
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import psutil  # noqa: E402
+
+from solverstudio.core import runctl  # noqa: E402
+
+PY = sys.executable
+fails = []
+
+
+def check(name, ok, info=""):
+    print(f"{'PASS' if ok else 'FAIL'}  {name}" + (f"  ({info})" if info else ""), flush=True)
+    if not ok:
+        fails.append(name)
+
+
+def alive(pid):
+    try:
+        return psutil.Process(pid).is_running() and psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+    except psutil.Error:
+        return False
+
+
+GRAND = ("import subprocess, sys, time; "
+         "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)']); "
+         "print(p.pid, flush=True); time.sleep(120)")
+
+# ---------------------------------------------------------------- R1
+outside = subprocess.Popen([PY, "-c", "import time; time.sleep(60)"], creationflags=runctl.NOWIN)
+run = runctl.Run("R1", "test")
+with runctl.active(run):
+    p = runctl.popen([PY, "-c", GRAND], stdout=subprocess.PIPE, text=True)
+gpid = int(p.stdout.readline().strip())
+tree = [p.pid] + [c.pid for c in psutil.Process(p.pid).children(recursive=True)]
+check("R1 the run's tree was seen (stub, interpreter, grandchild)", gpid in tree and len(tree) >= 2, f"{tree}")
+t0 = time.time()
+run.stop("test stop")
+run.wait_stopped(30)
+left = [x for x in tree if alive(x)]
+check("R1 Stop ended every process of the run", not left, f"left {left}, {time.time() - t0:.1f} s")
+check("R1 a process outside the run is untouched", alive(outside.pid))
+check("R1 the run says stopped", run.state == "stopped" and run.stopped)
+outside.kill()
+run.end()
+
+# ---------------------------------------------------------------- R2
+run = runctl.Run("R2", "test")
+CODE = ("import sys,time; d=sys.stdin.read(); print(d.upper()); time.sleep(1.5); print('end'); "
+        "sys.stderr.write('e\\r\\nf\\rg\\n'); sys.stdout.flush(); sys.stdout.buffer.write(bytes([233])); sys.exit(3)")
+ref = subprocess.run([PY, "-c", CODE], input="abc", capture_output=True, text=True, errors="replace")
+refb = subprocess.run([PY, "-c", CODE], input=b"abc", capture_output=True)
+with runctl.active(run):
+    t_before = run.last_active
+    r = runctl.run([PY, "-c", CODE], input="abc", capture_output=True, text=True, errors="replace")
+    rb = runctl.run([PY, "-c", CODE], input=b"abc", capture_output=True)
+check("R2 same result as subprocess.run (text)", (r.returncode, r.stdout, r.stderr) ==
+      (ref.returncode, ref.stdout, ref.stderr), repr((r.stdout, r.stderr, ref.stdout, ref.stderr)))
+check("R2 same result as subprocess.run (bytes)", (rb.returncode, rb.stdout, rb.stderr) ==
+      (refb.returncode, refb.stdout, refb.stderr), repr((rb.stdout, refb.stdout)))
+check("R2 output counted as a sign of life", run.last_active > t_before)
+import tempfile  # noqa: E402
+pidfile = os.path.join(tempfile.gettempdir(), f"check_runctl_{os.getpid()}.txt")
+GRAND_F = ("import os, subprocess, sys, time; "
+           "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)']); "
+           f"open({pidfile!r}, 'w').write(str(os.getpid()) + ' ' + str(p.pid)); time.sleep(120)")
+with runctl.active(run):
+    t0 = time.time()
+    try:
+        runctl.run([PY, "-c", GRAND_F], capture_output=True, text=True, timeout=4)
+        timed = False
+    except subprocess.TimeoutExpired:
+        timed = True
+time.sleep(1)
+pids = [int(x) for x in open(pidfile).read().split()] if os.path.exists(pidfile) else []
+left = [x for x in pids if alive(x)]
+check("R2 a timeout raises TimeoutExpired and ends the whole tree", timed and len(pids) == 2 and not left,
+      f"{time.time() - t0:.1f} s, interpreter + grandchild {pids}, left {left}")
+try:
+    os.remove(pidfile)
+except OSError:
+    pass
+run.end()
+
+# ---------------------------------------------------------------- R3 (WSL)
+from solverstudio.core import wsl  # noqa: E402
+distro = wsl.distro_for("ccx")
+if not distro:
+    print("SKIPPED R3: no WSL distro with the solvers")
+else:
+    FIND = ("for d in /proc/[0-9]*; do if tr '\\0' '\\n' < $d/environ 2>/dev/null | grep -qx '%s'; then "
+            "echo ${d#/proc/}; fi; done")
+    other = "SSCHECK_OTHER_%d" % os.getpid()
+    # a Linux process of this test that does NOT belong to the run (its own marker)
+    bystander = subprocess.Popen(["wsl.exe", "-d", distro, "--exec", "env", f"SSCHECK={other}", "setsid", "sleep",
+                                  "90"], creationflags=runctl.NOWIN)
+    run = runctl.Run("R3", "test")
+    done = {}
+
+    def body():
+        try:
+            wsl.run(distro, "sleep 300 & setsid sleep 301 & sleep 302; wait")
+        except runctl.Stopped:
+            done["stopped"] = True
+    th = runctl.thread(body, run)
+    t0, before = time.time(), []
+    while len(before) < 4 and time.time() - t0 < 60:       # the job's shell takes a few seconds to fork them
+        time.sleep(2)
+        before = subprocess.run(["wsl.exe", "-d", distro, "--exec", "sh", "-c",
+                                 FIND % f"{runctl.WSL_TAG}={run.tag}"], capture_output=True, text=True,
+                                creationflags=runctl.NOWIN).stdout.split()
+    run.stop("test stop")
+    th.join(30)
+    run.wait_stopped(90)
+    after = subprocess.run(["wsl.exe", "-d", distro, "--exec", "sh", "-c", FIND % f"{runctl.WSL_TAG}={run.tag}"],
+                           capture_output=True, text=True, creationflags=runctl.NOWIN).stdout.split()
+    other_alive = subprocess.run(["wsl.exe", "-d", distro, "--exec", "sh", "-c", FIND % f"SSCHECK={other}"],
+                                 capture_output=True, text=True, creationflags=runctl.NOWIN).stdout.split()
+    check("R3 the run's Linux processes were found by their tag (shell + 3)", len(before) >= 4, f"{before}")
+    check("R3 Stop ended all of them (also the setsid one)", not after, f"left {after}")
+    check("R3 the worker saw Stopped", done.get("stopped", False))
+    check("R3 a Linux process without the tag is untouched", len(other_alive) >= 1, f"{other_alive}")
+    # clean up the bystander (this test's own process, found by its own marker)
+    subprocess.run(["wsl.exe", "-d", distro, "--exec", "sh", "-c",
+                    (FIND % f"SSCHECK={other}") + " | xargs -r kill -9"], capture_output=True,
+                   creationflags=runctl.NOWIN)
+    try:
+        bystander.kill()
+    except OSError:
+        pass
+    run.end()
+
+# ---------------------------------------------------------------- R4 watchdog
+old_limits, old_every = dict(runctl.HANG_LIMITS), runctl.WATCH_EVERY
+runctl.HANG_LIMITS.clear()
+runctl.HANG_LIMITS[""] = 3.0
+
+
+def watched(code, seconds):
+    run = runctl.Run("R4", "test")
+    res = {}
+
+    def body():
+        try:
+            res["r"] = runctl.run([PY, "-c", code], capture_output=True, text=True, timeout=seconds + 30)
+        except runctl.Stopped as e:
+            res["stopped"] = str(e)
+    th = runctl.thread(body, run)
+    t0 = time.time()
+    while th.is_alive() and time.time() - t0 < seconds:
+        runctl.look(run)                 # what the watchdog thread does every few seconds
+        time.sleep(0.5)
+    st = run.state
+    if th.is_alive():
+        run.stop("test end")
+        th.join(30)
+    run.end()
+    return st, res
+
+
+st, res = watched("import time; time.sleep(30)", 10)
+check("R4 a silent idle child is stopped as hung", st == "hung" and "no sign of life" in res.get("stopped", ""),
+      f"{st}, {res.get('stopped', '')[:80]}")
+st, res = watched("import time\nt=time.time()\nx=0\nwhile time.time()-t<8: x+=1", 7)
+check("R4 a child that computes without printing is not hung", st == "running", st)
+st, res = watched("import time\nfor i in range(16): print(i, flush=True); time.sleep(0.5)", 7)
+check("R4 a child that prints is not hung", st == "running", st)
+runctl.HANG_LIMITS.clear()
+runctl.HANG_LIMITS.update(old_limits)
+
+# ---------------------------------------------------------------- R5
+run = runctl.Run("R5", "test")
+run.stop("test stop")
+with runctl.active(run):
+    try:
+        runctl.popen([PY, "-c", "pass"])
+        refused = False
+    except runctl.Stopped:
+        refused = True
+    log = runctl.logger(lambda s: None)
+    try:
+        log("a line")
+        raised = False
+    except runctl.Stopped:
+        raised = True
+check("R5 a stopped run starts no new process", refused)
+check("R5 a stopped run's log call raises Stopped", raised)
+run.end()
+
+print("ALL PASS" if not fails else "SOME FAIL: " + ", ".join(fails))
+sys.exit(0 if not fails else 1)

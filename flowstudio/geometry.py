@@ -470,6 +470,16 @@ class MeshData:
 SURF_TIMEOUT_S = 90
 
 
+def _spawn_run(args, **kw):
+    """subprocess.run through SolverStudio's run control when it is there: inside a run, Stop ends the mesher, and a
+    timeout ends its whole process tree (the venv's python.exe is a launcher whose child is the interpreter)."""
+    try:
+        from solverstudio.core import runctl
+    except ImportError:                     # FlowStudio on its own
+        return subprocess.run(args, **kw)
+    return runctl.run(args, **kw)
+
+
 def run_mesher(geometry: dict, mode: str, size: float, min_ratio: float, out_dir: str,
                log=None) -> MeshData:
     os.makedirs(out_dir, exist_ok=True)
@@ -487,7 +497,7 @@ def run_mesher(geometry: dict, mode: str, size: float, min_ratio: float, out_dir
             os.remove(out)
         last = k == len(attempts) - 1
         try:
-            p = subprocess.run([sys.executable, "-m", "flowstudio.geometry", job, out],
+            p = _spawn_run([sys.executable, "-m", "flowstudio.geometry", job, out],
                                capture_output=True, text=True, creationflags=flags,
                                cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                timeout=None if mode != "surf" else SURF_TIMEOUT_S * (4 if last else 1))

@@ -48,7 +48,8 @@ def face_info(surface, face):
 def min_distance(a: pv.PolyData, b: pv.PolyData):
     """(distance, point on a, point on b): the minimum distance between two triangulated surfaces (closest point to
     the other surface from every vertex of a once-subdivided copy of each, both ways)."""
-    import vtk
+    from impactstudio.gui.viewer import _vtk
+    vtk = _vtk()
     best = (np.inf, None, None)
     for src, dst, swap in ((a, b, False), (b, a, True)):
         pts = np.asarray(src.subdivide(1, "linear").points) if src.n_cells else np.asarray(src.points)
@@ -67,7 +68,8 @@ def min_distance(a: pv.PolyData, b: pv.PolyData):
 
 
 def point_face_distance(p, poly: pv.PolyData):
-    import vtk
+    from impactstudio.gui.viewer import _vtk
+    vtk = _vtk()
     loc = vtk.vtkCellLocator()
     loc.SetDataSet(poly)
     loc.BuildLocator()
@@ -85,6 +87,8 @@ class MeasureDialog(QDialog):
         super().__init__(parent)
         self.v = viewer
         self.setWindowTitle("Measure")
+        # freed when closed (Esc included): a closed one used to stay, holding the study's 3-D view and its surface
+        self.setAttribute(Qt.WA_DeleteOnClose)
         self.setModal(False)
         self.resize(430, 360)
         lay = QVBoxLayout(self)
@@ -222,14 +226,30 @@ class MeasureDialog(QDialog):
     def copy(self):
         QApplication.clipboard().setText(self.out.toPlainText())
 
-    def closeEvent(self, e):
-        self.v.measure_mode = False
+    def _leave(self):
+        """The 3-D view back to normal picking (once). Closed with Esc the dialog is only hidden (reject() does not
+        send a close event): the view used to stay in measure mode, so clicks kept measuring instead of selecting
+        faces for the panels (found by tests/gui_abuse_all.py)."""
+        if getattr(self, "_left", False):
+            return
+        self._left = True
         try:
-            self.v.sig.measure_picked.disconnect(self.pick)
-        except (RuntimeError, TypeError):
+            self.v.measure_mode = False
+            try:
+                self.v.sig.measure_picked.disconnect(self.pick)
+            except (RuntimeError, TypeError):
+                pass
+            self._erase()
+            self.v.set_selection([])
+        except RuntimeError:                 # the study (and its view) was closed first
             pass
-        self._erase()
-        self.v.set_selection([])
+
+    def done(self, r):
+        self._leave()
+        super().done(r)
+
+    def closeEvent(self, e):
+        self._leave()
         super().closeEvent(e)
 
 
@@ -278,6 +298,7 @@ class MassPropertiesDialog(QDialog):
         """bodies: [(name, material name, density kg/m3, volume mm3, centre (3,), inertia unit density, area mm2)]"""
         super().__init__(parent)
         self.setWindowTitle("Mass Properties")
+        self.setAttribute(Qt.WA_DeleteOnClose)          # freed when closed (a closed one used to stay)
         self.resize(980, 560)
         self.bodies = bodies
         lay = QVBoxLayout(self)

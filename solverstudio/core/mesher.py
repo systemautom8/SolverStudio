@@ -1199,7 +1199,9 @@ def run_mesher(geometry: dict, mode: str, size: float, min_ratio: float, out_dir
     if os.path.exists(out):
         os.remove(out)
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-    p = subprocess.run([sys.executable, "-m", "solverstudio.core.mesher", job, out],
+    from . import runctl                    # inside a run: Stop ends the mesher too
+    with runctl.stage("meshing"):
+        p = runctl.run([sys.executable, "-m", "solverstudio.core.mesher", job, out],
                        capture_output=True, text=True, creationflags=flags,
                        cwd=os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
     if log:

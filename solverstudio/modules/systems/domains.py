@@ -881,9 +881,10 @@ def _mag_dir(p):
         json.dump(job, open(os.path.join(wd, "job.json"), "w"))
         root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-        r = subprocess.run([sys.executable, "-m", "solverstudio.modules.magnetics.mesh",
-                            os.path.join(wd, "job.json"), wd], capture_output=True, text=True, cwd=root,
-                           creationflags=flags)
+        from ...core import runctl          # inside a run: Stop ends the mesher too
+        r = runctl.run([sys.executable, "-m", "solverstudio.modules.magnetics.mesh",
+                        os.path.join(wd, "job.json"), wd], capture_output=True, text=True, cwd=root,
+                       creationflags=flags)
         if r.returncode != 0:
             raise RuntimeError("magnetics mesh failed: " + (r.stderr or r.stdout)[-600:])
     return wd

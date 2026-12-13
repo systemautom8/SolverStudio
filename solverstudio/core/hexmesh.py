@@ -149,7 +149,9 @@ def run_hexmesher(geometry, size, min_ratio, out_dir, allow_structured=True):
         os.remove(out)
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    p = subprocess.run([sys.executable, "-m", "solverstudio.core.hexmesh", job, out], capture_output=True, text=True,
+    from . import runctl                    # inside a run: Stop ends the mesher too
+    with runctl.stage("meshing"):
+        p = runctl.run([sys.executable, "-m", "solverstudio.core.hexmesh", job, out], capture_output=True, text=True,
                        creationflags=flags, cwd=root)
     if p.returncode != 0 or not os.path.exists(out):
         tail = (p.stderr or p.stdout or "").strip().splitlines()[-10:]

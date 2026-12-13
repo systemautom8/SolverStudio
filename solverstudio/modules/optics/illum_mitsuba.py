@@ -424,8 +424,9 @@ def gpu_available(refresh=False):
         _GPU.update(ok=False, why="Mitsuba is not installed")
         return False
     try:
-        p = subprocess.run([sys.executable, "-m", "solverstudio.modules.optics.illum_mitsuba", "--gpu-check"],
-                           cwd=_root(), capture_output=True, timeout=300, creationflags=_flags())
+        from ...core import runctl          # inside a run: Stop ends the check too
+        p = runctl.run([sys.executable, "-m", "solverstudio.modules.optics.illum_mitsuba", "--gpu-check"],
+                       cwd=_root(), capture_output=True, timeout=300, creationflags=_flags())
         out = (p.stdout or b"").decode("utf-8", "replace").strip().splitlines()
         ok = p.returncode == 0 and bool(out) and out[-1].startswith("GPU OK")
         why = out[-1][len("GPU OK"):].strip(" :") if ok else \
@@ -511,6 +512,7 @@ def run(scene, nphot=1_000_000, seed=1, batches=16, workdir=None, log=None, proc
 
 
 def _run_children(sp, tasks, nproc, workdir, variant="scalar_rgb", mode="ptracer"):
+    from ...core import runctl              # the workers belong to the run: Stop ends them
     tmp = tempfile.mkdtemp(prefix="ss_mitsuba_jobs_", dir=workdir if workdir and os.path.isdir(workdir) else None)
     try:
         spec = os.path.join(tmp, "spec.npz")
@@ -521,9 +523,9 @@ def _run_children(sp, tasks, nproc, workdir, variant="scalar_rgb", mode="ptracer
             tj, out = os.path.join(tmp, f"tasks{i}.json"), os.path.join(tmp, f"out{i}.npz")
             with open(tj, "w", encoding="utf-8") as fh:
                 json.dump([list(map(int, t)) for t in ch], fh)
-            procs.append((subprocess.Popen([sys.executable, "-m", "solverstudio.modules.optics.illum_mitsuba", spec,
-                                            tj, out, variant, mode], cwd=_root(), stdout=subprocess.PIPE,
-                                           stderr=subprocess.PIPE, creationflags=_flags()), out))
+            procs.append((runctl.popen([sys.executable, "-m", "solverstudio.modules.optics.illum_mitsuba", spec,
+                                        tj, out, variant, mode], cwd=_root(), stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, creationflags=_flags()), out))
         imgs = {}
         errs = []
         for p, out in procs:
@@ -536,6 +538,7 @@ def _run_children(sp, tasks, nproc, workdir, variant="scalar_rgb", mode="ptracer
                     pre, k, b = name.split("_")
                     key = (int(k), int(b)) if pre == "img" else (pre[-1], int(k), int(b))    # imgX / imgZ
                     imgs[key] = z[name]
+        runctl.checkpoint()                 # a stopped run ends here (its workers were ended), not as a failure
         if errs:
             raise RuntimeError("Mitsuba worker failed: " + " | ".join(" / ".join(x) for x in errs))
         return imgs

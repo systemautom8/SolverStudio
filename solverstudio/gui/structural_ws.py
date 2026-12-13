@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 import os
 import threading
-import traceback
 from dataclasses import asdict
 
 import numpy as np
@@ -25,6 +24,8 @@ from impactstudio.gui.viewer import Viewer
 from ..core import mesher, materials
 from ..modules.structural import model as sm, solvers, stress
 from ..modules.structural.model import has_body_materials
+from . import crash
+from .runguard import RunGuard, stop_button
 
 TYPE_ICON = {"static": "load", "frequency": "graph", "buckling": "pressure", "thermal": "settings",
              "nonlinear": "contact", "fatigue": "graph", "acoustic": "velocity", "em_cavity": "settings",
@@ -2581,6 +2582,9 @@ class StructuralWorkspace(QMainWindow):
         self.disabled = set()
         self.panel = None
         self.results_panel = None
+        self._guard = None                       # the run going on (RunGuard), None when idle
+        self._dlg = None
+        self.run_status = None                   # None (not run) | running | done | failed | stopped
         self.bridge = _Bridge()
         self.bridge.tess.connect(self._tess_done)
         self.bridge.done.connect(self._run_done)
@@ -2820,7 +2824,9 @@ class StructuralWorkspace(QMainWindow):
         it.setData(0, Qt.UserRole, ("solvers", None))
         r = QTreeWidgetItem(root, ["Results" + ({"verified": " - VERIFIED", "disagree": " - UNVERIFIED (solvers disagree)",
                                                  "single": " - single solver (not cross-checked)"}.get(
-                                                     self.verdict[0], "") if self.verdict else " (not run)")])
+                                                     self.verdict[0], "") if self.verdict else
+                                                {"running": " (running...)", "stopped": " - stopped",
+                                                 "failed": " - run failed"}.get(self.run_status, " (not run)"))])
         r.setIcon(0, icon("results"))
         r.setData(0, Qt.UserRole, ("results", None))
         t.expandAll()
@@ -2947,6 +2953,8 @@ class StructuralWorkspace(QMainWindow):
         self.show_panel(p)
 
     def _delete(self, kind, i):
+        if self._busy():
+            return
         st = self.study
         if kind == "fixture":
             st.fixtures.pop(i)
@@ -2975,6 +2983,8 @@ class StructuralWorkspace(QMainWindow):
         tree) - as SOLIDWORKS Simulation."""
         if isinstance(tag, bool):                         # a toolbar / menu action's "checked" flag, not a body
             tag = None
+        if self._busy():
+            return
         st = self.study
         ms = _MatStudy(st, self.tess)
         old_study_mat = dict(st.material)
@@ -3006,12 +3016,27 @@ class StructuralWorkspace(QMainWindow):
 
     def use_study_material(self, tag):
         """A body goes back to the study's material."""
+        if self._busy():
+            return
         self.study.body_materials.pop(str(tag), None)
         self._changed()
+
+    def _busy(self):
+        """True (and says so) while the study is running: its set-up is not changed under a run."""
+        if self.is_running():
+            if not getattr(self, "_quiet", False):
+                QMessageBox.information(self, "SolverStudio", "The study is running - stop the run (or wait for it to "
+                                                              "finish) before changing it.")
+            return True
+        return False
 
     def show_panel(self, p):
         if self.tess is None:
             QMessageBox.information(self, "SolverStudio", "The geometry is still loading.")
+            p.deleteLater()
+            return
+        if self._busy():
+            p.deleteLater()
             return
         self.close_results()
         self.close_panel()
@@ -3039,6 +3064,8 @@ class StructuralWorkspace(QMainWindow):
 
     def _changed(self):
         self.results, self.verdict = [], None
+        if self.run_status != "running":
+            self.run_status = None
         self._tree()
         self.redraw()
 
@@ -3088,7 +3115,7 @@ class StructuralWorkspace(QMainWindow):
 
     def _tess_done(self, t, err):
         if t is None:
-            QMessageBox.warning(self, "SolverStudio", f"Could not load the geometry:\n{err}")
+            QMessageBox.warning(self, "SolverStudio", f"Could not load the geometry:\n{crash.plain(err)}")
             return
         self.tess = t
         if t is not None and len(getattr(t, "interfaces", [])):
@@ -3291,13 +3318,20 @@ class StructuralWorkspace(QMainWindow):
     def run(self):
         if self.tess is None:
             return
+        if self.is_running():
+            if not getattr(self, "_quiet", False):
+                QMessageBox.information(self, "SolverStudio", "The study is already running.")
+            return
         issues, names = self.preflight()
         if issues:
             QMessageBox.warning(self, "SolverStudio", "Fix these before running:\n\n- " + "\n- ".join(issues))
             return
+        st, geo_run = sm.effective_study(self.study, self.geometry)      # connections applied
+        self._st_run = st
         self.close_panel()
         self.close_results()
-        self.convergence = None                  # belongs to the previous run
+        self.results, self.verdict = [], None    # belong to the previous run
+        self.convergence = None
         self.adapt_info = None
         dlg = QDialog(self)
         dlg.setWindowTitle(f"Running {self.study.name}")
@@ -3308,172 +3342,197 @@ class StructuralWorkspace(QMainWindow):
         bar = QProgressBar()
         bar.setRange(0, 0)
         v.addWidget(bar)
-        log = QPlainTextEdit()
-        log.setReadOnly(True)
-        v.addWidget(log, 1)
-        self.bridge.line.connect(log.appendPlainText)
+        log_view = QPlainTextEdit()
+        log_view.setReadOnly(True)
+        v.addWidget(log_view, 1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        stop_button(row, lambda: self._guard)
+        v.addLayout(row)
         self._dlg = dlg
-        st, geo_run = sm.effective_study(self.study, self.geometry)      # connections applied
-        self._st_run = st
+        g = self._guard = RunGuard(self, self.study.name, "struct")
+        g.line.connect(log_view.appendPlainText)
+        g.ended.connect(self._guard_ended)
+        self.run_status = "running"
+        self._tree()
 
-        def work():
-            try:
-                size = st.mesh_size or self.auto_mesh_size()
-                mr, curv = MeshControls.gmsh_args(getattr(st, "mesher", "blended"), size,
-                                                  getattr(st, "mesh_min", 0.0), getattr(st, "mesh_circle", 12), 0.4)
-                full_crack = bool(st.type == "static" and st.crack and st.crack.get("model") == "full")
-                cf = None
-                if st.element == "hex":
-                    from ..core import hexmesh
-                    self.bridge.line.emit(f"Meshing (element size {size:.3g} mm, 27-node hexahedra)...")
-                    m = hexmesh.run_hexmesher(geo_run, size, 0.4, os.path.join(self.workdir, "mesh"))
-                elif self.study.adaptive and self.study.type in ("static", "fatigue") and st.type == self.study.type:
-                    from ..modules.structural import adapt
-                    self.bridge.line.emit(f"Adaptive meshing (starting element size {size:.3g} mm, target "
-                                          f"{self.study.adapt_target:g} % estimated error, at most "
-                                          f"{self.study.adapt_passes} refinements)...")
-                    from ..modules.structural.convergence import PREFERRED
-                    a = adapt.refine(self.study, self.geometry, os.path.join(self.workdir, "adaptive"), size,
-                                     solver=next((n for n in PREFERRED if n in names), names[0]),
-                                     target=self.study.adapt_target / 100.0, passes=self.study.adapt_passes,
-                                     log=self.bridge.line.emit)
-                    m = a.pop("mesh")
-                    self.adapt_info = a
-                    self.bridge.line.emit(a["text"])
-                else:
-                    geo_m = geo_run
-                    if (st.ortho or {}).get("layup"):
-                        from ..modules.structural import laminate
-                        geo_m = laminate.geometry_with_layup(geo_run, st.ortho, self.tess.nodes)
-                        thin = min(t for t, _a in laminate.plies(st.ortho))
-                        if not st.mesh_size:
-                            size = min(size, 2.0 * thin)      # automatic size: at most two ply thicknesses
-                        self.bridge.line.emit(f"Layup {laminate.describe(st.ortho)}: the part is cut at the ply "
-                                              "interfaces.")
-                    if full_crack:
-                        from ..modules.structural import crack_path
-                        cf = crack_path.setup(st.crack, self.tess)
-                        geo_m = dict(geo_m, crack_surface={"polys": cf["polys"]},
-                                     refine=list(geo_m.get("refine") or []) + cf["refine"])
-                        self.bridge.line.emit(f"Crack (full model, {st.crack['kind']}): embedded in the part, mesh "
-                                              f"refined to {cf['h_tip']:.3g} mm at the tips.")
-                    elif st.type == "static" and st.crack:
-                        from ..modules.structural import fracture
-                        if fracture.is_embedded(st.crack):
-                            # a crack given by its size: the mesher cuts the crack plane along the ellipse
-                            ref = fracture.embedded_refinement(self.tess, st.crack)
-                            geo_m = dict(geo_m, crack_cut=fracture.imprint(st.crack))
-                            self.bridge.line.emit("Crack: the crack plane is cut along the crack's edge (inside: free "
-                                                  "crack face, outside: the ligament).")
-                        else:
-                            ref = fracture.refinement(self.tess, st.crack)
-                        geo_m = dict(geo_m, refine=list(geo_m.get("refine") or []) + ref)
-                        self.bridge.line.emit(f"Crack: mesh refined along the front to {ref[0]['size']:.3g} mm "
-                                              f"(J-integral radius {ref[0]['radius'] / 1.5:.3g} mm).")
-                    quad = st.quadratic or full_crack
-                    self.bridge.line.emit(f"Meshing (element size {size:.3g} mm, "
-                                          f"{'10' if quad else '4'}-node tetrahedra)...")
-                    m = mesher.run_mesher(geo_m, "mesh2" if quad else "mesh", size,
-                                          min(mr, cf["h_tip"] / size) if full_crack else mr,
-                                          os.path.join(self.workdir, "mesh"), curvature=curv)
-                self.bridge.line.emit(m.summary())
-                self.fsi_info = None
-                if st.type == "static" and st.fsi and st.fsi.get("flow_project"):
-                    # two-way coupling: flow <-> structure iterations with one solver; then every solver solves the
-                    # structure under the converged wall pressure (the usual cross-check)
-                    import copy
-                    from ..modules.structural import fsi
-                    from ..modules.structural.convergence import PREFERRED
-                    solver1 = next((n for n in PREFERRED if n in names), names[0])
-                    series = None
-                    if st.fsi.get("history"):
-                        series = fsi.couple_series(st, m, os.path.join(self.workdir, "coupling"), solver1,
-                                                   log=self.bridge.line.emit)
-                        c = series["last"]
-                        self.bridge.line.emit(series["text"])
-                    else:
-                        c = fsi.couple(st, m, os.path.join(self.workdir, "coupling"), solver1,
-                                       log=self.bridge.line.emit)
-                    self.bridge.line.emit(c["text"])
-                    self.fsi_info = {k: c[k] for k in ("history", "converged", "flow_dir", "solver", "text", "settings")}
-                    if series is not None:
-                        self.fsi_info["series"] = {"text": series["text"], "points": [
-                            {k: v for k, v in pt.items() if k != "pfield"} for pt in series["points"]]}
-                        self.fsi_info["converged"] = all(pt["converged"] for pt in series["points"])
-                    try:
-                        self.fsi_info["flow_cross"] = fsi.cross_check(c, os.path.join(self.workdir, "coupling"),
-                                                                      log=self.bridge.line.emit)
-                    except Exception as e:  # noqa: BLE001 - the coupled result stands; the check is reported
-                        self.fsi_info["flow_cross"] = ("failed", [], 0.0, f"SU2 cross-check failed: {e}")
-                    fcs = self.fsi_info["flow_cross"]
-                    self.bridge.line.emit(f"Flow on the deformed wall, OpenFOAM vs SU2: {fcs[0]} "
-                                          f"(largest difference {fcs[2] * 100:.2f} %) - {fcs[3]}")
-                    st_s = copy.deepcopy(st)
-                    st_s.pfield_src, st_s.fsi, st_s.pfield = {}, {}, [float(v) for v in c["pfield"]]
-                    self._st_run = st_s
-                else:
-                    st_s = st
-                res = []
-                for n in names:
-                    self.bridge.line.emit(f"Solving with {n}...")
-                    r = solvers.run(n, st_s, m, os.path.join(self.workdir, n.replace(" ", "_")))
-                    self.bridge.line.emit(f"  {n}: done in {r.seconds:.1f} s")
-                    res.append(r)
-                if full_crack and cf is not None:
-                    # full-model crack: K_I, K_II, K_III at every tip; with growth steps every solver turns and
-                    # advances the crack itself (new mesh and solve per step)
-                    from ..modules.structural import fracture, crack_path
-                    gcfg = fracture.growth_settings(st.crack)
-                    E_, nu_ = st.material["E"] * 1000.0, st.material["nu"]
-                    for n, r in zip(names, res):
-                        if gcfg:
-                            self.bridge.line.emit(f"Crack growth with {n}: turning and advancing the crack...")
-                            paris = gcfg if gcfg["C"] > 0 else None
-                            r.crackfull = crack_path.grow(
-                                st, geo_run, cf["paths"], cf["axis"], st.crack["kind"], n, size, cf["h_tip"],
-                                gcfg["steps"], gcfg["da"], os.path.join(self.workdir, "growth", n.replace(" ", "_")),
-                                paris=paris if paris else ({"m": gcfg["m"]} if gcfg["m"] > 0 else None),
-                                log=self.bridge.line.emit)
-                        else:
-                            frs = crack_path.fronts(m, cf["paths"], cf["axis"])
-                            ks = crack_path.evaluate(m, r.disp, frs, E_, nu_, cf["h_tip"],
-                                                     st.crack.get("state", "plane_strain"))
-                            r.crackfull = dict(steps=[dict(step=0, paths=cf["paths"], K=ks,
-                                                           lengths=[crack_path.path_length(p, st.crack["kind"] == "edge")
-                                                                    for p in cf["paths"]])],
-                                               paths=cf["paths"], cycles=None, reason="steps")
+        def work(log):
+            size = st.mesh_size or self.auto_mesh_size()
+            mr, curv = MeshControls.gmsh_args(getattr(st, "mesher", "blended"), size,
+                                              getattr(st, "mesh_min", 0.0), getattr(st, "mesh_circle", 12), 0.4)
+            full_crack = bool(st.type == "static" and st.crack and st.crack.get("model") == "full")
+            cf = None
+            if st.element == "hex":
+                from ..core import hexmesh
+                log(f"Meshing (element size {size:.3g} mm, 27-node hexahedra)...")
+                m = hexmesh.run_hexmesher(geo_run, size, 0.4, os.path.join(self.workdir, "mesh"))
+            elif self.study.adaptive and self.study.type in ("static", "fatigue") and st.type == self.study.type:
+                from ..modules.structural import adapt
+                log(f"Adaptive meshing (starting element size {size:.3g} mm, target "
+                                      f"{self.study.adapt_target:g} % estimated error, at most "
+                                      f"{self.study.adapt_passes} refinements)...")
+                from ..modules.structural.convergence import PREFERRED
+                a = adapt.refine(self.study, self.geometry, os.path.join(self.workdir, "adaptive"), size,
+                                 solver=next((n for n in PREFERRED if n in names), names[0]),
+                                 target=self.study.adapt_target / 100.0, passes=self.study.adapt_passes,
+                                 log=log)
+                m = a.pop("mesh")
+                self.adapt_info = a
+                log(a["text"])
+            else:
+                geo_m = geo_run
+                if (st.ortho or {}).get("layup"):
+                    from ..modules.structural import laminate
+                    geo_m = laminate.geometry_with_layup(geo_run, st.ortho, self.tess.nodes)
+                    thin = min(t for t, _a in laminate.plies(st.ortho))
+                    if not st.mesh_size:
+                        size = min(size, 2.0 * thin)      # automatic size: at most two ply thicknesses
+                    log(f"Layup {laminate.describe(st.ortho)}: the part is cut at the ply "
+                                          "interfaces.")
+                if full_crack:
+                    from ..modules.structural import crack_path
+                    cf = crack_path.setup(st.crack, self.tess)
+                    geo_m = dict(geo_m, crack_surface={"polys": cf["polys"]},
+                                 refine=list(geo_m.get("refine") or []) + cf["refine"])
+                    log(f"Crack (full model, {st.crack['kind']}): embedded in the part, mesh "
+                                          f"refined to {cf['h_tip']:.3g} mm at the tips.")
                 elif st.type == "static" and st.crack:
                     from ..modules.structural import fracture
-                    if fracture.growth_settings(st.crack):
-                        # crack growth: every solver advances the crack itself (new mesh and solve per step)
-                        self.bridge.line.emit("Crack growth: re-meshing and solving at every crack length...")
-                        for n, r in zip(names, res):
-                            wd_g = os.path.join(self.workdir, "growth", n.replace(" ", "_"))
-                            if fracture.is_embedded(st.crack):
-                                # the front of the mesh above is the start front (a curved one: step 0 is solved
-                                # again on the front's own refinement)
-                                r.growth = fracture.grow_embedded(st, geo_run, m, wd_g, n, size,
-                                                                  log=self.bridge.line.emit)
-                                continue
-                            first = fracture.evaluate(m, r.disp, st)
-                            first["nodes"] = len(m.nodes)
-                            r.growth = fracture.grow(st, geo_run, self.tess, wd_g, n, size, first=first,
-                                                     log=self.bridge.line.emit)
-                self.bridge.done.emit((m, res), "")
-            except Exception as e:  # noqa: BLE001
-                self.bridge.done.emit(None, f"{e}\n\n{traceback.format_exc()[-1500:]}")
-        threading.Thread(target=work, daemon=True).start()
+                    if fracture.is_embedded(st.crack):
+                        # a crack given by its size: the mesher cuts the crack plane along the ellipse
+                        ref = fracture.embedded_refinement(self.tess, st.crack)
+                        geo_m = dict(geo_m, crack_cut=fracture.imprint(st.crack))
+                        log("Crack: the crack plane is cut along the crack's edge (inside: free "
+                                              "crack face, outside: the ligament).")
+                    else:
+                        ref = fracture.refinement(self.tess, st.crack)
+                    geo_m = dict(geo_m, refine=list(geo_m.get("refine") or []) + ref)
+                    log(f"Crack: mesh refined along the front to {ref[0]['size']:.3g} mm "
+                                          f"(J-integral radius {ref[0]['radius'] / 1.5:.3g} mm).")
+                quad = st.quadratic or full_crack
+                log(f"Meshing (element size {size:.3g} mm, "
+                                      f"{'10' if quad else '4'}-node tetrahedra)...")
+                m = mesher.run_mesher(geo_m, "mesh2" if quad else "mesh", size,
+                                      min(mr, cf["h_tip"] / size) if full_crack else mr,
+                                      os.path.join(self.workdir, "mesh"), curvature=curv)
+            log(m.summary())
+            self.fsi_info = None
+            if st.type == "static" and st.fsi and st.fsi.get("flow_project"):
+                # two-way coupling: flow <-> structure iterations with one solver; then every solver solves the
+                # structure under the converged wall pressure (the usual cross-check)
+                import copy
+                from ..modules.structural import fsi
+                from ..modules.structural.convergence import PREFERRED
+                solver1 = next((n for n in PREFERRED if n in names), names[0])
+                series = None
+                if st.fsi.get("history"):
+                    series = fsi.couple_series(st, m, os.path.join(self.workdir, "coupling"), solver1,
+                                               log=log)
+                    c = series["last"]
+                    log(series["text"])
+                else:
+                    c = fsi.couple(st, m, os.path.join(self.workdir, "coupling"), solver1,
+                                   log=log)
+                log(c["text"])
+                self.fsi_info = {k: c[k] for k in ("history", "converged", "flow_dir", "solver", "text", "settings")}
+                if series is not None:
+                    self.fsi_info["series"] = {"text": series["text"], "points": [
+                        {k: v for k, v in pt.items() if k != "pfield"} for pt in series["points"]]}
+                    self.fsi_info["converged"] = all(pt["converged"] for pt in series["points"])
+                try:
+                    self.fsi_info["flow_cross"] = fsi.cross_check(c, os.path.join(self.workdir, "coupling"),
+                                                                  log=log)
+                except Exception as e:  # noqa: BLE001 - the coupled result stands; the check is reported
+                    self.fsi_info["flow_cross"] = ("failed", [], 0.0, f"SU2 cross-check failed: {e}")
+                fcs = self.fsi_info["flow_cross"]
+                log(f"Flow on the deformed wall, OpenFOAM vs SU2: {fcs[0]} "
+                                      f"(largest difference {fcs[2] * 100:.2f} %) - {fcs[3]}")
+                st_s = copy.deepcopy(st)
+                st_s.pfield_src, st_s.fsi, st_s.pfield = {}, {}, [float(v) for v in c["pfield"]]
+                self._st_run = st_s
+            else:
+                st_s = st
+            res = []
+            for n in names:
+                log(f"Solving with {n}...")
+                r = solvers.run(n, st_s, m, os.path.join(self.workdir, n.replace(" ", "_")))
+                log(f"  {n}: done in {r.seconds:.1f} s")
+                res.append(r)
+            if full_crack and cf is not None:
+                # full-model crack: K_I, K_II, K_III at every tip; with growth steps every solver turns and
+                # advances the crack itself (new mesh and solve per step)
+                from ..modules.structural import fracture, crack_path
+                gcfg = fracture.growth_settings(st.crack)
+                E_, nu_ = st.material["E"] * 1000.0, st.material["nu"]
+                for n, r in zip(names, res):
+                    if gcfg:
+                        log(f"Crack growth with {n}: turning and advancing the crack...")
+                        paris = gcfg if gcfg["C"] > 0 else None
+                        r.crackfull = crack_path.grow(
+                            st, geo_run, cf["paths"], cf["axis"], st.crack["kind"], n, size, cf["h_tip"],
+                            gcfg["steps"], gcfg["da"], os.path.join(self.workdir, "growth", n.replace(" ", "_")),
+                            paris=paris if paris else ({"m": gcfg["m"]} if gcfg["m"] > 0 else None),
+                            log=log)
+                    else:
+                        frs = crack_path.fronts(m, cf["paths"], cf["axis"])
+                        ks = crack_path.evaluate(m, r.disp, frs, E_, nu_, cf["h_tip"],
+                                                 st.crack.get("state", "plane_strain"))
+                        r.crackfull = dict(steps=[dict(step=0, paths=cf["paths"], K=ks,
+                                                       lengths=[crack_path.path_length(p, st.crack["kind"] == "edge")
+                                                                for p in cf["paths"]])],
+                                           paths=cf["paths"], cycles=None, reason="steps")
+            elif st.type == "static" and st.crack:
+                from ..modules.structural import fracture
+                if fracture.growth_settings(st.crack):
+                    # crack growth: every solver advances the crack itself (new mesh and solve per step)
+                    log("Crack growth: re-meshing and solving at every crack length...")
+                    for n, r in zip(names, res):
+                        wd_g = os.path.join(self.workdir, "growth", n.replace(" ", "_"))
+                        if fracture.is_embedded(st.crack):
+                            # the front of the mesh above is the start front (a curved one: step 0 is solved
+                            # again on the front's own refinement)
+                            r.growth = fracture.grow_embedded(st, geo_run, m, wd_g, n, size,
+                                                              log=log)
+                            continue
+                        first = fracture.evaluate(m, r.disp, st)
+                        first["nodes"] = len(m.nodes)
+                        r.growth = fracture.grow(st, geo_run, self.tess, wd_g, n, size, first=first,
+                                                 log=log)
+            return (m, res)
+        g.start(work)
         dlg.show()
 
+    # ------------------------------------------------------------------ run state (Stop, Run All, closing the tab)
+    def is_running(self):
+        conv = getattr(self, "_conv_guard", None)       # a mesh convergence check is a run of its own
+        return (self._guard is not None and self._guard.running) or (conv is not None and conv.running)
+
+    def stop_run(self, reason="Stopped by the user"):
+        conv = getattr(self, "_conv_guard", None)
+        if conv is not None and conv.running:
+            conv.stop(reason)
+        if self._guard is not None:
+            self._guard.stop(reason)
+
+    def _guard_ended(self, payload, status, msg):
+        """The run's one end (result, failure, Stop or a hung solver), passed on as before through bridge.done (Run
+        All listens there too)."""
+        self._guard = None
+        self.run_status = status
+        self.bridge.done.emit(payload if status == "done" else None, msg or "unknown error")
+
     def _run_done(self, payload, err):
-        try:
-            self.bridge.line.disconnect()
-        except (RuntimeError, TypeError):
-            pass
         if payload is None:
-            self._dlg.close()
-            if not getattr(self, "_quiet", False):         # Run All lists failures in its summary instead
-                QMessageBox.warning(self, "SolverStudio", f"Run failed:\n{err}")
+            if self._dlg is not None:
+                self._dlg.close()
+                self._dlg = None
+            if self.run_status == "stopped":
+                self.statusBar().showMessage(f"{self.study.name}: stopped - {crash.plain(err)}", 15000)
+            else:
+                self.run_status = "failed"
+                # the reason in plain words (no traceback); Run All lists it in its summary instead of a pop-up
+                crash.run_failed(self, self.study.name, err, quiet=getattr(self, "_quiet", False))
+            self._tree()
             return
         self.mesh, self.results = payload
         if self.study.type == "fatigue":
@@ -3507,7 +3566,9 @@ class StructuralWorkspace(QMainWindow):
                         r.fracture = None
                         self.log_note = f"Crack evaluation failed: {e}"
         self.verdict = solvers.verdict(getattr(self, "_st_run", None) or self.study, self.results)
-        self._dlg.accept()
+        if self._dlg is not None:
+            self._dlg.accept()
+            self._dlg = None
         self._tree()
         self.show_results()
 
@@ -4400,31 +4461,34 @@ class StructResultsPanel(QWidget):
             ws.convergence = cv.check(ws.study, ws.geometry, wd, self.base_size(), solver=solver)
             return ws.convergence
         from PySide6.QtWidgets import QProgressDialog
-        dlg = QProgressDialog("Meshing and solving on three meshes...", None, 0, 0, self)
+        # a run of its own (three meshes and solves): Stop ends its solver processes, the watchdog watches it
+        g = RunGuard(ws, f"{ws.study.name}: mesh convergence check", "convergence")
+        ws._conv_guard = g                          # keep alive; closing the tab or Stop All stops it too
+        dlg = QProgressDialog("Meshing and solving on three meshes...", "Stop", 0, 0, self)
         dlg.setWindowTitle("Mesh convergence check")
         dlg.setWindowModality(Qt.WindowModal)
         dlg.setMinimumDuration(0)
         dlg.setMinimumWidth(460)
-        br = _Bridge()
-        self._conv_bridge = br                      # keep alive
-        br.line.connect(dlg.setLabelText)
+        g.line.connect(dlg.setLabelText)
+        dlg.canceled.connect(g.stop)
 
-        def done(res, err):
-            dlg.close()
-            if res is None:
-                QMessageBox.warning(self, "Mesh convergence check", f"The check failed:\n{err}")
+        def ended(res, status, msg):
+            from shiboken6 import isValid
+            if isValid(dlg):
+                dlg.close()
+            if not isValid(ws):                     # the study was closed meanwhile
                 return
-            ws.convergence = res
-            ConvergenceDialog(self, res).exec()
-        br.done.connect(done)
+            parent = self if isValid(self) else ws  # the results may have been closed meanwhile
+            if status == "done":
+                ws.convergence = res
+                ConvergenceDialog(parent, res).exec()
+            elif status == "failed":
+                crash.run_failed(parent, f"{ws.study.name} (mesh convergence check)", msg)
+            else:
+                ws.statusBar().showMessage("Mesh convergence check stopped", 15000)
+        g.ended.connect(ended)
         size = self.base_size()
-
-        def work():
-            try:
-                br.done.emit(cv.check(ws.study, ws.geometry, wd, size, solver=solver, log=br.line.emit), "")
-            except Exception as e:  # noqa: BLE001
-                br.done.emit(None, f"{e}\n\n{traceback.format_exc()[-1200:]}")
-        threading.Thread(target=work, daemon=True).start()
+        g.start(lambda log: cv.check(ws.study, ws.geometry, wd, size, solver=solver, log=log))
         dlg.show()
 
     # ------------------------------------------------------------------ export

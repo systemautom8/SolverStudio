@@ -230,11 +230,14 @@ SOLVERS = {"DualSPHysics": run_dualsphysics, "PySPH": run_pysph}
 
 
 def available():
+    """The SPH engines installed in WSL (each check remembered: it is asked by the window's pre-run check)."""
     out = []
     try:
-        if _sh(f"test -x {DSPH}/DualSPHysics5.4CPU_linux64 && test -x {DSPH}/GenCase_linux64", 60)[0] == 0:
+        d = _distro()
+        if wsl.remembered(f"{d}:dualsphysics", lambda: _sh(f"test -x {DSPH}/DualSPHysics5.4CPU_linux64 && test -x "
+                                                           f"{DSPH}/GenCase_linux64", 60)[0] == 0):
             out.append("DualSPHysics")
-        if _sh(f"{PYSPH_PY} -c 'import pysph'", 120)[0] == 0:
+        if wsl.remembered(f"{d}:pysph", lambda: _sh(f"{PYSPH_PY} -c 'import pysph'", 120)[0] == 0):
             out.append("PySPH")
     except Exception:  # noqa: BLE001
         pass

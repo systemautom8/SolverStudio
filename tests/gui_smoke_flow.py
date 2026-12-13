@@ -50,6 +50,12 @@ def main():
     shot(w, "00_empty")
 
     for ex in ("pipe", "blood"):
+        if w.is_running():
+            # the SU2 check that follows the first example's run is still going: since close-out C3 a study is not
+            # replaced under a run (a message says so) - stop it as a user would (Study > Stop This Study's Run)
+            w.stop_run()
+            wait(app, lambda: not w.is_running(), 120)
+            print("the check of the previous example was stopped:", w.run_status)
         w.dirty = False
         w.load_example(ex)
         wait(app, lambda: w.tess is not None and len(w.study.boundaries) == 2, 300)
