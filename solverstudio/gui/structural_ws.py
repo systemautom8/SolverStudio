@@ -22,7 +22,7 @@ from impactstudio.gui.icons import icon
 from impactstudio.gui.panels import Panel, DirectionPicker, dspin, MaterialDialog, MeshControls
 from impactstudio.gui.viewer import Viewer
 from ..core import mesher, materials
-from ..modules.structural import model as sm, solvers, stress
+from ..modules.structural import model as sm, solvers, stress, multiphysics
 from ..modules.structural.model import has_body_materials
 from . import crash
 from .runguard import RunGuard, stop_button
@@ -47,6 +47,34 @@ def _load_types(st):
 
 LOAD_UNITS = {"force": "N", "pressure": "MPa", "gravity": "m/s²", "temperature": "°C", "heat_flux": "W",
               "convection": "W/m²K", "voltage": "V", "current": "A", "velocity": "m/s"}
+
+
+def coupling_text(ws) -> str:
+    """The two-way coupling summary of a run: per solver converged or not, iterations, residual, its message."""
+    st = ws.study
+    lines = []
+    for r in ws.results:
+        c = r.coupling
+        if not c:
+            continue
+        h = c.get("history") or []
+        last = f", last residual {h[-1][1]:.3g}" if h else ""
+        steps = f" in {len(h)} time steps" if c.get("transient") else ""
+        word = "converged" if c.get("converged") else "<b>NOT CONVERGED</b>"
+        lines.append(f"{r.solver}: {word} - {c.get('iterations', len(h))} coupling iterations{steps}{last}"
+                     + (f" ({c['message']})" if c.get("message") else ""))
+    try:
+        cs = multiphysics.settings(st)
+        tol = f"tolerance {cs['tol']:g}, relaxation {cs['relax']:g}"
+    except ValueError:
+        tol = ""
+    meas = next((r.coupling.get("measure") for r in ws.results if r.coupling and r.coupling.get("measure")), "")
+    return ("<b>Two-way coupling</b> (current &harr; heat" + (" &harr; deformed shape" if
+                                                              (st.coupling or {}).get("deform") else "")
+            + " &rarr; stress, " + tol + ")<br>" + "<br>".join(lines)
+            + "<br><span style='font-size:small'>Graph: each solver's own residual per iteration"
+            + (" (per time step: the last iteration's)" if st.transient else "") + ". scikit-fem: " + meas
+            + "; Elmer: its steady-state relative change of the temperature.</span>")
 
 
 def _load_title(st):
@@ -1415,12 +1443,129 @@ class ExpansionPanel(Panel):
                      "run on the same solver, for every solver, and the final results are compared.</span>")
         lab.setWordWrap(True)
         self.body.addWidget(lab)
+        # ---- temperature dependence and the two-way coupled solve (close-out C4, structural/multiphysics.py)
+        cp = dict(st.coupling or {})
+        td = self.group("Temperature dependence (optional)")
+        self.t0 = dspin(float(cp.get("t0", 20.0)), -273.15, 1e4, 2, "°C", 5)
+        self.rb = QLineEdit(f"{float(cp.get('rho_beta', 0.0)):g}")
+        self.rb.setToolTip("Resistivity rho(T) = (1 / sigma) x (1 + beta (T - T0)); copper 0.00393 /K at 20 °C (NBS "
+                           "Handbook 100). 0 = constant.")
+        self.kb = QLineEdit(f"{float(cp.get('k_beta', 0.0)):g}")
+        self.kb.setToolTip("Thermal conductivity k(T) = k x (1 + gamma (T - T0)). 0 = constant.")
+        td.addRow("Conductivities given at T0", self.t0)
+        td.addRow("Resistivity coefficient beta (1/K)", self.rb)
+        td.addRow("Thermal conductivity coefficient gamma (1/K)", self.kb)
+        self.etab = QPlainTextEdit()
+        self.etab.setPlaceholderText("optional: one row per temperature, °C and E in GPa, e.g.\n20  200\n600  150")
+        self.etab.setFixedHeight(64)
+        self.etab.setPlainText("\n".join(f"{a:g}  {b:g}" for a, b in (cp.get("E_table") or [])))
+        self.atab = QPlainTextEdit()
+        self.atab.setPlaceholderText("optional: °C and the instantaneous expansion coefficient in 1e-6 /K, e.g.\n"
+                                     "20  12\n600  15")
+        self.atab.setFixedHeight(64)
+        self.atab.setPlainText("\n".join(f"{a:g}  {b * 1e6:g}" for a, b in (cp.get("alpha_table") or [])))
+        td.addRow("Young's modulus E(T)", self.etab)
+        td.addRow("Expansion alpha(T)", self.atab)
+        tw = self.group("Two-way coupling")
+        self.two = QCheckBox("Solve current, heat and stress together until they stop changing")
+        self.two.setChecked(multiphysics.is_twoway(st) if st.type == "thermal_stress" else False)
+        self._two_touched = "on" in cp
+        self.two.clicked.connect(lambda *_a: setattr(self, "_two_touched", True))
+        for w_ in (self.rb, self.kb):
+            w_.textChanged.connect(self._auto_two)
+        for w_ in (self.etab, self.atab):
+            w_.textChanged.connect(self._auto_two)
+        tw.addRow(self.two)
+        d = multiphysics.DEFAULTS
+        self.iters = dspin(float(cp.get("iterations", d["iterations"])), 1, 2000, 0, "", 10)
+        self.tol = QLineEdit(f"{float(cp.get('tol', d['tol'])):g}")
+        self.relax = dspin(float(cp.get("relax", d["relax"])), 0.05, 1.0, 2, "", 0.05)
+        self.deform = QCheckBox("Deformed shape fed back to the current and heat (steady)")
+        self.deform.setChecked(bool(cp.get("deform")))
+        self.deform.clicked.connect(lambda *_a: self._auto_two())
+        tw.addRow("Most iterations", self.iters)
+        tw.addRow("Tolerance (relative change)", self.tol)
+        tw.addRow("Relaxation factor", self.relax)
+        tw.addRow(self.deform)
+        ot = self.group("Over time (optional)")
+        self.trans = QCheckBox("Solve over time (backward Euler; the coupling iterated in every step)")
+        self.trans.setChecked(bool(st.transient))
+        self.tend = dspin(float(st.t_end), 1e-9, 1e9, 6, "s", 1)
+        self.nst = dspin(float(st.n_steps), 1, 100000, 0, "", 10)
+        self.tini = dspin(float(st.t_init), -273.15, 1e4, 2, "°C", 5)
+        self.cpv = dspin(float(st.cp), 1e-3, 1e6, 3, "J/kg·K", 10)
+        self.trans.clicked.connect(lambda *_a: self._auto_two())
+        ot.addRow(self.trans)
+        ot.addRow("End time", self.tend)
+        ot.addRow("Time steps", self.nst)
+        ot.addRow("Starting temperature", self.tini)
+        ot.addRow("Specific heat", self.cpv)
+        lab2 = QLabel("<span style='color:#555'>With two-way coupling the current and its Joule heat are recomputed "
+                      "from the temperature at every iteration (resistivity and conductivity follow T), E(T) and the "
+                      "thermal strain (the integral of alpha(T) from the reference temperature) are used by the "
+                      "stress, and - when ticked - the current and heat are solved again on the expanded shape. Solved "
+                      "by scikit-fem (SolverStudio's own iteration) and Elmer (its own coupled iteration) and "
+                      "compared. A run that does not converge (e.g. thermal runaway: no steady state) is shown in red, "
+                      "never as a result. It is switched on by itself when a property depends on temperature. Not "
+                      "fed back: stress on resistivity, magnetic effects of the current.</span>")
+        lab2.setWordWrap(True)
+        self.body.addWidget(lab2)
+
+    def _auto_two(self, *_a):
+        """On by default when a property depends on temperature (until the user sets the switch)."""
+        if self._two_touched:
+            return
+        try:
+            dep = bool(float(self.rb.text() or 0) or float(self.kb.text() or 0) or self.etab.toPlainText().strip()
+                       or self.atab.toPlainText().strip() or self.deform.isChecked() or self.trans.isChecked())
+        except ValueError:
+            return
+        self.two.setChecked(dep)
+
+    @staticmethod
+    def _rows(text, what, scale=1.0):
+        rows = []
+        for n_, line in enumerate(text.splitlines(), 1):
+            parts = line.replace(",", " ").replace(";", " ").split()
+            if not parts:
+                continue
+            try:
+                rows.append([float(parts[0]), float(parts[1]) * scale])
+            except (ValueError, IndexError):
+                raise ValueError(f"{what}, line {n_} ('{line.strip()}'): give a temperature in °C and a value.") \
+                    from None
+        return rows
 
     def apply(self):
         st = self.main.study
+        try:
+            rb, kb, tol = float(self.rb.text() or 0), float(self.kb.text() or 0), float(self.tol.text())
+        except ValueError:
+            raise ValueError("Thermal Properties: beta, gamma and the tolerance must be numbers (e.g. 0.0039, 1e-6).") \
+                from None
+        new = {"t0": self.t0.value(), "rho_beta": rb, "k_beta": kb,
+               "E_table": self._rows(self.etab.toPlainText(), "E(T)"),
+               "alpha_table": self._rows(self.atab.toPlainText(), "alpha(T)", 1e-6),
+               "iterations": int(self.iters.value()), "tol": tol, "relax": self.relax.value(),
+               "deform": self.deform.isChecked()}
+        if self._two_touched:
+            new["on"] = self.two.isChecked()
+        elif not self.two.isChecked() and (multiphysics.depends_on_T(type("S", (), {"coupling": new})())
+                                           or new["deform"] or self.trans.isChecked()):
+            new["on"] = False
+
+        class _S:
+            pass
+        probe = _S()
+        probe.coupling = new
+        multiphysics.settings(probe)                        # raises with the reason when a value is wrong
+        st.coupling = new
         st.conductivity, st.alpha = self.k.value(), self.a.value() * 1e-6
         st.t_ref, st.t_uniform = self.tref.value(), self.tuni.value()
         st.sigma = self.sig.value()
+        st.transient = self.trans.isChecked()
+        st.t_end, st.n_steps, st.t_init, st.cp = self.tend.value(), int(self.nst.value()), self.tini.value(), \
+            self.cpv.value()
 
 
 class ConnectionsPanel(Panel):
@@ -2077,15 +2222,18 @@ class ResponsePlot(QWidget):
     logx / logy: logarithmic axes (a PSD is drawn on log-log axes)."""
     COLORS = ("#c62828", "#1565c0", "#2e7d32", "#6a1b9a")
 
-    def __init__(self, curves, marks=(), unit="mm", logy=True, logx=False, ylabel="amplitude"):
+    def __init__(self, curves, marks=(), unit="mm", logy=True, logx=False, ylabel="amplitude", xlabel="Hz",
+                 decades=6):
         super().__init__()
         self.curves = [(n, np.asarray(f, float), np.asarray(y, float)) for n, f, y in curves]
         self.marks, self.unit, self.logy, self.logx, self.ylabel = list(marks), unit, logy, logx, ylabel
+        self.xlabel, self.decades = xlabel, decades     # x axis unit; decades shown on a log y axis
         self.setMinimumHeight(170)
 
     def save_png(self, path, w=760, h=280):
         """The graph as a PNG of a fixed size (report). Returns True when written."""
-        twin = ResponsePlot(self.curves, self.marks, self.unit, self.logy, self.logx, self.ylabel)
+        twin = ResponsePlot(self.curves, self.marks, self.unit, self.logy, self.logx, self.ylabel, self.xlabel,
+                            self.decades)
         twin.resize(w, h)
         ok = twin.grab().save(path)
         twin.deleteLater()
@@ -2107,7 +2255,7 @@ class ResponsePlot(QWidget):
         f0, f1 = (float(np.min(fx[okx])), float(np.max(fx[okx]))) if okx.any() else (0.0, 1.0)
         y0, y1 = (float(np.min(yy[oky])), float(np.max(yy[oky]))) if oky.any() else (0.0, 1.0)
         if self.logy:
-            y0 = max(y0, y1 * 1e-6)
+            y0 = max(y0, y1 * 10.0 ** -self.decades)
         if f1 <= f0:
             f1 = f0 + 1.0
         if y1 <= y0:
@@ -2143,11 +2291,11 @@ class ResponsePlot(QWidget):
             p.drawText(x, tp - 6, name)
             x += 12 + p.fontMetrics().horizontalAdvance(name)
         p.setPen(QColor("#333"))
-        p.drawText(x + 6, tp - 6, f"{self.ylabel} [{self.unit}]")
+        p.drawText(x + 6, tp - 6, f"{self.ylabel} [{self.unit}]" if self.unit else self.ylabel)
         p.drawText(2, tp + 10, f"{y1:.3g}")
         p.drawText(2, h - b, f"{y0:.3g}")
-        p.drawText(l, h - 6, f"{f0:.4g} Hz")
-        p.drawText(w - r - 70, h - 6, f"{f1:.4g} Hz")
+        p.drawText(l, h - 6, f"{f0:.4g} {self.xlabel}")
+        p.drawText(w - r - 70, h - 6, f"{f1:.4g} {self.xlabel}")
         p.end()
 
 
@@ -2925,6 +3073,14 @@ class StructuralWorkspace(QMainWindow):
                                         f"reference {st.t_ref:g} °C"])
             it.setIcon(0, icon("settings"))
             it.setData(0, Qt.UserRole, ("expansion", None))
+            if multiphysics.is_twoway(st):
+                try:
+                    txt = multiphysics.summary(st)
+                except ValueError as e:
+                    txt = f"Two-way coupling: {e}"
+                it = QTreeWidgetItem(root, [txt])
+                it.setIcon(0, icon("graph"))
+                it.setData(0, Qt.UserRole, ("expansion", None))
         if st.type in ("thermal", "electric"):
             txt = (f"Thermal conductivity: {st.conductivity:g} W/m·K" if st.type == "thermal" else
                    f"Electrical conductivity: {st.sigma:g} S/m" if st.elec_mode == "dc" else
@@ -3001,7 +3157,8 @@ class StructuralWorkspace(QMainWindow):
         it.setData(0, Qt.UserRole, ("solvers", None))
         r = QTreeWidgetItem(root, ["Results" + ({"verified": " - VERIFIED", "disagree": " - UNVERIFIED (solvers disagree)",
                                                  "single": " - single solver (not cross-checked)",
-                                                 "partial": " - partly cross-checked"}.get(
+                                                 "partial": " - partly cross-checked",
+                                                 "unconverged": " - NOT CONVERGED (no solution)"}.get(
                                                      self.verdict[0], "") if self.verdict else
                                                 {"running": " (running...)", "stopped": " - stopped",
                                                  "failed": " - run failed"}.get(self.run_status, " (not run)"))])
@@ -3507,8 +3664,10 @@ class StructuralWorkspace(QMainWindow):
             el = [l for l in st.loads if l.kind in sm.ELECTRIC_LOADS]
             if el and not any(l.kind == "voltage" for l in el):
                 issues.append("Joule heating: give a voltage to at least one face (the electrical reference).")
-            if el and not any(l.kind in ("temperature", "convection") for l in th):
-                issues.append("Joule heating needs a temperature or convection condition that carries the heat away.")
+            if el and not st.transient and not any(l.kind in ("temperature", "convection") for l in th):
+                issues.append("Joule heating needs a temperature or convection condition that carries the heat away "
+                              "(or solve over time: Thermal Properties > Over time).")
+            issues += multiphysics.issues(st)
             if not th and abs(st.t_uniform - st.t_ref) < 1e-9 and not any(l.kind in sm.MECH_LOADS for l in st.loads):
                 issues.append("Nothing to solve: add loads, or set a part temperature different from the reference "
                               "temperature (Thermal Properties).")
@@ -3889,12 +4048,37 @@ class StructResultsPanel(QWidget):
                           "NOT CROSS-CHECKED: the solvers gave no result in common to compare."),
                "partial": f"PARTLY CROSS-CHECKED: the solvers agree where both gave a value (largest difference "
                           f"{worst * 100:.2g} %, tolerance {tol}); some results came from one solver only (see the "
-                          "table)."}[status]
-        col = {"verified": "#1e7d32", "disagree": "#c62828", "single": "#b26a00", "partial": "#b26a00"}[status]
+                          "table).",
+               "unconverged": "NOT CONVERGED: the two-way coupled iteration found no solution - " + "; ".join(
+                   f"{s.split(' ')[0]}: {msg}" for s, msg in multiphysics.not_converged(ws.results)) +
+                          ". The fields below are the last iterate, NOT a solution: do not use them."}[status]
+        col = {"verified": "#1e7d32", "disagree": "#c62828", "single": "#b26a00", "partial": "#b26a00",
+               "unconverged": "#c62828"}[status]
         ban = QLabel(f"<b>{txt}</b>")
         ban.setWordWrap(True)
         ban.setStyleSheet(f"color:white;background:{col};padding:8px;border-radius:4px;")
         lay.addWidget(ban)
+        self.cpl_lab = self.cpl_plot = None
+        cres = [r for r in ws.results if r.coupling]
+        if cres:
+            # two-way coupling: each solver's convergence history (residual per iteration, or per time step)
+            self.cpl_lab = QLabel(coupling_text(ws))
+            self.cpl_lab.setWordWrap(True)
+            ok_all = all(r.coupling.get("converged") for r in cres)
+            self.cpl_lab.setStyleSheet(f"color:white;background:{'#1e7d32' if ok_all else '#c62828'};padding:6px;"
+                                       "border-radius:4px;")
+            lay.addWidget(self.cpl_lab)
+            curves = []
+            for r, colr in zip(cres, ("#c62828", "#1565c0", "#2e7d32")):
+                h = np.asarray(r.coupling.get("history") or [], float)
+                if len(h):
+                    curves.append((r.solver.split(" ")[0], h[:, 0], np.maximum(h[:, 1], 1e-16), colr))
+            if curves:
+                self.cpl_plot = ResponsePlot([(n, x, y) for n, x, y, _c in curves], marks=[], unit="",
+                                             logy=True, ylabel="coupling residual (log)",
+                                             xlabel="s" if st.transient else "(iteration)", decades=14)
+                self.cpl_plot.setMinimumHeight(170)
+                lay.addWidget(self.cpl_plot)
         ad = getattr(ws, "adapt_info", None)
         self.adapt_lab = None
         if ad:
@@ -4545,7 +4729,10 @@ class StructResultsPanel(QWidget):
                 if o_:
                     from ..modules.structural.ortho import C_tensor
                     Ct = C_tensor(o_)
-                if (o_ or {}).get("layup"):
+                if r.coupling and r.vm is not None and np.shape(r.vm) == (len(P),):
+                    # two-way coupled: the solver's own stress with E(T) and the thermal strain eps_th(T)
+                    vals = np.asarray(r.vm, float)
+                elif (o_ or {}).get("layup"):
                     from ..modules.structural import laminate      # ply by ply; larger value at an interface node
                     vals = laminate.nodal_von_mises(m, u, o_)
                 elif has_body_materials(ws.study) and not getattr(m, "is_hex", False):

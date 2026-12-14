@@ -70,7 +70,10 @@ COUPLINGS = {
                                                          "expansion. 3 solvers, each runs both stages."),
     frozenset({"electric", "thermal", "stress"}): ("thermal_stress", "Electric -> thermal -> stress (Joule heating): "
                                                                      "add Voltage / Current loads; the current's heat "
-                                                                     "drives the temperature, then the stress. 3 solvers."),
+                                                                     "drives the temperature, then the stress. 3 solvers. "
+                                                                     "Two-way (resistivity, conductivity, E, expansion "
+                                                                     "changing with T; over time; deformed shape): "
+                                                                     "Thermal Properties - scikit-fem + Elmer."),
     frozenset({"flow", "stress"}): ("flow_structure", "Flow -> structure: run a Flow study first, then this static "
                                                       "study reads its wall pressure (Flow Pressure). 3 solvers."),
     frozenset({"stress", "frequency"}): ("prestress_frequency", "Static -> frequency: natural frequencies of the "
@@ -614,6 +617,7 @@ class MainWindow(QMainWindow):
              "failed": "not cross-checked (second solver failed)", "error": "failed",
              "noisy": "UNVERIFIED - too few rays to check", "stopped": "stopped",
              "partial": "partly cross-checked (some results from one solver)",
+             "unconverged": "NOT CONVERGED - coupled iteration found no solution",
              "same_package": "consistent (two models of one package)", "standard": "the standard's model"}
 
     @staticmethod

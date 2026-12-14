@@ -166,6 +166,11 @@ def without_stale_ortho(study):
 def available_for(study):
     """Solvers that are installed, support the study type and pass the limits above."""
     study = without_stale_ortho(study)
+    from . import multiphysics
+    if multiphysics.is_twoway(study):
+        # two-way coupled electric + heat + structure: its own pair of solvers (structural/multiphysics.py); the
+        # one-way chain solvers cannot take temperature-dependent properties
+        return multiphysics.available() if not multiphysics.issues(study) else []
     if (getattr(study, "ortho", None) or {}).get("layup"):
         # layered laminate (structural/laminate.py): static and frequency, tetrahedra, on the three solvers that
         # take a stiffness per element
@@ -199,6 +204,14 @@ def _run(name, study, mesh, workdir, log=None):
         from . import pfield
         study = pfield.resolve(_c.deepcopy(study), mesh)        # evaluate the pressure source on this mesh
     if study.type == "thermal_stress":
+        from . import multiphysics
+        if multiphysics.is_twoway(study):
+            r = multiphysics.run(name, study, mesh, workdir, log)
+            try:
+                r.load_scale = load_scale(study, mesh)
+            except Exception:  # noqa: BLE001
+                r.load_scale = None
+            return r
         return run_thermal_stress(name, study, mesh, workdir, log)
     if study.type == "piezo":                # the material tensors (input data) are computed once, here
         import copy
@@ -358,7 +371,8 @@ def tol_text(study_type):
 def verdict(study, results):
     """Compare the key outputs of all solvers. Returns (status, table rows, worst spread).
 
-    status: 'verified' (>= 2 solvers agree within the study tolerance), 'disagree', or 'single'."""
+    status: 'verified' (>= 2 solvers agree within the study tolerance), 'disagree', 'partial', 'single', or
+    'unconverged' (a two-way coupled solve did not converge - multiphysics.py)."""
     outs = {r.solver: key_outputs(study, r) for r in results}
     def natural(k):     # "mode 10" after "mode 9", "600 Hz" before "1100 Hz"
         return [float(t) if re.fullmatch(r"[0-9.]+", t) else t for t in re.findall(r"[0-9.]+|[^0-9.]+", k)]
@@ -391,7 +405,10 @@ def verdict(study, results):
         within = all(sp <= key_tol(study.type, k) for k, v, sp in rows if sp is not None)
     compared = [sp for _k, _v, sp in rows if sp is not None]
     lone = [k for k, v, sp in rows if sp is None and any(x is not None for x in v)]
-    if len(results) < 2 or not compared:
+    if any(r.coupling is not None and not r.coupling.get("converged", False) for r in results):
+        # a two-way coupled solve that did not converge: its fields are the last iterate, not a solution (C4)
+        status = "unconverged"
+    elif len(results) < 2 or not compared:
         # nothing that two solvers both gave (found 2026-12-13: two solvers with no common output were "verified")
         status = "single"
     elif not within:

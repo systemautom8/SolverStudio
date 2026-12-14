@@ -114,6 +114,13 @@ def run_child(module: str, study, mesh_path: str, workdir: str, timeout=None, lo
         r.modes = list(z["modes"])
     if "heat" in z.files:
         r.heat = float(z["heat"])
+    if "volt" in z.files:                               # two-way coupled study (multiphysics.py)
+        r.volt = z["volt"]
+    for k in ("joule_w", "current_a"):
+        if k in z.files:
+            setattr(r, k, float(z[k]))
+    if "coupling" in z.files:                           # a JSON text: history, converged, message
+        r.coupling = json.loads(str(z["coupling"]))
     if "notes" in z.files:
         r.notes = [str(x) for x in z["notes"]]
     from .harmonic import RESULT_KEYS
