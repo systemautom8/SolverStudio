@@ -1889,3 +1889,71 @@ app (`python -m solverstudio`) starts with no error output.
   ply set-up, and a check needs an exact single-element answer or a second explicit solver; left for a later item.
   D6 (open-hole tension against Camanho et al.'s test) and the THIN dome case are written but are heavy runs not yet
   run (see the plan's rows).
+
+## Flow close-out B1 / B2 / B3 (2026-12-14, agent branch)
+
+### Why the gas plates failed before
+* **Two different meshes, neither resolving the wall.** OpenFOAM ran on snappyHexMesh cubes, SU2 on Gmsh tetrahedra; on
+  the laminar Mach 2 plate SU2's friction depended on its numerical dissipation by a factor of two, and even on
+  OpenFOAM's own cells it was 12 % off (170 against 152 uN, whole-plate force including the leading edge).
+* **Turbulent gas: no usable wall-resolved mesh.** snappyHexMesh put prism layers on 41 % of the plate with inverted
+  cells (2026-12-09).
+* **New finding (2026-12-14): rhoPimpleFoam has no viscous work in its energy equation.** The 2026-12-09 attempt had
+  moved turbulent gas to rhoPimpleFoam; on a clean structured grid its adiabatic Mach 2 wall came out at 416 K against
+  480 K (laminar, friction itself within 3.5 %). ESI's `viscousDissipation` source adds tau : grad(U) only, which with
+  that solver's kinetic-energy terms over-heats (630-659 K, then "Negative initial temperature"). Every viscous gas run
+  is on rhoCentralFoam again (it has the full div(sigma . U)); rhoPimpleFoam remains a development switch
+  (`gas.PIMPLE_VISCOUS`). Quote of the source: `docs/research_flow_b1_b3.md`.
+
+### What was built
+* `flowstudio/plate2d.py`: a structured, wall-resolved flat-plate grid (channel one cell thick, frictionless sides,
+  Mach 2 supersonic inlet, frictionless run-up, plate from x = 0 to L, supersonic outlets) written as an OpenFOAM
+  polyMesh and as an SU2 mesh with the same points and hexahedra. Both solvers run the application's own set-up for
+  the study (`gas.write_esi_case`, `su2.write_cfg_gas`) on that one grid - as the NASA Turbulence Modeling Resource
+  verifies codes - so the comparison is between the solvers, not between two meshes. `foam.Job` runs a case that
+  brings its own polyMesh (it skips the meshing steps).
+* `su2.write_cfg_gas(..., structured=True)`: Roe + MUSCL + Venkatakrishnan limiter with an adaptive CFL for viscous
+  runs on such a grid (on the coarse laminar grid: settled in about 150 iterations, c_f 1-3 % from the similarity
+  solution, wall temperature exact; the JST / CFL 2 set-up kept for tetrahedra had not settled in 1500 iterations).
+  SST runs without wall functions there.
+* `tests/bench_gas_plate.py laminar|turbulent [of|su2|both] [--coarse]` (in run_all): checks fixed before the first
+  run - laminar (B2, Re_L 1e5): local c_f at x/L 0.5 ... 0.9 within 5 % of the constant-viscosity similarity solution on
+  each solver and the two solvers within 5 % of each other; turbulent (B1, Re_L 1e7, first cell 0.1 um, y+ < 1): local
+  c_f within 10 % of van Driest II (Karman-Schoenherr on Re_theta, as on the TMR 2DZPH page) at each solver's own
+  Re_theta; both: wall temperature within 3 % of the adiabatic value and the run settled (friction force changed less
+  than 0.5 % over the last 20 % of the iterations). `--coarse` (half the cells each way) is for development only.
+* **B3:** SU2 is vertex-based; the nodes on the rim of a velocity inlet belong to the no-slip wall and carry no
+  velocity, so the inlet speed is scaled up by the dead-area ratio (1.089 on the pipe example's mesh) to deliver the
+  flow, and the faster plug brings about 19 % more kinetic energy in - a developing flow's pressure drop rises with it.
+  `su2_mesh.py` now refines SU2's mesh along the rim of a liquid's inlets (`su2.RIM_REFINE` = 0.2 x the surface size,
+  band 3 x the surface size): ratio 1.020, nodes 62,737 -> 114,183 (1.8 x). `tests/verify_flow_pipe_example.py` (in
+  run_all) runs the example exactly as File > Examples builds it and asks the application's cross-check for
+  'verified'.
+
+### Development numbers (coarse grids, NOT benchmark results)
+| Case | Solver | c_f against the reference at x/L 0.5 / 0.7 / 0.9 | wall temperature | settled |
+|---|---|---|---|---|
+| laminar, 88 x 40 | SU2 (Roe, 1200 it.) | +1.1 / +1.2 / +2.8 % (similarity) | 480.09 K (480.09) | yes |
+| laminar, 88 x 40 | OpenFOAM rhoPimpleFoam (dropped) | +1.7 / -2.3 / -2.1 % | 415.9 K (-13.4 %) | yes |
+| laminar, 88 x 40 | OpenFOAM rhoCentralFoam, 1500 it. | +63 ... +121 % | 484.9 K | no (force still falling 2.5 % per 100 it.) |
+| turbulent, 108 x 55 | SU2 SST (800 it.) | -5.3 / -4.6 / -4.4 % (van Driest II at Re_theta 5,800 - 9,400) | 487.4 K (-1.2 %) | yes |
+| turbulent, 108 x 55 | OpenFOAM rhoCentralFoam SST, 1500 it. | -27 % (layer not grown yet: Re_theta 176) | 453.6 K | no |
+
+rhoCentralFoam is explicit with a local time step limited by the acoustic Courant number of the thinnest cell; on a
+wall-resolved grid that is tens of thousands of steps (estimated 2 h for the laminar grid, many hours for the
+turbulent one, one process on Windows). These are the heavy runs owed below.
+
+### Status of the three items
+* **B1** - not closed. SU2 passes on the coarse grid; OpenFOAM's run on the benchmark grid is owed. The application's
+  turbulent gas option stays **switched off** (`gas.TURBULENT_GAS = False`): even when the structured-grid benchmark
+  passes, it verifies the solver set-up, while a user's study is meshed by snappyHexMesh, whose layers failed on the
+  plate; a meshing route that gives y+ ~ 1 on CAD walls is still not built.
+* **B2** - benchmark built; heavy run owed (`bench_gas_plate.py laminar`).
+* **B3** - fix built; heavy run owed (`verify_flow_pipe_example.py`).
+
+### Runs owed (each takes the shared heavy-run lock)
+    python tests/verify_flow_pipe_example.py
+    python tests/bench_gas_plate.py laminar
+    python tests/bench_gas_plate.py turbulent
+    python tests/bench_su2.py pipe ; python tests/bench_fsi.py ; python tests/gui_smoke_fsi.py ;
+    python tests/gui_smoke_run_all_other.py        (SU2's incompressible internal meshes changed: rim refinement)
