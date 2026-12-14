@@ -723,8 +723,10 @@ elements, every element at the lowered strength): η = 1e-2 / 3e-3 / 1e-3 of the
 465.6 MPa. DERIVED reading: the final crack runs across the ligament element by element, and with viscosity
 each element needs a few η of pseudo-time to lose its stiffness - the crack speed is limited, so the load keeps
 rising while the crack crosses N elements, by about K_el N η x_end (K_el ≈ 97 kN/mm, x_end = 1.15 mm: some kN for
-N = 10-30 at η = 1e-3). The open-hole benchmark therefore takes η small enough that a further reduction no
-longer changes the strength (checked with η and η/3, see the README).
+N = 10-30 at η = 1e-3). Much of that came from the far field, where every coarse element had the lowered strength:
+the viscosity delayed its cracking. With the lowered strength only in the fracture zone (the far field keeps its
+strength and stays undamaged), η = 1e-3 / 3e-4 / 1e-4 gave 495.5 / 479.4 / ≈ 499 MPa - no trend below 1e-3, a
+spread of about ±2-3 % from the path of the unstable crack growth. The open-hole benchmark uses η = 1e-3.
 
 ### 12f. Element size: the crack band must be able to localise (DERIVED, and what the paper's mesh shows)
 
@@ -745,3 +747,16 @@ specimen OHT9", [C07] PDF p.35) **[read from rendered page]** shows a half model
 quadrilaterals about 0.83 mm along the load and 0.32 mm across (measured on the page against the 10 mm hole), and the
 fibre fracture at the hole edge in one row of them. The open-hole benchmark therefore meshes the fracture zone with
 1.0 mm triangles (characteristic length 2 √(A/√3) ≈ 1 mm, eq. 31), the smallest size that localises.
+
+Caveat (what the paper does not say). [TM06] defines the characteristic length from the area of an integration
+point: "l∗ = √AIP / cos(γ) (30) where |γ| ≤ 45° is the angle of the mesh lines with the crack direction and AIP is
+the area associated at each integration point"; "If the crack propagation is aligned with the mesh lines, the
+characteristic length must be the square root of the area corresponding to an element integration point, i.e.,
+γ = 0." ([TM06] PDF p.26). For the four-point S4 elements [C07] used ("four-node S4 shell elements", PDF p.17) of
+about 0.83 x 0.32 mm that gives l∗ ≈ √(0.27/4) ≈ 0.26 mm - below the 0.74 mm derived above. Their model differs
+from the app's (LaRC04 activation, threshold coupling, a separate shear damage d6(r2+) with G6, implicit dynamics),
+and the paper does not say how its fibre damage localised at that size; the derivation above is for the app's model.
+The same page adds: "A more accurate measure of the characteristic element length would be obtained using the
+element projections for both possible crack directions, transverse and longitudinal" and "When the crack
+propagation path can be estimated in advance, it is recommended to align the mesh with the direction of crack
+propagation because cracks tend to evolve along the mesh lines." ([TM06] PDF p.26)

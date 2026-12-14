@@ -1916,9 +1916,10 @@ per unit crack area - the law of Camanho et al.'s open-hole model; it starts twi
 IM7-8552 −5.5 / 25.8, ΔT −155 °C from the paper); applied first with no load (the part expands freely), then the load
 grows; with ply discount and continuum damage, Hashin and Puck. **Viscous regularisation η** (Abaqus: d_v' = (d −
 d_v)/η, a fraction of the load ramp; 0 = none): a matrix crack that pops in is a local snap-back with no static
-solution next to the last one - with a small η the halved steps converge, η → 0 is rate-independent. Both solvers (independent code): the thermal load from
-the damaged plies' thermal stresses (scikit-fem: element forces from its basis functions; FEniCSx: a DG0 stress field
-in a UFL form); the first failure on the thermal + load path - scikit-fem / CLT bisect each mode's convex exposure,
+solution next to the last one - with a small η the halved steps converge, η → 0 is rate-independent. Both solvers
+(independent code): the thermal load from the damaged plies' thermal stresses (scikit-fem: element forces from its
+basis functions; FEniCSx: a DG0 stress field in a UFL form); the first failure on the thermal + load path -
+scikit-fem / CLT bisect each mode's convex exposure,
 FEniCSx solves Hashin's quadratics exactly (and bisects Puck's). Equilibrium: secant iterations with Anderson
 acceleration (Walker 2011); under a driven displacement a step that does not converge is retried from the last
 converged state at half the length, up to 6 times; the ultimate load is the largest load of the converged points;
@@ -1950,9 +1951,10 @@ New benchmark cases (`tests/bench_composite_damage.py`, both solvers):
 with the paper's −155 °C cure and the brittle in-situ matrix (0.15-1 mm elements are close to or above the matrix
 snap-back size 0.196 mm), matrix cracks pop in - local snap-backs with no static solution next to the last one; a
 run without viscosity crawled in halved steps and then failed to converge while the load still rose. The paper ran
-an implicit dynamic analysis; here a viscous regularisation of 1e-3 of the ramp (η → 0 is rate-independent) lets
-every step up to the peak converge. (2) An element size at which the crack band can localise: in this quasi-
-isotropic laminate the 0 deg plies' initial softening slope A E1 t0/t must beat the 14-22 GPa the other plies keep
+an implicit dynamic analysis; here a viscous regularisation of 1e-3 of the ramp lets every step up to the peak
+converge (smaller η did not move the strength beyond a ±2-3 % path scatter, table below). (2) An element size at
+which the crack band can localise: in this quasi-isotropic laminate the 0 deg plies' initial softening slope
+A E1 t0/t must beat the 14-22 GPa the other plies keep
 without them, so l* ≥ 0.74-1.05 mm; with 0.15 mm triangles the fibre damage spread evenly over the ~1.5 mm strip
 where the off-axis matrix had cracked (ten rows, each dissipating G1+) and the strength rose with refinement (d 6 mm:
 488.5 / 524.3 MPa at 1.0 / 0.5 mm, d 2 mm: 644.7 / 658.7 / 701.9 at 1.0 / 0.5 / 0.15 mm). Camanho et al.'s own OHT9
@@ -1976,8 +1978,29 @@ Exploration that led there (scikit-fem, far-field strength in MPa; test 555.7 / 
 | 0.5 mm: linear softening / no cure / no matrix damage / Gmt = G6 / every element lowered | 706.2 / 660.3 / 818.7 / 660.6 / 630.3 | - | - |
 | 1.0 mm, LaRC04 matrix-tension activation (paper eq. 24) instead of Hashin's | 636.4 | 489.9 | - |
 | 1.0 mm, every element at the lowered strength, η 1e-3 / 3e-3 / 1e-2 | 611.7 | 465.6 / 493.8 / 602.1 | (too slow) |
-| 1.0 mm, lowered in the fracture zone only, η 1e-3 | 632.7 | 495.5 | OHT_M10 |
-OHT_ETA_ROWS
+| 1.0 mm, lowered in the fracture zone only, η 1e-3 | 632.7 | 495.5 | 457.0 |
+| same, η 3e-4 / 1e-4 (stopped just past the peak) | - | 479.4 / ≈ 499 | - |
+The strength does not trend with η below 1e-3 (495.5 / 479.4 / ≈ 499 MPa at d 6 mm): the spread of about ±2-3 % is
+the path of the unstable crack growth (which element row fails first), not a rate effect - the benchmark uses
+η = 1e-3, the fastest of them; with every element at the lowered strength η matters much more (the far-field
+cracking is delayed: 465.6 / 493.8 / 602.1 at 1e-3 / 3e-3 / 1e-2).
+
+**D6 / D6S results** (`python tests/bench_composite_damage.py D6S`, 2026-12-14, 887 s; 1.0 mm fracture zone,
+exponential, ΔT −155 °C, η 1e-3; far-field strength = largest converged load / (w h), MPa; bands fixed before the
+first run of d 2, 4, 8, 10: within 15 % of the test, the solvers within 3 %, the strength falling with d):
+| d (mm), w = 6 d | test | Camanho et al. model | scikit-fem | FEniCSx | solvers apart | against the test |
+|---|---|---|---|---|---|---|
+| 2 (OHT11) | 555.7 | 553.6 | 632.7 | 632.7 | 0.00 % | +13.8 % PASS |
+| 4 (OHT10) | 480.6 | 463.0 | 548.7 | 548.0 | 0.13 % | +14.2 % PASS |
+| 6 (OHT3, D6) | 438.7 | 430.0 | 495.5 | 497.0 | 0.32 % | +12.9 % PASS (was 548.0, +24.9 %) |
+| 8 (OHT6) | 375.7 | 415.0 | 487.1 | 490.7 | 0.74 % | +29.7 % **FAIL** |
+| 10 (OHT9) | 373.7 | 405.6 | 457.0 | 458.9 | 0.42 % | +22.3 % **FAIL** |
+Every step up to each peak converged on both solvers (0 unconverged steps; 5-15 halvings), the coarse points beyond
+the fracture zone stayed undamaged (0-3 points of 1-2 mm elements at the peak); the strength falls with d on both
+solvers (PASS). The shape of the size effect is the paper model's (strength / strength at d 2: 1, 0.867, 0.783,
+0.770, 0.722 against their 1, 0.836, 0.777, 0.750, 0.733) at a level 13-19 % above it; the test falls more steeply
+from d 6 to d 8 (−14 %) than either model (paper −3.5 %, here −1.7 %), and the paper's own model is +10.5 / +8.5 %
+high at d 8 / 10. D6S: SOME FAIL (d 8 and d 10 outside the fixed 15 % band; not widened).
 
 ### Limits
 * Plane-stress ply criteria and damage (the through-thickness stresses of solid elements do not enter); no
@@ -1986,10 +2009,11 @@ OHT_ETA_ROWS
   not changed by damage - as Camanho et al.).
 * Continuum damage: Hashin initiation with the Abaqus / Lapczyk-Hurtado equivalent displacements and the MLT shear
   damage for both softening laws (not the paper's LaRC03/04 activation functions, threshold coupling and separate
-  shear damage d6 with G6); quasi-static secant iterations without viscous regularisation or dynamics - an unstable
-  failure (the path turning back) ends the converged curve, the steps after it are marked approximate; an unconverged
-  increment before the ultimate load turns the verdict to "unconverged"; under load control the curve ends at the
-  peak. The characteristic length of a tetrahedron is the cube root of its volume (no source gives one for solids);
+  shear damage d6 with G6); quasi-static secant iterations (Anderson-accelerated) with optional viscous
+  regularisation, no dynamics - η > 0 adds a rate effect (keep it small and check that a smaller η does not move the
+  answer); an unstable failure (the path turning back) ends the converged curve, the steps after it are marked
+  approximate; an unconverged increment before the ultimate load turns the verdict to "unconverged"; under load
+  control the curve ends at the peak. The characteristic length of a tetrahedron is the cube root of its volume (no source gives one for solids);
   a point whose fibres have failed completely is removed (Abaqus/Explicit's rule) - with the exponential law the
   fibres approach that only slowly.
 * Crack band and element size: the energy is regularised per element row, so the damage must localise into one row.
