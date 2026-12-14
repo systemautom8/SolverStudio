@@ -64,7 +64,7 @@ Sizes measured on this PC (2026-12-14): Julia archive 294.6 MB download, 1,096 M
 BattMo 0.2.10 downloaded 161 packages and artifacts: depot 789 MB (artifacts 659 MB - Jutul's KernelAbstractions
 brings a CPU OpenCL stack, pocl 60 MB and SPIR-V tools 53 MB compressed; packages 119 MB; registry 12 MB). Compiled
 images: see the B7 status row. All of it lives in the solver pack (`julia\`, `battmo\`), not in the all-in-one exe
-(the exe holds only the 50 kB Julia project and driver).
+(the exe holds only the 73 kB Julia project and driver).
 
 **Found while installing - BattMo 0.2.10 does not load with the newest Jutul, so Jutul is pinned to 0.5.9.** The
 first resolution took Jutul 0.5.12 (allowed by BattMo's registered compat) and BattMo failed to precompile:
@@ -252,7 +252,9 @@ negative diffusivity 1.3e-14 at C/2 and 3.3e-14 at 1C, isothermal 298.15 K, the 
 * T1 capacity: 0.5C PyBaMM 5.06949 / BattMo 5.06834 Ah (-0.023 %), 1C 4.99264 / 4.98976 Ah (-0.058 %) - PASS.
 * **T2 voltage curve: FAIL** - largest difference 24.864 mV (0.5C) and 48.052 mV (1C), both at 0.004 Ah, i.e. in the
   first seconds; mean -1.66 / -3.57 mV, RMS 2.21 / 4.76 mV. The study's verdict therefore "disagree".
-* D1-D3 against the measurements: all six PASS (numbers in section 10 for the final grid).
+* D1-D3 against the measurements (the paper's own 10-cell grid): all twelve PASS - C/2 RMSE 43.3 / 41.7 mV, peak
+  65.5 / 63.7 mV, capacity +0.38 / +0.32 % (PyBaMM / BattMo); 1C 40.4 / 37.8 mV, 66.5 / 64.1 mV, +0.14 / +0.08 %
+  (the final grid's numbers are in section 10).
 
 Diagnosis (tests/_out/b7diag, not committed): BattMo's first voltages do not depend on its time step (6.12, 2 and 1 s
 give 3.99405, 3.99367, 3.99360 V at 5 s) - BattMo starts ~51 mV below PyBaMM (t = 0.5 s: 4.00207 vs 4.05303 V) and
@@ -274,3 +276,69 @@ So the codes agree on the model; the 10-cell particle grid's own error (21-31 mV
 the tolerance. Decision: both solvers use more cells per particle (section 10); the tolerances of section 7 are not
 changed. (Chen 2020's 10 cells were fine for its purpose - the paper's RMSE is tens of mV - but not for a 10 mV
 code-to-code check.)
+
+## 10. Final set-up and results (2026-12-14)
+
+Changes after section 9 (tolerances of section 7 unchanged):
+* **Particle grid** in both solvers: 40 cells per particle up to 1C, 80 above (`domains.batt_grid`; electrodes and
+  separator 20 cells as before). 2C needed 80: largest difference from the first point -18.4 mV with 40 cells,
+  -4.1 mV with 80 (2C, 100 % SOC; from 30 s on -2.1 / -1.8 mV). Both grids are compiled into the pack by the driver's
+  precompile workload (the particle grid size is part of BattMo's model type).
+* **PyBaMM output** dense at the start: constant current with the cut-off as the model's voltage event
+  (`Lower voltage cut-off [V]` = the study's cut-off; PyBaMM's state-of-charge window uses `Open-circuit voltage at 0%
+  / 100% SOC [V]` and is unchanged - checked: 0.910618 / 0.263845 either way) and output every 0.25 s in the first
+  minute plus 600 points; PyBaMM returns its own adaptive steps too (first points at 0.01-0.04 s). With the former
+  6 s output period the linear interpolation across the steep first seconds added ~4.5 mV at 1C (11.27 mV instead of
+  the 6.78 mV of a dense comparison).
+* PyBaMM runs in a child process (`pybamm_run.py`): its compiled solver held the interpreter lock for 2.37 s and froze
+  the window (GUI smoke P4a); now 0.43 s.
+
+`tests/bench_battery_battmo.py` - **ALL PASS** (final run on the committed code, 2026-12-14):
+
+| Check | PyBaMM DFN | BattMo 0.2.10 | Difference | Tolerance |
+|---|---|---|---|---|
+| P0 parameter identity | - | - | 32 of 32 values equal (1e-9); OCPs, electrolyte conductivity and diffusivity equal at 160 points (1e-12) | 1e-9 / 1e-12 |
+| B1 0.5C capacity to 2.5 V | 5.06906 Ah | 5.06926 Ah | +0.004 % | 1 % |
+| B1 0.5C voltage curve, largest difference 0-95 % | - | - | 1.626 mV (mean -0.388, RMS 0.408 mV) | 10 mV |
+| B1 0.5C energy / average voltage | 18.26616 Wh / 3.60346 V | 18.26461 Wh / 3.60301 V | -0.009 % / -0.012 % | 1 % / 0.3 % |
+| B2 1C capacity to 2.5 V | 4.99175 Ah | 4.99165 Ah | -0.002 % | 1 % |
+| B2 1C voltage curve, largest difference 0-95 % | - | - | 6.778 mV at the first point (mean -0.790, RMS 0.810 mV) | 10 mV |
+| B2 1C energy / average voltage | 17.50328 Wh / 3.50644 V | 17.49893 Wh / 3.50564 V | -0.025 % / -0.023 % | 1 % / 0.3 % |
+| B1, B2 study verdict | | | VERIFIED (SPMe reference: 0.5C curve 3.99 mV, 1C 10.46 mV - not counted) | |
+
+Against Chen 2020's measurements (mean of three cells; the paper's set-up except the particle grid, now 40 cells):
+
+| Check | PyBaMM DFN | BattMo | Measured | Tolerance |
+|---|---|---|---|---|
+| D1 C/2 voltage RMSE over the discharge | 42.9 mV | 42.5 mV | - | 46 mV |
+| D1 C/2 largest difference | 64.6 mV (70.8 min) | 64.2 mV (71.8 min) | - | 302 mV (published peak) |
+| D1 C/2 capacity to 2.5 V | 4.9430 Ah (+0.36 %) | 4.9428 Ah (+0.36 %) | 4.9240 / 4.9238 / 4.9280, mean 4.9253 Ah | 2 % |
+| D2 1C voltage RMSE | 39.6 mV | 38.9 mV | - | 50 mV |
+| D2 1C largest difference | 65.9 mV (35.0 min) | 65.2 mV (35.1 min) | - | 271 mV |
+| D2 1C capacity to 2.5 V | 4.9380 Ah (+0.12 %) | 4.9378 Ah (+0.12 %) | 4.9297 / 4.9347 / 4.9312, mean 4.9319 Ah | 2 % |
+
+(The two solvers from the paper's initial state: C/2 -0.006 % capacity, curve 1.49 mV; 1C -0.005 %, 6.22 mV.) For
+comparison: Chen 2020's own model reached RMSE 46 / 41 mV with relaxation included and a peak error of 302 / 271 mV
+at the end of discharge; over the discharge alone both codes here are at 39-43 mV with peaks of 64-66 mV (in the
+middle of the discharge - the knee is matched within the capacity check).
+
+Other rates through the study (2026-12-14, 100 % SOC unless said): C/20 VERIFIED (5.14353 / 5.14376 Ah, curve
+1.10 mV); 1C from 50 % VERIFIED (2.41528 / 2.41496 Ah, 5.58 mV); 2C VERIFIED (4.78409 / 4.78311 Ah, 4.1 mV); **3C and
+5C: BattMo gives no result** - the cell's electrolyte runs empty within minutes and BattMo's Newton solver stops
+(3C at 2.6097 V after 1.84 of PyBaMM's 2.33 Ah; 5C cannot take the first step from rest). Allowing 40 instead of 10
+time-step cuts changed nothing; BattMo's own 10 s current ramp got further (3C to 2.578 V, 2.3203 Ah; 5C to 2.627 V,
+0.4196 Ah of PyBaMM's 0.4227) but still not to the cut-off, and a ramp is not what PyBaMM computes. The study then
+says so (BattMo's reason in the banner) and shows PyBaMM's result alone, not cross-checked.
+
+Install (measured in the pack built here): Julia 1,096 MB (5,377 files); `battmo\` 1,237 MB (8,118 files) - compiled
+images 464 MB (BattMo 115 MB with its own workload, the driver 70 MB with the 40- and 80-cell workloads, Jutul 15
+MB, ...), artifacts 655 MB, packages 106 MB, registry 12 MB; 2.3 GB in all. Downloads: the Julia archive 294.6 MB, the
+packages and artifacts (pocl 60 MB and SPIR-V tools 53 MB the largest) - the archive is deleted after unpacking.
+Build time on this (busy) PC with one precompile task: instantiate 38 s, precompile ~25 min (BattMo's own workload
+peaked at ~3 GB), self-test 18 s; the builder step re-run on a complete pack: 41 s.
+Run time of a study run (1C): PyBaMM DFN ~3 s solve + ~5 s child start, BattMo ~14-18 s per Julia process (load
+~8 s, solve 6-7 s at 588 steps), SPMe ~5 s: 23-32 s in all on this PC.
+**Relocation**: the pack folder renamed (as the GUI's `<pack>.new` -> `<pack>`): the self-test ran from the new place
+in 14.5 s and wrote no new compiled file (370 -> 370) - the driver sits in the depot (`depot\dev`), whose sources
+Julia records as `@depot` paths (`base/loading.jl`, `replace_depot_path`: `path = replace(path, depot => "@depot";
+count=1)`), and Julia checks sources by size and content hash (`any_includes_stale`).
