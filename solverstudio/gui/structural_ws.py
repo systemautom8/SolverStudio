@@ -797,6 +797,9 @@ class CompositePanel(Panel):
             st.ortho = {}
             return
         o = {k: w.value() for k, w in self.w.items()}
+        bad = [k for k in ("E1", "E2", "E3", "G12", "G13", "G23") if not o[k] > 0]
+        if bad:          # (a zero modulus divided by zero - found 2026-12-14 by gui_abuse_all, composite_damage)
+            raise ValueError("Composite: the moduli must be positive (" + ", ".join(bad) + ").")
         o["dir1"] = [x.value() for x in self.d1]
         o["dir2"] = [x.value() for x in self.d2]
         ortho.local_C(o)

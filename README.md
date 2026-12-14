@@ -1779,3 +1779,34 @@ head (a 20, R 36, r 6.8):
   THIN case (R / t 100-180, every length x 3, 0.2 mm plies: `python tests/bench_laminate_dome.py thin`, a heavy run):
   in this light case (R / t 22-44) the edges' bending reaches every station - deviations 2-14 % are reported, not
   scored. The thin case is NOT RUN YET (heavy, see the plan's B16 row).
+
+### GUI smoke `tests/gui_smoke_composite_damage.py` (in run_all) - ALL PASS
+G1 a 4 x 4 x 1 mm block as a [0/90]s T300/BSL914C coupon (Composite + Damage panels, ply discount, Hashin, Nx):
+VERIFIED on scikit-fem + FEniCSx, first-ply 184.689 / ultimate 745.313 N/mm = CLT, results text, load-displacement
+graph, every damage field, report; G2 the same block under displacement control through its fixtures and Force face
+(Puck): VERIFIED, first ply 730.8 N, ultimate 2847.7 N; G3 continuum damage, one 0 deg IM7-8552 ply, strain-
+controlled past the peak, energy preset: peak 2322.7 MPa (Xt 2326.2), VERIFIED; G4 dome options of the Composite
+panel (read-out, only the dome's own dimensions editable, impossible torisphere refused), continuum damage forces
+Hashin, a strain-controlled coupon with two resultants refused. No warnings, no crashes.
+`tests/gui_abuse_all.py composite_damage` (the abuse box as a [0/90]s coupon): 231 steps, 0 crashes, 0 pauses over
+2 s (it found a zero modulus in the Composite panel dividing by zero - now refused with a plain message).
+`tests/gui_smoke_laminate.py`, `tests/bench_laminate_sphere.py` and `tests/sanity_sources.py` still ALL PASS; the
+app (`python -m solverstudio`) starts with no error output.
+
+### Limits
+* Plane-stress ply criteria and damage (the through-thickness stresses of solid elements do not enter); no
+  delamination (no cohesive interfaces between plies), no in-situ strength correction (enter in-situ values when
+  they apply), small strains, no residual thermal stress.
+* Continuum damage: linear softening only; secant iterations without viscous regularisation - deep in a softening
+  branch an increment may not converge (flagged; an unconverged increment before the ultimate load turns the verdict
+  to "unconverged"); under load control the curve ends at the peak. The characteristic length of a tetrahedron is the
+  cube root of its volume (no source gives one for solids); a point whose fibres have failed is removed (Abaqus/
+  Explicit's rule).
+* Ply discount fails, together, every element within 1 % (`batch`) of the next failure load in a non-uniform part
+  (exact event by event in a uniform one) - a speed / resolution trade.
+* Both solvers use the same elements and the same damage points, so they agree closely (D7: to the digits shown):
+  the agreement checks two independent assemblies and ply-law codes; the exact / published answers check the model.
+* Not done: OpenRadioss (impact with its composite law and /FAIL/HASHIN) - ImpactStudio has no composite shell /
+  ply set-up, and a check needs an exact single-element answer or a second explicit solver; left for a later item.
+  D6 (open-hole tension against Camanho et al.'s test) and the THIN dome case are written but are heavy runs not yet
+  run (see the plan's rows).
