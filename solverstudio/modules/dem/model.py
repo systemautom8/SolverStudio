@@ -117,7 +117,13 @@ def key_outputs(study: DemStudy, r: DemResult, inside_test=None):
     out = {"particles retained at end": float(n[-1])}
     if last.any():
         z = r.pos[-1, last, 2]
-        out["centre of mass height (mm)"] = float(z.mean() * 1000)
+        # above the container's floor (the lowest start particle less its radius - the same for every engine), not
+        # above the CAD origin: a relative tolerance on an absolute coordinate meant nothing for a container far from
+        # the origin (found 2026-12-13)
+        z0 = r.pos[0, :, 2]
+        i0 = int(np.nanargmin(z0))
+        floor = float(z0[i0] - r.radii[i0])
+        out["centre of mass height (mm)"] = float((z.mean() - floor) * 1000)
         ke = 0.5 * (r.vel[-1, last] ** 2).sum(1)
         out["mean speed at end (mm/s)"] = float(np.sqrt(2 * ke).mean() * 1000)
     if study.outlets:

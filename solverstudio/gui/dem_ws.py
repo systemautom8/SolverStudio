@@ -162,6 +162,8 @@ class NewDemDialog(QDialog):
             self.src.setCurrentIndex(2)
 
     def _ok(self):
+        if self.path.text().strip() and self.src.currentData() != "file":
+            self.src.setCurrentIndex(2)       # a typed / pasted file path means the file (found 2026-12-13: ignored)
         k = self.src.currentData()
         try:
             vals = [float(x) for x in self.dims.text().split(",") if x.strip()]
@@ -178,8 +180,8 @@ class NewDemDialog(QDialog):
             geo = {"kind": "file", "path": cad, "dims": {}, "scale_to_mm": 1.0, "source": self.path.text()}
         else:
             need = ("x", "y", "z") if k == "box" else ("r", "h")
-            if len(vals) < len(need):
-                QMessageBox.warning(self, "New study", f"Enter {len(need)} dimensions.")
+            if len(vals) < len(need) or any(v <= 0 for v in vals[:len(need)]):
+                QMessageBox.warning(self, "New study", f"Enter {len(need)} dimensions, each above zero.")
                 return
             geo = {"kind": k, "path": "", "dims": dict(zip(need, vals)), "scale_to_mm": 1.0}
         rho, E, nu, e, mu = dm.MATERIALS["Glass beads"]
@@ -316,6 +318,7 @@ class DemWorkspace(QMainWindow):
             self.bridge.tess.emit(None, str(e))
 
     def _tess_done(self, t, err):
+        self.geo_error = None if t is not None else crash.plain(err or "unknown error")   # (Run All reports it)
         if t is None:
             if getattr(self, "_quiet", False):            # Run All: no pop-up (the run reports it)
                 self.statusBar().showMessage(f"Could not load the geometry: {crash.plain(err)}", 15000)
@@ -351,6 +354,17 @@ class DemWorkspace(QMainWindow):
             else:
                 QMessageBox.warning(self, "SolverStudio", NO_ENGINE)
             return
+        if self.panel is not None and hasattr(self.panel, "apply"):
+            # values typed into an open panel are what the user means to run: apply them first (found 2026-12-13:
+            # Run closed the panel and ran the previous values)
+            try:
+                if self.panel.apply() is not False:
+                    self._panel_done(True)
+            except ValueError as e:
+                if not getattr(self, "_quiet", False):
+                    QMessageBox.warning(self, "Check input", str(e))
+                    return
+                self.close_panel()                  # Run All: the stored values run
         self.close_panel()
         self.close_results()
         self.results, self.verdict = [], None
@@ -466,6 +480,10 @@ def verdict(study, results):
             spread = (max(v) - min(v)) / ref
             if tol:
                 worst_ratio = max(worst_ratio, spread / tol)
+        elif tol and len(v) == 1 and len(results) >= 2:
+            # an outcome one engine reached and the other did not (e.g. half of the outflow discharged): they
+            # disagree (found 2026-12-13: the row was skipped)
+            worst_ratio = max(worst_ratio, 2.0)
         rows.append((k, vals, spread, tol))
     status = "single" if len(results) < 2 else ("verified" if worst_ratio <= 1 else "disagree")
     return status, list(outs), rows

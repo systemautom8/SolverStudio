@@ -889,7 +889,9 @@ class MainWindow(QMainWindow):
             QApplication.restoreOverrideCursor()
             if not _alive(self) or self.study is not st:
                 return
-            QMessageBox.critical(self, APP, f"Could not load the geometry:\n\n{_plain(msg)}")
+            self.geo_error = _plain(msg)                          # (Run All reports it)
+            if getattr(self, "_queue_cb", None) is None:
+                QMessageBox.critical(self, APP, f"Could not load the geometry:\n\n{_plain(msg)}")
             self.statusBar().showMessage("Geometry failed to load")
 
         self._start(w, ok, fail)

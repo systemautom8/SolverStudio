@@ -391,7 +391,16 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, APP, "Open a study first: Measure works on its 3-D view.")
             return None
         from .tools import MeasureDialog
+        old = getattr(v, "_measure_dlg", None)
+        try:
+            if old is not None and old.isVisible():       # one Measure per view: a second one would switch the
+                old.raise_()                                # view's measuring off for both when it closed (2026-12-13)
+                old.activateWindow()
+                return old
+        except RuntimeError:                              # (closed and deleted meanwhile)
+            pass
         d = MeasureDialog(self, v)
+        v._measure_dlg = d
         d.show()
         return d
 
@@ -607,6 +616,13 @@ class MainWindow(QMainWindow):
              "partial": "partly cross-checked (some results from one solver)",
              "same_package": "consistent (two models of one package)", "standard": "the standard's model"}
 
+    @staticmethod
+    def _geo_issue(ws):
+        """The geometry is not there yet: still loading, or its load failed (found 2026-12-13: a failed load was
+        listed as "still loading" for good)."""
+        err = getattr(ws, "geo_error", None)
+        return [f"the geometry could not be loaded: {err}"] if err else ["the geometry is still loading"]
+
     def _queue_issues_other(self, ws, kind):
         """Why a Flow / Impact / DEM / parametric / illumination study cannot run now ([] = ready). No pop-ups."""
         if kind in ("param", "illum"):
@@ -624,19 +640,19 @@ class MainWindow(QMainWindow):
         if kind == "dem":
             from .dem_ws import engines_available
             if ws.tess is None:
-                return ["the geometry is still loading"]
+                return self._geo_issue(ws)
             return [] if engines_available() else ["no DEM engine is installed (Windows solver pack: LAMMPS + Kratos "
                                                    "DEM; WSL: LIGGGHTS + Yade)"]
         if kind == "flow":
             if ws.tess is None:
-                return ["the geometry is still loading"]
+                return self._geo_issue(ws)
             from flowstudio import foam as _foam      # the remembered install (Windows solver pack first, then WSL):
             if not _foam.find_install():               # no fresh scan of every WSL distro in the window's thread
                 return ["OpenFOAM was not found (neither the Windows solver pack nor WSL has it)"]
             return list(ws._preflight())
         if kind == "impact":
             if ws.mesh_for_picking() is None:
-                return ["the geometry is still loading"]
+                return self._geo_issue(ws)
             if ws._check_solver(quiet=True) is None:
                 return ["OpenRadioss was not found"]
             return list(ws._preflight())
@@ -754,7 +770,7 @@ class MainWindow(QMainWindow):
             if self._running(ws):
                 issues = ["it is already running"]
             elif ws.tess is None:
-                issues = ["the geometry is still loading"]
+                issues = self._geo_issue(ws)
             else:
                 issues, _names = ws.preflight()
         except Exception as e:  # noqa: BLE001
@@ -874,6 +890,29 @@ class MainWindow(QMainWindow):
                                                "or press Cancel in its window first.")
             ev.ignore()
             return
+        # unsaved changes (found 2026-12-13: Exit discarded them without a word and then removed the autosave too):
+        # Flow / Impact studies have project files - their own Save / Discard / Cancel; the other studies live only in
+        # this session - they can be kept for the next start (the autosave stays and is offered back)
+        keep = False
+        plain = []
+        for i in range(self.tabs.count()):
+            inner = getattr(self.tabs.widget(i), "inner", self.tabs.widget(i))
+            if hasattr(inner, "_maybe_save"):
+                if not inner._maybe_save():
+                    ev.ignore()
+                    return
+            elif getattr(inner, "study", None) is not None:
+                plain.append(self.tabs.tabText(i))
+        if plain:
+            a = QMessageBox.question(
+                self, APP, f"{len(plain)} open stud{'y has' if len(plain) == 1 else 'ies have'} no project file "
+                           f"({', '.join(plain[:4])}{', ...' if len(plain) > 4 else ''}).\n\nKeep "
+                           f"{'it' if len(plain) == 1 else 'them'} for the next start (Yes), or discard (No)?",
+                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel, QMessageBox.Yes)
+            if a == QMessageBox.Cancel:
+                ev.ignore()
+                return
+            keep = a == QMessageBox.Yes
         running = [self.tabs.tabText(i) for i in range(self.tabs.count())
                    if self._running(getattr(self.tabs.widget(i), "inner", self.tabs.widget(i)))]
         if running:
@@ -890,8 +929,14 @@ class MainWindow(QMainWindow):
             runctl.wait_all_stopped(20.0)         # their processes are ended before the program goes
         if self._autosave_timer is not None:
             self._autosave_timer.stop()
-        if self.recovery is not None:             # a clean exit: nothing to offer back next time
-            self.recovery.clean_exit()
+        if self.recovery is not None:
+            if keep:                              # kept: saved now, offered back at the next start
+                try:
+                    self.autosave()
+                except Exception:  # noqa: BLE001
+                    pass
+            else:                                 # a clean exit: nothing to offer back next time
+                self.recovery.clean_exit()
         super().closeEvent(ev)
 
     # ------------------------------------------------------------------ Stop, autosave

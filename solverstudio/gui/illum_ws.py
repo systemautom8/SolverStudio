@@ -87,6 +87,8 @@ class NewIllumDialog(QDialog):
             self.src.setCurrentIndex(1)
 
     def _ok(self):
+        if self.path.text().strip() and self.src.currentData() != "file":
+            self.src.setCurrentIndex(1)       # a typed / pasted file path means the file (found 2026-12-13: ignored)
         if self.src.currentData() == "file":
             cad = self.path.text()
             if not os.path.isfile(cad):
@@ -566,6 +568,7 @@ class IllumWorkspace(QMainWindow):
             self.bridge.tess.emit(None, str(e))
 
     def _tess_done(self, t, err):
+        self.geo_error = None if t is not None else crash.plain(err or "unknown error")   # (Run All reports it)
         if t is None:
             if not self._quiet:
                 QMessageBox.warning(self, "SolverStudio", f"Could not load the geometry:\n{crash.plain(err)}")
@@ -577,7 +580,9 @@ class IllumWorkspace(QMainWindow):
             try:
                 EX.apply(st, t)
             except Exception as e:  # noqa: BLE001
-                QMessageBox.warning(self, "SolverStudio", f"Could not set up the example:\n{e}")
+                if not self._quiet:                       # (Run All: no pop-up; found 2026-12-13)
+                    QMessageBox.warning(self, "SolverStudio", f"Could not set up the example:\n{e}")
+                self.statusBar().showMessage(f"Could not set up the example: {e}", 15000)
         self._tree()
         self.redraw(reset=True)
 
@@ -682,6 +687,7 @@ class IllumWorkspace(QMainWindow):
         if lst is not None and 0 <= i < len(lst):
             lst.pop(i)
             self.results, self.verdict, self.outcome = [], None, None
+            self.run_status = None                      # (the last run's status no longer applies; 2026-12-13)
             self.close_results()
             self._tree()
             self.redraw()
@@ -805,7 +811,8 @@ class IllumWorkspace(QMainWindow):
     def issues(self):
         """Why the study cannot run now ([] = ready). No pop-ups (Run All)."""
         if self.tess is None:
-            return ["the geometry is still loading"]
+            err = getattr(self, "geo_error", None)
+            return [f"the geometry could not be loaded: {err}"] if err else ["the geometry is still loading"]
         try:
             self.build_scene()
         except ValueError as e:
@@ -821,8 +828,20 @@ class IllumWorkspace(QMainWindow):
             if not self._quiet:
                 QMessageBox.information(self, "SolverStudio", "The study is already running.")
             return
+        if self.panel is not None and hasattr(self.panel, "apply"):
+            # values typed into an open panel are what the user means to run: apply them first (found 2026-12-13:
+            # Run closed the panel and ran the previous values)
+            try:
+                if self.panel.apply() is not False:
+                    self._panel_done(True)
+            except ValueError as e:
+                if not getattr(self, "_quiet", False):
+                    QMessageBox.warning(self, "Check input", str(e))
+                    return
+                self.close_panel()                  # Run All: the stored values run
         self.close_panel()
         self.close_results()
+        self.outcome = None                        # (a run that fails early must not report the last verdict)
         try:
             sc = self.build_scene()
         except ValueError as e:
@@ -868,9 +887,13 @@ class IllumWorkspace(QMainWindow):
                 log("Mitsuba light tracer (independent check)" +
                     (f" on the graphics card ({MI.gpu_name()})..." if gpu else " on the processor..."))
                 # on the card the check is cheap: as many rays as SolverStudio's own (a tighter cross-check)
-                with runctl.stage("Mitsuba"):
-                    res.append(MI.run(sc, rays if gpu else n_mi, seed=seed, workdir=wd, log=log,
-                                      device="gpu" if gpu else "cpu", polarized=pol))
+                try:
+                    with runctl.stage("Mitsuba"):
+                        res.append(MI.run(sc, rays if gpu else n_mi, seed=seed, workdir=wd, log=log,
+                                          device="gpu" if gpu else "cpu", polarized=pol))
+                except Exception as e:  # noqa: BLE001 - the own tracer's result stands, not cross-checked
+                    # (found 2026-12-13: a failed check threw away the finished result of the first tracer)
+                    log(f"Mitsuba check failed - the result is not cross-checked: {crash.plain(str(e))}")
             return (sc, res)
         g.start(work)
         dlg.show()
@@ -1088,7 +1111,9 @@ class IllumResultsPanel(QWidget):
     def _cell_noise(self, tg, r, k):
         """Typical relative standard error of a lit cell (median over cells with light)."""
         f, s = r.maps[k], r.maps_se[k]
-        m = (f > 0) & (tg.cov >= 0.999 * tg.du * tg.dv)
+        # full cells only - a curved target's cells are its patches (du = dv = 1 is no area there: every lit patch
+        # counts; found 2026-12-13 small domes showed "nan %")
+        m = (f > 0) if getattr(tg, "curved", False) else (f > 0) & (tg.cov >= 0.999 * tg.du * tg.dv)
         return float(np.median(s[m] / f[m])) if m.any() else float("nan")
 
     # ------------------------------------------------------------------ views

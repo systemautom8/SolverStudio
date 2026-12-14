@@ -241,6 +241,7 @@ def verdict(scene, results):
     names = [r.solver for r in results]
     keys = list(outs[0].keys()) if outs else []
     rows, worst, noisy = [], 0.0, False
+    real_miss, lone = False, False
     for k in keys:
         vals = [o[k][0] for o in outs]
         ses = [o[k][1] for o in outs]
@@ -254,13 +255,22 @@ def verdict(scene, results):
                 noise = float(np.sqrt(sum(s * s for s in ses))) / ref
             if tol:
                 worst = max(worst, spread / tol)
-                if noise is not None and NOISE_FACTOR * noise > tol:
-                    noisy = True
+                row_noisy = noise is not None and NOISE_FACTOR * noise > tol
+                noisy |= row_noisy
+                # out of tolerance on a row measured precisely enough: a real disagreement, whatever other rows'
+                # noise (found 2026-12-13: one noisy row turned a 20 % disagreement into "too few rays")
+                real_miss |= spread > tol and not row_noisy
+        elif tol and len(v) == 1 and len(results) >= 2:
+            lone = True                         # a scored output only one tracer gave
         rows.append((k, vals, spread, tol, noise))
     if len(results) < 2:
         status = "single"
-    elif worst > 1.0:
-        status = "noisy" if noisy else "disagree"
+    elif real_miss:
+        status = "disagree"
+    elif noisy:
+        status = "noisy"
+    elif worst > 1.0 or lone:
+        status = "disagree"
     else:
-        status = "noisy" if noisy else "verified"
+        status = "verified"
     return status, names, rows

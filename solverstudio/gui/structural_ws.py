@@ -3293,6 +3293,7 @@ class StructuralWorkspace(QMainWindow):
             self.bridge.tess.emit(None, str(e))
 
     def _tess_done(self, t, err):
+        self.geo_error = None if t is not None else crash.plain(err or "unknown error")   # (Run All reports it)
         if t is None:
             if getattr(self, "_quiet", False):            # Run All: no pop-up (the run reports it)
                 self.statusBar().showMessage(f"Could not load the geometry: {crash.plain(err)}", 15000)

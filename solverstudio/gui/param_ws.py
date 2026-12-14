@@ -756,10 +756,14 @@ class ParamWorkspace(QMainWindow):
             # (the first seconds after the program starts): the window does not wait for it - Run goes on by itself
             if not getattr(self, "_run_waits", False):
                 self._run_waits = True
+                self._cancel_wait = False
                 self.statusBar().showMessage("Checking which solvers are installed ...")
 
                 def again():
                     self._run_waits = False
+                    if getattr(self, "_cancel_wait", False):      # stopped while it waited: it does not start
+                        self._cancel_wait = False
+                        return
                     self.run()
                 QTimer.singleShot(200, self, again)
             return
@@ -801,11 +805,17 @@ class ParamWorkspace(QMainWindow):
 
     # ------------------------------------------------------------------ run state (Stop, Run All, closing the tab)
     def is_running(self):
-        return self._job is not None and self._job.running
+        # a Run that waits for the "is it installed" check counts as running: Stop All must reach it (2026-12-13)
+        return (self._job is not None and self._job.running) or bool(getattr(self, "_run_waits", False))
 
     def stop_run(self, reason="Stopped by the user"):
         if self._job is not None:
             self._job.stop(reason)
+        elif getattr(self, "_run_waits", False):
+            # stopped before it started: it never starts, and whoever waits for its end (Run All) hears of it
+            self._cancel_wait = True
+            self._run_waits = False
+            self.bridge.done.emit({"status": "stopped", "error": reason, "_p": dict(self.p)})
 
     def _guard_ended(self, payload, status, msg, p):
         """The run's one end, passed on as before through bridge.done (Run All listens there too)."""

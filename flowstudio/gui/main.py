@@ -489,6 +489,7 @@ class MainWindow(QMainWindow):
         gen, t = payload
         if gen != getattr(self, "_tess_gen", gen):
             return                                    # an earlier study's geometry, late
+        self.geo_error = None if t is not None else _plain(err or "unknown error")      # (Run All reports it)
         if t is None:
             if getattr(self, "_queue_cb", None) is None:  # Run All: no pop-up (the run reports it)
                 QMessageBox.warning(self, APP, f"Could not load the geometry:\n\n{_plain(err)}")
