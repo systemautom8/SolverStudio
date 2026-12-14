@@ -291,24 +291,47 @@ def _slice(gmsh, v0, sl):
             continue                                    # between two layers
         (u0, v0_), (u1, v1_) = gmsh.model.getParametrizationBounds(2, f)
         hit = None
-        for a in (0.5, 0.31, 0.69, 0.17, 0.83, 0.05, 0.95):
-            for b in (0.5, 0.31, 0.69, 0.17, 0.83, 0.05, 0.95):
-                uv = [u0 + a * (u1 - u0), v0_ + b * (v1_ - v0_)]
+        seen = []                                       # (samples inside, best distance, candidates) for the message
+
+        def samples():
+            # a 7 x 7 grid of the face's parameter box first (as before); a narrow trimmed face (the rim strip of a
+            # thin ply on a large dome: 0.2 mm wide) can have none of those inside it - then its centre of mass
+            # brought onto the face, and a 25 x 25 grid (found 2026-12-14: R / t 100-180 domes failed to mesh)
+            grid = (0.5, 0.31, 0.69, 0.17, 0.83, 0.05, 0.95)
+            for a in grid:
+                for b in grid:
+                    yield [u0 + a * (u1 - u0), v0_ + b * (v1_ - v0_)]
+            try:
+                com = occ.getCenterOfMass(2, f)
+                _q, uvc = gmsh.model.getClosestPoint(2, f, list(com))
+                yield list(uvc)
+            except Exception:  # noqa: BLE001
+                pass
+            for a in np.linspace(0.02, 0.98, 25):
+                for b in np.linspace(0.02, 0.98, 25):
+                    yield [u0 + a * (u1 - u0), v0_ + b * (v1_ - v0_)]
+        for uv in samples():
                 if not gmsh.model.isInside(2, f, uv, True):
                     continue
                 pt = np.asarray(gmsh.model.getValue(2, f, uv), float)
-                cand = []
+                cand, best = [], np.inf
                 for r, o in zip(ref, orig):
                     q, _uv = gmsh.model.getClosestPoint(2, r, pt.tolist())
-                    if np.linalg.norm(np.asarray(q) - pt) < tol and gmsh.model.isInside(2, r, list(_uv), True):
+                    d_ = float(np.linalg.norm(np.asarray(q) - pt))
+                    best = min(best, d_)
+                    if d_ < tol and gmsh.model.isInside(2, r, list(_uv), True):
                         cand.append(o)
+                seen.append((best, len(cand)))
                 if len(cand) == 1:
                     hit = cand[0]
                     break
-            if hit is not None:
-                break
         if hit is None:
-            raise RuntimeError("A piece of the sliced part could not be matched to a face of the original part.")
+            area = occ.getMass(2, f)
+            info = (f"no sample point inside the face" if not seen else
+                    f"closest distance to an original face {min(b_ for b_, _c in seen):.3g} mm (tolerance {tol:.3g}), "
+                    f"candidates per sample {sorted(set(c for _b, c in seen))}")
+            raise RuntimeError("A piece of the sliced part could not be matched to a face of the original part "
+                               f"(face area {area:.4g} mm^2; {info}).")
         parent[f] = hit
     occ.remove([(2, r) for r in ref], recursive=True)
     occ.synchronize()
