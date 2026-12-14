@@ -138,6 +138,8 @@ def cdm_damage(hist, e, s, ply, Lc, commit):
         dn = dfl * (delta - d0) / (np.maximum(delta, 1e-300) * np.maximum(dfl - d0, 1e-300))
     dn = np.where((d0 > 0) & (delta > d0), np.where(drop | (delta >= dfl), DMAX, dn), 0.0)
     d = np.minimum(np.maximum(hist["d"], dn), DMAX)
+    # fibres fully failed: the point is removed (every mode at DMAX; the Abaqus/Explicit failure rule)
+    d[(d[:, 0] >= DMAX) | (d[:, 1] >= DMAX)] = DMAX
     if commit:
         hist.update(d=d, d0=d0, df=dfl, drop=drop)
     return d
@@ -442,11 +444,12 @@ def main(job_path):
     x_fpf = float(lam0.min())
     P1, U1 = point(u1, 1.0, r1, q1)
     log(f"first failure at driver {x_fpf:.6g}")
-    x_max = float(job.get("x_max", 0) or 0) or (np.inf if method == "discount" else 3 * x_fpf)
+    x_max = float(job.get("x_max", 0) or 0) or (np.inf if method == "discount" else 20 * x_fpf)
     curve = [(0.0, 0.0, 0.0, 0.0)]
     events = []
     best, u_pk, d_pk = -np.inf, 0 * u1, d4.copy()
     ok_all = True
+    bad = []
     notes = []
     if method == "discount":
         x, u_ref, r_ref = 0.0, np.linalg.norm(u1), r1
@@ -476,8 +479,8 @@ def main(job_path):
                 break
             x = xn
             P, U = point(u1 * x, x, r1 * x, q1 * x)
-            if P > best:
-                best, u_pk, d_pk = P, u1 * x, d4.copy()
+            if abs(P) > best:
+                best, u_pk, d_pk = abs(P), u1 * x, d4.copy()
             hit = lam <= x * (1 + tol)
             curve.append((x, P, U, float(hit.sum())))
             events.append((x, P, float(hit[:, :2].sum()), float(hit[:, 2:].sum())))
@@ -488,7 +491,9 @@ def main(job_path):
         u_end = u1 * x
     else:
         steps = int(job.get("steps", 50))
-        tol, maxit = float(job.get("tol", 1e-6)), int(job.get("maxit", 30 if load_ctrl else 100))
+        tol, maxit = float(job.get("tol", 1e-6)), int(job.get("maxit", 30 if load_ctrl else 60))
+        drop = float(job.get("drop", 0.05))
+        dtol = float(job.get("dtol", 1e-6))             # largest change of a damage variable in the last iteration
 
         def settle(xv, u_start):
             ut = u_start
@@ -507,7 +512,7 @@ def main(job_path):
                 if step <= tol * max(np.linalg.norm(un), 1e-30):
                     e = ply_e(ut)
                     d2 = cdm_damage(hist, e, e @ ply.Q.T, ply, Lcp, False)
-                    if np.abs(d2 - d).max() <= 1e-6:
+                    if np.abs(d2 - d).max() <= dtol:
                         return True, ut, rn, qn
             return False, ut, rn, qn
 
@@ -518,6 +523,7 @@ def main(job_path):
             # the first point: where the first mode initiates (crack band: possibly below the full strength)
             x = x_fpf
             h = x_fpf / max(steps, 1)
+            grow_cap, halved = 8 * h, False
             u = u1 * x
             curve.append((x,) + point(u, x, 0.0, q1 * x) + (0.0,))
             best, u_pk, d_pk = curve[-1][1], u.copy(), hist["d"].copy()
@@ -529,8 +535,11 @@ def main(job_path):
                     commit(u)
                     curve.append((x,) + point(u, x, rn, qn) + (float((hist["d"] > 0).sum()),))
                     best, u_pk, d_pk = curve[-1][1], u.copy(), hist["d"].copy()
+                    if not halved:
+                        h = min(h * 2, grow_cap)
                 else:
                     h *= 0.5
+                    halved = True
             u_end = u
         else:
             u = 0 * u1
@@ -538,7 +547,7 @@ def main(job_path):
             for xv in np.linspace(0.0, x_max, steps + 1)[1:]:
                 ok, un, rn, qn = settle(xv, u * (xv / xp) if xp > 0 else u1 * xv)
                 k = 0
-                while not ok and k < 4:
+                while not ok and k < 2:
                     k += 1
                     ok, uu = True, u
                     for j in range(1, 2 ** k + 1):
@@ -547,13 +556,19 @@ def main(job_path):
                         commit(uu)
                     un = uu
                 ok_all = ok_all and ok
+                if not ok:
+                    bad.append(float(xv))
                 u = un
                 commit(u)
                 P, U = point(u, 0.0, rn, qn)
                 curve.append((float(xv), P, U, float((hist["d"] > 0).sum())))
-                if P > best:
-                    best, u_pk, d_pk = P, u.copy(), hist["d"].copy()
+                if abs(P) > best:
+                    best, u_pk, d_pk = abs(P), u.copy(), hist["d"].copy()
+                log(f"  step {len(curve) - 1}: driver {xv:.6g}, load {P:.6g}, damaged points "
+                    f"{int((hist['d'] > 0).sum())}{'' if ok else ' (not converged)'} ({time.time() - t0:.1f} s)")
                 xp = xv
+                if abs(P) < drop * best:           # fallen away after the peak: done
+                    break
             u_end = u
         d4 = hist["d"]
         if hist["drop"].any():
@@ -563,14 +578,14 @@ def main(job_path):
             notes.append(f"{int((hist['r'] < 1).any(axis=1).sum())} damage point(s) start at a lowered strength "
                          "sqrt(2 E G / Lc): the element is larger than the crack band allows - refine the mesh.")
     cv = np.array(curve, float)
-    ip = int(np.argmax(cv[:, 1]))
+    ip = int(np.argmax(np.abs(cv[:, 1])))
 
     def nodal(u):
         return np.stack([u[blk * dim + c_] for c_ in range(dim)], axis=1)
     np.savez(job["out"], solver="FEniCSx", curve=cv, x_fpf=x_fpf, fpf_ply=(k0 % npl) if dim == 2 else -1,
              fpf_elem=k0 // npl, fpf_mode=int(np.argmin(lam0[k0])), peak=cv[ip], d_end=d4.reshape(M, npl, 4),
              d_peak=d_pk.reshape(M, npl, 4), u_peak=nodal(u_pk), u_end=nodal(u_end), P1=P1, U1=U1,
-             events=np.array(events, float).reshape(-1, 4), converged=ok_all, lc=Lc,
+             events=np.array(events, float).reshape(-1, 4), converged=ok_all, bad=np.array(bad, float), lc=Lc,
              notes=np.array(notes + [f"FEniCSx (DOLFINx 0.11): {M} elements, {N} dofs, {time.time() - t0:.1f} s"]))
     log(f"FEniCSx done in {time.time() - t0:.1f} s: peak load {cv[ip, 1]:.6g}")
 

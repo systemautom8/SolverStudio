@@ -50,7 +50,7 @@ The damage operator M is diagonal, with entries 1/(1−d_f), 1/(1−d_m) and 1/(
 
 > "Note that in some textbooks, the transverse shear strength is often approximated as ST=0.5 YC, which implies from Eqs. 7 and 9 that the fracture plane is at α0=45° and that ηT=0. Also note that with this approximation, Hashin's 1980 two-dimensional criterion for matrix failure in compression becomes identical to his 1973 criterion." (PDF p.11)
 
-**App use.** Per-ply initiation indices F_ft, F_fc, F_mt and F_mc, each compared against 1. α defaults to 1.0 (Hashin 1980), with α = 0 and S_T = Y_C/2 offered as the Hashin-Rotem option. The criteria are evaluated on σ̂ = Mσ.
+**App use.** Per-ply initiation indices F_ft, F_fc, F_mt and F_mc, each compared against 1, on the effective stress. α defaults to 0 and S_T to Y_C/2 (the Hashin-Rotem 1973 form quoted above); both are settings of the Damage panel (α = 1: Hashin 1980).
 
 ---
 
@@ -553,3 +553,20 @@ The TM's own T300/1034-C result is "the maximum element size that avoids lowerin
 6. **OHT specimen length and the T300/1034-C specimen width.** These are in figures only.
 7. **An explicit torispherical knuckle hoop-stress equation** in an open source. The knuckle value in section 8 is derived from Eq. 1.17.
 8. **L_c for solid elements** in the Abaqus fibre-composite model, which requires plane-stress elements.
+
+---
+
+## 11. How the app uses these (implementation notes, C6 / B16, 2026-12-13)
+
+Written by the implementer, not quoted. Where the app had to choose something the sources do not fix, it says so.
+
+- **Effective stress in the criteria.** σ̂ = Q0 (ε11, ε22, γ12): the stress the undamaged ply would carry at the current strain (equals Mσ of section 1 for the MLT stiffness of section 2). The through-thickness stresses of a solid element do not enter the criteria (plane-stress criteria, as section 1 requires).
+- **Shear strain in the equivalent displacements (section 2).** The engineering shear strain γ12 is used together with τ12, so that σ_eq δ_eq / L_c² is the strain-energy density rate of the mode (the work-conjugate pair). The Abaqus page writes ε12 without saying which; with τ12 = 0 (all closed-form benchmarks) the choice does not matter.
+- **Initiation values δ0, σ0.** Taken on the initiation surface for the current strain direction: the current δ_eq and σ_eq times the mode's load factor (1/√F for the three quadratic modes; the root of the matrix-compression quadratic for that mode). δ_f = 2 G_c / σ0 (Deng et al., section 2).
+- **Crack band (section 10, eqs. 40-41).** An element whose L_c exceeds 2 E G / X² for a mode starts that mode at X = √(2 E G / L_c); E = E1 for the fibre modes, E2 for the matrix modes. L_c: triangles (membrane jobs) 2√(A/√3) (eq. 31); tetrahedra: the cube root of the element volume - an assumption, no source gives L_c for solid elements (gap 8); or a length given in the Damage panel.
+- **3-D solids.** The damaged compliance of section 2 in the plane of the ply, with S33 = 1/E3, S13 = -ν13/E1, S23 = -ν23/E2 undamaged, 1/((1-d_m) G23) and 1/((1-d_s) G13) for the transverse shears. Under σ33 = τ13 = τ23 = 0 the in-plane response is exactly section 2's.
+- **Ply discount (section 9).** Fibre failure: d_f = 1 - 1e-6 in tension and compression (E11, and through the MLT stiffness ν12 and, by d_s, G12); matrix failure: d_m the same (E22, ν12, G12). A failed mode stays failed; every mode that the same load brings to failure fails at that load (cascade) before the load grows; the ultimate (last-ply) load is the largest load reached.
+- **IM7-8552 matrix-compression energy.** Not in the open preprint (gap 5): the app's IM7-8552 energy preset uses G6 = 0.7879 kJ/m² (the measured in-plane shear value) for G_mc - an assumption, stated in the panel's preset name.
+- **WWFE ply data not given openly** (gap 1): the [0/±45/90]s AS4/3501-6 laminate uses eight equal plies of 1.1/8 mm; E3 = E2, G13 = G12, ν13 = ν12, G23 = E2 / (2 (1 + ν23)) with ν23 = 0.4 (the "Through thickness" Poisson ratio of section 4a) - these do not enter the uniform in-plane results.
+- **Open-hole tension (section 6).** The app models the [90/0/±45]3s laminate as a membrane with one ply per orientation of 6 × 0.131 mm (in a membrane the order of the plies does not matter), in-situ strengths of a thin embedded ply (Table 4: YT 160.2, SL 130.2) and S_T = 75.3 MPa, no residual thermal stress (the paper applies −155 °C), linear softening (the paper uses its own laws). Specimen length: not given (gap 6) - the model is 2w long.
+- **Domes (section 8, B16).** The membrane resultants are compared at the mid-surface; the meridional resultant is checked by the exact axial equilibrium of the cap, ∫σ_φ ρ ds = p ρ_i² / (2 sin φ) (statics, DERIVED here from the free-body of the cap: any wall thickness), which holds where the shell carries no transverse shear.

@@ -328,7 +328,7 @@ def main(job_path):
     def tensors(d4, e_pt):
         """Element stiffness from the damage of its points and their strains (sign of the effective stress)."""
         sh = e_pt @ Q.T
-        act = np.array([clt.active(d, s) for d, s in zip(d4, sh)])          # (P, 3): df, dm, ds
+        act = np.stack(clt.active_v(d4, sh), axis=1)                        # (P, 3): df, dm, ds
         if dim == 3:
             E1, E2, E3 = p["E1"], p["E2"], p["E3"]
             n12, n13, n23 = p["nu12"], p["nu13"], p["nu23"]
@@ -347,7 +347,7 @@ def main(job_path):
             t = np.einsum("mkr,mijks->mijrs", R, t)
             t = np.einsum("mjq,mijrs->miqrs", R, t)
             return np.einsum("mip,miqrs->mpqrs", R, t)
-        Qd = np.array([clt.damaged_Q(p, a) for a in act]).reshape(M, npl, 3, 3)
+        Qd = clt.ply_Q(p, d4, sh).reshape(M, npl, 3, 3)
         return np.einsum("k,kji,mkjl,klo->mio", tp, Tp, Qd, Tp)
 
     def measure(u, lam, reac, q):
@@ -376,10 +376,11 @@ def main(job_path):
     fpf_pt = (k0 % npl, int(np.argmin(fac0[k0])), k0 // npl)
     U1, P1 = measure(u1, 1.0, r1, q1)[1], measure(u1, 1.0, r1, q1)[0]
     log(f"first failure at driver {x_fpf:.6g} (point {k0}, mode {clt.MODES[fpf_pt[1]]})")
-    x_max = float(job.get("x_max", 0) or 0) or (np.inf if method == "discount" else 3.0 * x_fpf)
+    x_max = float(job.get("x_max", 0) or 0) or (np.inf if method == "discount" else 20.0 * x_fpf)
     curve.append((0.0, 0.0, 0.0, 0.0))
     u_peak, d_peak, best = u1 * 0, d4.copy(), -np.inf
     converged = True
+    bad = []                                   # driver values whose increment did not converge
     if method == "discount":
         x, u_ref, r_ref = 0.0, np.linalg.norm(u1), r1
         batch = float(job.get("batch", 1e-6))
@@ -408,8 +409,8 @@ def main(job_path):
                 break
             x = xe
             P, U = measure(u1 * x, x, r1 * x, q1 * x)
-            if P > best:
-                best, u_peak, d_peak = P, u1 * x, d4.copy()
+            if abs(P) > best:
+                best, u_peak, d_peak = abs(P), u1 * x, d4.copy()
             hit = fac <= x * (1 + batch)
             curve.append((x, P, U, float(hit.sum())))
             plies_hit = sorted({int(i) % npl if dim == 2 else int(i) for i in np.nonzero(hit.any(axis=1))[0]})
@@ -420,7 +421,9 @@ def main(job_path):
         u_end = u1 * x
     else:
         steps = int(job.get("steps", 50))
-        tol, maxit = float(job.get("tol", 1e-6)), int(job.get("maxit", 30 if load_ctrl else 100))
+        tol, maxit = float(job.get("tol", 1e-6)), int(job.get("maxit", 30 if load_ctrl else 60))
+        drop = float(job.get("drop", 0.05))
+        dtol = float(job.get("dtol", 1e-6))             # largest change of a damage variable in the last iteration
         u = u1 * 0.0
 
         def equilibrium(xv, u_start):
@@ -441,11 +444,14 @@ def main(job_path):
                 if dn <= tol * max(np.linalg.norm(un), 1e-30):
                     e = ply_strain(ut)
                     d2 = clt.cdm_update(st, e, p, Lc_pt)
-                    if np.max(np.abs(d2 - d)) <= 1e-6:
+                    if np.max(np.abs(d2 - d)) <= dtol:
                         return True, ut, rn, qn, d2
             return False, ut, rn, qn, d
         if load_ctrl:
+            # steps of x_fpf / steps, doubled after each converged one (at most 8 x) until the first step that does not
+            # converge; from then on halved at each failure down to 1e-3 x_fpf: the last converged load is the peak
             x, h = x_fpf, x_fpf / max(steps, 1)
+            h0, halved = h, False
             u = u1 * x_fpf
             P, U = measure(u, x, 0.0, q1 * x)
             curve.append((x, P, U, 0.0))
@@ -459,8 +465,11 @@ def main(job_path):
                     P, U = measure(u, x, rn, qn)
                     curve.append((x, P, U, float((st.d > 0).sum())))
                     best, u_peak, d_peak = P, u.copy(), st.d.copy()
+                    if not halved:
+                        h = min(2.0 * h, 8.0 * h0)
                 else:
                     h *= 0.5
+                    halved = True
             u_end = u
         else:
             xs = np.linspace(0.0, x_max, steps + 1)[1:]
@@ -468,7 +477,7 @@ def main(job_path):
             for xv in xs:
                 ok, un, rn, qn, d = equilibrium(xv, u * (xv / xprev) if xprev > 0 else u1 * xv)
                 sub = 0
-                while not ok and sub < 4:          # the step in halves
+                while not ok and sub < 2:          # the step in halves, quarters
                     sub += 1
                     n_sub = 2 ** sub
                     ok, uu = True, u
@@ -480,25 +489,30 @@ def main(job_path):
                     un = uu
                 if not ok:
                     converged = False
+                    bad.append(float(xv))
                 u = un
                 clt.cdm_update(st, ply_strain(u), p, Lc_pt, commit=True)
                 P, U = measure(u, 0.0, rn, qn)
                 curve.append((float(xv), P, U, float((st.d > 0).sum())))
-                if P > best:
-                    best, u_peak, d_peak = P, u.copy(), st.d.copy()
+                if abs(P) > best:
+                    best, u_peak, d_peak = abs(P), u.copy(), st.d.copy()
+                log(f"  step {len(curve) - 1}: driver {xv:.6g}, load {P:.6g}, damaged points {int((st.d > 0).sum())}"
+                    f"{'' if ok else ' (not converged)'} ({time.time() - t0:.1f} s)")
                 xprev = xv
+                if abs(P) < drop * best:           # the load has fallen away after the peak: the run is over
+                    break
             u_end = u
         d4 = st.d
         if (st.r < 1).any():
             notes.append(f"{int((st.r < 1).any(axis=1).sum())} damage point(s) start at a lowered strength "
                          "sqrt(2 E G / Lc): the element is larger than the crack band allows - refine the mesh.")
     cv = np.array(curve, float)
-    ip = int(np.argmax(cv[:, 1]))
+    ip = int(np.argmax(np.abs(cv[:, 1])))
     nodes_u = lambda u: np.stack([u[model.dof[:, c]] for c in range(model.dof.shape[1])], axis=1)  # noqa: E731
     out = dict(solver="scikit-fem", curve=cv, x_fpf=x_fpf, fpf_ply=fpf_pt[0] if dim == 2 else -1,
                fpf_elem=fpf_pt[2], fpf_mode=fpf_pt[1], peak=cv[ip], d_end=d4.reshape(M, npl, 4),
                d_peak=d_peak.reshape(M, npl, 4), u_peak=nodes_u(u_peak), u_end=nodes_u(u_end),
-               P1=P1, U1=U1, events=np.array(events, float).reshape(-1, 4), converged=converged,
+               P1=P1, U1=U1, events=np.array(events, float).reshape(-1, 4), converged=converged, bad=np.array(bad, float),
                lc=Lc, notes=np.array(notes + [f"scikit-fem: {M} elements, {model.N} dofs, {time.time() - t0:.1f} s"]))
     np.savez(job["out"], **out)
     log(f"scikit-fem done in {time.time() - t0:.1f} s: peak load {cv[ip, 1]:.6g}")

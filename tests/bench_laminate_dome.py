@@ -3,27 +3,35 @@
 
 Model: a quarter of the dome (90 deg sector, symmetry rollers on x = 0 and y = 0), base plane on a roller (z fixed:
 the meridian is vertical there, as membrane theory's support), internal pressure p = 1 MPa on the inner surface, a
-polar opening of radius 5 mm whose edge face (cut along the normal) carries the axial force p pi rho_o^2 that a closed
-crown would transmit. Layup [0/90/0] of 0.2 mm plies (meridian / hoop / meridian), CFRP UD preset. Linear tetrahedra
-(the membrane state needs no bending accuracy), element size 0.4 mm.
+polar opening of radius 5 mm whose edge face (cut along the normal, so its own normal is the meridian) is pulled by
+the uniform stress that carries the closed crown's axial force p pi rho_o^2. Layup [0/90/0] of 0.3 mm plies
+(meridian / hoop / meridian), CFRP UD preset. Quadratic tetrahedra of 0.9 mm (about 60 k unknowns: the cheap end of
+what the three solvers need - a light run).
 
 Membrane theory (Jawad, research_composite_damage.md 8): N_phi = p r2 / 2, N_theta = p r2 (1 - r2 / (2 r1)), r1 the
 meridional radius of curvature, r2 the distance along the normal to the axis; ellipsoid r1 = a^2 b^2 / s^1.5,
 r2 = a^2 / s^0.5, s = a^2 sin^2 phi + b^2 cos^2 phi; torisphere: crown r1 = r2 = R (N = p R / 2), knuckle r1 = r.
 The laminate's ply stresses follow from classical lamination theory: eps = A^-1 N, sigma_k = Qbar_k eps.
 
-DM1  ellipsoid a = 20, b = 10 (2:1 head; inner surface), wall 0.6: at three stations of the meridian (inner radius
-     12, 15, 18 mm, azimuth 45 deg) the FE resultants through the wall against membrane theory:
-     N_phi exactly from statics (the cap's axial equilibrium, any wall thickness: int sigma_phi rho ds = p rho_i^2 /
-     (2 sin phi)) within 1 %; N_theta from the thin-shell formula (mid-surface radii) within 4 % (t / r2 = 0.6 / 20
-     to 0.6 / 28: the thin-shell error is of that order); the 0 deg plies' meridional and the 90 deg ply's hoop stress
-     against CLT within 4 %; the hoop resultant turns compressive towards the equator (a/b = 2 > sqrt 2, research 8).
-DM2  torisphere a = 20, R = 36 (0.9 D), r = 6.8 (0.17 D) (the "ASME 2:1 equivalent" head of research 8): in the crown
-     (inner radius 9 mm) N_phi = N_theta = p R / 2 (2 %, the crown is a sphere) and the ply stresses (CLT, 4 %); in the
-     knuckle (its middle) the hoop resultant is compressive as membrane theory says (bending is strong there: the
-     value is reported, not scored).
-DM3  both domes: the three solvers within 1 % of each other on every compared resultant; the local axes are checked
-     (normal = the profile's normal, hoop around the axis, every element inside its ply's band).
+Two cases. LIGHT (default, about a minute per solver): a = 20 mm, plies 0.3 mm (R / t 22-44), 0.9 mm elements;
+THIN (`python tests/bench_laminate_dome.py thin`, a heavy run: take the shared lock first): every length x 3 except
+the plies, 0.2 mm (R / t 100-180), 1.2 mm elements. The edges' bending (opening, base) dies out over a few
+sqrt(R t): only the thin case has stations clear of it, so membrane theory is scored there and reported in the light
+case.
+DM1  ellipsoidal 2:1 head (inner a, b = a / 2): at three stations of the meridian (azimuth 45 deg) the FE resultants
+     through the wall against membrane theory: the meridional one by the exact axial equilibrium of the cap
+     (int sigma_phi rho ds = p rho_i^2 / (2 sin phi), any wall thickness where no transverse shear is left) within
+     1 %; N_theta from the thin-shell formula (mid-surface radii) within 3 % of N_phi (N_theta itself passes through
+     zero on a 2:1 head); the 0 deg plies' mean meridional stress and the 90 deg ply's hoop stress against CLT within
+     3 % of the meridional ply stress. Both cases: the hoop resultant falls towards the equator (compressive there for
+     a/b = 2 > sqrt 2, research 8).
+DM2  torispherical head a, R = 1.8 a (0.9 D), r = 0.34 a (0.17 D), the "ASME 2:1 equivalent" head of research 8: in
+     the crown N_phi = N_theta = p R / 2 and the ply stresses (CLT), 3 % (thin case); in the knuckle (its middle) the
+     hoop resultant is compressive as membrane theory says (both cases; bending is strong there: the value is
+     reported).
+DM3  both cases: the base reaction equals p pi a^2 / 4 (0.5 %, every solver); the three solvers within 1 % of each
+     other on every compared resultant; the local axes (normal = the profile's normal, hoop around the axis, every
+     element inside its ply's band).
 """
 import math
 import os
@@ -40,8 +48,8 @@ OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_out", "laminate
 MAT = materials.Material("carrier", 1600.0, 135.0, 0.3, 0, 0, 0).to_dict()
 UD = dict(ortho.PRESETS["CFRP UD (T300/epoxy-like)"])
 P = 1.0
-T = 0.6
-LAY = [(0.2, 0.0), (0.2, 90.0), (0.2, 0.0)]
+T = 0.9
+LAY = [(0.3, 0.0), (0.3, 90.0), (0.3, 0.0)]
 RHO_OPEN = 5.0
 ok = True
 
@@ -79,13 +87,14 @@ def make_step(o, path):
     gmsh.finalize()
 
 
-def build(o, tag, size=0.4):
+def build(o, tag, size=None):
+    size = size or CASE["size"]
     os.makedirs(os.path.join(OUT, tag), exist_ok=True)
     step = os.path.join(OUT, tag, "dome.step")
     make_step(o, step)
     geo = {"kind": "file", "path": step, "dims": {}, "scale_to_mm": 1.0}
     tess = mesher.run_mesher(geo, "tess", 1.0, 0.3, os.path.join(OUT, tag, "geometry"))
-    m = mesher.run_mesher(laminate.geometry_with_layup(geo, o, tess.nodes), "mesh", size, 0.4,
+    m = mesher.run_mesher(laminate.geometry_with_layup(geo, o, tess.nodes), "mesh2", size, 0.4,
                           os.path.join(OUT, tag, "mesh"))
 
     def where(test):
@@ -102,16 +111,21 @@ def build(o, tag, size=0.4):
     rest = [int(q) for q in m.faces if int(q) not in faces.values()]
     rho = lambda X: np.hypot(X[:, 0], X[:, 1])  # noqa: E731
     faces["open"] = min(rest, key=lambda q: rho(m.nodes[m.face_nodes([q])]).max())
-    st = model.StructStudy(name=tag, type="static", material=MAT, ortho=o, quadratic=False,
+    # the opening's face is cut along the normal, so its own normal is the meridian: a uniform pull sigma on it
+    # carries the closed crown's axial force p pi rho_i^2 / 4 (quarter): sigma sin(phi) t rho_mid pi / 2
+    Pp, Nn = laminate.dome_profile(o)
+    j = int(np.argmin(np.abs(Pp[:, 0] - RHO_OPEN)))
+    rho_i, sphi = Pp[j, 0], Nn[j, 0]
+    sig_open = P * rho_i ** 2 / (2 * sphi * T * (rho_i + 0.5 * T * sphi))
+    st = model.StructStudy(name=tag, type="static", material=MAT, ortho=o,
                            fixtures=[model.Fixture("fix_x", [faces["x0"]]), model.Fixture("fix_y", [faces["y0"]]),
                                      model.Fixture("fix_z", [faces["z0"]])],
                            loads=[model.Load("pressure", [faces["inner"]], P),
-                                  model.Load("force", [faces["open"]], P * math.pi * RHO_OPEN ** 2 / 4.0,
-                                             [0.0, 0.0, 1.0])])
+                                  model.Load("pressure", [faces["open"]], -sig_open)])
     return st, m, tess, dd
 
 
-def resultants(o, m, disp, rho_i, az=45.0, band=0.45):
+def resultants(o, m, disp, rho_i, az=45.0, band=1.0):
     """Through-the-wall resultants at the station whose inner point has radius rho_i (azimuth az): per ply the mean
     meridional / hoop stress of its nodes near the normal line; returns (N_phi, N_theta, W = int sigma_phi rho ds,
     meridional stress of each ply, hoop stress of each ply, inner point info)."""
@@ -182,66 +196,110 @@ def run_dome(o, tag, stations, which):
         t1 = time.time()
         r = solvers.run(name, st, m, os.path.join(OUT, tag, name))
         got[name] = [resultants(o, m, r.disp, rho) for rho in stations]
+        REACT[(tag, name)] = float(r.reaction[2]) if r.reaction is not None else float("nan")
         print(f"     {name}: {time.time() - t1:.0f} s", flush=True)
     return got, names
 
 
+LIGHT = dict(a=20.0, b=10.0, R=36.0, r=6.8, ply=0.3, size=0.9, open=5.0, st_e=[10.0, 13.0, 16.0], st_c=9.0)
+THIN = dict(a=60.0, b=30.0, R=108.0, r=20.4, ply=0.2, size=1.2, open=12.0, st_e=[30.0, 38.0, 46.0], st_c=25.0)
+CASE = dict(LIGHT)
+REACT = {}
+
+
+def configure(case):
+    global T, LAY, RHO_OPEN
+    CASE.clear()
+    CASE.update(case)
+    t = case["ply"]
+    LAY = [(t, 0.0), (t, 90.0), (t, 0.0)]
+    T = 3 * t
+    RHO_OPEN = case["open"]
+
+
 def main(which=None):
-    which = which or []
-    # DM1 ellipsoid
+    which = list(which or [])
+    thin = "thin" in which
+    which = [w for w in which if w != "thin"]
+    configure(THIN if thin else LIGHT)
+    a, b_, R, r_ = CASE["a"], CASE["b"], CASE["R"], CASE["r"]
+    tag_ = "thin " if thin else ""
+    # membrane theory is scored on the thin case (R / t 100-180: the thin-shell error and the edges' bending far from
+    # the stations); the light case (R / t 22-44) checks equilibrium and the solvers' agreement and reports the
+    # membrane values
+    tol_m = 0.03 if thin else None
+
+    def score(tag, good, text):
+        if tol_m is None:
+            print(f"{tag} (light case, reported) {text}", flush=True)
+        else:
+            check(tag, good, text)
     oe = dict(UD, dir1=[1, 0, 0], dir2=[0, 1, 0], layup=[list(x) for x in LAY], layup_kind="ellipsoid",
-              axis_point=[0, 0, 0], axis_dir=[0, 0, 1], dome={"a": 20.0, "b": 10.0})
-    st_e = [12.0, 15.0, 18.0]
-    got, names = run_dome(oe, "ellipsoid", st_e, which)
+              axis_point=[0, 0, 0], axis_dir=[0, 0, 1], dome={"a": a, "b": b_})
+    st_e = CASE["st_e"]
+    got, names = run_dome(oe, tag_ + "ellipsoid", st_e, which)
     for name, rows in got.items():
+        rz = -REACT[(tag_ + "ellipsoid", name)]
+        rex = P * math.pi * a * a / 4
+        check("DM3", abs(rz - rex) / rex < 5e-3, f"{tag_}ellipsoid {name:10s}: base reaction {rz:.4f} N (p pi a^2 / 4 = "
+              f"{rex:.4f})")
         for rho, (Np, Nt, W, sm, sh, (q, n2)) in zip(st_e, rows):
             Wex = P * q[0] ** 2 / (2 * n2[0])
             mp, mt = membrane(oe, q, n2)
             c0, c90 = clt_plies(mp, mt)
-            e_w, e_t = (W - Wex) / Wex, (Nt - mt) / abs(mt) if abs(mt) > 1e-3 else 0.0
-            e_s0 = max(abs(sm[0] - c0[0]), abs(sm[2] - c0[1])) / max(abs(c0[0]), 1e-9)
-            e_s9 = abs(sh[1] - c90) / max(abs(c90), 1e-9)
-            check("DM1", abs(e_w) < 0.01 and abs(e_t) < 0.04 and e_s0 < 0.04 and e_s9 < 0.04,
-                  f"ellipsoid {name:10s} rho {rho:g}: int s_phi rho ds {W:.4f} (statics {Wex:.4f}, {e_w * 100:+.2f} %), "
-                  f"N_phi {Np:.4f} (membrane {mp:.4f}), N_theta {Nt:.4f} (membrane {mt:.4f}, {e_t * 100:+.2f} %), "
-                  f"0 deg ply s_phi {sm[0]:.2f}/{sm[2]:.2f} (CLT {c0[0]:.2f}/{c0[1]:.2f}), 90 deg ply s_theta "
-                  f"{sh[1]:.2f} (CLT {c90:.2f}) MPa")
+            # hoop and ply stresses: judged on the membrane scale (N_phi; the meridional ply stress of CLT) - N_theta
+            # passes through zero on this head; the two 0 deg plies are averaged (a bending gradient cancels)
+            e_w, e_t = (W - Wex) / Wex, (Nt - mt) / mp
+            e_s0 = abs(0.5 * (sm[0] + sm[2]) - c0[0]) / abs(c0[0])
+            e_s9 = abs(sh[1] - c90) / abs(c0[0])
+            tm = tol_m or 0.0
+            score("DM1", abs(e_w) < 0.01 and abs(e_t) < tm and e_s0 < tm and e_s9 < tm,
+                  f"{tag_}ellipsoid {name:10s} rho {rho:g}: int s_phi rho ds {W:.4f} (statics {Wex:.4f}, "
+                  f"{e_w * 100:+.2f} %), N_phi {Np:.4f} (membrane {mp:.4f}), N_theta {Nt:.4f} (membrane {mt:.4f}, "
+                  f"{e_t * 100:+.2f} % of N_phi), 0 deg plies s_phi {sm[0]:.2f}/{sm[2]:.2f} (CLT {c0[0]:.2f}), "
+                  f"90 deg ply s_theta {sh[1]:.2f} (CLT {c90:.2f}) MPa")
         nt = [row[1] for row in rows]
-        check("DM1", nt[0] > nt[-1], f"ellipsoid {name}: hoop resultant falls towards the equator "
+        check("DM1", nt[0] > nt[-1], f"{tag_}ellipsoid {name}: hoop resultant falls towards the equator "
               f"({', '.join(f'{x:.3f}' for x in nt)} N/mm)")
-    agree("ellipsoid", got)
-    # DM2 torisphere
-    ot = dict(oe, layup_kind="torisphere", dome={"a": 20.0, "R": 36.0, "r": 6.8})
-    zc = -math.sqrt((36 - 6.8) ** 2 - (20 - 6.8) ** 2)
-    beta = math.atan2(20 - 6.8, -zc)
-    rho_k = (20 - 6.8) + 6.8 * math.sin(0.5 * (beta + math.pi / 2))
-    st_t = [9.0, rho_k]
-    got, names = run_dome(ot, "torisphere", st_t, which)
+    agree(tag_ + "ellipsoid", got)
+    ot = dict(oe, layup_kind="torisphere", dome={"a": a, "R": R, "r": r_})
+    zc = -math.sqrt((R - r_) ** 2 - (a - r_) ** 2)
+    beta = math.atan2(a - r_, -zc)
+    rho_k = (a - r_) + r_ * math.sin(0.5 * (beta + math.pi / 2))
+    st_t = [CASE["st_c"], rho_k]
+    got, names = run_dome(ot, tag_ + "torisphere", st_t, which)
     for name, rows in got.items():
+        rz = -REACT[(tag_ + "torisphere", name)]
+        rex = P * math.pi * a * a / 4
+        check("DM3", abs(rz - rex) / rex < 5e-3, f"{tag_}torisphere {name:10s}: base reaction {rz:.4f} N "
+              f"(p pi a^2 / 4 = {rex:.4f})")
         (Np, Nt, W, sm, sh, (q, n2)), kn = rows
-        mc = P * 36.0 / 2 * (1 + 0.5 * T / 36.0)        # mid-surface crown radius
+        mc = P * R / 2 * (1 + 0.5 * T / R)               # mid-surface crown radius
         c0, c90 = clt_plies(mc, mc)
         e1, e2 = (Np - mc) / mc, (Nt - mc) / mc
-        e_s = max(abs(sm[0] - c0[0]) / c0[0], abs(sh[1] - c90) / c90)
-        check("DM2", abs(e1) < 0.02 and abs(e2) < 0.02 and e_s < 0.04,
-              f"torisphere crown {name:10s}: N_phi {Np:.4f}, N_theta {Nt:.4f} (membrane p R / 2 = {mc:.4f}: "
+        e_s = max(abs(0.5 * (sm[0] + sm[2]) - c0[0]) / c0[0], abs(sh[1] - c90) / c90)
+        tm = tol_m or 0.0
+        score("DM2", abs(e1) < tm and abs(e2) < tm and e_s < tm,
+              f"{tag_}torisphere crown {name:10s}: N_phi {Np:.4f}, N_theta {Nt:.4f} (membrane p R / 2 = {mc:.4f}: "
               f"{e1 * 100:+.2f} / {e2 * 100:+.2f} %), ply stresses vs CLT {e_s * 100:.2f} %")
         mp, mt = membrane(ot, kn[5][0], kn[5][1])
-        check("DM2", kn[1] < 0 and mt < 0, f"torisphere knuckle {name:10s}: N_theta {kn[1]:.4f} N/mm (membrane "
+        check("DM2", kn[1] < 0 and mt < 0, f"{tag_}torisphere knuckle {name:10s}: N_theta {kn[1]:.4f} N/mm (membrane "
               f"{mt:.4f}: compressive in both; N_phi {kn[0]:.4f}, membrane {mp:.4f}; bending is strong here)")
-    agree("torisphere", got)
+    agree(tag_ + "torisphere", got)
     print("ALL PASS" if ok else "SOME FAIL")
     return 0 if ok else 1
 
 
 def agree(tag, got):
+    """The solvers' spread on N_phi and N_theta at every station, judged on the station's N_phi (N_theta passes
+    through zero on a 2:1 head)."""
     if len(got) < 3:
         check("DM3", False, f"{tag}: only {list(got)} offered for a dome layup (three expected)")
         return
     vals = np.array([[x for row in rows for x in row[:2]] for rows in got.values()])
-    ref = np.abs(vals).max(0)
-    sp = float(((vals.max(0) - vals.min(0)) / np.maximum(ref, 1e-9)).max())
-    check("DM3", sp < 0.01, f"{tag}: {len(got)} solvers agree on every resultant within {sp * 100:.3f} %")
+    scale = np.repeat(np.abs(vals[:, 0::2]).max(0), 2)
+    sp = float(((vals.max(0) - vals.min(0)) / np.maximum(scale, 1e-9)).max())
+    check("DM3", sp < 0.01, f"{tag}: {len(got)} solvers agree on every resultant within {sp * 100:.3f} % of N_phi")
 
 
 if __name__ == "__main__":

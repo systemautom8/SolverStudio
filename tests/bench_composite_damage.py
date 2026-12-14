@@ -26,8 +26,11 @@ D5  Continuum damage, load control, [0/90]s and [0/45/-45/90]s IM7-8552 with its
     SL 92.3: the matrix cracks long before the fibres fail): the first-ply and the ultimate resultant of both FE
     solvers within 0.5 % of CLT integrated with the same law and the same load steps (exact for uniform stress).
 D6  Open-hole tension, IM7-8552 [90/0/+-45]3s, d = 6 mm, w = 36 mm (Camanho, Maimi, Davila 2007, research 6, 7):
-    measured 438.7 MPa. Continuum damage on the laminate as a membrane (2-D, every ply in every element), both
-    solvers, displacement control: the far-field strength within 15 % of the test and the solvers within 3 %.
+    measured 438.7 MPa. Continuum damage on the laminate as a membrane (2-D, every ply in every element, P1
+    triangles 0.15 mm at the hole, 2 mm far away), both solvers, displacement control (secant iterations to 1e-4,
+    damage to 1e-3; the run stops when the load has fallen below half its peak): the far-field strength within 15 %
+    of the test and the solvers within 3 %. A HEAVY run (minutes per solver): not in the default run - ask for it by
+    name, `python tests/bench_composite_damage.py D6`, with the shared heavy-run lock.
 D7  A 3-D laminate strip under displacement control through the study's own fixtures and Force faces (free edges:
     no exact answer): both solvers agree on the first-ply and the ultimate load (3 %), and the strip study is
     VERIFIED by the app's verdict.
@@ -260,13 +263,16 @@ def d5(which):
 
 
 def clt_cdm_load(L, N, lc, x0, steps, tol=1e-6, maxit=30):
-    """CLT with continuum damage under load control, the FE solvers' stepping (exact for uniform stress)."""
+    """CLT with continuum damage under load control, the FE solvers' stepping (exact for uniform stress): steps of
+    x0 / steps, doubled after each converged one up to 8 x until the first failure, then halved at each failure down
+    to 1e-3 x0."""
     N = np.asarray(N, float)
     n = len(L.t)
     st = clt.CDMState(n, clt.crack_band_r(L.p, np.full(n, lc)))
     x, h = x0, x0 / steps
     e0 = np.linalg.solve(L.A(), N) * x0
-    while h > 1e-3 * x0:
+    h0, halved = h, False
+    while h > 1e-3 * x0 and x < 20 * x0:
         xt = x + h
         e = e0 * xt / x
         good = False
@@ -283,8 +289,11 @@ def clt_cdm_load(L, N, lc, x0, steps, tol=1e-6, maxit=30):
         if good:
             x, e0 = xt, e
             clt.cdm_update(st, L.ply_strains(e0), L.p, lc, commit=True)
+            if not halved:
+                h = min(2 * h, 8 * h0)
         else:
             h *= 0.5
+            halved = True
     return x * float(np.max(N))
 
 
@@ -345,7 +354,8 @@ def d6(which, d=6.0):
     job = {"dim": 2, "mat": p, "method": "cdm", "criterion": "hashin", "lc": 0.0, "plies": [list(x) for x in lay],
            "fix": [{"nodes": left.tolist(), "comps": [0]}, {"nodes": [int(corner)], "comps": [1]}],
            "loads": [], "control": {"kind": "disp", "nodes": right.tolist(), "comp": 0},
-           "probe": {"nodes": right.tolist(), "dir": [1.0, 0.0, 0.0]}, "x_max": u_max, "steps": 60}
+           "probe": {"nodes": right.tolist(), "dir": [1.0, 0.0, 0.0]}, "x_max": u_max, "steps": 60, "drop": 0.5,
+           "tol": 1e-4, "dtol": 1e-3}
     test, paper = 438.7, 430.0
     res = {}
     for name in solver_names(which):
@@ -378,10 +388,11 @@ def d7(which):
         hit = [int(q) for q in m.faces if test(m.nodes[m.face_nodes([q])])]
         assert len(hit) == 1, hit
         return hit[0]
-    x0 = face(lambda P: np.allclose(P[:, 0], 0))
-    x1 = face(lambda P: np.allclose(P[:, 0], 12))
-    y0 = face(lambda P: np.allclose(P[:, 1], 0))
-    z0 = face(lambda P: np.allclose(P[:, 2], 0))
+    lo, hi = m.nodes.min(0), m.nodes.max(0)
+    x0 = face(lambda P: np.allclose(P[:, 0], lo[0]))
+    x1 = face(lambda P: np.allclose(P[:, 0], hi[0]))
+    y0 = face(lambda P: np.allclose(P[:, 1], lo[1]))
+    z0 = face(lambda P: np.allclose(P[:, 2], lo[2]))
     st = model.StructStudy(name="strip", type="composite_damage", material=MAT, ortho=o,
                            fixtures=[model.Fixture("fix_x", [x0]), model.Fixture("fix_y", [y0]),
                                      model.Fixture("fix_z", [z0])],
@@ -411,7 +422,9 @@ def main(which=None):
     for tag, fn in (("D1", lambda: d1()), ("D2", lambda: d2(names)), ("D3", lambda: d3(names)),
                     ("D4", lambda: d4(names)), ("D5", lambda: d5(names)), ("D6", lambda: d6(names)),
                     ("D7", lambda: d7(names))):
-        if not parts or tag in parts:
+        # D6 (open-hole tension) is a heavy run (several minutes per solver as the damage spreads): only when asked
+        # for by name - `python tests/bench_composite_damage.py D6`, with the shared heavy-run lock taken first
+        if tag in parts or not parts and tag != "D6":
             fn()
     print(f"({time.time() - t0:.0f} s)")
     print("ALL PASS" if ok else "SOME FAIL")

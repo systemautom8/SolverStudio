@@ -15,8 +15,9 @@ ply's own rotated stiffness for its elements:
 Stresses are recovered ply by ply (they jump at the interfaces: averaging across an interface would be wrong).
 
 Shapes: flat plies (one stacking direction), plies wound on a cylinder (layup_kind "cylinder") and plies laid on a
-sphere - domes, spherical shells (layup_kind "sphere"). Limits: perfectly bonded, linear elastic; no delamination, no
-progressive failure; other doubly curved shapes (ellipsoidal or torispherical domes) are not covered. The sum of the
+sphere - domes, spherical shells (layup_kind "sphere") - and plies laid on ellipsoidal and torispherical domes
+(layup_kind "ellipsoid" / "torisphere", B16: stacked along the normal of the dome's inner surface). Limits: perfectly
+bonded, linear elastic; no delamination (progressive ply damage: composite_damage.py). The sum of the
 ply thicknesses must equal the part's thickness.
 """
 from __future__ import annotations
@@ -462,7 +463,7 @@ def failure_index(mesh, disp, o) -> np.ndarray:
 def describe(o) -> str:
     p = plies(o)
     return ("[" + " / ".join(f"{a:g}" for _t, a in p) + f"], {len(p)} plies, {sum(t for t, _a in p):.4g} mm"
-            + (f", on an {o['layup_kind'].replace('ellipsoid', 'ellipsoidal').replace('torisphere', 'torispherical')} "
-               "dome (angles from the meridian)" if is_dome(o) else
+            + ({"ellipsoid": ", on an ellipsoidal dome", "torisphere": ", on a torispherical dome"}.get(
+                o.get("layup_kind"), "") + " (angles from the meridian)" if is_dome(o) else
                ", on a sphere (angles from the meridian)" if is_sphere(o) else
                ", wound on a cylinder (angles from the axis)" if is_cyl(o) else ""))

@@ -170,8 +170,8 @@ def main():
         wd.setValue(v)
     d.strain_ctl.setChecked(True)
     d.lc.setValue(0.5)
-    d.xmax.setValue(0.16)
-    d.steps.setValue(300)
+    d.xmax.setValue(0.03)                       # past the peak (strain 0.0136) and well into the softening
+    d.steps.setValue(120)
     d.apply()
     check("G3 energies preset", abs(st3.damage["Gft"] - 81.5) < 1e-9 and st3.damage["coupon_ctrl"] == 0)
     ws3._changed()
@@ -190,7 +190,9 @@ def main():
     p.dome_w["a"].setValue(20.0)
     p.dome_w["b"].setValue(10.0)
     p.layup.setPlainText("0.2 0\n0.2 90\n0.2 0")
-    check("G4 dome read-out", "ellipsoidal dome" in p.layup_info.text(), p.layup_info.text()[:200])
+    # the block is no dome: the read-out names the layup or says the part is off the dome's inner surface
+    check("G4 dome read-out", "ellipsoidal dome" in p.layup_info.text() or "Dome layup" in p.layup_info.text(),
+          p.layup_info.text()[:200])
     check("G4 only the dome's own dimensions are editable", p.dome_w["b"].isEnabled() and not p.dome_w["R"].isEnabled())
     p.lkind.setCurrentIndex(p.lkind.findData("torisphere"))
     p.dome_w["R"].setValue(10.0)

@@ -309,8 +309,16 @@ def run(name, study, mesh, workdir, log=None):
                               for k in range(len(laminate.plies(study.ortho)))]
     r.cdamage = cd
     r.notes = [str(x) for x in z["notes"]]
-    if not bool(z["converged"]):
-        r.notes.append("Some increments did not converge (secant iterations): the curve after them is approximate.")
+    bad = np.asarray(z["bad"], float) if "bad" in z else np.zeros(0)
+    x_pk = float(np.asarray(z["peak"])[0])
+    if len(bad) and np.any(np.abs(bad) <= abs(x_pk) * (1 + 1e-12)):
+        # an increment up to the ultimate load did not converge: the ultimate is not a solution (verdict: unconverged)
+        r.coupling = {"converged": False, "message": f"{int((np.abs(bad) <= abs(x_pk)).sum())} increment(s) up to "
+                      "the ultimate load did not converge (secant iterations)"}
+        r.notes.append(r.coupling["message"] + ".")
+    elif len(bad):
+        r.notes.append(f"{len(bad)} increment(s) after the ultimate load did not converge (secant iterations): the "
+                       "curve past the peak is approximate there; the first-ply and ultimate values are not affected.")
     r.seconds = time.time() - t0
     return r
 

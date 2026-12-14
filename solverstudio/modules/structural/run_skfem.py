@@ -833,16 +833,27 @@ def main(job_path):
         if st.ortho.get("layup") and laminate_is_dome(st.ortho):
             # laid on a dome (B16): one global stiffness tensor per element (normal, hoop and meridian at its
             # centroid - as CalculiX's *DISTRIBUTION)
+            # The element matrices are formed directly, K_e = sum_q B^T C_e B w |J|, from scikit-fem's basis-function
+            # gradients and quadrature (a per-element tensor through a BilinearForm took minutes on 60 k elements).
+            import scipy.sparse as _sps
             from . import laminate
             Ce = laminate.element_tensors(mesh, st.ortho)                        # (M, 3, 3, 3, 3), global
-            nq_ = np.asarray(b.global_coordinates().value).shape[2]
-            Cq = np.ascontiguousarray(np.broadcast_to(np.moveaxis(Ce, 0, -1)[..., None],
-                                                      Ce.shape[1:] + (Ce.shape[0], nq_)))
-
-            @fe.BilinearForm
-            def aniso_d(u, v, w):
-                return np.einsum("ijklen,klen,ijen->en", Cq, sym_grad(u), sym_grad(v), optimize=True)
-            K = aniso_d.assemble(b)
+            vo = [(0, 0), (1, 1), (2, 2), (1, 2), (0, 2), (0, 1)]
+            C6 = np.empty((len(Ce), 6, 6))
+            for a_, (i_, j_) in enumerate(vo):
+                for b_, (k_, l_) in enumerate(vo):
+                    C6[:, a_, b_] = Ce[:, i_, j_, k_, l_]
+            cols = []
+            for phi in b.basis:
+                G = np.asarray(phi[0].grad)                                      # (3, 3, nel, nq)
+                cols.append(np.stack([G[0, 0], G[1, 1], G[2, 2], G[1, 2] + G[2, 1], G[0, 2] + G[2, 0],
+                                      G[0, 1] + G[1, 0]], axis=-1))
+            Bm = np.stack(cols, axis=-1)                                         # (nel, nq, 6, nloc)
+            Ke = np.einsum("eqai,eab,eqbj,eq->eij", Bm, C6, Bm, np.asarray(b.dx), optimize=True)
+            ed = np.asarray(b.element_dofs)
+            nloc = ed.shape[0]
+            K = _sps.coo_matrix((Ke.ravel(), (np.repeat(ed.T, nloc, axis=1).ravel(), np.tile(ed.T, (1, nloc)).ravel())),
+                                shape=(b.N, b.N)).tocsr()
         elif st.ortho.get("layup") and st.ortho.get("layup_kind") in ("cylinder", "sphere"):
             # plies wound on a cylinder: the stiffness differs from element to element (it follows the hoop
             # direction) - passed to the form as one piecewise-constant field per tensor component

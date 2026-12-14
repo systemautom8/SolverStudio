@@ -295,15 +295,41 @@ def cdm_update(state, e, p, Lc, commit=False):
         dn = dfn * (dl - d0) / (np.maximum(dl, 1e-300) * np.maximum(dfn - d0, 1e-300))
     dn = np.where(on & (dl > d0), np.where(snap | (dl >= dfn), D_MAX, dn), 0.0)
     d = np.clip(np.maximum(state.d, dn), 0.0, D_MAX)
+    # a point whose fibres have failed completely is removed (Abaqus/Explicit's rule, research 2: failure when a fibre
+    # mode reaches d_max): all its modes at D_MAX - otherwise the effective transverse stress of a ply with no fibre
+    # stiffness left keeps growing with the strain and starts a meaningless matrix mode
+    gone = (d[:, 0] >= D_MAX) | (d[:, 1] >= D_MAX)
+    d[gone] = D_MAX
     if commit:
         state.d, state.d0, state.df, state.snap = d, d0, dfn, snap
     return d
 
 
+def active_v(d4, s_hat):
+    """active() for arrays: (df, dm, ds) each (n,) from d4 (n, 4) and s_hat (n, 3)."""
+    d4 = np.asarray(d4, float)
+    df = np.where(s_hat[:, 0] >= 0, d4[:, 0], d4[:, 1])
+    dm = np.where(s_hat[:, 1] >= 0, d4[:, 2], d4[:, 3])
+    ds = np.minimum(1.0 - np.prod(1.0 - d4, axis=1), D_MAX)
+    return df, dm, ds
+
+
 def ply_Q(p, d4, s_hat) -> np.ndarray:
     """(n, 3, 3) damaged plane-stress stiffness of n plies (material axes) for mode damages d4 (n, 4) and effective
-    stresses s_hat (n, 3)."""
-    return np.array([damaged_Q(p, active(d, s)) for d, s in zip(d4, s_hat)])
+    stresses s_hat (n, 3): the inverse of the MLT compliance, in closed form (research 2:
+    C_d = 1/D [[(1-df) E1, (1-df)(1-dm) nu21 E1, 0], [., (1-dm) E2, 0], [0, 0, D (1-ds) G12]],
+    D = 1 - (1-df)(1-dm) nu12 nu21)."""
+    df, dm, ds = active_v(d4, np.asarray(s_hat, float))
+    E1, E2, n12, G = p["E1"], p["E2"], p["nu12"], p["G12"]
+    n21 = n12 * E2 / E1
+    a, b = 1.0 - df, 1.0 - dm
+    D = 1.0 - a * b * n12 * n21
+    out = np.zeros((len(df), 3, 3))
+    out[:, 0, 0] = a * E1 / D
+    out[:, 1, 1] = b * E2 / D
+    out[:, 0, 1] = out[:, 1, 0] = a * b * n21 * E1 / D
+    out[:, 2, 2] = (1.0 - ds) * G
+    return out
 
 
 # ------------------------------------------------------------------------------------------ laminate analyses
