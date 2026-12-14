@@ -375,6 +375,11 @@ def write_inp(st, mesh, path):
                 ["*NODE FILE", "U", "*EL FILE", "S", "*CONTACT FILE", "CDIS, CSTR"]
         elif st.type == "nonlinear":
             n = max(int(st.increments), 1)
+            if st.plastic and st.nlgeom and not st.hyper:
+                # plasticity with large deflection: CalculiX's integration depends on the increment size - 20 steps
+                # left the exact bar 1.5 % short, 400 gave -0.8 % (bench_nl_plastic_large P1; FEniCSx's exponential
+                # map is exact at any step) - at least 400 here (2026-12-14)
+                n = max(n, 400)
             step = [f"*STEP{', NLGEOM' if st.nlgeom or st.hyper else ''}, INC=10000", "*STATIC",
                     f"{1.0 / n:.9e}, 1.0, {1e-6:.1e}, {1.0 / n:.9e}"]
             prints = ["*NODE PRINT, NSET=NALL", "U"] + (["*NODE PRINT, NSET=FALL", "RF"] if st.fixtures else []) + \

@@ -74,7 +74,7 @@ def main():
         print("RUN FAILED", msgs)
         os._exit(1)
     status, names, rows, worst = ws.verdict
-    check("verdict", status == "verified" and set(names) == {"CalculiX", "FEniCSx"},
+    check("verdict", status == "verified" and {n.split()[0] for n in names} == {"CalculiX", "FEniCSx"},
           f"{status} on {names}, largest difference {worst * 100:.3f} %")
     tau, lam, a, sig = p1_exact(FORCE_GUI, 100.0, 200000.0, 0.3, 250.0, 200000.0 * 2000.0 / 198000.0)
     tip = ws.mesh.face_nodes([f([0, 0, 40])])
