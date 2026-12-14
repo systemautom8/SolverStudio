@@ -25,6 +25,26 @@ import time
 import numpy as np
 
 
+
+def _free_bytes():
+    """Free physical memory in bytes (Windows: GlobalMemoryStatusEx; None elsewhere or on failure)."""
+    try:
+        import ctypes
+
+        class _MS(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+        ms = _MS()
+        ms.dwLength = ctypes.sizeof(_MS)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+            return float(ms.ullAvailPhys)
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
 def _setup():
     here = os.path.dirname(os.path.abspath(__file__))
     for d in (here, os.path.join(os.path.dirname(here), "structural")):
@@ -201,6 +221,14 @@ def main(job_path):
             say(f"  CG {len(b)} unknowns: {n_it[0]} iterations, {time.time() - t1:.1f} s (residual {res:.1e})")
             return y
         say(f"  CG did not converge ({n_it[0]} iterations, residual {res:.1e}): sparse LU")
+        # the LU's fill grows ~ N^1.5 (79 M entries for 53 k unknowns, measured): a big mesh would page the whole PC
+        # (TEAM 13, ~650 k unknowns, took 13.7 GB and left 0.3 GB free, 2026-12-14) - refuse it in plain words first
+        need = 24.0 * 6.5 * float(len(b)) ** 1.5
+        have = _free_bytes()
+        if have is not None and need > 0.6 * have:
+            raise SystemExit(f"FEniCSx: CG did not converge ({n_it[0]} iterations) and a direct solve of "
+                             f"{len(b):,} unknowns needs about {need / 1e9:.0f} GB of memory ({have / 1e9:.1f} GB "
+                             "free) - use a coarser mesh (no result from FEniCSx: the study is not cross-checked)")
         Ar = (A + eps * M)[free][:, free].tocsc()
         lu = spla.splu(Ar, permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.0, options=dict(SymmetricMode=True))
         y = lu.solve(b)
