@@ -22,6 +22,7 @@ S13 the hex mesher falls back to subdivided bricks when a six-faced body is not 
     prism crashed the run).
 S14 an assembly of three blocks with a split (contact / free) interface: the bonded neighbour is not torn along the
     shared edge and every interface triangle lies on its own body's tetrahedra.
+S15 a battery that starts at or below its cut-off voltage gets a plain reason (not a PyBaMM TypeError).
 """
 import glob
 import os
@@ -339,6 +340,15 @@ def s14():
     shutil.rmtree(d, ignore_errors=True)
 
 
+def s15():
+    from solverstudio.modules.systems import domains as D
+    p = dict(D.defaults("battery"), SOC0=2.0, V_cut=3.6)
+    st, res, _rows = D.run("battery", p)
+    errs = [r.get("error", "") for r in res]
+    check("S15 a cell that starts below its cut-off: a plain reason from every solver, the run 'error'",
+          st == "error" and errs and all("cut-off voltage" in e for e in errs), f"{st}: {errs[0][:90] if errs else ''}")
+
+
 if __name__ == "__main__":
     s1()
     s2()
@@ -354,5 +364,6 @@ if __name__ == "__main__":
     s12()
     s13()
     s14()
+    s15()
     print("ALL PASS" if ok else "SOME FAIL")
     sys.exit(0 if ok else 1)

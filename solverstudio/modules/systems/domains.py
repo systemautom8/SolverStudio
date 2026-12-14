@@ -151,6 +151,12 @@ def _pybamm(p, model_name):
     sim = pybamm.Simulation(model, parameter_values=pv, experiment=exp)
     # the initial state of charge sets the starting electrode concentrations (PyBaMM, from the cell's OCV data)
     sol = sim.solve(initial_soc=float(p.get("SOC0", 100.0)) / 100.0)
+    if sol is None or type(sol).__name__ == "EmptySolution" or not hasattr(sol, "__getitem__"):
+        # PyBaMM skips a discharge that cannot start: the cell is already at or below the cut-off (found 2026-12-13:
+        # this ended in "TypeError: 'EmptySolution' object is not subscriptable")
+        raise ValueError(f"At {float(p.get('SOC0', 100.0)):g} % initial charge the cell is already at or below the "
+                         f"cut-off voltage of {p['V_cut']:g} V under a {p['C_rate']:g}C load - raise the initial charge "
+                         "or lower the cut-off voltage.")
     t = sol["Time [h]"].entries
     V = sol["Voltage [V]"].entries
     Q = sol["Discharge capacity [A.h]"].entries

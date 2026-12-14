@@ -1455,5 +1455,6 @@ review of the sweep's own changes:
 * Hex meshes: every curved 27-node element is checked for a positive scaled Jacobian (gmsh minSJ); a folded one
   refuses the mesh with a plain reason instead of giving wrong stiffness.
 * Known limits left as they are: STL files have their flat faces split into patches by the surface classifier
-  (changing it would renumber faces in saved studies); a battery's
-  cut-off voltage is not pre-checked against the initial charge.
+  (changing it would renumber faces in saved studies).
+* Battery: a cell that starts at or below its cut-off voltage now gets that reason in words (it was a PyBaMM
+  TypeError).
