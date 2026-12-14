@@ -86,8 +86,7 @@ def main(job_path):
     ncell = msh.topology.index_map(tdim).size_local
     oci = np.asarray(msh.topology.original_cell_index)[:ncell]          # dolfinx cell -> row of T4
     igi = np.asarray(msh.geometry.input_global_indices)                  # geometry node -> input node
-    gdm = np.asarray(msh.geometry.dofmaps(0) if callable(getattr(msh.geometry, "dofmaps", None))
-                     else msh.geometry.dofmap)
+    gdm = np.asarray(msh.geometry.dofmaps[0] if hasattr(msh.geometry, "dofmaps") else msh.geometry.dofmap)
     V = fem.functionspace(msh, ("Lagrange", 1))
     vdm = np.asarray(V.dofmap.list)
     ndof = V.dofmap.index_map.size_local

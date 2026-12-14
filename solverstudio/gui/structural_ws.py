@@ -324,6 +324,10 @@ class SolverPanel(Panel):
             from ..modules.structural import vibroacoustic as _va
             avail = _va.available()
             listed = [(n, ("vibroacoustic",)) for n in _va.SOLVERS]
+        if st.type == "manufacturing":                 # its own pair (modules/manufacturing/process.py)
+            from ..modules.manufacturing import process as _mp
+            avail = _mp.available()
+            listed = [(n, ("manufacturing",)) for n in _mp.SOLVERS]
         for name, types in listed:
             if st.type not in types:
                 continue
@@ -4323,6 +4327,11 @@ class StructResultsPanel(QWidget):
                 if ws.results[0].mfg.get("process") == "casting":
                     self.field.addItem("Solidification time [s] (0 = mould / never molten)", "mfg_ts")
                 self.field.addItem("Peak temperature [°C]", "mfg_tp")
+                if ws.results[0].mfg.get("mech_solver") and ws.results[0].disp is not None:
+                    self.field.addItem("Residual von Mises stress [MPa] (the solver's own, plasticity included)",
+                                       "mfg_vm")
+                    self.field.addItem("Distortion [mm]", "mfg_u")
+                    self.field.addItem("Equivalent plastic strain", "mfg_pe")
         f.addRow("Result", self.field)
         self.scale = QSlider(Qt.Horizontal)
         self.scale.setRange(0, 100)
@@ -4991,6 +5000,16 @@ class StructResultsPanel(QWidget):
             else:
                 vals = np.asarray(mm_.get("Tpeak", np.zeros(len(P))), float)
                 label, unit = "Peak temperature", "°C"
+        elif key in ("mfg_vm", "mfg_u", "mfg_pe"):
+            ud = np.asarray(r.disp if r.disp is not None else np.zeros((len(P), 3)), float)
+            umax = float(np.abs(ud).max()) or 1.0
+            grid.point_data["Displacement"] = ud * (self.scale.value() / 100 * 0.08 * bb / umax)
+            if key == "mfg_vm":
+                vals, label, unit = np.asarray(r.vm, float), "Residual von Mises stress", "MPa"
+            elif key == "mfg_pe":
+                vals, label, unit = np.asarray(r.peeq, float), "Equivalent plastic strain", "-"
+            else:
+                vals, label, unit = np.linalg.norm(ud, axis=1), "Distortion", "mm"
         elif key == "volt":
             vals = r.volt
             label, unit = "Electric potential", "V"

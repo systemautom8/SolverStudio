@@ -1,0 +1,224 @@
+"""scikit-fem thermo-elastic-plastic stage of the Manufacturing study (SolverStudio's own; the other is CalculiX,
+mech_calculix.py).
+
+    python -m solverstudio.modules.manufacturing.mech_skfem job.json
+
+Small strain, quadratic tetrahedra (P2 on the corner mesh, mid-side values from the edge dofs), the temperature
+history of the thermal stage as the load (one load step per saved temperature frame), thermal strain alpha (T - T_ref),
+J2 plasticity with linear isotropic hardening (yield sy + H ep), properties per element (each body its own material,
+temperature-independent). Per quadrature point the radial return; equilibrium by Newton's method with the consistent
+tangent  K 1x1 + 2 G theta 1_dev - 2 G theta_bar N x N,  theta = 1 - 3 G dep / q_trial, theta_bar = 3 G / (3 G + H)
+- (1 - theta). Element birth (additive manufacturing): an element joins at its activation time strain-free at the
+temperature it has then (its strain and temperature at birth are its references); before that it has 1e-6 of its
+stiffness. Outputs: the displacement (distortion) and von Mises stress at the end (residual), the equivalent plastic
+strain, the displacement at every frame.
+"""
+from __future__ import annotations
+
+import json
+import sys
+import time
+
+import numpy as np
+
+
+def solve(job):
+    import scipy.sparse.linalg as spla
+    import skfem as fe
+    from ...core.mesher import TET10_EDGES
+    t_start = time.time()
+    z = np.load(job["npz"])
+    P = np.asarray(z["X"], float)
+    tets = np.asarray(z["tets"], np.int64)
+    frames = np.asarray(z["frames"], float)            # (K, N) temperatures
+    times = np.asarray(z["times"], float)
+    E, nu, al, sy, H = (np.asarray(z[k], float) for k in ("E", "nu", "alpha", "sy", "H"))
+    t_on = np.asarray(z["t_on"], float)
+    T_ref = float(job["T_ref"])
+    corners = np.unique(tets[:, :4].ravel())
+    cmap = -np.ones(len(P), np.int64)
+    cmap[corners] = np.arange(len(corners))
+    m = fe.MeshTet(P[corners].T.copy(), cmap[tets[:, :4]].T.copy())
+    # (element order of m = tets order; scikit-fem keeps the given t, only orients it)
+    b = fe.Basis(m, fe.ElementVector(fe.ElementTetP2()))
+    bs = b.with_element(fe.ElementTetP2())
+    ekey = {tuple(sorted(e)): i for i, e in enumerate(m.edges.T)}
+    mids = []
+    if tets.shape[1] == 10:
+        for k, (a, c) in enumerate(TET10_EDGES):
+            for ca, cb, mn in zip(cmap[tets[:, a]], cmap[tets[:, c]], tets[:, 4 + k]):
+                mids.append((mn, ekey[tuple(sorted((ca, cb)))]))
+    mids = np.unique(np.array(mids, np.int64).reshape(-1, 2), axis=0)
+
+    def node_dofs(basis, comp):
+        """dof of every mesh node for component comp (-1 where none)."""
+        out = -np.ones(len(P), np.int64)
+        out[corners] = basis.nodal_dofs[comp][np.arange(len(corners))]
+        if len(mids):
+            out[mids[:, 0]] = basis.edge_dofs[comp][mids[:, 1]]
+        return out
+    ndv = [node_dofs(b, c) for c in range(3)]
+    nds = node_dofs(bs, 0)
+
+    def to_nodes(x):
+        return np.stack([x[ndv[c]] for c in range(3)], axis=1)
+
+    def scal(Tn):
+        x = np.zeros(bs.N)
+        x[nds] = Tn
+        return np.asarray(bs.interpolate(x)).reshape(b.nelems, -1)
+    nel, nq = b.nelems, len(b.W)
+    lam = E * nu / ((1 + nu) * (1 - 2 * nu))
+    mu = E / (2 * (1 + nu))
+    G0 = np.repeat(mu[:, None], nq, axis=1)
+    K0 = np.repeat((lam + 2 * mu / 3)[:, None], nq, axis=1)
+    alq = np.repeat(al[:, None], nq, axis=1)
+    syq = np.repeat(sy[:, None], nq, axis=1)
+    Hq = np.repeat(H[:, None], nq, axis=1)
+    E3 = np.eye(3)[:, :, None, None]
+    # fixtures
+    D = []
+    for fx in job.get("fixtures", []):
+        ids = np.asarray(fx["nodes"], np.int64)
+        comps = {"fixed": (0, 1, 2), "fix_x": (0,), "fix_y": (1,), "fix_z": (2,)}.get(fx["kind"], tuple(fx.get("comps", ())))
+        for c in comps:
+            D.append(ndv[c][ids])
+    D = np.unique(np.concatenate(D)) if D else np.array([], np.int64)
+    I = b.complement_dofs(D)
+
+    # every element's 30 basis functions: their symmetric gradients at the quadrature points, kept (the tangent and
+    # the internal forces are then two einsum contractions - scikit-fem's form kernels took 14 s per tangent here)
+    import scipy.sparse as sps
+    EPS = np.stack([0.5 * (np.asarray(f[0].grad) + np.swapaxes(np.asarray(f[0].grad), 0, 1)) for f in b.basis])
+    TR = EPS[:, 0, 0] + EPS[:, 1, 1] + EPS[:, 2, 2]                   # (30, nel, nq)
+    dX = np.asarray(b.dx)                                           # (nel, nq) quadrature weight x |J|
+    edofs = np.asarray(b.element_dofs)                              # (30, nel)
+    rows = np.repeat(edofs[:, None, :], edofs.shape[0], axis=1)
+    cols = np.repeat(edofs[None, :, :], edofs.shape[0], axis=0)
+
+    def tangent_assemble(Kb, G, th, tb, N):
+        """K 1x1 + 2 G theta 1_dev - 2 G theta_bar N x N, assembled from the kept basis strains."""
+        w1 = 2.0 * G * th * dX
+        Ke = np.einsum("aijeq,eq,bijeq->eab", EPS, w1, EPS, optimize=True)
+        Ke += np.einsum("aeq,eq,beq->eab", TR, (Kb - w1 / dX / 3.0) * dX, TR, optimize=True)
+        NE = np.einsum("ijeq,aijeq->aeq", N, EPS, optimize=True)
+        Ke -= np.einsum("aeq,eq,beq->eab", NE, 2.0 * G * tb * dX, NE, optimize=True)
+        return sps.csr_matrix((np.transpose(Ke, (1, 2, 0)).ravel(), (rows.ravel(), cols.ravel())),
+                              shape=(b.N, b.N))
+
+    def fint_assemble(sig):
+        fe_ = np.einsum("ijeq,aijeq,eq->ae", sig, EPS, dX, optimize=True)
+        out = np.zeros(b.N)
+        np.add.at(out, edofs.ravel(), fe_.ravel())
+        return out
+
+    def strain(u):
+        return np.einsum("aijeq,ae->ijeq", EPS, u[edofs], optimize=True)
+
+    ep = np.zeros((3, 3, nel, nq))
+    eq = np.zeros((nel, nq))
+    e_birth = np.zeros((3, 3, nel, nq))
+    T_birth = np.full((nel, nq), T_ref)
+    alive = t_on < 0.0
+    u = np.zeros(b.N)
+
+    def local(eps, Tq, stiff):
+        G, Kb = G0 * stiff, K0 * stiff
+        ee = eps - e_birth - ep - E3 * (alq * (Tq - T_birth))
+        tr = ee[0, 0] + ee[1, 1] + ee[2, 2]
+        s_tr = 2.0 * G * (ee - E3 * (tr / 3.0))
+        q_tr = np.sqrt(1.5 * np.einsum("ijen,ijen->en", s_tr, s_tr))
+        yld = syq + Hq * eq
+        f = q_tr - yld
+        pl = (f > 0) & (stiff > 0.5)
+        dep = np.where(pl, f / (3 * G + Hq), 0.0)
+        safe = np.maximum(q_tr, 1e-300)
+        theta = np.where(pl, 1.0 - 3 * G * dep / safe, 1.0)
+        tbar = np.where(pl, 3 * G / (3 * G + Hq) - (1.0 - theta), 0.0)
+        N = s_tr / np.sqrt(np.maximum(np.einsum("ijen,ijen->en", s_tr, s_tr), 1e-300))
+        sig = s_tr * theta + E3 * (Kb * tr)
+        dpl = N * np.sqrt(1.5) * dep                         # plastic strain increment (3/2) dep s / q
+        return sig, dep, dpl, theta, tbar, N, G, Kb
+
+    out_u, n_newton, n_fact, lu_prev = [np.zeros((len(P), 3))], 0, 0, None
+    for k in range(1, len(times)):
+        Tq = scal(frames[k])
+        born = (~alive) & (t_on < times[k] - 1e-12)
+        if born.any():
+            # strain-free birth: the current strain and temperature become the element's references
+            e_now = strain(u)
+            e_birth[:, :, born] = e_now[:, :, born]
+            T_birth[born] = Tq[born]
+            alive |= born
+        stiff = np.where(alive, 1.0, 1e-6)[:, None] * np.ones((1, nq))
+        u_it = u.copy()
+        ok = False
+        ref = None
+        lu = lu_prev if (lu_prev is not None and not born.any()) else None    # elastic steps: 1 solve
+        for it in range(60):
+            sig, dep, dpl, th, tb, N, G, Kb = local(strain(u_it), Tq, stiff)
+            r = -fint_assemble(sig)
+            rn = float(np.linalg.norm(r[I]))
+            if ref is None:
+                ref = max(rn, float(np.linalg.norm(fint_assemble(np.abs(sig))[I])) * 1e-3, 1e-12)
+            if it % 5 == 0 and it:
+                print(f"    step {k} iteration {it}: residual {rn:.3e} (reference {ref:.3e})", flush=True)
+            if rn <= 1e-9 * ref or rn < 1e-10:
+                ok = True
+                break
+            if lu is None or it >= 1:                     # full Newton (consistent tangent every iteration)
+                Kt = tangent_assemble(Kb, G, th, tb, N)
+                lu = spla.splu(Kt[I][:, I].tocsc())
+                n_fact += 1
+            du = lu.solve(r[I])
+            # backtracking line search on the residual norm (large thermal increments at the weld: plain Newton
+            # can cycle between elastic and plastic states)
+            a_ = 1.0
+            for _ls in range(8):
+                u_try = u_it.copy()
+                u_try[I] += a_ * du
+                r_try = -fint_assemble(local(strain(u_try), Tq, stiff)[0])
+                if float(np.linalg.norm(r_try[I])) < (1.0 - 1e-4 * a_) * rn:
+                    break
+                a_ *= 0.5
+            u_it = u_try
+            n_newton += 1
+            if float(np.max(np.abs(a_ * du))) < 1e-12 * max(float(np.max(np.abs(u_it))), 1e-9):
+                sig, dep, dpl, th, tb, N, G, Kb = local(strain(u_it), Tq, stiff)
+                ok = True
+                break
+        if not ok:
+            raise SystemExit(f"scikit-fem plasticity: no convergence in load step {k} (residual {rn:.3e})")
+        lu_prev = lu
+        u = u_it
+        ep = ep + dpl
+        eq = eq + dep
+        out_u.append(to_nodes(u))
+        if k % max(len(times) // 10, 1) == 0:
+            print(f"  step {k} / {len(times) - 1}: {n_newton} Newton iterations, {time.time() - t_start:.1f} s",
+                  flush=True)
+
+    @fe.LinearForm
+    def proj(v, w):
+        return w["g"] * v
+
+    @fe.LinearForm
+    def one(v, w):
+        return v
+    msum = one.assemble(bs)
+    q = np.sqrt(1.5 * np.einsum("ijen,ijen->en", *(2 * [sig - E3 * ((sig[0, 0] + sig[1, 1] + sig[2, 2]) / 3)])))
+    vm = proj.assemble(bs, g=q) / msum
+    pe = proj.assemble(bs, g=eq) / msum
+    sn = np.zeros((len(P), 6))
+    for j, (a, c) in enumerate(((0, 0), (1, 1), (2, 2), (0, 1), (1, 2), (2, 0))):
+        sn[:, j] = (proj.assemble(bs, g=sig[a, c]) / msum)[nds]
+    note = (f"scikit-fem J2 thermo-plastic (P2): {len(times) - 1} load steps, {n_newton} Newton iterations, "
+            f"{n_fact} factorisations")
+    print(note, flush=True)
+    np.savez_compressed(job["out"], solver="scikit-fem", disp=out_u[-1], frames=np.array(out_u), vm=vm[nds],
+                        peeq=pe[nds], stress=sn, notes=np.array([note]), seconds=time.time() - t_start)
+
+
+if __name__ == "__main__":
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        solve(json.load(fh))

@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import numpy as np
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QComboBox, QLabel, QLineEdit, QListWidget, QListWidgetItem
+from PySide6.QtWidgets import QCheckBox, QComboBox, QLabel, QLineEdit, QListWidget, QListWidgetItem
 
 from impactstudio.gui.panels import Panel, dspin
-from ..core import materials
 from ..modules.manufacturing import process as mp
 
 HELP = {
@@ -118,6 +117,13 @@ class ProcessPanel(Panel):
         a.addRow("Time per layer", self.layer_t)
         a.addRow("Deposition temperature", self.t_dep)
         a.addRow("Build direction", self.bdir)
+        r = self.group("Residual stress and distortion")
+        self.g_mech = r.parentWidget()
+        self.mech = QCheckBox("Solve residual stress and distortion (thermo-elastic-plastic; needs Fixtures)")
+        self.mech.setChecked(bool(c["mech"]))
+        self.mech_steps = dspin(int(c["mech_steps"]), 2, 2000, 0, "load steps", 10)
+        r.addRow(self.mech)
+        r.addRow("Load steps (temperature frames)", self.mech_steps)
         p = self.group("Probes (cooling curves / thermal cycles)")
         self.probes = QLineEdit(_pts_text(c["probes"]))
         self.probes.setPlaceholderText("x, y, z; x, y, z  (mm)")
@@ -150,6 +156,7 @@ class ProcessPanel(Panel):
         self.g_cast.setVisible(k == "casting")
         self.g_weld.setVisible(k == "welding")
         self.g_am.setVisible(k == "am")
+        self.g_mech.setVisible(k in ("welding", "am"))
         self.help.setText(f"<span style='color:#555'>{HELP.get(k, '')}</span>")
 
     def apply(self):
@@ -197,6 +204,10 @@ class ProcessPanel(Panel):
                 raise ValueError("Tick the build plate body.")
             c.update(plate_bodies=pb or None, layer=self.layer.value(), layer_time=self.layer_t.value(),
                      t_dep=self.t_dep.value(), build_dir=bd[0])
+        c["mech"] = bool(self.mech.isChecked()) and k in ("welding", "am")
+        c["mech_steps"] = int(self.mech_steps.value())
+        if c["mech"] and c["mech_steps"] > int(self.n_steps.value()):
+            raise ValueError("The residual-stress load steps cannot be more than the time steps.")
         st.t_end, st.n_steps, st.t_init = self.t_end.value(), int(self.n_steps.value()), self.t_init.value()
         st.transient = True
         st.mfg = c
@@ -228,6 +239,9 @@ def text(ws) -> str:
                 bits.append("no melting (the peak stayed below the liquidus)")
         elif m.get("process") == "am" and r.temp is not None:
             bits.append(f"temperature at the end {float(np.min(r.temp)):.4g} - {float(np.max(r.temp)):.4g} °C")
+        if m.get("mech_solver") and r.disp is not None:
+            bits.append(f"residual stress ({m['mech_solver']}): von Mises up to {float(np.max(r.vm)):.4g} MPa, "
+                        f"distortion up to {float(np.linalg.norm(r.disp, axis=1).max()):.4g} mm")
         lines.append(f"<b>{r.solver.split(' ')[0]}</b>: " + "; ".join(bits))
     return "<br>".join(lines)
 

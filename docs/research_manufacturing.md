@@ -465,3 +465,51 @@ text layer, so they are not transcribed here.
 - **D1 Gardiner 1957 formula verbatim**, and linear-hardening M(κ). The MIT OCW 2.008 PDFs returned 404/HTML and the NYCU paper returned 404. Uzun and Korsunsky eq. 15 reduces to the same expression (my algebra, see D1).
 - **D2 NUMISHEET'93 experimental θ1/θ2/ρ means and the official material data.** The Abaqus example docs returned 410/403, Scribd was not used, and the proceedings are not online.
 - **E: A356 solidus, liquidus and latent heat** from a readable open source (MakeItFrom 403, NIST materialsdata 404). The A356 conductivity expression in arXiv 1507.06938 is evidently mis-scaled.
+
+---
+
+## F. How the program uses the sources (derivations, my own algebra - checked numerically, not presented as sources)
+
+F1. Two-phase Neumann (A1, arXiv 2608.15941 eq. 28): `exact.neumann_two_phase` solves the same transcendental
+equation written with fluxes, rho L lam sqrt(a_s) = k_s (Tm - Tw) e^-lam^2 / (erf lam sqrt(pi a_s)) - k_l (Ti - Tm)
+e^-(lam nu)^2 / (erfc(lam nu) sqrt(pi a_l)), nu = sqrt(a_s / a_l); dividing by rho L sqrt(a_s) / sqrt(pi) gives eq. 28
+term by term (Ste_s = c_s (Tm - Tw) / L, Ste_l = c_l (Ti - Tm) / L). Equal solid / liquid densities (as eq. 28).
+
+F2. Casting poured against a semi-infinite mould (A2: the exact mould + shell solution was not found online). The
+three-region similarity solution used by `exact.mould_casting` follows from the Neumann ansatz in each region: mould
+x < 0: T = T0 + (Tc - T0) erfc(-x / 2 sqrt(a_m t)); shell: T = Tc + (Tm - Tc) erf(x / 2 sqrt(a_s t)) / erf(lam); liquid as
+F1. Heat-flux continuity at x = 0 gives e_m (Tc - T0) = e_s (Tm - Tc) / erf(lam) (e = sqrt(k rho c), the "b_M" of
+Krajewski eq. 2), hence a constant contact temperature Tc; the Stefan condition at the front closes it. Limits checked:
+e_m -> infinity gives F1 with Tw = T0; k_s -> infinity with no superheat gives Flemings' mould-controlled law (A2):
+s = (2 / sqrt(pi)) (Tm - T0) e_m sqrt(t) / (rho L), i.e. Chvorinov's B = (pi / 4) [rho L / (dT e_m)]^2. With superheat
+the program uses H = L + c_l dT_superheat (Krajewski eq. 1, A2). With a sand mould and superheat the similarity
+solution does not exist (the liquid's flux exceeds what the mould takes at small times: no root) - the C4 benchmark
+therefore uses Chvorinov only.
+
+F3. Interface-controlled solidification (A3: Bhadeshia's v = h dT / dH_F for Bi << 1): integrating ds/dt = h (Tm - T0) /
+(rho L) over the casting modulus V/A gives t2 = rho L (V/A) / (h (Tm - T0)); the superheat is removed first by Newtonian
+cooling, t1 = rho c (V/A) / h ln((Tp - T0) / (Tm - T0)).
+
+F4. Moving Gaussian (Goldak with c_f = c_r) source, exact transient (B2: the Nguyen 1999 / Eagar-Tsai papers were not
+readable): every instantaneous Gaussian of variances sig_i^2 = c_i^2 / 6 (Goldak's exp(-3 x^2 / c^2), B2) released at t'
+in an infinite body stays Gaussian with variances sig_i^2 + 2 alpha (t - t') (heat kernel); with the insulated surface
+z = 0 through the source centre the half-ellipsoid of power Q is, by the image, the full ellipsoid of power 2 Q in
+infinite space. T - T0 = int_0^t 2 Q / (rho c) prod_i G(x_i - x_s,i(t'), sig_i^2 + 2 alpha (t - t')) dt'. Through the
+thickness of an insulated plate (b -> uniform) the z factor is 1 / d and the power Q. Checked against Rosenthal (B1):
+a 0.05 mm source after 400 s of travel gives Rosenthal's point / line source within 0.2 % (bench W1 / W2 last line).
+
+F5. Layer activation (C1 is the published part-scale case; the exact check is mine): a bar on [0, L] with insulated ends
+holds T = sum a_n cos(n pi x / L) exp(-alpha (n pi / L)^2 t); at each layer the field on the longer bar (old field +
+T_dep on the new layer) is expanded again (coefficients by quadrature on 4001 points, 400 modes). Energy balance: the
+mean temperature after k layers is (L_{k-1} mean + d T_dep) / L_k exactly.
+
+F6. Bar held at both ends, free sideways, uniform temperature change (thermo-plastic check M1 / A2): total axial strain
+0 = sigma / E + alpha dT + eps_p (uniaxial stress), yield |sigma| = sy + H eps_bar; first yield at dT = sy / (E alpha);
+`mech.uniaxial_constrained` integrates this 1-D model in 2000 sub-steps per segment (exact for piecewise-linear loading).
+For elastic - perfectly plastic material (H = 0) heated beyond 2 sy / (E alpha) and cooled back, the residual stress is
++sy (tension).
+
+F7. Not used as a pass/fail benchmark (no open numbers that fit a part-scale run on this PC): NeT TG1 residual stresses
+(B3, paywalled), AM-Bench 2018 bridge deflection (C1: IN625 1.276 mm, 15-5PH 1.168 mm after EDM release - quoted above;
+the part is 75 x 12 x 5 mm with 624 layers of 20 um, a run of hours with the layers lumped and the cut modelled, see the
+README limits), NUMISHEET'93 springback angles (D2, not readable).

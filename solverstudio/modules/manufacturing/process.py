@@ -50,6 +50,9 @@ DEFAULTS = {
     "layer_time": 10.0,           # s, time per layer
     "build_dir": [0.0, 0.0, 1.0],
     "t_dep": 1400.0,              # degC, temperature of a freshly deposited layer
+    # residual stress and distortion (welding, additive): thermo-elastic-plastic stage (mech.py)
+    "mech": False,
+    "mech_steps": 60,             # load steps = temperature frames handed from the thermal stage
 }
 # mould materials offered by the Process panel (sources: docs/research_manufacturing.md)
 MOULDS = {
@@ -106,6 +109,8 @@ def effective(study, geometry):
     geo = dict(geometry, fragment=True) if study.connections else geometry
     st = copy.deepcopy(study)
     st.tcr = []
+    if c["process"] == "welding" and len(c["path"]) >= 2:
+        geo = dict(geo, refine=list(geo.get("refine") or []) + weld_refinement(study))
     if c["process"] != "casting" or float(c["ihtc"]) <= 0 or not study.connections:
         return st, geo
     cast = set(int(b) for b in (c["cast_bodies"] or []))
@@ -118,6 +123,23 @@ def effective(study, geometry):
         tcr.append({"a": [int(cn["face"])], "b": [int(cn["face"]) + SPLIT_OFFSET], "h": float(c["ihtc"]) * 1e-6})
     st.tcr = tcr
     return st, dict(geo, fragment=True, split_faces=split)
+
+
+def weld_refinement(st):
+    """Mesh refinement balls along the weld path: elements of half the smallest source size inside two source
+    lengths of the path (the source, its peak temperature and the fusion zone are resolved)."""
+    c = settings(st)
+    P = np.asarray(c["path"], float)
+    sizes = [float(c[k]) for k in ("a", "b", "cf") if float(c[k]) > 0]
+    h = 0.5 * min(sizes)
+    R = 2.0 * max(float(c["a"]), float(c["b"]), float(c["cr"]), float(c["cf"]))
+    out = []
+    for p0, p1 in zip(P[:-1], P[1:]):
+        n = max(int(np.ceil(np.linalg.norm(p1 - p0) / (0.5 * R))), 1)
+        for t in np.linspace(0.0, 1.0, n + 1):
+            out.append({"center": [float(v) for v in p0 + t * (p1 - p0)], "radius": R, "thickness": R,
+                        "size": h})
+    return out
 
 
 def issues(st, mesh=None) -> list:
@@ -154,6 +176,9 @@ def issues(st, mesh=None) -> list:
             out.append("The heat input and the travel speed must be positive.")
         if min(c["a"], c["cf"], c["cr"]) <= 0:
             out.append("The heat source sizes (width, front and rear length) must be positive.")
+    if c["mech"] and c["process"] in ("welding", "am") and not any(
+            f.kind in ("fixed", "fix_x", "fix_y", "fix_z") for f in st.fixtures):
+        out.append("Residual stress needs fixtures that hold the part (Fixtures: Fixed, Fixed X / Y / Z).")
     if c["process"] == "am":
         if c["layer"] <= 0 or c["layer_time"] <= 0:
             out.append("The layer thickness and the time per layer must be positive.")
@@ -254,7 +279,8 @@ def prepare_heat(st, mesh, workdir):
     T4, parent, t3, f3 = linear_parts(mesh)
     N = len(mesh.nodes)
     T0 = np.full(N, float(st.t_init))
-    job = {"t_end": float(st.t_end), "n_steps": int(st.n_steps), "n_frames": 60,
+    n_fr = int(c["mech_steps"]) if (c["mech"] and c["process"] in ("welding", "am")) else 60
+    job = {"t_end": float(st.t_end), "n_steps": int(st.n_steps), "n_frames": max(n_fr, 2),
            "loads": [{"kind": l.kind, "faces": [int(f) for f in l.faces], "value": float(l.value),
                       "value2": float(l.value2)} for l in st.loads if l.kind in ("temperature", "convection",
                                                                                   "heat_flux")],
@@ -353,6 +379,24 @@ def run(name, study, mesh, workdir, log=None):
     elif c["process"] == "welding":
         r.mfg.update(weld_outputs(study, mesh, r.mfg))
     r.notes = [str(x) for x in h.get("notes", [])]
+    if c["mech"] and c["process"] in ("welding", "am"):
+        # residual stress and distortion: scikit-fem's own J2 on scikit-fem's temperatures, CalculiX on FEniCSx's
+        from . import mech
+        ms = "scikit-fem" if name == "scikit-fem" else "CalculiX"
+        if log:
+            log(f"Residual stress ({ms}) on the {name} temperature history...")
+        t_on = layer_times(study, mesh)[0] if c["process"] == "am" else np.full(len(mesh.tets), -np.inf)
+        wd = os.path.join(workdir, "mech")
+        mj = mech.prepare(study, mesh, r.frames, r.times, t_on, wd)
+        mr = mech.run(ms, mj, wd, log)
+        r.disp = np.asarray(mr["disp"], float)
+        r.vm = np.asarray(mr["vm"], float)
+        r.peeq = np.asarray(mr["peeq"], float)
+        r.mfg["mech_solver"] = ms
+        r.mfg["u_frames"] = np.asarray(mr["frames"], float)
+        r.notes += [str(x) for x in mr.get("notes", [])]
+        if ms == "CalculiX":
+            r.solver = f"{r.solver} + CalculiX"
     r.seconds = time.time() - t0
     return r
 
@@ -428,6 +472,11 @@ def key_outputs(study, r) -> dict:
             out["fusion zone depth (mm)"] = float(m["fz_depth"])
     if proc == "am" and r.temp is not None:
         out["temperature at the end, max (°C)"] = float(np.max(r.temp))
+    if m.get("mech_solver") and r.disp is not None:
+        out["largest distortion (mm)"] = float(np.linalg.norm(r.disp, axis=1).max())
+        for i, n in enumerate(m.get("probe_nodes", [])):
+            out[f"displacement at P{i + 1} (mm)"] = float(np.linalg.norm(r.disp[n]))
+            out[f"residual von Mises at P{i + 1} (MPa)"] = float(r.vm[n])
     return out
 
 

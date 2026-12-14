@@ -1775,3 +1775,33 @@ ALL PASS. gui_smoke_new_study: "fullwave PASS tab: Full-wave 1". The real app (p
 * Elmer: UMFPack direct solves (its iterative solvers were slow here) - studies of more than a few ten thousand
   elements take minutes per frequency in Elmer; Elmer's eigenmode fields are not drawn (its CalcFields of this build
   gives none) - the resonance's frequency and Q are, and FEniCSx's mode shapes are shown.
+
+## Added 2026-12-14: manufacturing simulation - casting, welding, additive manufacturing (close-out C5)
+
+A **Manufacturing** study (New Study > Manufacturing) runs one process per study, chosen in the **Process** panel
+(toolbar: Apply Material, Process, Fixtures, Thermal Loads, Mesh, Solvers, Run, Results):
+
+* **Casting solidification**: the casting body (or bodies) is poured at the pour temperature into the mould bodies (the
+  other bodies, each with its own material - "Silica sand mould" in the panel or any library material; the mould never
+  melts), perfect contact or an **interface heat transfer coefficient** h between casting and mould (the interface is
+  split in the mesh, q = h (T_casting - T_mould)). Latent heat from the casting material's melting data (the Thermal
+  study's enthalpy method). Results: the **solidification time** of every point (map), the **last point to freeze**
+  (shrinkage risk) and the total solidification time, **cooling curves** at probes, temperature and liquid fraction
+  over time.
+* **Welding**: a **Goldak double-ellipsoid** source (net power, travel speed, half width a, depth b - 0 = through the
+  thickness, front / rear lengths, front fraction) moves along a polyline; the mesh is refined along the path
+  automatically (half the smallest source size within two source lengths). Results: peak temperature map, fusion zone
+  (peak above the liquidus) width and depth, thermal cycles at probes; with **Residual stress and distortion** ticked
+  (needs Fixtures) the thermo-elastic-plastic stage gives the residual von Mises stress, the distortion and the plastic
+  strain.
+* **Additive manufacturing (part scale)**: the part is built in layers (thickness, time per layer, build direction) on
+  the build plate body; each layer's elements join the model at their time at the deposition temperature (**element
+  activation**, energy-conserving: a node shared with the part so far takes the capacity-weighted mean temperature);
+  with Residual stress ticked every element is born strain-free at the temperature it has then.
+
+Two independent solvers for every output:
+| Stage | Solver 1 | Solver 2 |
+|---|---|---|
+| heat: enthalpy (latent heat), interface coefficient, moving source, activation | scikit-fem (`modules/manufacturing/heat_skfem.py`; the Thermal study's melting Newton step reused) | FEniCSx / DOLFINx 0.11 native (`heat_fenicsx.py`: UFL residual with automatic Jacobian, consistent source integral, lumped interface, cell-indicator activation) |
+| residual stress: J2 with linear isotropic hardening, thermal strain, element birth | scikit-fem own radial return and consistent tangent (`mech_skfem.py`) on scikit-fem's temperatures | CalculiX `*PLASTIC`, `*MODEL CHANGE` (`mech_calculix.py`) on FEniCSx's temperatures |
+The verdict compares every output of the two chains (3 %). Sources and derivations: docs/research_manufacturing.md.

@@ -377,7 +377,185 @@ def a1(solvers):
     agree("A1", vals, 0.01, "the top temperature")
 
 
-CASES = {"C1": c1, "C2": c2, "C3": c3, "C4": c4, "W1": w1, "W2": w2, "A1": a1}
+# ------------------------------------------------------------------------------------------------- residual stress
+def m1(solvers_unused):
+    """Thermo-elastic-plastic machinery: a bar held at both ends (free sideways), heated uniformly by 500 K and cooled
+    back - axial stress after every step against the exact uniaxial elastic-plastic answer (yield at
+    sy / (E alpha) = 104 K; residual tension after cooling), on scikit-fem and CalculiX."""
+    from solverstudio.modules.manufacturing import mech
+    E, NU, AL, SY, H = 200e3, 0.3, 12e-6, 250.0, 2000.0
+    geo = {"kind": "box", "path": "", "dims": {"x": 20, "y": 4, "z": 4}, "scale_to_mm": 1.0}
+    m = mesher.run_mesher(geo, "mesh2", 2.0, 0.5, os.path.join(OUT, "M1", "mesh"))
+    st = model.StructStudy(name="m1", type="manufacturing", material=metal("M1", 7800, 30, 500, 2e5, 1400),
+                           quadratic=True)
+    st.fixtures = [model.Fixture("fix_x", [m.find_face([-10, 0, 2])]), model.Fixture("fix_x", [m.find_face([10, 0, 2])]),
+                   model.Fixture("fix_y", [m.find_face([0, -2, 2])]), model.Fixture("fix_z", [m.find_face([0, 0, 0])])]
+    path = [0, 100, 200, 300, 400, 500, 375, 250, 125, 0]
+    frames = np.array([np.full(len(m.nodes), 20.0 + d) for d in path])
+    n = len(m.tets)
+    mat = dict(E=np.full(n, E), nu=np.full(n, NU), alpha=np.full(n, AL), sy=np.full(n, SY), H=np.full(n, H))
+    ex = mech.uniaxial_constrained(E, AL, SY, H, path)
+    mid = np.linalg.norm(m.nodes - np.array([0, 0, 2]), axis=1) < 3.0
+    res = {}
+    for name in ("scikit-fem", "CalculiX"):
+        wd = os.path.join(OUT, "M1", name)
+        try:
+            jp = mech.prepare(st, m, frames, np.arange(len(path), dtype=float), np.full(n, -np.inf), wd, T_ref=20.0,
+                              mat=mat)
+            r = mech.run(name, jp, wd)
+        except Exception as e:  # noqa: BLE001
+            report("M1", False, f"{name} failed: {e}")
+            continue
+        sxx = float(np.asarray(r["stress"])[mid, 0].mean())
+        vm = float(np.asarray(r["vm"])[mid].mean())
+        res[name] = sxx
+        e_ = abs(sxx - ex[-1]) / SY
+        report("M1", e_ < 0.01 and abs(vm - abs(ex[-1])) / SY < 0.01,
+               f"{name}: residual axial stress after heating by 500 K and cooling {sxx:.2f} MPa, von Mises {vm:.2f} "
+               f"(exact {ex[-1]:.2f}; at the hottest point {ex[4]:.2f}; elastic-perfectly plastic limit +sy = {SY:g}) "
+               "[band 1 % of sy]")
+        Pn = m.nodes[mid]
+        ux = np.asarray(r["disp"])[mid, 1]
+        lat = float(np.max(np.abs(np.asarray(r["disp"])[:, 0])))
+        report("M1", lat < 1e-6 * 20, f"{name}: the ends stay put (largest axial displacement {lat:.2e} mm)")
+    agree("M1", res, 0.01, "the residual stress")
+
+
+def a2(solvers_unused):
+    """Element birth in the thermo-plastic stage: the bar of M1 (ends held, free sideways) is BUILT at t = 1 at
+    T_dep = 820 degC (strain-free then) and cools to 20 degC: axial residual stress against the exact uniaxial answer
+    for a temperature path 0 -> -800 K from the birth state (scikit-fem element birth vs CalculiX *MODEL CHANGE ADD)."""
+    from solverstudio.modules.manufacturing import mech
+    E, NU, AL, SY, H = 200e3, 0.3, 12e-6, 250.0, 2000.0
+    geo = {"kind": "box", "path": "", "dims": {"x": 20, "y": 4, "z": 4}, "scale_to_mm": 1.0}
+    m = mesher.run_mesher(geo, "mesh2", 2.0, 0.5, os.path.join(OUT, "M1", "mesh"))
+    st = model.StructStudy(name="a2", type="manufacturing", material=metal("A2", 7800, 30, 500, 2e5, 1400),
+                           quadratic=True)
+    st.fixtures = [model.Fixture("fix_x", [m.find_face([-10, 0, 2])]), model.Fixture("fix_x", [m.find_face([10, 0, 2])]),
+                   model.Fixture("fix_y", [m.find_face([0, -2, 2])]), model.Fixture("fix_z", [m.find_face([0, 0, 0])])]
+    temps = [20.0, 820.0, 620.0, 420.0, 220.0, 20.0]
+    frames = np.array([np.full(len(m.nodes), t) for t in temps])
+    n = len(m.tets)
+    mat = dict(E=np.full(n, E), nu=np.full(n, NU), alpha=np.full(n, AL), sy=np.full(n, SY), H=np.full(n, H))
+    ex = mech.uniaxial_constrained(E, AL, SY, H, [0.0] + [t - 820.0 for t in temps[2:]])
+    mid = np.linalg.norm(m.nodes - np.array([0, 0, 2]), axis=1) < 3.0
+    res = {}
+    for name in ("scikit-fem", "CalculiX"):
+        wd = os.path.join(OUT, "A2", name)
+        try:
+            jp = mech.prepare(st, m, frames, np.arange(len(temps), dtype=float), np.full(n, 0.5), wd, T_ref=20.0,
+                              mat=mat)
+            r = mech.run(name, jp, wd)
+        except Exception as e:  # noqa: BLE001
+            report("A2", False, f"{name} failed: {e}")
+            continue
+        sxx = float(np.asarray(r["stress"])[mid, 0].mean())
+        res[name] = sxx
+        report("A2", abs(sxx - ex[-1]) / SY < 0.01, f"{name}: built at 820 degC, cooled to 20 degC: axial stress "
+               f"{sxx:.2f} MPa (exact {ex[-1]:.2f}; built stress-free, so 800 K of shrinkage is held) [band 1 % of sy]")
+    agree("A2", res, 0.01, "the residual stress")
+
+
+def w3(solvers):
+    """Bead on plate, thermal + residual stress through the study's own path: a 316-type plate 20 x 12 x 3 mm clamped
+    at one end, a Goldak source (400 W, 5 mm/s) along the middle, melting with latent heat, cooled from below; the two
+    independent chains (scikit-fem heat + scikit-fem J2, FEniCSx heat + CalculiX *PLASTIC) compared output by output
+    with the study verdict (3 %; frequencies none)."""
+    from solverstudio.modules.structural import solvers as ssv
+    ss = materials.get("AISI 316 Stainless, annealed").to_dict()
+    geo = {"kind": "box", "path": "", "dims": {"x": 20, "y": 12, "z": 3}, "scale_to_mm": 1.0,
+           "refine": [{"center": [x, 0, 3], "radius": 2.5, "size": 1.0} for x in np.arange(-7, 7.5, 1.5)]}
+    m = mesher.run_mesher(geo, "mesh2", 2.0, 0.2, os.path.join(OUT, "W3", "mesh"))
+    st = model.StructStudy(name="w3", type="manufacturing", material=ss, quadratic=True,
+                           conductivity=float(ss.get("k_wmk") or 16.3), cp=float(ss.get("cp") or 500.0))
+    st.t_init, st.t_end, st.n_steps = 20.0, 12.0, 120
+    st.mfg = {"process": "welding", "power": 400.0, "speed": 5.0, "path": [[-6, 0, 3], [6, 0, 3]],
+              "depth_dir": [0, 0, -1], "a": 1.5, "b": 1.5, "cf": 1.5, "cr": 3.0, "ff": 2 / 3, "fr": 4 / 3,
+              "probes": [[0, 3, 3], [0, -4, 0], [9, 5, 3]], "mech": True, "mech_steps": 30}
+    st.fixtures = [model.Fixture("fixed", [m.find_face([-10, 0, 1.5])])]
+    st.loads = [model.Load("convection", [m.find_face([0, 0, 0])], 3000.0, value2=20.0)]
+    res = runs(st, m, "W3", solvers)
+    if len(res) < 2:
+        report("W3", False, "needs both solvers")
+        return
+    status, names, rows, worst = ssv.verdict(st, list(res.values()))
+    for k, v, sp in rows:
+        print(f"    {k}: " + ", ".join(f"{x:.5g}" if isinstance(x, float) else str(x) for x in v) + f"  ({sp})",
+              flush=True)
+    report("W3", status == "verified", f"verdict {status}, largest difference {worst * 100:.2f} % over {len(rows)} "
+           f"outputs ({', '.join(names)})")
+
+
+def a3(solvers):
+    """A wall built in 4 layers on a build plate (316-type steel, layers deposited at 1300 degC every 4 s, the plate's
+    bottom held at 20 degC and fixed), then cooled; thermal + residual stress through the study's own path, the two
+    chains (scikit-fem + own J2, FEniCSx + CalculiX with *MODEL CHANGE) compared output by output (study verdict)."""
+    from solverstudio.modules.structural import solvers as ssv
+    ss = materials.get("AISI 316 Stainless, annealed").to_dict()
+    parts = [{"kind": "box", "p0": [-12, -5, -4], "size": [24, 10, 4], "name": "Build plate"}]
+    parts += [{"kind": "box", "p0": [-8, -1.5, 2.0 * k], "size": [16, 3, 2.0], "name": "Wall"} for k in range(4)]
+    geo = {"kind": "parts", "path": "", "scale_to_mm": 1.0, "fragment": True, "dims": {"parts": parts}}
+    m = mesher.run_mesher(geo, "mesh2", 1.5, 0.3, os.path.join(OUT, "A3", "mesh"))
+    st = model.StructStudy(name="a3", type="manufacturing", material=ss, quadratic=True,
+                           conductivity=float(ss.get("k_wmk") or 16.3), cp=float(ss.get("cp") or 500.0))
+    st.t_init, st.t_end, st.n_steps = 20.0, 40.0, 160
+    plate = [b for b, nm in zip(m.bodies, m.body_names) if "plate" in nm.lower()]
+    st.mfg = {"process": "am", "plate_bodies": plate, "layer": 2.0, "layer_time": 4.0, "t_dep": 1300.0,
+              "build_dir": [0, 0, 1], "probes": [[0, 0, 7.5], [7.5, 0, 1], [0, 4, 0]], "mech": True,
+              "mech_steps": 40}
+    bottom = m.find_face([0, 0, -4])
+    st.fixtures = [model.Fixture("fixed", [bottom])]
+    st.loads = [model.Load("temperature", [bottom], 20.0)]
+    res = runs(st, m, "A3", solvers)
+    if len(res) < 2:
+        report("A3", False, "needs both solvers")
+        return
+    status, names, rows, worst = ssv.verdict(st, list(res.values()))
+    for k, v, sp in rows:
+        print(f"    {k}: " + ", ".join(f"{x:.5g}" if isinstance(x, float) else str(x) for x in v) + f"  ({sp})",
+              flush=True)
+    report("A3", status == "verified", f"verdict {status}, largest difference {worst * 100:.2f} % over {len(rows)} "
+           f"outputs ({', '.join(names)})")
+
+
+def c5(solvers):
+    """Published: Krajewski et al. 2014 (Arch. Metall. Mater. 59, 1405): pure Al plate 160 x 160 x 15.8 mm cast into
+    wet green sand, 40 K superheat, mould at 32 degC; measured solidification time 186 s (their code: 202.3 s at a
+    mould conductivity of 0.7 W/m K, 180.3 s at 0.8). An eighth of the plate (symmetry planes insulated) in 25 mm of
+    sand; metal data from their Table 1 (solid density 2660, L 398 kJ/kg, crystallisation 656.27 degC, liquid cp 1086,
+    k 150 = mid of 125-165); sand: their measured density 1372, lambda 0.7 (their best-matching mean value), cp 1000
+    (the MDPI 2024 fit's mid value - Krajewski give none). HEAVY: about 15,000 nodes, minutes per solver."""
+    TP, T0 = 656.27 + 40.0, 32.0
+    al = metal("Pure Al (Krajewski 2014)", 2660.0, 150.0, 1086.0, 398e3, 656.27)
+    sd = dict(process.MOULDS["Silica sand mould"], name="Green sand (Krajewski 2014)", density=1372.0, k_wmk=0.7,
+              cp=1000.0)
+    S = 25.0
+    parts = [{"kind": "box", "p0": [0, 0, 0], "size": [80, 80, 7.9], "name": "Casting"},
+             {"kind": "box", "p0": [80, 0, 0], "size": [S, 80 + S, 7.9 + S], "name": "Mould"},
+             {"kind": "box", "p0": [0, 80, 0], "size": [80, S, 7.9 + S], "name": "Mould"},
+             {"kind": "box", "p0": [0, 0, 7.9], "size": [80, 80, S], "name": "Mould"}]
+    geo = {"kind": "parts", "path": "", "scale_to_mm": 1.0, "fragment": True, "dims": {"parts": parts}}
+    m = mesher.run_mesher(geo, "mesh2", 6.0, 0.3, os.path.join(OUT, "C5", "mesh"))
+    cb = cast_body(m)
+    st = model.StructStudy(name="c5", type="manufacturing", material=al, quadratic=True)
+    st.body_materials = {str(b): sd for b in m.bodies if b not in cb}
+    st.cp, st.conductivity, st.t_end, st.n_steps = al["cp"], al["k_wmk"], 320.0, 160
+    st.mfg = {"process": "casting", "t_pour": TP, "t_mould": T0, "cast_bodies": cb, "probes": [[0, 0, 0]]}
+    print(f"  C5 mesh: {len(m.nodes)} nodes", flush=True)
+    res = runs(st, m, "C5", solvers)
+    tt = {}
+    for n, r in res.items():
+        t_num = r.mfg.get("t_total", float("nan"))
+        tt[n] = t_num
+        last = r.mfg.get("last_xyz", [float("nan")] * 3)
+        report("C5", abs(t_num / 186.0 - 1) < 0.15 and np.linalg.norm(last) < 12.0,
+               f"{n}: solidification time {t_num:.1f} s vs measured 186 s ({(t_num / 186 - 1) * 100:+.1f} %; "
+               f"the paper's own code 202.3 s at the same mould conductivity), last to freeze at "
+               f"({', '.join(f'{v:.1f}' for v in last)}) mm (the plate centre is (0, 0, 0)) [band 15 %]")
+    agree("C5", tt, 0.03, "the solidification time")
+
+
+CASES = {"C1": c1, "C2": c2, "C3": c3, "C4": c4, "C5": c5, "W1": w1, "W2": w2, "A1": a1, "M1": m1, "A2": a2, "W3": w3, "A3": a3}
 
 
 def main(args):

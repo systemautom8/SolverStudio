@@ -95,7 +95,6 @@ def main():
     al = materials.get("Aluminum 6061-T6").to_dict()
     st = sm.StructStudy(name="Casting", type="manufacturing", material=al, conductivity=167.0, cp=896.0)
     st.mfg = {"process": "casting"}
-    st.t_end, st.n_steps = 90.0, 90
     geo = {"kind": "parts", "path": "", "scale_to_mm": 1.0, "fragment": True, "dims": {"parts": [
         {"kind": "box", "p0": [-20, -20, -12], "size": [40, 40, 12], "name": "Mould"},
         {"kind": "box", "p0": [-12, -12, 0], "size": [24, 24, 6], "name": "Casting"}]}}
@@ -132,8 +131,8 @@ def main():
     p.mould.setCurrentIndex(p.mould.findData("Silica sand mould"))
     p.ihtc.setValue(1000.0)
     p.probes.setText("0, 0, 3")
-    p.t_end.setValue(90.0)
-    p.n_steps.setValue(90)
+    p.t_end.setValue(400.0)
+    p.n_steps.setValue(100)
     p.apply()
     ws.close_panel()
     mould_b = [b for b in names if b not in cast_b]
@@ -186,19 +185,30 @@ def main():
     p3.t_end.setValue(8.0)
     p3.n_steps.setValue(80)
     p3.t_init.setValue(20.0)
+    p3.mech.setChecked(True)
+    p3.mech_steps.setValue(200)
+    too_many = refused(p3)
+    p3.mech_steps.setValue(40)
     p3.apply()
     ws3.close_panel()
     st3.loads.append(sm.Load("convection", [ws3.tess.find_face([0, 0, 0])], 10.0, value2=20.0, name="Convection"))
-    st3.mesh_size = 2.0
+    st3.mesh_size = 2.5
+    no_fix = any("fixtures" in i.lower() for i in ws3.preflight()[0])
+    st3.fixtures.append(sm.Fixture("fixed", [ws3.tess.find_face([-20, 0, 2.5])], name="Clamp"))
     issues3, sol3 = ws3.preflight()
-    report("G3 panel", bad_path and st3.mfg.get("process") == "welding" and len(st3.mfg["path"]) == 2 and
-           not issues3, f"one-point path refused {bad_path}, issues {issues3}, solvers {sol3}")
+    report("G3 panel", bad_path and too_many and no_fix and st3.mfg.get("process") == "welding" and
+           len(st3.mfg["path"]) == 2 and st3.mfg.get("mech") and not issues3,
+           f"one-point path refused {bad_path}, more load steps than time steps refused {too_many}, residual stress "
+           f"without fixtures flagged {no_fix}, issues {issues3}, solvers {sol3}")
     if run_wait(ws3, "G3"):
         status, names_, rows, worst = ws3.verdict
         keys = [k for k, _v, _s in rows]
         rp = ws3.results_panel
         n_drawn = every_field(rp)
-        good = status == "verified" and "peak temperature (°C)" in keys and len(rp.mfg_plots) == 2
+        fields = [rp.field.itemData(i) for i in range(rp.field.count())]
+        good = (status == "verified" and "peak temperature (°C)" in keys and "largest distortion (mm)" in keys and
+                "mfg_vm" in fields and "mfg_u" in fields and len(rp.mfg_plots) == 2 and
+                any("CalculiX" in n for n in names_))
         report("G3 run", good, f"verdict {status} ({worst * 100:.3f} %), outputs {keys}, fields drawn {n_drawn}; "
                                f"{rp.mfg_lab.text()[:300]}")
         w.grab().save(os.path.join(OUT, "g3_results.png"))
@@ -223,10 +233,13 @@ def main():
     p4.probes.setText("0, 0, 1")
     p4.t_end.setValue(30.0)
     p4.n_steps.setValue(60)
+    p4.mech.setChecked(True)
+    p4.mech_steps.setValue(12)
     p4.apply()
     ws4.close_panel()
     st4.loads.append(sm.Load("temperature", [ws4.tess.find_face([0, 0, -6])], 20.0, name="Plate bottom"))
     st4.mesh_size = 2.0
+    st4.fixtures.append(sm.Fixture("fixed", [ws4.tess.find_face([0, 0, -6])], name="Plate bottom"))
     issues4, sol4 = ws4.preflight()
     report("G4 panel", st4.mfg.get("process") == "am" and st4.mfg.get("plate_bodies") and not issues4,
            f"mfg {st4.mfg}, issues {issues4}, solvers {sol4}")
@@ -234,11 +247,44 @@ def main():
         status, names_, rows, worst = ws4.verdict
         rp = ws4.results_panel
         n_drawn = every_field(rp)
-        report("G4 run", status == "verified", f"verdict {status} ({worst * 100:.3f} %), rows {len(rows)}, fields "
+        keys = [k for k, _v, _s in rows]
+        report("G4 run", status == "verified" and "largest distortion (mm)" in keys,
+               f"verdict {status} ({worst * 100:.3f} %), outputs {keys}, fields "
                                                 f"drawn {n_drawn}; {rp.mfg_lab.text()[:200]}")
         w.grab().save(os.path.join(OUT, "g4_results.png"))
     else:
         report("G4 run", False, "no results")
+    # ---- G5 abuse of the Process panel: every number at its minimum / maximum, every text box nonsense, every
+    # process; only a ValueError (the panel's own message) may come back; then the pre-run check must not raise
+    from PySide6.QtWidgets import QDoubleSpinBox, QLineEdit as _QLE, QCheckBox as _QCB
+    crashes, n_ab = [], 0
+    for wsx in (ws, ws3, ws4):
+        for proc in ("casting", "welding", "am"):
+            for mode in ("min", "max", "nonsense"):
+                pa = mg.ProcessPanel(wsx)
+                wsx.show_panel(pa)
+                pa.proc.setCurrentIndex(pa.proc.findData(proc))
+                for sb in pa.findChildren(QDoubleSpinBox):
+                    sb.setValue(sb.minimum() if mode == "min" else sb.maximum())
+                for le in pa.findChildren(_QLE):
+                    if mode == "nonsense":
+                        le.setText("abc ;; -1e999 ,, 3 3 3")
+                for cb in pa.findChildren(_QCB):
+                    cb.setChecked(mode != "min")
+                n_ab += 1
+                try:
+                    pa.apply()
+                except ValueError:
+                    pass
+                except Exception as e:  # noqa: BLE001
+                    crashes.append(f"{proc}/{mode}: {type(e).__name__}: {e}")
+                wsx.close_panel()
+                try:
+                    wsx._tree()
+                    wsx.preflight()
+                except Exception as e:  # noqa: BLE001
+                    crashes.append(f"{proc}/{mode} preflight: {type(e).__name__}: {e}")
+    report("G5 abuse", not crashes, f"{n_ab} abuse steps, crashes {crashes[:3]}")
     print("ALL PASS" if ok else "SOME FAIL")
     return 0 if ok else 1
 
