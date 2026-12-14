@@ -20,9 +20,11 @@ the same grid, each its own assembly and solve). Sources: docs/research_electron
      air, edges held)
   E7 conjugate natural convection: de Vahl Davis' differentially heated square cavity, Ra 1e3 - 1e6, Pr 0.71, mean
      Nusselt number 1.118 / 2.243 / 4.519 / 8.800 (research section 10) on OpenFOAM chtMultiRegionSimpleFoam
-     (Boussinesq equation of state) and Elmer (FlowSolve + HeatSolver, Boussinesq), 2 % band
+     (Boussinesq equation of state) and Elmer (FlowSolve + HeatSolver, Boussinesq; the steady state by pseudo time
+     steps - only a converged Elmer solution is scored: change of velocity and temperature per step < 1e-8), 2 % band
   E8 a 40 x 30 mm board with a 1 W package in a closed box of air (walls at 25 degC), the air solved: OpenFOAM and
      Elmer agree on the package, case, board and highest temperature rises (5 %); OpenFOAM's heat into the air = 1 W
+     (Elmer stops with an error, scored FAIL, when its pseudo time steps do not converge)
      (E7, E8 are heavy - run them alone: python tests/bench_electronics_thermal.py E7 E8)
 
     python tests/bench_electronics_thermal.py [E1 E2 ...]
@@ -327,8 +329,18 @@ def e7():
                 print(f"  {nm} Ra {Ra:.0e}: ERROR {e}")
                 FAIL.append(f"E7 {nm} Ra {Ra:.0e}")
                 continue
+            if nm == "Elmer":
+                # Elmer: pseudo time steps to the steady state; only a converged solution is scored
+                ch = max(r["change"].values() or [float("inf")])
+                txt = f"{r['iterations']} pseudo time steps of {r['dt']:.3g} s, change per step {ch:.1e}"
+                if not r["converged"]:
+                    print(f"  E7 Ra {Ra:.0e} Elmer NOT converged ({txt}; Nu {r['Nu']:.4f} not scored)  FAIL")
+                    FAIL.append(f"E7 Elmer Ra {Ra:.0e} unconverged")
+                    continue
+            else:
+                txt = f"{r['iterations']} iterations"
             vals.append(r["Nu"])
-            check(f"E7 Ra {Ra:.0e} {nm} Nu ({r['iterations']} iterations, {r['cells']} cells, cold wall "
+            check(f"E7 Ra {Ra:.0e} {nm} Nu ({txt}, {r['cells']} cells, cold wall "
                   f"{r['Nu_cold']:.4f})", r["Nu"], ref, 0.02)
         if len(vals) == 2:
             check(f"E7 Ra {Ra:.0e} OpenFOAM vs Elmer", vals[0], vals[1], 0.02)

@@ -239,13 +239,78 @@ def elmer_run(workdir, sif, log="elmer.log"):
     out = (r.stdout or "") + "\n" + (r.stderr or "")
     with open(os.path.join(workdir, log), "w", encoding="utf-8") as fh:
         fh.write(out)
-    if r.returncode != 0 or "ERROR" in out.upper().replace("ERROR CODE: 0", ""):
-        bad = [l for l in out.splitlines() if "ERROR" in l.upper()][-5:]
+    # (a WARNING line that names a "Numerical Error" - e.g. a coupled iteration of a time step that stopped at its
+    # limit - is not a failure; the caller judges the convergence itself)
+    bad = [l for l in out.splitlines() if "ERROR" in l.upper() and "ERROR CODE: 0" not in l.upper()
+           and not l.lstrip().upper().startswith("WARNING")][-5:]
+    if r.returncode != 0 or bad:
         raise RuntimeError("ElmerSolver failed: " + " | ".join(bad or out.splitlines()[-5:]))
     vtus = sorted(glob.glob(os.path.join(workdir, "out", "*.vtu")))
     if not vtus:
         raise RuntimeError("Elmer wrote no results")
     return vtus[-1], out
+
+
+STEADY_TOL = 1e-8        # converged: the relative change of velocity and temperature over the last pseudo time step
+
+
+def _fnum(x):
+    """A Fortran-printed number (a three-digit exponent drops the E: 0.99733104+105)."""
+    try:
+        return float(x)
+    except ValueError:
+        m = re.match(r"^([-+]?[\d.]+)([-+]\d+)$", x)
+        return float(m.group(1) + "E" + m.group(2)) if m else float("inf")
+
+
+def _step_changes(out):
+    """{solver: relative change over the last time step} from Elmer's ComputeChange lines: in a transient run the
+    first coupled iteration of a step compares with the previous step's solution."""
+    ch = {}
+    for m in re.finditer(r"ComputeChange: SS \(ITER=1\) \(NRM,RELC\): \(\s*(\S+)\s+(\S+)\s*\) :: (.+)", out):
+        ch[m.group(3).strip()] = _fnum(m.group(2))
+    return ch
+
+
+def elmer_pseudo_steady(wd, make_sif, dt, log=print, chunk=100, max_steps=3000, tol=STEADY_TOL, coupled=3):
+    """The steady state of a buoyant flow coupled to heat, reached by implicit pseudo time steps (BDF1). Elmer's
+    steady segregated iteration (FlowSolve <-> HeatSolver, Picard or Newton, relaxation 0.3 - 0.8) cycles or diverges
+    from Ra ~ 1e5 on (de Vahl Davis: -11.5 % / -20.5 % after 400 iterations, a board in a box: NaN; 2026-12-14);
+    time steps of the order of the buoyancy time sqrt(L / (g beta dT)) converge to the same steady state.
+    make_sif(simulation_lines) -> sif text. Runs `chunk` steps per Elmer call, restarting from the last one, until
+    the relative change of every field over one step is below tol (the convergence test) or max_steps; a chunk that
+    blows up is re-run from the last good state with half the step. Returns (vtu, out, info)."""
+    files = ("state_a.result", "state_b.result")
+    prev, steps, k, halvings = None, 0, 0, 0
+    info = {"converged": False, "steps": 0, "dt": dt, "change": {}}
+    vtu = out = None
+    while steps < max_steps:
+        cur = files[k % 2]
+        sim = ['  Simulation Type = Transient', '  Timestepping Method = BDF', '  BDF Order = 1',
+               f'  Timestep Sizes = {dt:.6g}', f'  Timestep Intervals = {chunk}', f'  Output Intervals = {chunk}',
+               f'  Steady State Max Iterations = {coupled}', f'  Output File = "{cur}"']
+        if prev:
+            sim += [f'  Restart File = "{prev}"', '  Restart Position = 0', '  Restart Time = 0']
+        try:
+            vtu, out = elmer_run(wd, make_sif(sim), log=f"elmer_{k}.log")
+        except RuntimeError as e:
+            if re.search(r"NaN|diverged", str(e), re.I) and halvings < 4:
+                dt *= 0.5
+                halvings += 1
+                log(f"Elmer: pseudo time step too large (the run blew up) - halved to {dt:.4g} s")
+                continue
+            raise
+        ch = _step_changes(out)
+        steps += chunk
+        k += 1
+        prev = cur
+        info.update(steps=steps, dt=dt, change=ch)
+        worst = max(ch.values()) if ch else float("inf")
+        log(f"Elmer: {steps} pseudo time steps of {dt:.4g} s, largest change per step {worst:.2e}")
+        if worst < tol:
+            info["converged"] = True
+            break
+    return vtu, out, info
 
 
 def _vtu(path, name):
@@ -341,9 +406,40 @@ def cavity_foam(Ra, workdir, n=64, grade=1.06, iters=6000, tol=1e-7, log=print):
     return {"Nu": Nu, "Nu_cold": Nu_c, "iterations": it[-1] if it else 0, "converged": conv, "cells": len(g.hexes)}
 
 
+def buoyancy_time(L, beta, dT):
+    """sqrt(L / (g beta dT)) (s): the time a buoyant parcel takes to cross L - the pseudo time step's scale."""
+    return math.sqrt(L / (G * beta * max(dT, 1e-9)))
+
+
+DIRECT = ['  Linear System Solver = Direct', '  Linear System Direct Method = UMFPack']
+
+
+def _lin_ns(direct=False):
+    """FlowSolve's linear solver inside a pseudo time step: UMFPack for small / one-cell-deep grids (the cavity:
+    0.3 s a solve on 32 x 32, where ILU1 + BiCGStab(l) took 0.5 s); BiCGStab(l) with ILU1 on 3-D grids (the mass
+    term of the time step makes the system diagonally dominant; UMFPack took 30 s a solve on 6,384 nodes)."""
+    if direct:
+        return list(DIRECT)
+    return ['  Linear System Solver = Iterative', '  Linear System Iterative Method = BiCGStabl',
+            '  BiCGstabl polynomial degree = 4', '  Linear System Preconditioning = ILU1',
+            '  Linear System Max Iterations = 2000', '  Linear System Convergence Tolerance = 1.0e-10',
+            '  Linear System Abort Not Converged = True']
+
+
+def _lin_heat(direct=False):
+    if direct:
+        return list(DIRECT)
+    return ['  Linear System Solver = Iterative', '  Linear System Iterative Method = BiCGStabl',
+            '  BiCGstabl polynomial degree = 2', '  Linear System Preconditioning = ILU0',
+            '  Linear System Max Iterations = 2000', '  Linear System Convergence Tolerance = 1.0e-12',
+            '  Linear System Abort Not Converged = True']
+
+
 def cavity_elmer(Ra, workdir, n=64, grade=1.06, log=print):
-    """de Vahl Davis on Elmer: FlowSolve (Boussinesq) + HeatSolver on the same grid, front / back faces slip
-    (Vz = 0); Nu from the heat loads at the hot wall's nodes."""
+    """de Vahl Davis on Elmer: FlowSolve (Boussinesq, Picard) + HeatSolver on the same grid, front / back faces slip
+    (Vz = 0); the steady state by pseudo time steps of one buoyancy time (elmer_pseudo_steady - the steady
+    segregated iteration does not converge from Ra 1e5 on); Nu from the heat loads at the hot wall's nodes. The
+    result carries 'converged' (the change of velocity and temperature over the last step below STEADY_TOL)."""
     ph = cavity_physics(Ra)
     wd = os.path.join(workdir, f"elmer_Ra{Ra:.0e}")
     shutil.rmtree(wd, ignore_errors=True)
@@ -351,54 +447,52 @@ def cavity_elmer(Ra, workdir, n=64, grade=1.06, log=print):
     ec, es = g.exposed()
     groups = [(ec[es == s], es[es == s], None) for s in range(6)]
     elmer_mesh(g, os.path.join(wd, "mesh"), groups)
-    big = len(g.nodes) > 20000
-    S = ['Header', '  Mesh DB "." "mesh"', '  Results Directory "out"', 'End', '',
-         'Simulation', '  Max Output Level = 3', '  Coordinate System = Cartesian 3D', '  Simulation Type = Steady State',
-         '  Steady State Max Iterations = 400', '  Output Intervals = 0', 'End', '',
-         'Constants', f'  Gravity(4) = 0 -1 0 {G}', 'End', '',
-         'Body 1', '  Equation = 1', '  Material = 1', '  Body Force = 1', '  Initial Condition = 1', 'End', '',
-         'Initial Condition 1', f'  Temperature = {ph["T0"]}', '  Velocity 1 = 0', '  Velocity 2 = 0',
-         '  Velocity 3 = 0', '  Pressure = 0', 'End', '',
-         'Material 1', f'  Density = {ph["rho"]}', f'  Viscosity = {ph["mu"]:.12e}',
-         f'  Heat Conductivity = {ph["k"]:.12e}', f'  Heat Capacity = {ph["cp"]}',
-         f'  Heat Expansion Coefficient = {ph["beta"]:.12e}', f'  Reference Temperature = {ph["T0"]}', 'End', '',
-         'Body Force 1', '  Boussinesq = True', 'End', '',
-         'Equation 1', '  Active Solvers(3) = 1 2 3', '  Convection = String "Computed"', 'End', '',
-         'Solver 1', '  Equation = Navier-Stokes', '  Procedure = "FlowSolve" "FlowSolver"',
-         '  Variable = Flow Solution[Velocity:3 Pressure:1]', '  Stabilization Method = Stabilized',
-         '  Steady State Convergence Tolerance = 1.0e-8', '  Nonlinear System Max Iterations = 1',
-         '  Nonlinear System Newton After Iterations = 3', '  Nonlinear System Newton After Tolerance = 1.0e-4',
-         '  Nonlinear System Relaxation Factor = 0.8', '  Nonlinear System Convergence Tolerance = 1.0e-8'] + \
-        (['  Linear System Solver = Iterative', '  Linear System Iterative Method = BiCGStabl',
-          '  BiCGstabl polynomial degree = 4', '  Linear System Preconditioning = ILU1',
-          '  Linear System Max Iterations = 5000', '  Linear System Convergence Tolerance = 1.0e-10'] if big else
-         ['  Linear System Solver = Direct', '  Linear System Direct Method = UMFPack']) + \
-        ['End', '',
-         'Solver 2', '  Equation = Heat Equation', '  Procedure = "HeatSolve" "HeatSolver"', '  Variable = Temperature',
-         '  Stabilize = True', '  Calculate Loads = True',
-         '  Steady State Convergence Tolerance = 1.0e-8', '  Nonlinear System Max Iterations = 1',
-         '  Linear System Solver = Direct', '  Linear System Direct Method = UMFPack', 'End', '',
-         'Solver 3', '  Exec Solver = After All', '  Equation = "ResultOutput"',
-         '  Procedure = "ResultOutputSolve" "ResultOutputSolver"', '  Output File Name = case', '  Vtu Format = True',
-         '  Ascii Output = True', 'End', '']
-    wall = ['  Velocity 1 = 0', '  Velocity 2 = 0', '  Velocity 3 = 0']
-    for b, extra in ((1, [f'  Temperature = {ph["Th"]}'] + wall), (2, [f'  Temperature = {ph["Tc"]}'] + wall),
-                     (3, wall), (4, wall), (5, ['  Velocity 3 = 0']), (6, ['  Velocity 3 = 0'])):
-        S += [f'Boundary Condition {b}', f'  Target Boundaries(1) = {b}'] + extra + ['End', '']
     # the pressure level of a closed cavity: one node held at 0
     corner = int(np.argmin(np.linalg.norm(g.nodes - np.array([0.0, 100.0, 0.0]), axis=1))) + 1
-    S += ['Boundary Condition 7', f'  Target Nodes(1) = {corner}', '  Pressure = 0', 'End', '']
-    vtu, out = elmer_run(wd, "\n".join(S) + "\n")
+
+    def make_sif(sim):
+        S = ['Header', '  Mesh DB "." "mesh"', '  Results Directory "out"', 'End', '',
+             'Simulation', '  Max Output Level = 3', '  Coordinate System = Cartesian 3D'] + sim + ['End', '',
+             'Constants', f'  Gravity(4) = 0 -1 0 {G}', 'End', '',
+             'Body 1', '  Equation = 1', '  Material = 1', '  Body Force = 1', '  Initial Condition = 1', 'End', '',
+             'Initial Condition 1', f'  Temperature = {ph["T0"]}', '  Velocity 1 = 0', '  Velocity 2 = 0',
+             '  Velocity 3 = 0', '  Pressure = 0', 'End', '',
+             'Material 1', f'  Density = {ph["rho"]}', f'  Viscosity = {ph["mu"]:.12e}',
+             f'  Heat Conductivity = {ph["k"]:.12e}', f'  Heat Capacity = {ph["cp"]}',
+             f'  Heat Expansion Coefficient = {ph["beta"]:.12e}', f'  Reference Temperature = {ph["T0"]}', 'End', '',
+             'Body Force 1', '  Boussinesq = True', 'End', '',
+             'Equation 1', '  Active Solvers(3) = 1 2 3', '  Convection = String "Computed"', 'End', '',
+             'Solver 1', '  Equation = Navier-Stokes', '  Procedure = "FlowSolve" "FlowSolver"',
+             '  Variable = Flow Solution[Velocity:3 Pressure:1]', '  Stabilization Method = Stabilized',
+             '  Steady State Convergence Tolerance = 1.0e-9', '  Nonlinear System Max Iterations = 1',
+             '  Nonlinear System Newton After Iterations = 1000000', '  Nonlinear System Newton After Tolerance = 0',
+             '  Nonlinear System Relaxation Factor = 1.0'] + _lin_ns(True) + ['End', '',
+             'Solver 2', '  Equation = Heat Equation', '  Procedure = "HeatSolve" "HeatSolver"',
+             '  Variable = Temperature', '  Stabilize = True', '  Calculate Loads = True',
+             '  Steady State Convergence Tolerance = 1.0e-9', '  Nonlinear System Max Iterations = 1'] + \
+            _lin_heat(True) + ['End', '',
+             'Solver 3', '  Exec Solver = After All', '  Equation = "ResultOutput"',
+             '  Procedure = "ResultOutputSolve" "ResultOutputSolver"', '  Output File Name = case',
+             '  Vtu Format = True', '  Ascii Output = True', 'End', '']
+        wall = ['  Velocity 1 = 0', '  Velocity 2 = 0', '  Velocity 3 = 0']
+        for b, extra in ((1, [f'  Temperature = {ph["Th"]}'] + wall), (2, [f'  Temperature = {ph["Tc"]}'] + wall),
+                         (3, wall), (4, wall), (5, ['  Velocity 3 = 0']), (6, ['  Velocity 3 = 0'])):
+            S += [f'Boundary Condition {b}', f'  Target Boundaries(1) = {b}'] + extra + ['End', '']
+        S += ['Boundary Condition 7', f'  Target Nodes(1) = {corner}', '  Pressure = 0', 'End', '']
+        return "\n".join(S) + "\n"
+    dt = buoyancy_time(ph["L"], ph["beta"], ph["dT"])
+    vtu, out, info = elmer_pseudo_steady(wd, make_sif, dt, log=log)
     loads = _vtu(vtu, "temperature loads")
     hot = np.unique(g.quads(*groups[0][:2]).ravel())
     cold = np.unique(g.quads(*groups[1][:2]).ravel())
     depth = float(np.ptp(g.z)) * 1e-3
     Nu = abs(loads[hot].sum()) / (depth * ph["k"] * ph["dT"])
     Nu_c = abs(loads[cold].sum()) / (depth * ph["k"] * ph["dT"])
-    its = re.findall(r"SteadyState iteration:\s*(\d+)|Steady state iteration:\s*(\d+)", out, re.I)
-    n_it = max([int(a or b) for a, b in its] or [0])
-    log(f"Elmer Ra {Ra:.0e}: {n_it} coupled iterations, Nu hot {Nu:.5f}, cold {Nu_c:.5f}")
-    return {"Nu": Nu, "Nu_cold": Nu_c, "iterations": n_it, "cells": len(g.hexes)}
+    log(f"Elmer Ra {Ra:.0e}: {info['steps']} pseudo time steps of {info['dt']:.4g} s, "
+        f"{'converged' if info['converged'] else 'NOT converged'} (largest change per step "
+        f"{max(info['change'].values() or [float('inf')]):.2e}), Nu hot {Nu:.5f}, cold {Nu_c:.5f}")
+    return {"Nu": Nu, "Nu_cold": Nu_c, "iterations": info["steps"], "converged": info["converged"],
+            "change": info["change"], "dt": info["dt"], "cells": len(g.hexes)}
 
 
 # ============================================================================== the conjugate study
@@ -539,10 +633,8 @@ def study_elmer(p, workdir, log=print):
     ap = _air_props(float(p["Ta"]))
     Ta = float(p["Ta"]) + 273.15
     gv = np.asarray(_gvec(p))
-    S = ['Header', '  Mesh DB "." "mesh"', '  Results Directory "out"', 'End', '',
-         'Simulation', '  Max Output Level = 3', '  Coordinate System = Cartesian 3D', '  Simulation Type = Steady State',
-         '  Steady State Max Iterations = 300', '  Output Intervals = 0', 'End', '',
-         'Constants', f'  Gravity(4) = {gv[0] / G:g} {gv[1] / G:g} {gv[2] / G:g} {G}', 'End', '']
+    S0 = ['Constants', f'  Gravity(4) = {gv[0] / G:g} {gv[1] / G:g} {gv[2] / G:g} {G}', 'End', '']
+    S = []
     for nm, b in regs:
         i = bid[b]
         S += [f'Body {i}', f'  Equation = {1 if b == AIR_BODY else 2}', f'  Material = {i}', f'  Initial Condition = 1']
@@ -558,29 +650,27 @@ def study_elmer(p, workdir, log=print):
                   f'  Heat Expansion Coefficient = {ap["beta"]:.10g}', f'  Reference Temperature = {Ta:.10g}', 'End', '',
                   f'Body Force {i}', '  Boussinesq = True', 'End', '']
         else:
+            # (density 1 and heat capacity 1: the parts' heat capacity only sets how fast the pseudo time reaches
+            # the steady state, not the steady state; 'Heat Source' is per unit mass - per m3 with density 1)
             kx, ky, kz = kmap[b]
             V = float(g.volume[g.body == b].sum()) * 1e-9
             S += [f'Material {i}', '  Density = 1.0', '  Heat Capacity = 1.0',
                   f'  Heat Conductivity(3,3) = {kx:.10g} 0 0  0 {ky:.10g} 0  0 0 {kz:.10g}', 'End', '']
             if P > 0:
                 S += [f'Body Force {i}', f'  Heat Source = {P / V:.10g}', 'End', '']
-    big = len(g.nodes) > 15000
-    lin = (['  Linear System Solver = Iterative', '  Linear System Iterative Method = BiCGStabl',
-            '  BiCGstabl polynomial degree = 4', '  Linear System Preconditioning = ILU1',
-            '  Linear System Max Iterations = 5000', '  Linear System Convergence Tolerance = 1.0e-10']
-           if big else ['  Linear System Solver = Direct', '  Linear System Direct Method = UMFPack'])
+    direct = len(g.nodes) <= 3000
     S += ['Initial Condition 1', f'  Temperature = {Ta:.10g}', '  Velocity 1 = 0', '  Velocity 2 = 0',
           '  Velocity 3 = 0', '  Pressure = 0', 'End', '',
           'Equation 1', '  Active Solvers(2) = 1 2', '  Convection = String "Computed"', 'End', '',
           'Equation 2', '  Active Solvers(1) = 2', '  Convection = String "None"', 'End', '',
           'Solver 1', '  Equation = Navier-Stokes', '  Procedure = "FlowSolve" "FlowSolver"',
           '  Variable = Flow Solution[Velocity:3 Pressure:1]', '  Stabilization Method = Stabilized',
-          '  Steady State Convergence Tolerance = 1.0e-6', '  Nonlinear System Max Iterations = 1',
-          '  Nonlinear System Newton After Iterations = 5', '  Nonlinear System Newton After Tolerance = 1.0e-4',
-          '  Nonlinear System Relaxation Factor = 0.7'] + lin + ['End', '',
+          '  Steady State Convergence Tolerance = 1.0e-9', '  Nonlinear System Max Iterations = 1',
+          '  Nonlinear System Newton After Iterations = 1000000', '  Nonlinear System Newton After Tolerance = 0',
+          '  Nonlinear System Relaxation Factor = 1.0'] + _lin_ns(direct) + ['End', '',
           'Solver 2', '  Equation = Heat Equation', '  Procedure = "HeatSolve" "HeatSolver"', '  Variable = Temperature',
-          '  Stabilize = True', '  Steady State Convergence Tolerance = 1.0e-7', '  Nonlinear System Max Iterations = 1',
-          '  Nonlinear System Relaxation Factor = 0.9'] + lin + ['End', '',
+          '  Stabilize = True', '  Steady State Convergence Tolerance = 1.0e-9', '  Nonlinear System Max Iterations = 1'
+          ] + _lin_heat(direct) + ['End', '',
           'Solver 3', '  Exec Solver = After All', '  Equation = "ResultOutput"',
           '  Procedure = "ResultOutputSolve" "ResultOutputSolver"', '  Output File Name = case', '  Vtu Format = True',
           '  Ascii Output = True', 'End', '',
@@ -590,15 +680,28 @@ def study_elmer(p, workdir, log=print):
           '  Velocity 3 = 0', 'End', '']
     corner = int(np.argmin(np.linalg.norm(g.nodes - g.nodes.max(0), axis=1))) + 1
     S += ['Boundary Condition 3', f'  Target Nodes(1) = {corner}', '  Pressure = 0', 'End', '']
-    vtu, out = elmer_run(wd, "\n".join(S) + "\n")
+
+    def make_sif(sim):
+        return "\n".join(['Header', '  Mesh DB "." "mesh"', '  Results Directory "out"', 'End', '',
+                          'Simulation', '  Max Output Level = 3', '  Coordinate System = Cartesian 3D'] + sim +
+                         ['End', ''] + S0 + S) + "\n"
+    # pseudo time step: the buoyancy time over the air box's smallest side with a 10 K plume (halved if a run blows up)
+    ab, _ = air_box(p)
+    Lb = float(min(np.subtract(ab.hi, ab.lo))) * 1e-3
+    dt = buoyancy_time(Lb, ap["beta"], 10.0)
+    vtu, out, info = elmer_pseudo_steady(wd, make_sif, dt, log=log)
+    if not info["converged"]:
+        raise RuntimeError(f"Elmer (conjugate) did not converge: after {info['steps']} pseudo time steps of "
+                           f"{info['dt']:.3g} s the largest change per step is "
+                           f"{max(info['change'].values() or [float('inf')]):.2e} (needs < {STEADY_TOL:g}) - no Elmer "
+                           "result, the study is not cross-checked.")
     Tn = _vtu(vtu, "temperature") - 273.15
     Tcell = Tn[g.hexes].mean(1)
     o = _outputs(p, g, Tcell)
-    its = re.findall(r"Steady state iteration:\s*(\d+)", out, re.I)
     o["name"] = "Elmer (Navier-Stokes + heat, conjugate)"
     o["_field"] = {"nodes": g.nodes, "hexes": g.hexes, "body": g.body, "T": Tn, "u": np.zeros(0), "flows": {},
-                   "iterations": int(its[-1]) if its else 0, "conjugate": True}
-    log(f"Elmer conjugate: {g.summary()}, {o['_field']['iterations']} coupled iterations")
+                   "iterations": info["steps"], "conjugate": True}
+    log(f"Elmer conjugate: {g.summary()}, steady after {info['steps']} pseudo time steps of {info['dt']:.3g} s")
     return o
 
 
@@ -668,6 +771,10 @@ def study_foam(p, workdir, log=print, iters=4000, tol=1e-6):
             else:
                 Tp[q] = {"type": "compressible::turbulentTemperatureCoupledBaffleMixed", "Tnbr": "T",
                          "kappaMethod": meth, "value": f"uniform {Ta}"}
+                if meth == "directionalSolidThermo":
+                    # the orthotropic board: the conductivity tensor is the solid solver's own 'Anialpha' field
+                    # (temperatureCoupledBase.H; without the entry the run stops, E8 2026-12-14)
+                    Tp[q]["alphaAni"] = "Anialpha"
         z = os.path.join(case, "0", nm)
         _field(os.path.join(z, "T"), "volScalarField", "T", "[0 0 0 1 0 0 0]", f"uniform {Ta}", Tp, f"0/{nm}")
         _field(os.path.join(z, "p"), "volScalarField", "p", "[1 -1 -2 0 0 0 0]", "uniform 100000",

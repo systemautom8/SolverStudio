@@ -693,6 +693,28 @@ Quotes (via the fetch tool):
 
 ---
 
+
+**Source C (added 2026-12-14):** OpenFOAM v2412 source, temperatureCoupledBase.H (the kappaMethod options of the
+coupled temperature condition).
+**URL:** https://gitlab.com/openfoam/core/openfoam/-/raw/OpenFOAM-v2412/src/thermoTools/derivedFvPatchFields/temperatureCoupledBase/temperatureCoupledBase.H
+**Date read:** 2026-12-14
+
+**Quotes** (via the fetch tool):
+> "- 'directionalSolidThermo': uses look up for volSymmTensorField for transformed kappa vector. Field name definable in 'alphaAni', named 'Anialpha' in solid solver by default"
+> "alphaAni    | Name of non-isotropic alpha          | partly |"
+```
+nonIsotropicWall
+{
+    ...
+    kappaMethod     directionalSolidThermo;
+    alphaAni        Anialpha;
+    ...
+}
+```
+**What the app takes (cht.py study_foam):** the orthotropic board's coupled faces get `alphaAni Anialpha;` (without
+it chtMultiRegionSimpleFoam stopped: "Did not find entry 'alphaAni' required for 'kappaMethod'
+directionalSolidThermo", bench E8 2026-12-14).
+
 ## 14. Elmer (CSC): natural convection with Boussinesq
 
 **Source:** P. Råback, M. Malinen, J. Ruokolainen, A. Pursula, T. Zwinger (Eds.), "Elmer Models Manual", CSC – IT Center for Science, January 20, 2026 (manual for Elmer 26.1), Chapter 2, "Navier-Stokes Equations".
