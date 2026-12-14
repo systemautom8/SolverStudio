@@ -1,5 +1,5 @@
 """Exact answers for the sheet-forming springback sub-type (close-out C5, process 4): pure bending of a wide strip
-(plane strain) to a prescribed bend, then released. Sources and derivations: docs/research_manufacturing.md D1, F9.
+(plane strain) to a prescribed bend, then released. Sources and derivations: docs/research_manufacturing.md D1, F11.
 
 Two references:
 

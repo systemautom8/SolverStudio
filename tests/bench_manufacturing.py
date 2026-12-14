@@ -31,12 +31,15 @@ Sheet-forming springback (FEniCSx finite-strain J2 + CalculiX *PLASTIC NLGEOM, m
      at R = 25 mm in pure bending, released: each solver against the exact answer for EVERY scored output, and the two
      solvers against each other
   S2 the same strip with linear hardening (H = 1500 MPa)
+  S3 the same material bent below first yield (10 degrees at R = 300 mm): it springs all the way back - the angle
+     after release, R_i / R_f and the residual stresses near zero, scored on the bend angle, on 1 and on S; the study
+     verdict (solvers.verdict) must say 'verified'
   Scored outputs and tolerances (fixed before the first run): bending moment under load 1 %; bend radius under load
   (mid-thickness) 0.5 %; bend angle after release 0.5 %; springback angle 2 %; R_i / R_f 0.5 %; residual stress at the
   outer and inner faces within 3 % of the plane-strain yield stress S = 2 sigma_y / sqrt 3. The same bands between the
   two solvers.
 
-    python tests/bench_manufacturing.py [C1 C2 ... S0 S1 S2] [scikit-fem|FEniCSx|CalculiX]
+    python tests/bench_manufacturing.py [C1 C2 ... S0 S1 S2 S3] [scikit-fem|FEniCSx|CalculiX]
 """
 import math
 import os
@@ -775,8 +778,13 @@ def s0(_solvers):
            "bend [bands 0.1 %, 1e-6]")
 
 
-def sb_study(H):
-    c = SB_CASE
+# S3: a bend below first yield - 10 degrees at R 300 mm, 0.76 of the first-yield curvature (plane-strain fibre:
+# sigma_1 = sy / sqrt(1 - nu + nu^2) at kappa_y = 2 sigma_1 / (E' t)); the strip springs all the way back
+SB_ELASTIC = dict(SB_CASE, angle=10.0, R=300.0, nt=4)
+
+
+def sb_study(H, c=None):
+    c = c or SB_CASE
     mat = materials.Material("bench Al (springback)", 2700, c["E"] / 1000, c["nu"], c["sy"], c["sy"], 0.1).to_dict()
     st = model.StructStudy(name="springback", type="manufacturing", material=mat)
     L = c["R"] * math.radians(c["angle"])
@@ -785,9 +793,14 @@ def sb_study(H):
     return st
 
 
-def sb_case(tag, H, solvers):
+def sb_case(tag, H, solvers, c=None, elastic=False):
+    """One springback strip on both solvers, scored against the exact answer and against each other. elastic (S3):
+    the angle after release, R_i / R_f and the residual stresses are near zero - scored on the bend angle, on 1 and on
+    S (the same bands), and the study verdict must say 'verified' (solvers.verdict with springback.verdict_scale)."""
     from solverstudio.modules.manufacturing import springback as sbm
-    st = sb_study(H)
+    from solverstudio.modules.structural import solvers as svm
+    c = c or SB_CASE
+    st = sb_study(H, c)
     p = sbm.params(st)
     S = 2 * p["sy"] / math.sqrt(3)
     ex = sbm.exact_reference(p)
@@ -797,7 +810,7 @@ def sb_case(tag, H, solvers):
           f"outer {ex['res_outer']:.3f} / inner {ex['res_inner']:.3f} MPa (classical closed form: moment {cf['M']:.5f}, "
           f"angle after release {ex['closed_theta_f']:.5f}, residual -/+ {-cf['res_outer']:.3f})", flush=True)
     names = [n for n in solvers if n in sbm.SOLVERS] or sbm.available()
-    vals = {}
+    vals, results = {}, []
     for n in names:
         if n not in sbm.available():
             report(tag, False, f"{n}: not installed")
@@ -809,8 +822,19 @@ def sb_case(tag, H, solvers):
             continue
         m = r.mfg
         vals[n] = m
+        results.append(r)
         print(f"  {tag} {n}: {r.seconds:.1f} s; {r.notes[0] if r.notes else ''}", flush=True)
         for q in ("M", "R_i", "theta_f", "springback", "ratio"):
+            if elastic and q == "theta_f":           # near zero: on the scale of the bend angle
+                e = (m[q] - ex[q]) / c["angle"]
+                report(tag, abs(e) < SB_TOL[q], f"{n}: {SB_NAMES[q]} {m[q]:.6g} vs exact {ex[q]:.6g} ({e * 100:+.4f} % "
+                       f"of the bend angle) [band {SB_TOL[q] * 100:g} % of it]")
+                continue
+            if elastic and q == "ratio":             # near zero: on the scale of 1
+                e = m[q] - ex[q]
+                report(tag, abs(e) < SB_TOL[q], f"{n}: {SB_NAMES[q]} {m[q]:.6g} vs exact {ex[q]:.6g} (difference "
+                       f"{e:+.2e}) [band {SB_TOL[q]:g}]")
+                continue
             e = m[q] / ex[q] - 1
             report(tag, abs(e) < SB_TOL[q], f"{n}: {SB_NAMES[q]} {m[q]:.6g} vs exact {ex[q]:.6g} ({e * 100:+.3f} %) "
                    f"[band {SB_TOL[q] * 100:g} %]")
@@ -818,11 +842,23 @@ def sb_case(tag, H, solvers):
             d = (m[q] - ex[q]) / S
             report(tag, abs(d) < SB_TOL_RES, f"{n}: {SB_NAMES[q]} {m[q]:.4f} vs exact {ex[q]:.4f} ({d * 100:+.2f} % of S "
                    f"{S:.2f}) [band {SB_TOL_RES * 100:g} % of S]")
-        print(f"  {tag} {n}: against the classical closed form (information): moment {(m['M'] / cf['M'] - 1) * 100:+.3f} %, "
-              f"angle after release {(m['theta_f'] / ex['closed_theta_f'] - 1) * 100:+.3f} %", flush=True)
+        if elastic:                                  # (the closed form springs back fully: angle 0)
+            print(f"  {tag} {n}: against the classical closed form (information): moment "
+                  f"{(m['M'] / cf['M'] - 1) * 100:+.3f} %, angle after release {m['theta_f']:.2e} vs "
+                  f"{ex['closed_theta_f']:.2e} deg", flush=True)
+        else:
+            print(f"  {tag} {n}: against the classical closed form (information): moment "
+                  f"{(m['M'] / cf['M'] - 1) * 100:+.3f} %, angle after release "
+                  f"{(m['theta_f'] / ex['closed_theta_f'] - 1) * 100:+.3f} %", flush=True)
     if len(vals) == 2:
         a, b = (vals[n] for n in vals)
         for q in ("M", "R_i", "theta_f", "springback", "ratio"):
+            if elastic and q in ("theta_f", "ratio"):    # near zero: on the bend angle / on 1
+                sp = abs(a[q] - b[q]) / (c["angle"] if q == "theta_f" else 1.0)
+                report(tag, sp < SB_TOL[q], f"solvers agree on the {SB_NAMES[q]} within {sp * 100:.4f} % of "
+                       f"{'the bend angle' if q == 'theta_f' else '1'} (band {SB_TOL[q] * 100:g} %): "
+                       + ", ".join(f"{k} {v[q]:.4g}" for k, v in vals.items()))
+                continue
             sp = abs(a[q] - b[q]) / max(abs(a[q]), abs(b[q]))
             report(tag, sp < SB_TOL[q], f"solvers agree on the {SB_NAMES[q]} within {sp * 100:.3f} % (band "
                    f"{SB_TOL[q] * 100:g} %): " + ", ".join(f"{k} {v[q]:.6g}" for k, v in vals.items()))
@@ -830,6 +866,11 @@ def sb_case(tag, H, solvers):
             d = abs(a[q] - b[q]) / S
             report(tag, d < SB_TOL_RES, f"solvers agree on the {SB_NAMES[q]} within {d * 100:.2f} % of S (band "
                    f"{SB_TOL_RES * 100:g} %): " + ", ".join(f"{k} {v[q]:.4f}" for k, v in vals.items()))
+        if elastic:
+            status, _names, rows, _worst = svm.verdict(st, results)
+            spreads = ", ".join(f"{k} {sp * 100:.3g} %" for k, _v, sp in rows if sp is not None)
+            report(tag, status == "verified", f"study verdict '{status}' (the near-zero outputs judged on their scale, "
+                   f"springback.verdict_scale): spreads {spreads}")
     elif len(names) == 2:
         report(tag, False, "only one solver gave a result: not cross-checked")
 
@@ -844,8 +885,14 @@ def s2(solvers):
     sb_case("S2", 1500.0, solvers)
 
 
+def s3(solvers):
+    """A bend below first yield (10 degrees at R 300 mm): the strip springs all the way back; the near-zero outputs
+    and the study verdict (solvers.verdict)."""
+    sb_case("S3", 0.0, solvers, c=SB_ELASTIC, elastic=True)
+
+
 CASES = {"C1": c1, "C2": c2, "C3": c3, "C4": c4, "C5": c5, "W1": w1, "W2": w2, "A1": a1, "M1": m1, "A2": a2, "A4": a4, "W3": w3, "W4": w4, "A3": a3,
-         "S0": s0, "S1": s1, "S2": s2}
+         "S0": s0, "S1": s1, "S2": s2, "S3": s3}
 
 
 def main(args):

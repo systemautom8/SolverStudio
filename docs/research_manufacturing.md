@@ -628,6 +628,10 @@ nodal bases at the end, master-slave on the middle plane) and spreads each incre
 the strip with the converged tangent (lifting); CalculiX uses a PLANE *MPC through three auxiliary nodes turned by
 *AMPLITUDE tables, *EQUATIONs for the middle plane and *EQUATION, REMOVE for the release (CalculiX manual, *MPC and
 *EQUATION: https://web.mit.edu/calculix_v2.7/CalculiX/ccx_2.7/doc/ccx/node220.html, .../node200.html). Outputs: the
-moment from the end plane's reactions (CalculiX: the auxiliary nodes' RF), the bend radius from a circle fitted to the
-mid-thickness nodes, the angle after release from the end section's plane, the stress along the strip (rotated to the
-local direction of the arc) at the outer / inner faces averaged over the half of the strip next to the middle.
+moment from the end plane's reactions (CalculiX: the auxiliary nodes' RF), the bend radius as the length of the
+deformed mid-thickness line over its angle (R = s / theta, under load and after release: R_i / R_f), the angle after
+release from a plane fitted through the end section's nodes, the stress along the strip (rotated to the local
+direction of the arc) at the outer / inner faces averaged over the half of the strip next to the middle. The study's
+verdict compares the two solvers; after a bend that hardly yields the angle after release, R_i / R_f and the residual
+stresses are near zero and are judged on the springback angle, 1 - R_i / R_f and a tenth of the yield stress (bench
+S3).

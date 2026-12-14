@@ -4,7 +4,7 @@ A strip (length L, width b, thickness t) of a wide sheet is bent in pure bending
 outputs: the bending moment under load, the bend radius under load, the bend angle after release, the springback
 angle, R_i / R_f and the residual stress through the thickness.
 
-The model (the same in both solvers; sources and the derivation: docs/research_manufacturing.md D1, F9):
+The model (the same in both solvers; sources and the derivation: docs/research_manufacturing.md D1, F11, F12):
   * half the strip by symmetry, x from the middle (x = 0) to the end (x = L / 2), thickness along z (-t/2 .. t/2,
     the bottom face z = -t/2 is the outer, stretched face), a slice of the width along y with u_y = 0 on both cut
     faces: plane strain, i.e. a strip of a WIDE sheet (no anticlastic edge zones);
@@ -372,17 +372,35 @@ def exact_reference(p) -> dict:
                 load_profile=ex["sig_load"], closed=cf, closed_theta_f=th * cf["ratio"])
 
 
+K_THETA_F, K_SPRINGBACK, K_RATIO = "bend angle after release (°)", "springback angle (°)", "R_i / R_f"
+
+
 def key_outputs(m) -> dict:
     """The numbers compared between the two solvers (and scored against the exact answer in the benchmark)."""
     out = {}
     if "M" in m:
         out["bending moment under load (N·mm per mm width)"] = float(m["M"])
-    for k, lab in (("R_i", "bend radius under load, mid-thickness (mm)"), ("theta_f", "bend angle after release (°)"),
-                   ("springback", "springback angle (°)"), ("ratio", "R_i / R_f"),
+    for k, lab in (("R_i", "bend radius under load, mid-thickness (mm)"), ("theta_f", K_THETA_F),
+                   ("springback", K_SPRINGBACK), ("ratio", K_RATIO),
                    ("res_outer", "residual stress, outer face (MPa)"), ("res_inner", "residual stress, inner face (MPa)")):
         if k in m:
             out[lab] = float(m[k])
     return out
+
+
+def verdict_scale(study, key, outs) -> float:
+    """The scale an output is judged on in the study verdict (solvers.verdict) when the output itself is near zero:
+    a bend that hardly yields springs nearly all the way back - the angle after release is then judged on the
+    springback angle, R_i / R_f on 1 - R_i / R_f, a residual stress on a tenth of the yield stress (its 5 % band is then
+    0.5 % of the yield stress, ~10 x the two solvers' difference in bench S1 / S2). outs: every solver's key outputs.
+    0 for the other outputs (judged on their own size)."""
+    if key == K_THETA_F:
+        return max([abs(o[K_SPRINGBACK]) for o in outs if K_SPRINGBACK in o] + [0.0])
+    if key == K_RATIO:
+        return max([abs(1.0 - o[K_RATIO]) for o in outs if K_RATIO in o] + [0.0])
+    if key.startswith("residual stress, "):
+        return 0.1 * abs(params(study)["sy"])
+    return 0.0
 
 
 # ------------------------------------------------------------------------------------------------------- the run

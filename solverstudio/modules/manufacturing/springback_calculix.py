@@ -185,8 +185,27 @@ def run(md, sets, p, workdir, log=None):
             os.remove(f)
         except OSError:
             pass
-    nl = sum(1 for ln in txt.splitlines() if "increment" in ln.lower() and "attempt" in ln.lower())
+    sta = _sta(os.path.join(workdir, "springback.sta"))
+    inc = "; ".join(f"{nm}: {sta[s][0]} increments, {sta[s][1]} cut back" for s, nm in ((1, "bend"), (2, "release"))
+                    if s in sta)
     return dict(solver="CalculiX", u_load=U[0][:N], u_end=U[-1][:N], s_load=S[0][:N], s_end=S[-1][:N],
                 peeq=(PE[-1][:N, 0] if PE else np.zeros(N)), M_slice=M,
-                notes=f"CalculiX C3D10 *PLASTIC NLGEOM ({where}): {n_inc} bending increments, release step"
-                      f"{note_m}; {nl} increment attempts", seconds=time.time() - t0)
+                notes=f"CalculiX C3D10 *PLASTIC NLGEOM ({where}): bent in at least {n_inc} increments, then released"
+                      f"{note_m}" + (f"; {inc}" if inc else ""), seconds=time.time() - t0)
+
+
+def _sta(path):
+    """{step: (converged increments, cut-back attempts)} from CalculiX's .sta file (an attempt marked U did not
+    converge and was cut back)."""
+    out = {}
+    try:
+        with open(path, encoding="latin-1") as fh:
+            for line in fh:
+                v = line.split()
+                if len(v) < 7 or not v[0].isdigit() or not v[1].isdigit():
+                    continue
+                ok, cut = out.get(int(v[0]), (0, 0))
+                out[int(v[0])] = (ok, cut + 1) if v[2].endswith("U") else (ok + 1, cut)
+    except OSError:
+        pass
+    return out

@@ -462,6 +462,13 @@ def verdict(study, results):
                 # a point that hardly moves is judged on the scale of the part's largest distortion (as above)
                 ref = max([ref] + [abs(x) for x in (outs[s_].get("largest distortion (mm)") for s_ in outs)
                                    if x is not None])
+            if study.type == "manufacturing":
+                from ..manufacturing import process as _mp
+                if _mp.is_springback(study):
+                    # a bend that hardly yields: the angle after release, R_i / R_f and the residual stresses near
+                    # zero are judged on the scale of what they are part of (springback.verdict_scale)
+                    from ..manufacturing import springback as _sb
+                    ref = max(ref, _sb.verdict_scale(study, k, list(outs.values())))
             spread = (max(v) - min(v)) / ref
             worst = max(worst, spread)
         else:

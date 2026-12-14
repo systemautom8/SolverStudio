@@ -196,9 +196,9 @@ CASES = [
      "tests/bench_manufacturing.py", ["C1", "C2", "C3", "C4", "C5", "W1", "W2", "A1", "M1", "A2", "A4", "W3", "W4",
                                       "A3"], ROOT, 7200),
     ("Manufacturing (C5) sheet-forming springback: exact pure-bending reference (S0), elastic - perfectly plastic and "
-     "linearly hardening strips bent to 90 degrees and released (S1, S2) - FEniCSx finite-strain J2 and CalculiX "
-     "*PLASTIC NLGEOM against the exact answer and each other", "tests/bench_manufacturing.py", ["S0", "S1", "S2"],
-     ROOT, 7200),
+     "linearly hardening strips bent to 90 degrees and released (S1, S2), a bend below first yield and the study "
+     "verdict (S3) - FEniCSx finite-strain J2 and CalculiX *PLASTIC NLGEOM against the exact answer and each other",
+     "tests/bench_manufacturing.py", ["S0", "S1", "S2", "S3"], ROOT, 7200),
     ("GUI: manufacturing - Process panel (casting / welding / additive / springback), refusals, runs VERIFIED with "
      "solidification time, residual stress and distortion fields, cooling curves, springback angle and residual-stress "
      "profiles", "tests/gui_smoke_manufacturing.py", [], ROOT, 7200),
