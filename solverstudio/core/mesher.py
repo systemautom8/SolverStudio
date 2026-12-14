@@ -686,7 +686,11 @@ def _child(job_path: str, out_path: str):
         gmsh.model.mesh.field.setNumbers(fm, "FieldsList", fids)
         gmsh.model.mesh.field.setAsBackgroundMesh(fm)
         gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
-        job["min_ratio"] = min(float(r["size"]) for r in refine) / size
+        # the smaller of the caller's minimum and the balls' sizes (found 2026-12-13: the balls replaced it and a
+        # 1 mm hole could no longer be meshed at a 2 mm ball size)
+        job["min_ratio"] = min(float(job.get("min_ratio", 0.2)), min(float(r["size"]) for r in refine) / size)
+    else:
+        fm = None
     sfield = job.get("size_field") if mode in ("mesh", "mesh2") else None
     if sfield:
         # adaptive refinement: the wanted element size is given at the nodes of a previous (linear tetrahedra)
@@ -698,10 +702,15 @@ def _child(job_path: str, out_path: str):
         gmsh.view.addListData(view, "SS", len(T), data.tolist())
         fpv = gmsh.model.mesh.field.add("PostView")
         gmsh.model.mesh.field.setNumber(fpv, "ViewTag", view)
-        gmsh.model.mesh.field.setAsBackgroundMesh(fpv)
+        if fm is not None:                     # refinement balls as well: the finer of the two (they were dropped)
+            fb = gmsh.model.mesh.field.add("Min")
+            gmsh.model.mesh.field.setNumbers(fb, "FieldsList", [fm, fpv])
+            gmsh.model.mesh.field.setAsBackgroundMesh(fb)
+        else:
+            gmsh.model.mesh.field.setAsBackgroundMesh(fpv)
         gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
         gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
-        job["min_ratio"] = max(float(H.min()) / size, 1e-3)
+        job["min_ratio"] = min(float(job.get("min_ratio", 1.0)), max(float(H.min()) / size, 1e-3))
         refine = True
     gmsh.option.setNumber("Mesh.MeshSizeMax", size)
     gmsh.option.setNumber("Mesh.MeshSizeMin", size * float(job.get("min_ratio", 0.2)))
@@ -807,6 +816,11 @@ def _child(job_path: str, out_path: str):
         owners.setdefault(f, []).append(v)
     interfaces = [(f, vs[0], vs[1]) for f, vs in owners.items() if len(vs) == 2]
     split = [int(x) for x in (job["geometry"].get("split_faces") or [])] if mode in ("mesh", "mesh2") else []
+    if split and parent is not None:
+        # the split list holds the original face numbers; a crack cut or a layup renumbers the faces (found
+        # 2026-12-13: the split could miss its face or hit another) - not combined
+        raise RuntimeError("Contact or free interfaces between parts cannot be combined with a crack or a layup in "
+                           "one study: bond the interfaces, or model the crack / layup in a study of its own.")
     split_copies = []          # (new face tag, body, triangles) for the second side of each split interface
     dup = {}                                                 # body -> {old node: new node}
     if split and len(tets):
@@ -830,8 +844,32 @@ def _child(job_path: str, out_path: str):
                     m[int(n0)] = nxt
                     extra.append(coords[n0])
                     nxt += 1
-            split_copies.append((f + SPLIT_OFFSET, b, np.vectorize(lambda q, m=m: m[int(q)], otypes=[np.int64])(np.concatenate(ft))))
+            split_copies.append((f + SPLIT_OFFSET, b, np.concatenate(ft)))      # (mapped once every copy exists)
             face_body = [(ff, vv) for (ff, vv) in face_body if not (ff == f and vv == b)] + [(f + SPLIT_OFFSET, b)]
+        # a body bonded to a duplicated body across a face that holds duplicated nodes (the edge where three bodies
+        # meet) takes the same copies there - or the bonded interface tears along that edge (found 2026-12-13:
+        # an L of three blocks with one split interface lost 5 / 9 shared nodes on the bonded one)
+        def face_nodes_of(ff):
+            et_, _e, en_ = gmsh.model.mesh.getElements(2, ff)
+            got = [idx(en).ravel() for t_, en in zip(et_, en_) if t_ in (2, 9)]
+            return np.unique(np.concatenate(got)) if got else np.zeros(0, np.int64)
+        bonded = [(f2, a2, b2) for f2, a2, b2 in interfaces if f2 not in split]
+        bonded_nodes = {f2: face_nodes_of(f2) for f2, _a, _b in bonded}
+        changed = True
+        while changed and bonded:
+            changed = False
+            for f2, a2, b2 in bonded:
+                for x, y in ((a2, b2), (b2, a2)):
+                    mx = dup.get(x)
+                    if not mx:
+                        continue
+                    my = dup.setdefault(y, {})
+                    for n0 in bonded_nodes[f2]:
+                        n0 = int(n0)
+                        if n0 in mx and n0 not in my:
+                            my[n0] = mx[n0]
+                            changed = True
+        dup = {k: v for k, v in dup.items() if v}
         if extra:
             coords = np.vstack([coords, np.array(extra)])
             for b, m in dup.items():
@@ -853,15 +891,25 @@ def _child(job_path: str, out_path: str):
                 continue
             t = idx(en).reshape(-1, 3 if et == 2 else 6)[:, :3]      # corner triangles for display/picking
             own = owners.get(f, [])
-            if len(own) == 1 and own[0] in dup:
+            if len(own) == 2 and f in split and own[0] in dup:
+                # the first side of a split face whose body has copies from another split face (two split interfaces
+                # meeting at an edge): its triangles use that body's nodes
+                mm = dup[own[0]]
+                t = np.vectorize(lambda q, mm=mm: mm.get(int(q), int(q)), otypes=[np.int64])(t)
+            elif len(own) == 2 and f not in split and (own[0] in dup or own[1] in dup):
+                # a bonded interface next to a split one: both sides use the same (duplicated) nodes along the edge
+                mm = {**dup.get(own[1], {}), **dup.get(own[0], {})}
+                t = np.vectorize(lambda q, mm=mm: mm.get(int(q), int(q)), otypes=[np.int64])(t)
+            elif len(own) == 1 and own[0] in dup:
                 # an outer face of a body whose interface nodes were duplicated: its triangles along the split
                 # edge must use that body's own (duplicated) nodes, or fixtures / loads there hit the other part
                 mm = dup[own[0]]
                 t = np.vectorize(lambda q, mm=mm: mm.get(int(q), int(q)), otypes=[np.int64])(t)
             tris.append(t)
             tri_face.append(np.full(len(t), f if parent is None else parent[f], dtype=np.int64))
-    for ftag, _b, t in split_copies:
-        tris.append(t)
+    for ftag, b_, t in split_copies:
+        mm = dup.get(b_, {})
+        tris.append(np.vectorize(lambda q, mm=mm: mm.get(int(q), int(q)), otypes=[np.int64])(t))
         tri_face.append(np.full(len(t), ftag, dtype=np.int64))
     tris = np.concatenate(tris) if tris else np.zeros((0, 3), np.int64)
     tri_face = np.concatenate(tri_face) if tri_face else np.zeros(0, np.int64)

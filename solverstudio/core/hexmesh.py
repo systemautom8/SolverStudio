@@ -79,11 +79,17 @@ def _child(job_path, out_path):
             p2 = job_path + ".subdivided.json"
             with open(p2, "w", encoding="utf-8") as fh:
                 json.dump(dict(job, allow_structured=False), fh)
-            return _child(p2, out_path)
+            try:
+                return _child(p2, out_path)
+            finally:
+                try:
+                    os.remove(p2)                          # (left behind before; 2026-12-13)
+                except OSError:
+                    pass
     if not structured:
         gmsh.option.setNumber("Mesh.MeshSizeMax", 2.0 * size)        # subdivision halves the element size
         gmsh.option.setNumber("Mesh.MeshSizeMin", 2.0 * size * float(job.get("min_ratio", 0.2)))
-        gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 12)
+        gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", int(job.get("curvature", 12)))
         gmsh.option.setNumber("Mesh.Algorithm", 6)
         gmsh.option.setNumber("Mesh.Algorithm3D", 1)
         gmsh.option.setNumber("Mesh.SubdivisionAlgorithm", 2)        # all hexahedra
@@ -113,7 +119,9 @@ def _child(job_path, out_path):
     qref = np.array(gmsh.model.mesh.getElementProperties(10)[4], float).reshape(9, 2)
     names, face_body = [], []
     for v in vols:
-        nm = (gmsh.model.getEntityName(3, v) or "").split("/")[-1].strip() or f"Body {len(names) + 1}"
+        nm = (gmsh.model.getEntityName(3, v) or "").split("/")[-1].strip()
+        if not nm or "open cascade" in nm.lower() or "translator" in nm.lower():
+            nm = f"Body {len(names) + 1}"                # as mesher.py (found 2026-12-13: the STEP translator's name)
         names.append(nm if nm not in names else f"{nm} ({len(names) + 1})")
         _, down = gmsh.model.getAdjacencies(3, v)
         for f in down:

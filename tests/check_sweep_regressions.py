@@ -20,6 +20,8 @@ S11 the coil's exact field uses |NI| as the solvers do (a negative NI gave the o
 S12 a free-surface comparison with nothing to compare is "single", not "verified".
 S13 the hex mesher falls back to subdivided bricks when a six-faced body is not a mappable block (a trapezoid
     prism crashed the run).
+S14 an assembly of three blocks with a split (contact / free) interface: the bonded neighbour is not torn along the
+    shared edge and every interface triangle lies on its own body's tetrahedra.
 """
 import glob
 import os
@@ -282,6 +284,37 @@ def s13():
     shutil.rmtree(d, ignore_errors=True)
 
 
+def s14():
+    import tempfile
+    import shutil
+    from solverstudio.core import mesher
+    d = tempfile.mkdtemp(prefix="ss_split_")
+    geo = {"kind": "parts", "path": "", "scale_to_mm": 1.0, "fragment": True, "dims": {"parts": [
+        {"kind": "box", "p0": [0, 0, 0], "size": [10, 10, 10]},
+        {"kind": "box", "p0": [0, 0, 10], "size": [10, 10, 10]},
+        {"kind": "box", "p0": [10, 0, 10], "size": [10, 10, 10]}]}}
+    t = mesher.run_mesher(geo, "tess", 1.0, 0.3, os.path.join(d, "tess"))
+    A, B, C = t.bodies
+    fAB = [int(f) for f, a, b in t.interfaces if {a, b} == {A, B}][0]
+    fBC = [int(f) for f, a, b in t.interfaces if {a, b} == {B, C}][0]
+
+    def misplaced(m, tag, body):
+        T = m.tets[m.tet_body == body][:, :4]
+        faces = {tuple(r) for a, b, c in ((0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3))
+                 for r in np.sort(T[:, [a, b, c]], axis=1)}
+        return sum(tuple(x) not in faces for x in np.sort(m.tris[m.tri_face == tag], axis=1))
+    for split, label in (([fAB], "A-B split, B-C bonded"), ([fAB, fBC], "both split")):
+        m = mesher.run_mesher(dict(geo, split_faces=split), "mesh2", 2.5, 0.4, os.path.join(d, str(len(split))))
+        bad = sum(misplaced(m, int(f), int(b)) for f, b in m.face_body if int(f) in
+                  (fAB, fBC, fAB + mesher.SPLIT_OFFSET, fBC + mesher.SPLIT_OFFSET))
+        nb, nc = (set(np.unique(m.tets[m.tet_body == x]).tolist()) for x in (B, C))
+        fn = set(np.unique(m.tris[m.tri_face == fBC]).tolist())
+        torn = len(fn - nb) + len(fn - nc) if len(split) == 1 else 0
+        check(f"S14 three blocks, {label}: every interface triangle on its own body's tets, bonded face not torn",
+              bad == 0 and torn == 0, f"misplaced {bad}, torn nodes {torn}")
+    shutil.rmtree(d, ignore_errors=True)
+
+
 if __name__ == "__main__":
     s1()
     s2()
@@ -296,5 +329,6 @@ if __name__ == "__main__":
     s11()
     s12()
     s13()
+    s14()
     print("ALL PASS" if ok else "SOME FAIL")
     sys.exit(0 if ok else 1)

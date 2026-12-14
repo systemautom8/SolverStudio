@@ -52,8 +52,9 @@ from solverstudio.modules.structural import model, solvers  # noqa: E402
 from solverstudio.modules.cfd import su2  # noqa: E402
 from impactstudio import solver as isolver  # noqa: E402
 
-inside = lambda m: os.path.abspath(m.__file__).lower().startswith(pkg.lower())  # noqa: E731
-check("running the package's own Python", os.path.abspath(sys.executable).lower().startswith(pkg.lower()), sys.executable)
+PKG = os.path.join(os.path.abspath(pkg), "").lower()        # with the separator: a sibling "pkg2" is not inside
+inside = lambda m: os.path.abspath(m.__file__).lower().startswith(PKG)  # noqa: E731
+check("running the package's own Python", os.path.abspath(sys.executable).lower().startswith(PKG), sys.executable)
 check("everything is loaded from inside the package", all(inside(m) for m in (np, solverstudio, PySide6, vtk, skfem)),
       ", ".join(os.path.relpath(os.path.dirname(m.__file__), pkg) for m in (np, solverstudio, PySide6, vtk, skfem)))
 check("WSL is switched off for this test", wsl.distros() == [] and not wsl.has("ccx"))
@@ -88,8 +89,9 @@ sf = model.StructStudy(name="selftest f", type="frequency", material=steel, n_mo
 rf = [solvers.run(n, sf, m, os.path.join(scratch, "f_" + n)) for n in solvers.available_for(sf)]
 sv = solvers.verdict(sf, rf)
 f1 = 1.875104 ** 2 / (2 * np.pi * 0.1 ** 2) * np.sqrt(200e9 * (0.01 ** 4 / 12) / (7850 * 0.01 ** 2))
-check(f"frequency study on all {len(rf)}", sv[0] == "verified" and len(rf) == len(want) and abs(rf[0].freqs[0] - f1) / f1 < 0.02,
-      f"{sv[0]}, mode 1 {rf[0].freqs[0]:.1f} Hz (Euler-Bernoulli {f1:.1f})")
+check(f"frequency study on all {len(rf)}", sv[0] == "verified" and len(rf) == len(want)
+      and all(abs(r.freqs[0] - f1) / f1 < 0.02 for r in rf),           # every solver's mode 1 (2026-12-13: only the first)
+      f"{sv[0]}, mode 1 " + " / ".join(f"{r.freqs[0]:.1f}" for r in rf) + f" Hz (Euler-Bernoulli {f1:.1f})")
 if pack:
     import math  # noqa: E402
     from solverstudio.modules.systems import domains as D  # noqa: E402

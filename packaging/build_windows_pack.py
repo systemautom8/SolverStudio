@@ -84,9 +84,17 @@ def say(*a):
 
 
 def download(url, dest):
+    """To dest + '.part', renamed only when complete: a broken download is never taken for a good file on the next
+    build (found 2026-12-13)."""
     say("download", url)
-    with urllib.request.urlopen(url, timeout=600) as r, open(dest, "wb") as fh:
-        shutil.copyfileobj(r, fh, 1 << 20)
+    part = dest + ".part"
+    try:
+        with urllib.request.urlopen(url, timeout=600) as r, open(part, "wb") as fh:
+            shutil.copyfileobj(r, fh, 1 << 20)
+        os.replace(part, dest)
+    finally:
+        if os.path.exists(part):
+            os.remove(part)
     return dest
 
 
@@ -120,7 +128,10 @@ def pip_wheels(envd, openems_dir):
         out = subprocess.run([py, "-c", "import sys; print(f'cp{sys.version_info[0]}{sys.version_info[1]}')"],
                              capture_output=True, text=True).stdout.strip() or tag
         for pat in (f"csxcad-*-{out}-{out}-win_amd64.whl", f"openems-*-{out}-{out}-win_amd64.whl"):
-            wheels += glob.glob(os.path.join(openems_dir, "python", pat))
+            got = glob.glob(os.path.join(openems_dir, "python", pat))
+            if not got:                       # (the manifest would list openEMS without its Python module)
+                raise SystemExit(f"openEMS package: no Python wheel {pat} for this environment's Python ({out})")
+            wheels += got
     subprocess.run([py, "-m", "pip", "install", "--no-deps", "--no-cache-dir", "--quiet", *wheels], check=True)
 
 
@@ -132,15 +143,17 @@ def get_openems(pack, src):
         shutil.copytree(src, dst)
         return dst
     tmp = tempfile.mkdtemp(prefix="oems_", dir=pack)
-    z = download(OPENEMS_URL, os.path.join(tmp, "openems.zip"))
-    with zipfile.ZipFile(z) as zf:
-        zf.extractall(tmp)
-    os.remove(z)
-    exe = glob.glob(os.path.join(tmp, "**", "openEMS.exe"), recursive=True)
-    if not exe:
-        raise SystemExit("openEMS.exe not found in the downloaded package")
-    shutil.move(os.path.dirname(exe[0]), dst)
-    shutil.rmtree(tmp, ignore_errors=True)
+    try:                                               # (the temp folder goes even when a step fails; 2026-12-13)
+        z = download(OPENEMS_URL, os.path.join(tmp, "openems.zip"))
+        with zipfile.ZipFile(z) as zf:
+            zf.extractall(tmp)
+        os.remove(z)
+        exe = glob.glob(os.path.join(tmp, "**", "openEMS.exe"), recursive=True)
+        if not exe:
+            raise SystemExit("openEMS.exe not found in the downloaded package")
+        shutil.move(os.path.dirname(exe[0]), dst)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
     return dst
 
 
@@ -181,6 +194,13 @@ def get_openfoam(pack):
     if not os.path.isfile(SEVEN_ZIP):
         raise SystemExit("7-Zip is needed to unpack OpenFOAM (" + SEVEN_ZIP + ")")
     tmp = tempfile.mkdtemp(prefix="of_", dir=pack)
+    try:
+        return _unpack_openfoam(tmp, dst)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)        # (several GB left in the pack when a step failed; 2026-12-13)
+
+
+def _unpack_openfoam(tmp, dst):
     exe = download(OPENFOAM_URL, os.path.join(tmp, "OpenFOAM-v2412-windows-mingw.exe"))
     subprocess.run([SEVEN_ZIP, "x", "-y", f"-o{tmp}", exe, "msys64.7z", "README.txt", r"licenses\License.txt",
                     "setEnvVariables-v2412.bat"], check=True, stdout=subprocess.DEVNULL)
@@ -208,6 +228,8 @@ def get_lammps(pack):
     dst = os.path.join(pack, "lammps")
     if os.path.isfile(os.path.join(dst, "bin", "lmp.exe")):
         return dst
+    if not os.path.isfile(SEVEN_ZIP):                  # checked before the 240 MB download (2026-12-13)
+        raise SystemExit("7-Zip is needed to unpack LAMMPS (" + SEVEN_ZIP + ")")
     exe = download(LAMMPS_URL, os.path.join(pack, "LAMMPS-installer.exe"))
     h = hashlib.sha256()
     with open(exe, "rb") as fh:
