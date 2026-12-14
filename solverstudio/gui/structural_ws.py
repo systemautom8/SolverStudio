@@ -31,7 +31,7 @@ TYPE_ICON = {"static": "load", "frequency": "graph", "buckling": "pressure", "th
              "nonlinear": "contact", "fatigue": "graph", "acoustic": "velocity", "em_cavity": "settings",
              "electric": "settings", "acoustic_harm": "velocity", "contact": "contact",
              "thermal_stress": "load", "piezo": "settings", "dynamic": "graph", "creep": "graph", "harmonic": "graph",
-             "shock": "graph", "vibroacoustic": "velocity"}
+             "shock": "graph", "vibroacoustic": "velocity", "fullwave": "settings"}
 
 
 def _load_types(st):

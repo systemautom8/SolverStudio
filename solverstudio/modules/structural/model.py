@@ -28,6 +28,7 @@ STUDY_TYPES = {
     "harmonic": "Harmonic response (frequency sweep, modal damping; random vibration)",
     "shock": "Response spectrum (shock: base acceleration spectrum, SRSS / CQC)",
     "vibroacoustic": "Vibro-acoustics (sound coupled to structure: coupled modes, frequency sweep, radiation)",
+    "fullwave": "Full-wave electromagnetics (S-parameters, resonances, far field, RCS)",
 }
 ELECTRIC = {"voltage": "Voltage (V)", "current": "Current into the face (A) / charge (C, electrostatics)"}
 EPS0 = 8.8541878128e-12
@@ -214,6 +215,9 @@ class StructStudy:
     # [{"faces", "thickness" mm, "edge" simply | clamped, "refine"}], "center" (radiation centre, mm), "dir_radius"
     # (directivity ring, mm; 0 = none), "dir_axis", "dir_ref", "dir_span", "dir_step" (deg), "modes"}
     vibro: dict = field(default_factory=dict)
+    # full-wave electromagnetics (modules/fullwave/fullwave.py DEFAULTS): mode, body kinds, face kinds, ports, plane
+    # wave, frequency sweep, resonances, elements per wavelength, air margin
+    fw: dict = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------- common result
@@ -256,6 +260,8 @@ class StructResult:
     # the effective mass captured rs_frac; disp / vm / reaction are then the combined results
     shock: dict | None = None
     vibro: dict | None = None             # vibro-acoustics: the sweep and coupled modes (vibroacoustic.RESULT_KEYS)
+    # full-wave study (modules/fullwave/fullwave.evaluate): S-parameters, resonances and Q, far field, RCS, fields
+    fw: dict | None = None
     notes: list = field(default_factory=list)
     seconds: float = 0.0
 
@@ -356,6 +362,9 @@ def mm_units(material: dict):
 def key_outputs(study: StructStudy, r: StructResult) -> dict:
     """The numbers compared between solvers (name -> value)."""
     out = {}
+    if study.type == "fullwave":
+        from ..fullwave import fullwave as _fw
+        return _fw.key_outputs(study, r)
     if study.type == "creep" and r.disp is not None:
         out["max displacement at the end (mm)"] = float(np.linalg.norm(r.disp, axis=1).max())
         if r.vm is not None:
