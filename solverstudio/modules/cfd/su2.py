@@ -75,6 +75,12 @@ def friction_force(workdir, study):
     return q * (cf[tri].mean(axis=1) * area[:, None]).sum(axis=0)
 
 
+# Cell size along the rim of a liquid's velocity / flow-rate inlets, as a fraction of SU2's surface size (su2_mesh.py:
+# the rim nodes are wall nodes without velocity; the finer the rim, the less the inlet plug has to be sped up).
+# 0 = off (the mesh as before 2026-12-14).
+RIM_REFINE = 0.2
+
+
 def make_mesh(study, plan, workdir, h_surf=None, log=None, also_msh=False):
     """Write mesh.su2 for the study. plan = flowstudio.case.plan(study, surf)."""
     os.makedirs(workdir, exist_ok=True)
@@ -88,6 +94,11 @@ def make_mesh(study, plan, workdir, h_surf=None, log=None, also_msh=False):
     if study.type == "internal":
         job.update(mode="internal", patches={f"bc{i}": [int(f) for f in b.faces] for i, b in enumerate(study.boundaries)},
                    h_far=job["h_surf"])
+        gas = getattr(study, "gas", None) is not None and study.gas.enabled
+        if not gas and RIM_REFINE > 0:      # velocity / flow-rate inlets of a liquid: fine cells along their rim
+            job.update(rim_refine=RIM_REFINE, inlets=[int(f) for b in study.boundaries
+                                                      if b.kind in ("inlet_velocity", "inlet_volume_flow",
+                                                                    "inlet_mass_flow") for f in b.faces])
     else:
         lo, hi = plan["domain"]
         blo, bhi = plan["bbox"]
@@ -150,9 +161,11 @@ def inlet_area_ratio(mesh_path, marker, wall_markers):
     return float(a.sum() / max((a * live).sum(), 1e-300))
 
 
-def write_cfg_gas(study, plan, workdir, iters=4000, surf=None):
+def write_cfg_gas(study, plan, workdir, iters=4000, surf=None, structured=False):
     """Compressible Euler (inviscid ideal gas): same boundary conditions as flowstudio.gas, SU2's own numerics
-    (steady, implicit, Roe upwind with MUSCL reconstruction and the Venkatakrishnan limiter)."""
+    (steady, implicit, Roe upwind with MUSCL reconstruction and the Venkatakrishnan limiter).
+    structured: the mesh is a structured, wall-resolved hexahedral grid (the flat-plate benchmarks) - viscous runs then
+    use the Roe set-up with an adaptive CFL (see below)."""
     from flowstudio import gas as fgas, case as fcase
     s = fgas.state(study)
     g, Rg, T, p, a = s["gamma"], s["R"], s["T"], s["p"], s["a"]
@@ -187,7 +200,21 @@ def write_cfg_gas(study, plan, workdir, iters=4000, surf=None):
         "MESH_FILENAME= mesh.su2", "MESH_FORMAT= SU2",
         "NUM_METHOD_GRAD= WEIGHTED_LEAST_SQUARES",
     ]
-    if visc:
+    if visc and structured:
+        # A structured, wall-resolved hexahedral grid (flowstudio/plate2d.py, the flat-plate benchmarks B1 / B2):
+        # Roe + MUSCL + Venkatakrishnan limiter with an adaptive CFL - on the laminar Mach 2 plate (coarse grid,
+        # 2026-12-14) settled in about 150 iterations with c_f within 1-3 % of the similarity solution and the wall
+        # temperature exact; the JST / CFL 2 set-up below had not settled after 1500 iterations. (On isotropic
+        # tetrahedra the same Roe set-up smears the layer - see below - so it is used on such grids only.)
+        lines += ["CONV_NUM_METHOD_FLOW= ROE", "MUSCL_FLOW= YES", "ENTROPY_FIX_COEFF= 0.0",
+                  "SLOPE_LIMITER_FLOW= VENKATAKRISHNAN", "VENKAT_LIMITER_COEFF= 0.05",
+                  "TIME_DISCRE_FLOW= EULER_IMPLICIT", "CFL_NUMBER= 5", "CFL_ADAPT= YES",
+                  "CFL_ADAPT_PARAM= ( 0.5, 1.2, 5, 200 )",
+                  "LINEAR_SOLVER= FGMRES", "LINEAR_SOLVER_PREC= ILU", "LINEAR_SOLVER_ERROR= 1e-6",
+                  "LINEAR_SOLVER_ITER= 25"]
+        if turb:
+            lines += ["CONV_NUM_METHOD_TURB= SCALAR_UPWIND", "MUSCL_TURB= NO", "TIME_DISCRE_TURB= EULER_IMPLICIT"]
+    elif visc:
         # Viscous set-up, from the Mach 2 flat-plate benchmark (2026-12-08, 721 000 tetrahedra of 0.05 mm, friction
         # force: OpenFOAM 152 uN, thin-layer theory 135 uN):
         #   Roe + MUSCL + limiter (the inviscid set-up)   69 uN, converged - the upwind dissipation, which scales

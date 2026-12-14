@@ -327,6 +327,16 @@ CASES = [
      "measurements", "tests/bench_mag3d.py", ["T13"], ROOT, 14400),
     ("GUI: 3-D magnetostatics (Materials with every body kind, Applied Field, Probes / Forces, Mesh, Solvers; runs "
      "VERIFIED, fields, restore)", "tests/gui_smoke_mag3d.py", [], ROOT, 3600),
+    # B1 / B2 / B3 (2026-12-14): flat plates on ONE structured wall-resolved grid for both solvers (flowstudio/plate2d.py);
+    # OpenFOAM for Windows runs them as one process (rhoCentralFoam, explicit: tens of thousands of steps)
+    ("B2 viscous gas: laminar Mach 2 plate, Re_L 1e5, structured grid shared by OpenFOAM v2412 and SU2 - local c_f "
+     "within 5 % of the similarity solution on each, 5 % apart at most", "tests/bench_gas_plate.py", ["laminar"], ROOT,
+     14400),
+    ("B1 turbulent gas: k-omega SST, wall-resolved (y+ < 1), Mach 2 adiabatic plate, Re_L 1e7 - local c_f within 10 % "
+     "of van Driest II at the solver's own Re_theta, OpenFOAM v2412 and SU2", "tests/bench_gas_plate.py", ["turbulent"],
+     ROOT, 28800),
+    ("B3 Flow pipe example at its default mesh (level 3): OpenFOAM and SU2 cross-check VERIFIED (inlet rim refined in "
+     "SU2's mesh)", "tests/verify_flow_pipe_example.py", [], ROOT, 3600),
 ]
 BAD = re.compile(r"\bFAIL\b|NOT VERIFIED|Traceback|SOME FAIL|RUN FAILED|TIMEOUT")
 KEEP = re.compile(r"PASS|FAIL|VERIFIED|verdict|agree|exact|theory|Cd |dp/dz|status|OK\b|summary|ERROR|Error")
