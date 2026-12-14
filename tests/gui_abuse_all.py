@@ -50,7 +50,8 @@ STRUCT = {"static": "static", "frequency": "frequency", "dynamic": "dynamic", "h
           "buckling": "buckling", "thermal": "thermal", "nonlinear": "nonlinear", "fatigue": "fatigue",
           "creep": "creep", "composite": "static", "electric": "electric", "em_cavity": "em_cavity", "piezo": "piezo",
           "acoustic": "acoustic", "acoustic_harm": "acoustic_harm", "thermal_stress": "thermal_stress",
-          "prestress_frequency": "frequency", "vibroacoustic": "vibroacoustic"}
+          "prestress_frequency": "frequency", "vibroacoustic": "vibroacoustic",
+          "composite_damage": "composite_damage"}
 EXTRA = ["thermal_stress", "prestress_frequency"]          # the coupled chains of the New Study dialog
 
 
@@ -619,6 +620,23 @@ def main():
             p.preset.setCurrentIndex(1)
             p.apply()
             p.deleteLater()
+        if typ == "composite_damage":
+            # the 10 x 10 x 40 box as a [0/90]s laminate stacked along z, a coupon under Nx (C6)
+            from solverstudio.gui.structural_ws import CompositePanel
+            p = CompositePanel(ws)
+            p.on.setChecked(True)
+            p.preset.setCurrentIndex(1)
+            for k_, v_ in (("Xt", 1500.0), ("Xc", 900.0), ("Yt", 27.0), ("Yc", 200.0), ("S12", 80.0)):
+                p.sw[k_].setValue(v_)
+            for wd, v_ in zip(p.d1, (1, 0, 0)):
+                wd.setValue(v_)
+            for wd, v_ in zip(p.d2, (0, 1, 0)):
+                wd.setValue(v_)
+            p.layup.setPlainText("10 0\n10 90\n10 90\n10 0")
+            p.apply()
+            p.deleteLater()
+            st.damage = {"method": "discount", "criterion": "hashin", "control": "coupon", "N": [100.0, 0.0, 0.0]}
+            st.fixtures, st.loads = [], []
         if typ == "contact":
             b1, b2 = sorted({int(b) for b in t.face_body[:, 1]})
             fb = lambda q, b: t.find_face(q, body=b)  # noqa: E731

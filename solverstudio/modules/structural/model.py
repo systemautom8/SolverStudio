@@ -29,6 +29,7 @@ STUDY_TYPES = {
     "shock": "Response spectrum (shock: base acceleration spectrum, SRSS / CQC)",
     "vibroacoustic": "Vibro-acoustics (sound coupled to structure: coupled modes, frequency sweep, radiation)",
     "fullwave": "Full-wave electromagnetics (S-parameters, resonances, far field, RCS)",
+    "composite_damage": "Composite damage (progressive ply failure: first-ply and ultimate load)",
 }
 ELECTRIC = {"voltage": "Voltage (V)", "current": "Current into the face (A) / charge (C, electrostatics)"}
 EPS0 = 8.8541878128e-12
@@ -218,6 +219,10 @@ class StructStudy:
     # full-wave electromagnetics (modules/fullwave/fullwave.py DEFAULTS): mode, body kinds, face kinds, ports, plane
     # wave, frequency sweep, resonances, elements per wavelength, air margin
     fw: dict = field(default_factory=dict)
+    # composite damage (structural/composite_damage.py DEFAULTS): {"method" discount | cdm, "criterion" hashin |
+    # puck, "control" load | disp | coupon, "x_max", "steps", "lc" mm, fracture energies "Gft" "Gfc" "Gmt" "Gmc"
+    # N/mm, Hashin "alpha" "ST", Puck "p_pl_t" "p_pl_c", coupon "N" [Nx, Ny, Nxy] N/mm, "coupon_ctrl"}
+    damage: dict = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------- common result
@@ -262,6 +267,7 @@ class StructResult:
     vibro: dict | None = None             # vibro-acoustics: the sweep and coupled modes (vibroacoustic.RESULT_KEYS)
     # full-wave study (modules/fullwave/fullwave.evaluate): S-parameters, resonances and Q, far field, RCS, fields
     fw: dict | None = None
+    cdamage: dict | None = None           # composite damage: load-displacement curve, first-ply / ultimate, damage
     notes: list = field(default_factory=list)
     seconds: float = 0.0
 
@@ -486,6 +492,9 @@ def key_outputs(study: StructStudy, r: StructResult) -> dict:
     if study.type == "vibroacoustic":
         from .vibroacoustic import key_outputs as _va_keys
         out.update(_va_keys(study, r))
+    if study.type == "composite_damage":
+        from .composite_damage import key_outputs as _cd_keys
+        out.update(_cd_keys(study, r))
     if study.type == "acoustic_harm" and r.pprobe is not None:
         for f, p in zip(r.freqs, r.pprobe):
             out[f"|p| at probe, {f:g} Hz (Pa)"] = float(p)

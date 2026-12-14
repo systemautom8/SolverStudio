@@ -1,0 +1,435 @@
+"""Composite damage (close-out C6): classical lamination theory, Hashin / Puck initiation, ply discount and continuum
+damage, first-ply and ultimate loads - against exact answers and published data. Sources: docs/research_composite_damage.md
+(section numbers below).
+
+D1  CLT against two worked examples (research 5): METU ME451 [0/90/0] T300/5208 (E1 181, E2 10.3, G12 7.17 GPa,
+    nu12 0.28, plies 5 mm): A = [1869.84, 43.45, 1012.52, 107.55] MPa m, ply stresses 97.26 / 1.313 Nx (0 deg ply)
+    and -2.626 / 5.472 Nx (90 deg ply), Tsai-Wu first-ply failure Nx = 7.2766 MPa m (the app's Tsai-Wu,
+    composite_failure.py, on the CLT ply stresses); MIT 3.11 two-ply 0/90 (E1 230, E2 6.6, G12 4.8 GPa, nu12 0.25,
+    0.5 m plies): A11 = 0.1185e12, A12 = 0.1653e10, B11 = -0.2798e11, Ex = 39.2 GPa (all 0.1 %, Ex 0.3 %).
+D2  Exact for uniform stress: first-ply and last-ply loads of [0/90]s, [+-45]s and [0/45/-45/90]s T300/BSL914C
+    (WWFE, research 4a) under Nx, ply discount with Hashin and with Puck, from CLT (event by event, exact between
+    failures) - and the two FE solvers on a laminate coupon (3-D plies, sides held at a uniform in-plane strain):
+    every first-ply and ultimate resultant within 0.1 % of CLT. (Coupon: every node's in-plane displacement follows
+    three macro strains, the through-thickness displacement is free - the uniform state CLT assumes.)
+D3  WWFE-I test cases 7 and 8 (research 4b): [0/+-45/90]s AS4/3501-6, 1.1 mm, loaded along y (SR 1:0) and
+    y:x = 2:1. Published test: final failure 718 / 808 MPa, initial 400 / 450 MPa; WWFE predictions 385-728 /
+    320-840 (final), 15-241 / 15-256 (initial). Ply discount + Hashin, CLT and both FE solvers: final within 12 % of
+    the test and inside the WWFE range, initial inside the WWFE range, the failure modes as published (initial:
+    matrix of the 0 and +-45 plies; final: fibres of the 90 deg plies); the solvers within 0.1 % of CLT.
+D4  Continuum damage, closed forms (research 2, 10): single plies under one stress component, strain control,
+    characteristic length Lc: the stress rises to the strength, falls linearly to zero at delta_f = 2 G / X, and the
+    energy dissipated per unit volume is G / Lc (fibre tension / compression in a 0 deg ply, matrix tension /
+    compression in a 90 deg ply); a crack-band case (Lc above 2 E G / X^2: the strength is lowered to
+    sqrt(2 E G / Lc)). CLT and both FE solvers, peak 0.5 %, energy 1 %.
+D5  Continuum damage, load control, [0/90]s and [0/45/-45/90]s IM7-8552 with its unidirectional strengths (YT 62.3,
+    SL 92.3: the matrix cracks long before the fibres fail): the first-ply and the ultimate resultant of both FE
+    solvers within 0.5 % of CLT integrated with the same law and the same load steps (exact for uniform stress).
+D6  Open-hole tension, IM7-8552 [90/0/+-45]3s, d = 6 mm, w = 36 mm (Camanho, Maimi, Davila 2007, research 6, 7):
+    measured 438.7 MPa. Continuum damage on the laminate as a membrane (2-D, every ply in every element, P1
+    triangles 0.15 mm at the hole, 2 mm far away), both solvers, displacement control (secant iterations to 1e-4,
+    damage to 1e-3; the run stops when the load has fallen below half its peak): the far-field strength within 15 %
+    of the test and the solvers within 3 %. A HEAVY run (minutes per solver): not in the default run - ask for it by
+    name, `python tests/bench_composite_damage.py D6`, with the shared heavy-run lock.
+D7  A 3-D laminate strip under displacement control through the study's own fixtures and Force faces (free edges:
+    no exact answer): both solvers agree on the first-ply and the ultimate load (3 %), and the strip study is
+    VERIFIED by the app's verdict.
+"""
+import math
+import os
+import sys
+import time
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from solverstudio.core import mesher, materials  # noqa: E402
+from solverstudio.modules.structural import model, laminate, clt, composite_damage as cdm, solvers  # noqa: E402
+from solverstudio.modules.structural import composite_failure  # noqa: E402
+
+OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_out", "composite_damage")
+MAT = materials.Material("carrier", 1600.0, 100.0, 0.3, 0, 0, 0).to_dict()
+# WWFE lamina data (research 4a, "Pristine" column); E3 = E2, G13 = G12, nu13 = nu12, G23 = E2 / (2 (1 + nu23))
+T300 = dict(E1=138, E2=11, E3=11, nu12=0.28, nu13=0.28, nu23=0.4, G12=5.5, G13=5.5, G23=11 / 2.8,
+            Xt=1500, Xc=900, Yt=27, Yc=200, S12=80)
+AS4 = dict(E1=126, E2=11, E3=11, nu12=0.28, nu13=0.28, nu23=0.4, G12=6.6, G13=6.6, G23=11 / 2.8,
+           Xt=1950, Xc=1480, Yt=48, Yc=200, S12=79)
+# IM7-8552 (research 6, 7): in-situ strengths of a thin embedded ply, ST from the 53 deg fracture angle
+IM7 = dict(E1=171.42, E2=9.08, E3=9.08, nu12=0.32, nu13=0.32, nu23=0.45, G12=5.29, G13=5.29, G23=9.08 / 2.9,
+           Xt=2326.2, Xc=1200.1, Yt=160.2, Yc=199.8, S12=130.2)
+IM7_G = dict(Gft=81.5, Gfc=106.3, Gmt=0.2774, Gmc=0.7879, ST=75.3)
+ok = True
+ROWS = []
+
+
+def check(tag, good, text):
+    global ok
+    ok &= bool(good)
+    line = f"{tag} {text}  {'PASS' if good else 'FAIL'}"
+    ROWS.append(line)
+    print(line, flush=True)
+
+
+def rel(a, b):
+    return abs(a - b) / max(abs(b), 1e-300)
+
+
+def solver_names(which):
+    names = [n for n in cdm.available() if not which or n in which]
+    return names
+
+
+def coupon(o, layup, tag, side=2.0):
+    """A flat laminate coupon (side x side x thickness, linear tetrahedra - the fields are uniform), plies cut."""
+    h = sum(t for t, _a in layup)
+    geo = {"kind": "box", "path": "", "dims": {"x": side, "y": side, "z": h}, "scale_to_mm": 1.0}
+    oo = dict(o, dir1=[1, 0, 0], dir2=[0, 1, 0], layup=[list(x) for x in layup])
+    d = os.path.join(OUT, tag)
+    tess = mesher.run_mesher(geo, "tess", 1.0, 0.3, os.path.join(d, "geometry"))
+    m = mesher.run_mesher(laminate.geometry_with_layup(geo, oo, tess.nodes), "mesh", max(side / 2, 2 * h / len(layup)),
+                          0.4, os.path.join(d, "mesh"))
+    return oo, m
+
+
+def coupon_study(o, damage):
+    return model.StructStudy(name="coupon", type="composite_damage", material=MAT, ortho=o, damage=damage)
+
+
+# ------------------------------------------------------------------------------------------ D1
+def d1():
+    p = clt.ply_props(dict(E1=181, E2=10.3, nu12=0.28, G12=7.17), {})
+    L = clt.Laminate(p, [(5, 0), (5, 90), (5, 0)])               # mm, MPa -> A in N/mm = MPa mm
+    A = L.A() / 1000.0                                            # MPa m
+    ref = [1869.842182, 43.45386666, 1012.517281, 107.55]
+    got = [A[0, 0], A[0, 1], A[1, 1], A[2, 2]]
+    check("D1", max(rel(g, r) for g, r in zip(got, ref)) < 1e-3,
+          f"[0/90/0] A = {', '.join(f'{g:.6g}' for g in got)} MPa m (METU: {', '.join(f'{r:.6g}' for r in ref)})")
+    e0 = np.linalg.solve(L.A(), [1000.0, 0, 0])                   # Nx = 1 MPa m = 1000 N/mm
+    s = L.ply_stresses(e0)
+    ref_s = [97.26393020, 1.313132561, -2.626265123, 5.472139550]
+    got_s = [s[0, 0], s[0, 1], s[1, 0], s[1, 1]]
+    check("D1", max(rel(g, r) for g, r in zip(got_s, ref_s)) < 1e-4,
+          f"ply stresses per Nx: 0 deg ({got_s[0]:.6g}, {got_s[1]:.6g}), 90 deg ({got_s[2]:.6g}, {got_s[3]:.6g}) "
+          f"MPa / (MPa m) (METU: 97.2639, 1.31313, -2.62627, 5.47214)")
+    o = dict(Xt=1500, Xc=1500, Yt=40, Yc=246, S12=68, criterion="tsai_wu")
+    sm = np.zeros((2, 3, 3))
+    for k, i in ((0, 0), (1, 1)):
+        sm[k, 0, 0], sm[k, 1, 1], sm[k, 0, 1] = s[i, 0], s[i, 1], s[i, 2]
+        sm[k, 1, 0] = s[i, 2]
+    R = composite_failure.strength_ratio(sm, o)
+    check("D1", rel(R[1], 7.276559802) < 1e-4 and rel(R[0], 13.39441731) < 1e-4,
+          f"Tsai-Wu first-ply failure Nx = {R[1]:.6g} MPa m in the 90 deg ply, 0 deg ply {R[0]:.6g} "
+          "(METU: 7.276559802, 13.39441731)")
+    p2 = clt.ply_props(dict(E1=230, E2=6.6, nu12=0.25, G12=4.8), {})       # GPa -> the GPa*1000 units cancel below
+    A2, B2, D2 = clt.abd([(0.5, 0), (0.5, 90)], [clt.Q0(p2)] * 2)
+    s_ = 1e6                                                               # MPa -> Pa (E given in GPa * 1000)
+    abd = np.block([[A2, B2], [B2, D2]]) * s_
+    Ex = 1.0 / (np.linalg.inv(abd)[0, 0] * 1.0) / 1e9
+    got2 = [A2[0, 0] * s_, A2[0, 1] * s_, B2[0, 0] * s_]
+    ref2 = [0.1185e12, 0.1653e10, -0.2798e11]
+    check("D1", max(rel(g, r) for g, r in zip(got2, ref2)) < 1e-3 and rel(Ex, 39.2) < 3e-3,
+          f"two-ply 0/90: A11 {got2[0]:.4e}, A12 {got2[1]:.4e}, B11 {got2[2]:.4e} (MIT 3.11: 0.1185e12, 0.1653e10, "
+          f"-0.2798e11), Ex {Ex:.4g} GPa (39.2)")
+
+
+# ------------------------------------------------------------------------------------------ D2 / D3
+def fe_coupon(o, layup, damage, tag, which):
+    """Run the FE solvers on a coupon -> {solver: numbers}."""
+    oo, m = coupon(o, layup, tag)
+    st = coupon_study(oo, damage)
+    probs = cdm.issues(st, m)
+    if probs:
+        raise SystemExit("; ".join(probs))
+    got = {}
+    for name in solver_names(which):
+        t = time.time()
+        r = cdm.run(name, st, m, os.path.join(OUT, tag, name))
+        got[name] = cdm.numbers(r)
+        got[name]["s"] = time.time() - t
+        got[name]["r"] = r
+    return got, len(m.tets)
+
+
+def d2(which):
+    t = 0.125
+    cases = {"[0/90]s": [(t, 0), (t, 90), (t, 90), (t, 0)], "[+-45]s": [(t, 45), (t, -45), (t, -45), (t, 45)],
+             "[0/45/-45/90]s": [(t, 0), (t, 45), (t, -45), (t, 90), (t, 90), (t, -45), (t, 45), (t, 0)]}
+    p = clt.ply_props(T300, {})
+    for crit in ("hashin", "puck"):
+        for name, lay in cases.items():
+            L = clt.Laminate(p, lay)
+            ev, fpf, lpf, _ = L.discount_path([1.0, 0, 0], crit)
+            seq = ", ".join(f"{e[0]:.4g} ply {e[1] + 1} {clt.MODES[e[2]]}" for e in ev[:5])
+            got, ne = fe_coupon(T300, lay, {"method": "discount", "criterion": crit, "control": "coupon",
+                                            "N": [1.0, 0, 0]}, f"D2_{crit}_{name.strip('[]s').replace('/', '_')}",
+                                which)
+            for s, v in got.items():
+                check("D2", rel(v["P_fpf"], fpf) < 1e-3 and rel(v["P_ult"], lpf) < 1e-3,
+                      f"{crit:6s} {name:15s} {s:10s}: first ply {v['P_fpf']:.6g} N/mm (CLT {fpf:.6g}), ultimate "
+                      f"{v['P_ult']:.6g} (CLT {lpf:.6g}); {ne} elements, {v['s']:.1f} s")
+            print(f"     CLT events: {seq}", flush=True)
+            if len(got) < 2:
+                check("D2", False, f"{crit} {name}: only {list(got)} ran")
+
+
+def d3(which):
+    h = 1.1
+    t = h / 8
+    lay = [(t, 0), (t, 45), (t, -45), (t, 90), (t, 90), (t, -45), (t, 45), (t, 0)]
+    p = clt.ply_props(AS4, {})
+    L = clt.Laminate(p, lay)
+    for tag, N, test, rng_f, test_i, rng_i in (("SR 1:0", [0.0, 1.0, 0.0], 718.0, (385, 728), 400.0, (15, 241)),
+                                               ("SR 2:1", [1.0, 2.0, 0.0], 808.0, (320, 840), 450.0, (15, 256))):
+        ev, fpf, lpf, _ = L.discount_path(N, "hashin")
+        sy = max(N)                                       # stress along y = N_y / h
+        fin, ini = lpf * sy / h, fpf * sy / h
+        first = ev[0]
+        last = [e for e in ev if abs(e[0] - lpf) <= 1e-9 * lpf]
+        modes_ok = (lay[first[1]][1] in (0, 45, -45) and clt.MODES[first[2]] in ("mt", "mc")
+                    and any(lay[e[1]][1] == 90 and clt.MODES[e[2]] == "ft" for e in last))
+        check("D3", rel(fin, test) < 0.12 and rng_f[0] <= fin <= rng_f[1] and rng_i[0] <= ini <= rng_i[1] and modes_ok,
+              f"{tag} CLT + Hashin, ply discount: initial {ini:.1f} MPa (test {test_i:g}, WWFE {rng_i[0]}-{rng_i[1]}), "
+              f"final {fin:.1f} MPa (test {test:g}: {100 * (fin - test) / test:+.1f} %, WWFE {rng_f[0]}-{rng_f[1]}); "
+              f"first: ply {first[1] + 1} ({lay[first[1]][1]:g} deg) {clt.MODE_TEXT[clt.MODES[first[2]]]}; final: "
+              f"{', '.join(f'{lay[e[1]][1]:g} deg {clt.MODES[e[2]]}' for e in last)}")
+        got, ne = fe_coupon(AS4, lay, {"method": "discount", "criterion": "hashin", "control": "coupon", "N": N},
+                            f"D3_{tag.replace(' ', '').replace(':', '_')}", which)
+        k = int(np.argmax(N))
+        for s, v in got.items():
+            check("D3", rel(v["P_fpf"], fpf * N[k]) < 1e-3 and rel(v["P_ult"], lpf * N[k]) < 1e-3,
+                  f"{tag} {s:10s}: initial {v['P_fpf'] / h:.1f} MPa, final {v['P_ult'] / h:.1f} MPa (CLT {ini:.1f} / "
+                  f"{fin:.1f}); {ne} elements")
+
+
+# ------------------------------------------------------------------------------------------ D4 / D5
+def closed_form(E, X, G, Lc):
+    """Peak stress, strain at full damage and dissipated energy per volume of a single-component linear softening
+    law with the crack band strength."""
+    Xe = min(X, math.sqrt(2 * E * G / Lc))
+    return Xe, 2 * G / (Xe * Lc), G / Lc
+
+
+def d4(which):
+    G = dict(IM7_G)
+    p = clt.ply_props(IM7, G)
+    h = 0.5
+    cases = [("fibre tension, 0 deg", 0, +1, p["E1"], p["Xt"], G["Gft"], 0.5),
+             ("fibre compression, 0 deg", 0, -1, p["E1"], p["Xc"], G["Gfc"], 0.5),
+             ("matrix tension, 90 deg", 90, +1, p["E2"], p["Yt"], G["Gmt"], 0.1),
+             ("matrix compression, 90 deg", 90, -1, p["E2"], p["Yc"], G["Gmc"], 0.1),
+             ("matrix tension, crack band (Lc 1 mm)", 90, +1, p["E2"], p["Yt"], G["Gmt"], 1.0)]
+    for name, ang, sgn, E, X, Gc, Lc in cases:
+        Xe, ef, g = closed_form(E, X, Gc, Lc)
+        # the closed form ignores Poisson coupling (sigma_22 = 0 in a free ply: E_eff = E_1 or E_2 exactly)
+        L = clt.Laminate(p, [(h, ang)])
+        x_max = sgn * 1.05 * ef
+        rows, _st = L.cdm_path([sgn, 0, 0], Lc, ctrl=0, x_max=x_max, steps=2000)
+        x = np.array([0.0] + [r[0] for r in rows])
+        s = np.array([0.0] + [r[1][0] / h for r in rows])
+        pk, en = float(np.max(np.abs(s))), float(abs(np.trapezoid(s, x)))
+        check("D4", rel(pk, Xe) < 5e-3 and rel(en, g) < 0.01,
+              f"{name:38s} CLT: peak {pk:.5g} MPa (exact {Xe:.5g}), energy {en:.5g} mJ/mm3 (G/Lc {g:.5g})")
+        got, ne = fe_coupon(IM7, [(h, ang)], dict(G, method="cdm", control="coupon", N=[sgn, 0, 0], coupon_ctrl=0,
+                                                   x_max=x_max, steps=400, lc=Lc),
+                            f"D4_{ang}_{'t' if sgn > 0 else 'c'}_{Lc:g}", which)
+        for sname, v in got.items():
+            cv = np.asarray(v["r"].cdamage["curve"], float)
+            pk_f = float(np.max(np.abs(cv[:, 1]))) / h
+            en_f = float(abs(np.trapezoid(cv[:, 1], cv[:, 2]))) / h
+            check("D4", rel(pk_f, Xe) < 5e-3 and rel(en_f, g) < 0.01,
+                  f"{name:38s} {sname:10s}: peak {pk_f:.5g} MPa, energy {en_f:.5g} mJ/mm3; {ne} elements, "
+                  f"{v['s']:.1f} s")
+
+
+def d5(which):
+    G = dict(IM7_G)
+    mat = dict(IM7, Yt=62.3, S12=92.3)               # the unidirectional (not in-situ) strengths: matrix cracks first
+    p = clt.ply_props(mat, G)
+    t = 0.131
+    for name, lay in (("[0/90]s", [(t, 0), (t, 90), (t, 90), (t, 0)]),
+                      ("[0/45/-45/90]s", [(t, 0), (t, 45), (t, -45), (t, 90), (t, 90), (t, -45), (t, 45), (t, 0)])):
+        L = clt.Laminate(p, lay)
+        lc = 0.1
+        # the same load steps as the FE solvers: x_fpf / steps, halved until 1e-3 x_fpf
+        e1 = np.linalg.solve(L.A(), [1.0, 0, 0])
+        x0 = float(np.min(clt.hashin_factor(L.ply_strains(e1) @ L.Q.T, p)))
+        ult = clt_cdm_load(L, [1.0, 0, 0], lc, x0, 50)
+        got, ne = fe_coupon(mat, lay, dict(G, method="cdm", control="coupon", N=[1.0, 0, 0], lc=lc, steps=50),
+                            f"D5_{len(lay)}", which)
+        for s, v in got.items():
+            check("D5", rel(v["P_ult"], ult) < 5e-3 and rel(v["P_fpf"], x0) < 1e-3,
+                  f"{name:15s} {s:10s}: first ply {v['P_fpf']:.6g}, ultimate {v['P_ult']:.6g} N/mm (CLT {x0:.6g} / "
+                  f"{ult:.6g}); {ne} elements, {v['s']:.1f} s")
+
+
+def clt_cdm_load(L, N, lc, x0, steps, tol=1e-6, maxit=30):
+    """CLT with continuum damage under load control, the FE solvers' stepping (exact for uniform stress): steps of
+    x0 / steps, doubled after each converged one up to 8 x until the first failure, then halved at each failure down
+    to 1e-3 x0."""
+    N = np.asarray(N, float)
+    n = len(L.t)
+    st = clt.CDMState(n, clt.crack_band_r(L.p, np.full(n, lc)))
+    x, h = x0, x0 / steps
+    e0 = np.linalg.solve(L.A(), N) * x0
+    h0, halved = h, False
+    while h > 1e-3 * x0 and x < 20 * x0:
+        xt = x + h
+        e = e0 * xt / x
+        good = False
+        for _ in range(maxit):
+            d = clt.cdm_update(st, L.ply_strains(e), L.p, lc)
+            en = np.linalg.solve(L.A(d, e), xt * N)
+            step = np.linalg.norm(en - e)
+            e = en
+            if step <= tol * np.linalg.norm(en):
+                d2 = clt.cdm_update(st, L.ply_strains(e), L.p, lc)
+                if np.abs(d2 - d).max() <= 1e-6:
+                    good = True
+                    break
+        if good:
+            x, e0 = xt, e
+            clt.cdm_update(st, L.ply_strains(e0), L.p, lc, commit=True)
+            if not halved:
+                h = min(2 * h, 8 * h0)
+        else:
+            h *= 0.5
+            halved = True
+    return x * float(np.max(N))
+
+
+# ------------------------------------------------------------------------------------------ D6
+def oht_mesh(d, w, length, h_fine, h_coarse, path):
+    """2-D open-hole coupon (P1 triangles), length along x, the hole at the centre; nodes, triangles."""
+    import gmsh
+    gmsh.initialize()
+    gmsh.option.setNumber("General.Terminal", 0)
+    occ = gmsh.model.occ
+    r = occ.addRectangle(-length / 2, -w / 2, 0, length, w)
+    c = occ.addDisk(0, 0, 0, d / 2, d / 2)
+    occ.cut([(2, r)], [(2, c)])
+    occ.synchronize()
+    f = gmsh.model.mesh.field
+    dist = f.add("Distance")
+    curves = [e[1] for e in gmsh.model.getEntities(1)]
+    hole = [cv for cv in curves if abs(gmsh.model.occ.getMass(1, cv) - math.pi * d) < 1e-6 * d
+            or abs(gmsh.model.occ.getMass(1, cv) - math.pi * d / 2) < 1e-6 * d]
+    f.setNumbers(dist, "CurvesList", hole)
+    th = f.add("Threshold")
+    f.setNumber(th, "InField", dist)
+    f.setNumber(th, "SizeMin", h_fine)
+    f.setNumber(th, "SizeMax", h_coarse)
+    f.setNumber(th, "DistMin", 0.5 * d)
+    f.setNumber(th, "DistMax", 2.0 * d)
+    f.setAsBackgroundMesh(th)
+    gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
+    gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
+    gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)
+    gmsh.model.mesh.generate(2)
+    tags, xyz, _ = gmsh.model.mesh.getNodes()
+    X = xyz.reshape(-1, 3)
+    _t, ntags = gmsh.model.mesh.getElementsByType(2)
+    gmsh.finalize()
+    idx = -np.ones(int(tags.max()) + 1, np.int64)
+    idx[tags.astype(np.int64)] = np.arange(len(tags))
+    T = idx[ntags.astype(np.int64).reshape(-1, 3)]
+    used = np.unique(T)
+    remap = -np.ones(len(X), np.int64)
+    remap[used] = np.arange(len(used))
+    return X[used], remap[T]
+
+
+def d6(which, d=6.0):
+    w = 6 * d
+    length = 2 * w
+    t_ply = 0.131 * 6                                    # [90/0/+-45]3s: each orientation 6 plies (membrane)
+    lay = [(t_ply, 90), (t_ply, 0), (t_ply, 45), (t_ply, -45)]
+    h = sum(t for t, _a in lay)
+    X, T = oht_mesh(d, w, length, 0.15, 2.0, None)
+    left = np.nonzero(np.abs(X[:, 0] + length / 2) < 1e-9)[0]
+    right = np.nonzero(np.abs(X[:, 0] - length / 2) < 1e-9)[0]
+    corner = left[np.argmin(np.abs(X[left, 1]))]
+    G = dict(IM7_G)
+    p = clt.ply_props(IM7, G)
+    u_max = 0.016 * length                               # beyond the failure strain (12 900 microstrain, research 6)
+    job = {"dim": 2, "mat": p, "method": "cdm", "criterion": "hashin", "lc": 0.0, "plies": [list(x) for x in lay],
+           "fix": [{"nodes": left.tolist(), "comps": [0]}, {"nodes": [int(corner)], "comps": [1]}],
+           "loads": [], "control": {"kind": "disp", "nodes": right.tolist(), "comp": 0},
+           "probe": {"nodes": right.tolist(), "dir": [1.0, 0.0, 0.0]}, "x_max": u_max, "steps": 60, "drop": 0.5,
+           "tol": 1e-4, "dtol": 1e-3}
+    test, paper = 438.7, 430.0
+    res = {}
+    for name in solver_names(which):
+        t0 = time.time()
+        z = cdm.run_job(name, job, {"X": X, "cells": T}, os.path.join(OUT, "D6", name))
+        cv = np.asarray(z["curve"], float)
+        res[name] = float(cv[:, 1].max()) / (w * h)
+        check("D6", rel(res[name], test) < 0.15,
+              f"OHT d {d:g} mm, w {w:g} mm {name:10s}: far-field strength {res[name]:.1f} MPa (test {test:g}, "
+              f"{100 * (res[name] - test) / test:+.1f} %; Camanho et al. model {paper:g}); {len(T)} triangles, "
+              f"{time.time() - t0:.0f} s; converged {bool(z['converged'])}")
+    if len(res) >= 2:
+        v = list(res.values())
+        check("D6", (max(v) - min(v)) / max(v) < 0.03, f"OHT: the solvers within {(max(v) - min(v)) / max(v) * 100:.2f} %")
+    else:
+        check("D6", False, f"OHT: only {list(res)} ran")
+
+
+# ------------------------------------------------------------------------------------------ D7
+def d7(which):
+    t = 0.25
+    lay = [(t, 0), (t, 90), (t, 90), (t, 0)]
+    geo = {"kind": "box", "path": "", "dims": {"x": 12, "y": 3, "z": 1.0}, "scale_to_mm": 1.0}
+    o = dict(T300, dir1=[1, 0, 0], dir2=[0, 1, 0], layup=[list(x) for x in lay])
+    d = os.path.join(OUT, "D7")
+    tess = mesher.run_mesher(geo, "tess", 1.0, 0.3, os.path.join(d, "geometry"))
+    m = mesher.run_mesher(laminate.geometry_with_layup(geo, o, tess.nodes), "mesh", 0.5, 0.4, os.path.join(d, "mesh"))
+
+    def face(test):
+        hit = [int(q) for q in m.faces if test(m.nodes[m.face_nodes([q])])]
+        assert len(hit) == 1, hit
+        return hit[0]
+    lo, hi = m.nodes.min(0), m.nodes.max(0)
+    x0 = face(lambda P: np.allclose(P[:, 0], lo[0]))
+    x1 = face(lambda P: np.allclose(P[:, 0], hi[0]))
+    y0 = face(lambda P: np.allclose(P[:, 1], lo[1]))
+    z0 = face(lambda P: np.allclose(P[:, 2], lo[2]))
+    st = model.StructStudy(name="strip", type="composite_damage", material=MAT, ortho=o,
+                           fixtures=[model.Fixture("fix_x", [x0]), model.Fixture("fix_y", [y0]),
+                                     model.Fixture("fix_z", [z0])],
+                           loads=[model.Load("force", [x1], 1000.0, [1.0, 0, 0])],
+                           damage={"method": "discount", "criterion": "hashin", "control": "disp", "x_max": 0.15})
+    names = [n for n in solvers.available_for(st) if not which or n in which]
+    res = []
+    for name in names:
+        t0 = time.time()
+        r = solvers.run(name, st, m, os.path.join(d, name))
+        res.append(r)
+        v = cdm.numbers(r)
+        print(f"D7 {name:10s}: first ply at {v['x_fpf']:.5g} mm / {v['P_fpf']:.5g} N, ultimate {v['P_ult']:.5g} N at "
+              f"{v['U_ult']:.5g} mm; {len(m.tets)} elements, {time.time() - t0:.1f} s", flush=True)
+    status, _n, rows, worst = solvers.verdict(st, res)
+    check("D7", status == "verified" and len(res) >= 2,
+          f"[0/90]s strip, displacement control, free edges: verdict {status}, worst spread {worst * 100:.3f} %")
+    for k, v, sp in rows:
+        print(f"     {k}: " + ", ".join(f"{x:.6g}" if x is not None else "-" for x in v)
+              + (f"  ({sp * 100:.3f} %)" if sp is not None else ""), flush=True)
+
+
+def main(which=None):
+    t0 = time.time()
+    parts = [a for a in (which or []) if a.startswith("D")]
+    names = [a for a in (which or []) if not a.startswith("D")]
+    for tag, fn in (("D1", lambda: d1()), ("D2", lambda: d2(names)), ("D3", lambda: d3(names)),
+                    ("D4", lambda: d4(names)), ("D5", lambda: d5(names)), ("D6", lambda: d6(names)),
+                    ("D7", lambda: d7(names))):
+        # D6 (open-hole tension) is a heavy run (several minutes per solver as the damage spreads): only when asked
+        # for by name - `python tests/bench_composite_damage.py D6`, with the shared heavy-run lock taken first
+        if tag in parts or not parts and tag != "D6":
+            fn()
+    print(f"({time.time() - t0:.0f} s)")
+    print("ALL PASS" if ok else "SOME FAIL")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:] or None))

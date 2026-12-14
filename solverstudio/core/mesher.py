@@ -183,7 +183,8 @@ def _slice(gmsh, v0, sl):
     the original face); a piece that cannot be matched to exactly one face is an error, never a guess."""
     occ = gmsh.model.occ
     sph = sl.get("kind") == "sphere"
-    cyl = sl.get("kind") == "cylinder" or sph           # curved interfaces (cylinders or spheres)
+    rev = sl.get("kind") == "revolve"                   # dome layups (B16): surfaces of revolution of given profiles
+    cyl = sl.get("kind") == "cylinder" or sph or rev    # curved interfaces (cylinders, spheres, revolved profiles)
     n = np.asarray(sl["normal"], float)                 # stacking direction, or the cylinder axis
     n /= np.linalg.norm(n)
     offs = sorted(float(d) for d in sl["offsets"])      # plane offsets, or interface radii
@@ -197,7 +198,24 @@ def _slice(gmsh, v0, sl):
     z = np.array([0.0, 0.0, 1.0])
     ax = np.cross(z, n)
     ang = float(np.arccos(np.clip(n[2], -1.0, 1.0)))
-    if sph:
+    if rev:
+        # dome layup: each interface is its (rho, z) profile (the inner surface moved out along its normal, run on
+        # past the base plane) as a spline revolved about the pole axis; built about the z axis at the origin, then
+        # turned onto the pole axis and moved to the base centre
+        p_c = np.asarray(sl["point"], float)
+        for prof in sl["profiles"]:
+            pts = [occ.addPoint(float(r_), 0.0, float(z_)) for r_, z_ in prof]
+            cv = occ.addSpline(pts)
+            out = occ.revolve([(1, cv)], 0, 0, 0, 0, 0, 1, 2 * np.pi)
+            surf = [e for e in out if e[0] == 2]
+            if np.linalg.norm(ax) > 1e-12:
+                occ.rotate(surf, 0, 0, 0, *ax, ang)
+            elif n[2] < 0:
+                occ.rotate(surf, 0, 0, 0, 1, 0, 0, np.pi)
+            occ.translate(surf, *p_c)
+            tools += surf
+        occ.synchronize()
+    elif sph:
         # spherical layup: the interfaces are spheres about the centre; each tool is the surface of a solid sphere
         p_c = np.asarray(sl["point"], float)
         for rad in offs:
@@ -246,6 +264,18 @@ def _slice(gmsh, v0, sl):
     if stray:                                           # the parts of the cutting planes outside the solid
         occ.remove(stray, recursive=True)
         occ.synchronize()
+    if rev:
+        # a revolved interface leaves its axis curve / pole point behind (they belong to no volume): remove every
+        # curve and point that is not on a face of the layers, or they would become nodes without elements
+        keep_f = [(2, f) for f in owners]
+        keep_c = {int(c) for _, c in gmsh.model.getBoundary(keep_f, combined=False, oriented=False)}
+        keep_p = {int(p_) for _, p_ in gmsh.model.getBoundary([(1, c) for c in keep_c], combined=False,
+                                                              oriented=False)}
+        loose = ([(1, int(c)) for _, c in gmsh.model.getEntities(1) if int(c) not in keep_c]
+                 + [(0, int(p_)) for _, p_ in gmsh.model.getEntities(0) if int(p_) not in keep_p])
+        if loose:
+            occ.remove(loose)
+            occ.synchronize()
     bounds = [-np.inf] + offs + [np.inf]
     ply = {}
     if not cyl:          # (cylindrical: a ring's centre of mass is on the axis - the plies are told apart later,
@@ -829,7 +859,16 @@ def _child(job_path: str, out_path: str):
             print(f"Straightened {n_fix} quadratic element(s) whose curved mid-side nodes made them inside out or "
                   f"flat (their edges are now straight)", flush=True)
     tet_ply = None
-    if ply_of is not None and sl.get("kind") == "sphere":
+    if ply_of is not None and sl.get("kind") == "revolve":
+        # dome: the distance of each element's centroid from the inner profile, against the interface offsets
+        from scipy.spatial import cKDTree
+        ax_n = np.asarray(sl["normal"], float) / np.linalg.norm(sl["normal"])
+        d = coords[tets[:, :4]].mean(axis=1) - np.asarray(sl["point"], float)
+        zz = d @ ax_n
+        rho = np.linalg.norm(d - np.outer(zz, ax_n), axis=1)
+        dist, _i = cKDTree(np.asarray(sl["inner"], float)).query(np.stack([rho, zz], 1))
+        tet_ply = np.searchsorted(np.array(sorted(float(x) for x in sl["offsets"])), dist).astype(np.int64)
+    elif ply_of is not None and sl.get("kind") == "sphere":
         d = coords[tets[:, :4]].mean(axis=1) - np.asarray(sl["point"], float)
         tet_ply = np.searchsorted(np.array(sorted(float(x) for x in sl["offsets"])),
                                   np.linalg.norm(d, axis=1)).astype(np.int64)

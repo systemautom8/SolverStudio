@@ -504,6 +504,11 @@ def spectrum_modes(fe, st, b, K, D, rhof, to_nodes):
     return out
 
 
+def laminate_is_dome(o) -> bool:
+    from .laminate import is_dome
+    return is_dome(o)
+
+
 def assembly_threads() -> int:
     """Threads for scikit-fem's assembly: half the logical CPUs, at most 8 (measured 2026-12-10 on 104 445 dofs of P2
     elasticity: 51.7 s on 1 thread, 20.1 s on 4, 15.4 s on 8, 14.3 s on 12 - the same matrix to the last bit). The
@@ -825,7 +830,31 @@ def main(job_path):
                 return sum(Ct[i, j, k, l] * eu[k, l] * ev[i, j] for i in range(3) for j in range(3)
                            for k in range(3) for l in range(3) if Ct[i, j, k, l] != 0)
             return aniso
-        if st.ortho.get("layup") and st.ortho.get("layup_kind") in ("cylinder", "sphere"):
+        if st.ortho.get("layup") and laminate_is_dome(st.ortho):
+            # laid on a dome (B16): one global stiffness tensor per element (normal, hoop and meridian at its
+            # centroid - as CalculiX's *DISTRIBUTION)
+            # The element matrices are formed directly, K_e = sum_q B^T C_e B w |J|, from scikit-fem's basis-function
+            # gradients and quadrature (a per-element tensor through a BilinearForm took minutes on 60 k elements).
+            import scipy.sparse as _sps
+            from . import laminate
+            Ce = laminate.element_tensors(mesh, st.ortho)                        # (M, 3, 3, 3, 3), global
+            vo = [(0, 0), (1, 1), (2, 2), (1, 2), (0, 2), (0, 1)]
+            C6 = np.empty((len(Ce), 6, 6))
+            for a_, (i_, j_) in enumerate(vo):
+                for b_, (k_, l_) in enumerate(vo):
+                    C6[:, a_, b_] = Ce[:, i_, j_, k_, l_]
+            cols = []
+            for phi in b.basis:
+                G = np.asarray(phi[0].grad)                                      # (3, 3, nel, nq)
+                cols.append(np.stack([G[0, 0], G[1, 1], G[2, 2], G[1, 2] + G[2, 1], G[0, 2] + G[2, 0],
+                                      G[0, 1] + G[1, 0]], axis=-1))
+            Bm = np.stack(cols, axis=-1)                                         # (nel, nq, 6, nloc)
+            Ke = np.einsum("eqai,eab,eqbj,eq->eij", Bm, C6, Bm, np.asarray(b.dx), optimize=True)
+            ed = np.asarray(b.element_dofs)
+            nloc = ed.shape[0]
+            K = _sps.coo_matrix((Ke.ravel(), (np.repeat(ed.T, nloc, axis=1).ravel(), np.tile(ed.T, (1, nloc)).ravel())),
+                                shape=(b.N, b.N)).tocsr()
+        elif st.ortho.get("layup") and st.ortho.get("layup_kind") in ("cylinder", "sphere"):
             # plies wound on a cylinder: the stiffness differs from element to element (it follows the hoop
             # direction) - passed to the form as one piecewise-constant field per tensor component
             from . import laminate

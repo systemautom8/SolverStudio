@@ -1775,3 +1775,117 @@ ALL PASS. gui_smoke_new_study: "fullwave PASS tab: Full-wave 1". The real app (p
 * Elmer: UMFPack direct solves (its iterative solvers were slow here) - studies of more than a few ten thousand
   elements take minutes per frequency in Elmer; Elmer's eigenmode fields are not drawn (its CalcFields of this build
   gives none) - the resonance's frequency and Q are, and FEniCSx's mode shapes are shown.
+## Added 2026-12-14: composite damage - progressive ply failure (close-out C6) and laminates on domes (B16)
+
+New Study > Nonlinear > **Composite damage (Hashin / Puck, ply discount, continuum damage: first-ply and ultimate
+load)** - a study of the structural workspace (toolbar Composite + Damage, tree, one panel at a time, results with the
+verdict banner and the value table per solver). Code: `solverstudio/modules/structural/clt.py` (classical lamination
+theory, the criteria, the damage laws - the exact reference), `composite_damage.py` (study, checks, job),
+`cd_skfem.py` and `cd_fenicsx.py` (the two solvers), `solverstudio/gui/damage_gui.py` (panel, text, graph). Sources:
+`docs/research_composite_damage.md` (sections 1-10 quoted, section 11 = how the app uses them).
+
+### What it models
+* **The laminate** of the Composite panel (plies cut into the mesh, flat / cylinder / sphere / dome layups) with the
+  five strengths Xt, Xc, Yt, Yc, S12 (S23 = Hashin's transverse shear strength S_T, default Yc / 2).
+* **Initiation**: Hashin (fibre tension with the shear coefficient alpha, fibre compression, matrix tension, matrix
+  compression; as in Abaqus) or Puck (fibre fracture, inter-fibre fracture modes A / B / C with the inclination
+  parameters p⊥∥(+), p⊥∥(−); p⊥⊥(−) and R⊥⊥A from them) - on the effective ply stress, plane-stress criteria.
+* **Damage**: *ply discount* (a failed mode loses its stiffness at once and for good: fibre failure E1, matrix failure
+  E2, both with nu12 and G12; every mode that the same load brings to failure fails at that load) or *continuum
+  damage* (Matzenmiller-Lubliner-Taylor stiffness, four damage variables with linear softening in the equivalent
+  displacement, Lapczyk-Hurtado / Abaqus; fracture energies Gft, Gfc, Gmt, Gmc; crack band: the characteristic length
+  of the element, an element too large for its energy starts at the lowered strength sqrt(2 E G / Lc)).
+* **Loading**: *load control* (the study's forces / pressures times a load factor, up to the ultimate = the peak);
+  *displacement control* (the Force load's faces move along its axis - the curve goes past the peak); *laminate
+  coupon* (uniform in-plane resultants Nx, Ny, Nxy grown in proportion, or the strain of one of them driven: every
+  node's in-plane displacement follows three macro strains, so the plies carry exactly the uniform state of
+  lamination theory - the virtual coupon test).
+* **Outputs** (compared between the solvers): first-ply failure (load factor / load / resultant, and its
+  displacement / strain), the ultimate (last-ply) load and the displacement there; the load-displacement curve of
+  every solver; damage fields (fibre / matrix, at the ultimate load and at the end, largest of the plies at a node);
+  the ply and mode that fail first and every ply's largest damage in the results text.
+* **Solvers** (two independent implementations of the same equations): scikit-fem (`cd_skfem.py`: element matrices
+  from scikit-fem's basis functions, the stiffness rotated as a 4th-order tensor, the ply law of `clt.py`) and
+  FEniCSx (`cd_fenicsx.py`, DOLFINx 0.11 of the Windows solver pack, self-contained: its own ply law, Bond-matrix
+  rotation, the damaged stiffness as a DG0 field in a UFL form, strains from a DOLFINx Expression). Both: damage
+  evaluated at the element centroid (one damage point per element and ply), secant iterations, the laminate coupon's
+  macro strains by a Schur complement, SuperLU in symmetric mode with the last factorisation kept as a conjugate-
+  gradient preconditioner. Ply discount is event-driven (between failures the response is linear: each failure
+  load comes from the criterion's load factor, not from load steps) - exact for uniform stress.
+
+### Laminates on domes (B16)
+Composite panel > Layup: **Laid on an ellipsoidal dome** (inner surface: base radius a, height b) and **Laid on a
+torispherical dome** (base radius a, crown radius R, knuckle radius r), about the pole axis through the base centre.
+The plies are stacked along the outward normal of the inner surface; local axes: normal, hoop, meridian (angles from
+the meridian, as on a sphere); a polar opening is needed (the hoop direction is undefined on the axis). The mesher
+cuts the ply interfaces as surfaces of revolution of the inner profile moved out along its normal
+(`slices` kind "revolve"); CalculiX (per-element `*DISTRIBUTION` axes), scikit-fem and FEniCSx (per-element global
+stiffness) solve it in Static and Frequency studies.
+
+### Benchmarks `tests/bench_composite_damage.py` (in run_all; sources in docs/research_composite_damage.md)
+| Case | Output | CLT (exact for uniform stress) | scikit-fem | FEniCSx | Reference |
+|---|---|---|---|---|---|
+| D1 METU ME451 [0/90/0] T300/5208, 5 mm plies | A11, A12, A22, A66 (MPa m) | 1869.84, 43.4539, 1012.52, 107.55 | - | - | 1869.842182, 43.45386666, 1012.517281, 107.55 |
+| | ply stresses per Nx | 97.2639, 1.31313 / -2.62627, 5.47214 | - | - | 97.26393020, 1.313132561 / -2.626265123, 5.472139550 |
+| | Tsai-Wu first-ply Nx (MPa m) | 7.27656 (90 deg ply), 13.3944 (0 deg) | - | - | 7.276559802, 13.39441731 |
+| D1 MIT 3.11 two-ply 0/90 | A11, A12, B11; Ex | 1.1851e11, 1.6530e9, -2.7975e10; 39.25 GPa | - | - | 0.1185e12, 0.1653e10, -0.2798e11; 39.2 GPa |
+| D2 [0/90]s T300/BSL914C, Nx, Hashin | first-ply / ultimate (N/mm) | 92.3445 / 372.657 | 92.3445 / 372.657 | 92.3445 / 372.657 | CLT (0.1 %) |
+| D2 [+-45]s, Hashin / Puck | first = ultimate | 70.4587 / 68.3603 | same | same | CLT |
+| D2 [0/45/-45/90]s, Hashin / Puck | first / ultimate | 144.448 / 500.651 (both) | same | same | CLT |
+| D2 [0/90]s, Puck | first / ultimate | 92.3445 / 372.657 | same | same | CLT |
+| D3 WWFE-I case 7: [0/+-45/90]s AS4/3501-6, uniaxial (SR 1:0) | initial / final (MPa) | 241.0 / 650.9 (-9.3 %) | 241.0 / 650.9 | 241.0 / 650.9 | test 400 / 718; WWFE predictions 15-241 / 385-728; modes as published (matrix of the 0 deg plies first; fibres of the 90 deg plies last) |
+| D3 WWFE-I case 8: same, SR 2:1 | initial / final (MPa) | 242.5 / 770.9 (-4.6 %) | 242.5 / 770.9 | 242.5 / 770.9 | test 450 / 808; WWFE 15-256 / 320-840 |
+| D4 continuum damage, IM7-8552 single ply, Lc 0.5 / 0.1 mm | peak (MPa), energy per volume (mJ/mm^3) | fibre tension 2325.4, 163; compression 1199.8, 212.59; matrix tension 160.14, 2.774; compression 199.71, 7.879 | 2325.4, 162.64; 1198.2, 212.03; 160.14, 2.7707; 199.27, 7.8659 | same as scikit-fem | strength X and G / Lc: 2326.2, 163; 1200.1, 212.6; 160.2, 2.774; 199.8, 7.879 |
+| D4 crack band (Lc 1 mm > 2 E G / X^2) | peak, energy | 70.948, 0.27732 | 70.798, 0.27674 | 70.798, 0.27674 | sqrt(2 E G / Lc) = 70.976, G / Lc = 0.2774 |
+| D5 continuum damage, load control, IM7-8552 (UD strengths), [0/90]s | first / ultimate (N/mm) | 327.512 / 624.321 | 327.512 / 624.321 | 327.512 / 624.321 | CLT, the same steps (0.5 %) |
+| D5 [0/45/-45/90]s | first / ultimate | 512.4 / 879.406 | 512.4 / 879.406 | 512.4 / 879.406 | CLT |
+| D7 [0/90]s strip 12 x 3 x 1 mm, displacement control, free edges | first-ply load, ultimate (N) | (CLT 184.7 / 745.3 MPa for the infinite laminate) | 547.82, 2175.85 | 547.82, 2175.85 | VERIFIED (0.000 %) |
+`tests/bench_composite_damage.py` ALL PASS (D1-D5, D7: 29 + 119 + 67 s). D6 (open-hole tension, IM7-8552
+[90/0/+-45]3s, d 6 mm, w 36 mm, test 438.7 MPa) is a heavy run (minutes per solver as the damage spreads): not in the
+default run, `python tests/bench_composite_damage.py D6` with the shared heavy-run lock - NOT RUN YET (see the plan's
+C6 row).
+
+### Laminates on domes `tests/bench_laminate_dome.py` (B16; in run_all)
+Quarter dome, [0/90/0] CFRP plies of 0.3 mm, p = 1 MPa, polar opening 5 mm pulled by the closed crown's axial force,
+base on a roller; quadratic tetrahedra 0.9 mm (12 k elements). Ellipsoidal 2:1 head (a 20, b 10) and torispherical
+head (a 20, R 36, r 6.8):
+* base reaction = p pi a^2 / 4 = 314.159 N: scikit-fem 314.053 / 314.054, CalculiX 314.441 / 314.353, FEniCSx
+  314.159 / 314.159 (ellipsoid / torisphere);
+* the three solvers agree within 0.70 % (ellipsoid) and 0.78 % (torisphere) of N_phi on every resultant;
+* the hoop resultant falls towards the equator and is compressive in the knuckle (FE -11.45 to -11.47 N/mm,
+  membrane -12.92), as membrane theory says;
+* membrane theory itself (N_phi = p r2 / 2, N_theta = p r2 (1 - r2 / 2 r1), CLT ply stresses) is scored only in the
+  THIN case (R / t 100-180, every length x 3, 0.2 mm plies: `python tests/bench_laminate_dome.py thin`, a heavy run):
+  in this light case (R / t 22-44) the edges' bending reaches every station - deviations 2-14 % are reported, not
+  scored. The thin case is NOT RUN YET (heavy, see the plan's B16 row).
+
+### GUI smoke `tests/gui_smoke_composite_damage.py` (in run_all) - ALL PASS
+G1 a 4 x 4 x 1 mm block as a [0/90]s T300/BSL914C coupon (Composite + Damage panels, ply discount, Hashin, Nx):
+VERIFIED on scikit-fem + FEniCSx, first-ply 184.689 / ultimate 745.313 N/mm = CLT, results text, load-displacement
+graph, every damage field, report; G2 the same block under displacement control through its fixtures and Force face
+(Puck): VERIFIED, first ply 730.8 N, ultimate 2847.7 N; G3 continuum damage, one 0 deg IM7-8552 ply, strain-
+controlled past the peak, energy preset: peak 2322.7 MPa (Xt 2326.2), VERIFIED; G4 dome options of the Composite
+panel (read-out, only the dome's own dimensions editable, impossible torisphere refused), continuum damage forces
+Hashin, a strain-controlled coupon with two resultants refused. No warnings, no crashes.
+`tests/gui_abuse_all.py composite_damage` (the abuse box as a [0/90]s coupon): 231 steps, 0 crashes, 0 pauses over
+2 s (it found a zero modulus in the Composite panel dividing by zero - now refused with a plain message).
+`tests/gui_smoke_laminate.py`, `tests/bench_laminate_sphere.py` and `tests/sanity_sources.py` still ALL PASS; the
+app (`python -m solverstudio`) starts with no error output.
+
+### Limits
+* Plane-stress ply criteria and damage (the through-thickness stresses of solid elements do not enter); no
+  delamination (no cohesive interfaces between plies), no in-situ strength correction (enter in-situ values when
+  they apply), small strains, no residual thermal stress.
+* Continuum damage: linear softening only; secant iterations without viscous regularisation - deep in a softening
+  branch an increment may not converge (flagged; an unconverged increment before the ultimate load turns the verdict
+  to "unconverged"); under load control the curve ends at the peak. The characteristic length of a tetrahedron is the
+  cube root of its volume (no source gives one for solids); a point whose fibres have failed is removed (Abaqus/
+  Explicit's rule).
+* Ply discount fails, together, every element within 1 % (`batch`) of the next failure load in a non-uniform part
+  (exact event by event in a uniform one) - a speed / resolution trade.
+* Both solvers use the same elements and the same damage points, so they agree closely (D7: to the digits shown):
+  the agreement checks two independent assemblies and ply-law codes; the exact / published answers check the model.
+* Not done: OpenRadioss (impact with its composite law and /FAIL/HASHIN) - ImpactStudio has no composite shell /
+  ply set-up, and a check needs an exact single-element answer or a second explicit solver; left for a later item.
+  D6 (open-hole tension against Camanho et al.'s test) and the THIN dome case are written but are heavy runs not yet
+  run (see the plan's rows).

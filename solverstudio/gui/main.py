@@ -38,6 +38,8 @@ CATALOG = [
     ("Nonlinear", "fatigue", "Fatigue (S-N)", "graph", None),
     ("Nonlinear", "creep", "Creep over time (Norton, high temperature)", "graph", None),
     ("Nonlinear", "composite", "Composites (orthotropic)", "material", None),
+    ("Nonlinear", "composite_damage", "Composite damage (Hashin / Puck, ply discount, continuum damage: first-ply and "
+     "ultimate load)", "material", None),
     ("Particles", "dem", "Granular (DEM)", "body", None),
     ("Particles", "sph", "Free surface / dam break (SPH, 2-D)", "velocity", None),
     ("Electromagnetics", "magnet", "Permanent magnets (NdFeB, SmCo, ferrite, AlNiCo): field and gauss", "magnet", None),
@@ -344,7 +346,7 @@ class MainWindow(QMainWindow):
         try:
             if k in ("static", "frequency", "buckling", "thermal", "nonlinear", "fatigue", "acoustic", "em_cavity",
                      "electric", "acoustic_harm", "contact", "thermal_stress", "piezo", "dynamic", "creep", "harmonic", "shock",
-                     "vibroacoustic", "fullwave"):
+                     "vibroacoustic", "fullwave", "composite_damage"):
                 self._new_structural(k)
             elif k == "composite":
                 self._new_structural("static")
@@ -470,6 +472,9 @@ class MainWindow(QMainWindow):
             d.study.n_freq = 100
         if k == "vibroacoustic":                 # air, 4 coupled modes, a 20-point sweep, 2 % structural damping
             d.study.n_modes, d.study.n_freq = 4, 20
+        if k == "composite_damage" and not d.study.ortho:   # a start laminate to edit: CFRP UD, [0/90]s on axis z
+            from ..modules.structural import ortho as _or
+            d.study.ortho = dict(_or.PRESETS["CFRP UD (T300/epoxy-like)"], dir1=[1, 0, 0], dir2=[0, 1, 0])
         if k == "shock" and not d.study.rs_table:   # a start spectrum to edit: rises to 10 g at 100 Hz, flat to 2 kHz
             d.study.rs_table = [[10.0, 1.0], [100.0, 10.0], [2000.0, 10.0]]
         wd = self._unique_workdir(d.study.name)
