@@ -213,6 +213,28 @@ def main():
     hb.setInterval(50)
     hb.timeout.connect(tick)
     hb.start()
+    # a stall watcher (its own thread): while the window is stalled > 1.5 s, what the window's thread is doing - so
+    # every pause names its cause (added 2026-12-13); with the host CPU load (starved by solvers, or busy itself)
+    main_id = threading.get_ident()
+
+    def watch():
+        try:
+            import psutil
+            psutil.cpu_percent(None)
+        except Exception:  # noqa: BLE001
+            psutil = None
+        noted = None
+        while True:
+            time.sleep(0.25)
+            gap = time.perf_counter() - beat["last"]
+            if gap > 1.5 and noted != beat["last"]:
+                noted = beat["last"]
+                fr = sys._current_frames().get(main_id)
+                where = "".join(traceback.format_stack(fr)[-5:]) if fr is not None else "?"
+                cpu = psutil.cpu_percent(None) if psutil is not None else -1
+                print(f"!! stall > 1.5 s during {state.get('step', '?')} (host CPU {cpu:.0f} %); the window's thread:"
+                      f"\n{where}", flush=True)
+    threading.Thread(target=watch, name="stall-watch", daemon=True).start()
 
     def stall_watch():
         """During a pause (no heartbeat for 1.5 s): every thread's stack into steps.log, once per pause - what the
