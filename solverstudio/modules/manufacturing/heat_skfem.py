@@ -29,6 +29,19 @@ import time
 import numpy as np
 
 
+def goldak_centre(src, t):
+    """Centre of the Goldak source at time t, None when it is off."""
+    P = np.asarray(src["path"], float)
+    seg = np.diff(P, axis=0)
+    ls = np.linalg.norm(seg, axis=1)
+    s = float(src["v"]) * (t - float(src.get("t0", 0.0)))
+    if s < 0 or s > ls.sum() + 1e-12 or ls.sum() <= 0:
+        return None
+    cum = np.concatenate([[0.0], np.cumsum(ls)])
+    i = min(int(np.searchsorted(cum, s, side="right")) - 1, len(ls) - 1)
+    return P[i] + seg[i] / ls[i] * (s - cum[i])
+
+
 def goldak_shape(Xn, src, t):
     """Unnormalised Goldak double-ellipsoid source shape at the nodes Xn (N, 3) at time t (0 when the source is off).
     Local frame: d = travel direction (path tangent), n = depth direction (into the part), e = n x d."""
@@ -93,16 +106,41 @@ def solve(job):
     mr = fe.MeshTet(np.ascontiguousarray(P.T), np.ascontiguousarray(T4.T))
     b = fe.Basis(mr, fe.ElementTetP1())
     b0 = b.with_element(fe.ElementTetP0())
-    bq = fe.Basis(mr, fe.ElementTetP1(), intorder=4)    # the moving source: degree-4 rule (11 points per tet)
-    bq0 = bq.with_element(fe.ElementTetP0())
+    # the moving source: the Galerkin load int q phi_i dx with a degree-4 rule (11 points per tet), evaluated only on
+    # the elements within 4 source lengths of the source (beyond, the Goldak factor is below exp(-48)); a source
+    # through the thickness (b = 0) on every element
+    src = job.get("source")
+    if src:
+        bq = fe.Basis(mr, fe.ElementTetP1(), intorder=4)
+        XQ = np.moveaxis(np.asarray(bq.mapping.F(bq.X)), 0, -1)          # (nel, nq, 3) quadrature points
+        WQ = np.asarray(bq.dx)                                          # (nel, nq) weights x |J|
+        PHI = np.stack([np.asarray(bq.basis[a][0].value) for a in range(4)])   # (4, nel, nq)
+        EDOF = np.asarray(bq.element_dofs)                              # (4, nel)
+        CEN = X.mean(axis=1)
+        HEL = np.max(np.linalg.norm(X - CEN[:, None, :], axis=2), axis=1)
+        R_CUT = 4.0 * max(float(src["a"]), float(src.get("b", 0.0)), float(src["cf"]),
+                          float(src.get("cr", src["cf"])))
+        from scipy.spatial import cKDTree as _KD
+        cen_tree = _KD(CEN)
 
-    src_times = []                                      # the instants of the current step (set before assembling)
-
-    @fe.LinearForm
-    def src_load(v, w):
-        X3 = np.stack([np.asarray(w.x[i]) for i in range(3)], axis=-1)        # (nel, nq, 3)
-        g = sum(goldak_shape(X3.reshape(-1, 3), src, tq) for tq in src_times) / len(src_times)
-        return w["on"] * g.reshape(X3.shape[:2]) * v
+    def src_load(times_, active_):
+        """Galerkin load of the Goldak density averaged over the instants times_ (unscaled)."""
+        out = np.zeros(N)
+        sel = set()
+        for tq in times_:
+            c = goldak_centre(src, tq)
+            if c is not None:
+                sel.update(cen_tree.query_ball_point(c, R_CUT + float(HEL.max())) if float(src.get("b", 0.0)) > 0
+                           else range(len(CEN)))
+        sel = np.array(sorted(sel), np.int64)
+        sel = sel[active_[sel] > 0] if len(sel) else sel
+        if not len(sel):
+            return out
+        Xs = XQ[sel].reshape(-1, 3)
+        g = (sum(goldak_shape(Xs, src, tq) for tq in times_) / len(times_)).reshape(len(sel), -1)
+        for a in range(4):
+            np.add.at(out, EDOF[a, sel], (g * PHI[a, sel] * WQ[sel]).sum(axis=1))
+        return out
 
     @fe.BilinearForm
     def cond(u, v, w):
@@ -210,8 +248,7 @@ def solve(job):
             lu = None
         f = S["f"]
         if src:
-            src_times[:] = [t1 - dt + c_ * dt for c_ in (1 / 6, 0.5, 5 / 6)]
-            ld = src_load.assemble(bq, on=bq0.interpolate(active))
+            ld = src_load([t1 - dt + c_ * dt for c_ in (1 / 6, 0.5, 5 / 6)], active)
             tot = float(ld.sum())                        # = int q dx over the active part (the P1 functions sum to 1)
             if tot > 0:
                 f = f + float(src["Q"]) * ld / tot

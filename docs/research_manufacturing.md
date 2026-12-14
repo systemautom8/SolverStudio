@@ -202,6 +202,21 @@ Table 2, simulated τ_sol (Nova Flow & Solid) against the mean mould λ_M (exper
 
 Note: the abstract gives the purity as 99,95 % and the Table 1 heading as 99.5 %. The sand cp is not tabulated, and the mould diffusivity comes from an erf fit (their eq. 5). The cooling curves are figures only.
 
+Re-read 2026-12-14 (PDF text layer, same URL) for the C5 set-up:
+> The analysed variable parameter in numerical calculations was mould thermal conductivity of ﬁxed value taken from the range 0.5-0.9 W/(mK). Other mould parameters (initial temperature, mass density, heat capacity) and thermo-physical properties of liquid and solid casting were taken invariable.
+
+> The measured time of solidiﬁcation was confronted with the one calculated from the analytical formula (1), [24,25]: √τSOL = √π MC / (2 FC bM (TCRYST − TAmb)) (LC + Cliq_C ∆TOH) (1)
+> MC and FC – mass and cooling surface of casting; bM – coeﬃcient of heat accumulation of mould material is given by the mould thermal conductivity λM, heat capacity CM and density ρM: bM = √(λM CM ρM) (2)
+
+> Fig. 1. Scheme of measuring system. Thermocouples location: TC.C – centre of the casting
+
+(Formula (1) is the text layer's linearisation; the fraction and the bracket are as printed in the PDF.) What the
+paper does NOT give: the sand heat capacity C_M (it is "taken invariable" but its value is not printed), the a_M
+obtained from eq. (5), the mould's outer size (Fig. 1 is a drawing without numbers in the text layer), any
+casting-mould interface coefficient, the Nova Flow & Solid mesh. The program's C5 case therefore takes perfect contact,
+40 mm of sand (2 sqrt(a_M t) is about 20 mm at 200 s), the solidification time at the plate centre (TC.C), and an
+assumed C_M = 1000 J/(kg K) (the MDPI 2024 virgin-sand fit, A4, spans 750 at 20 °C to 1250 at 580 °C).
+
 ---
 
 ## B. Welding
@@ -513,3 +528,30 @@ F7. Not used as a pass/fail benchmark (no open numbers that fit a part-scale run
 (B3, paywalled), AM-Bench 2018 bridge deflection (C1: IN625 1.276 mm, 15-5PH 1.168 mm after EDM release - quoted above;
 the part is 75 x 12 x 5 mm with 624 layers of 20 um, a run of hours with the layers lumped and the cut modelled, see the
 README limits), NUMISHEET'93 springback angles (D2, not readable).
+
+F8. Start temperature of a node shared by casting and mould (perfect contact, one conformal mesh; my reasoning,
+checked numerically 2026-12-14). Both heat solvers lump capacity and latent heat at the nodes (vertex rule): a shared
+node carries a quarter of every metal and every mould element around it. Giving it the mean of the pour and mould
+temperatures (as before 2026-12-14) starts that node's share of the metal below the solidus: its latent heat and
+superheat are gone at t = 0, an energy loss of order (element size) / (casting modulus). The node now starts at the
+temperature T* where its lumped enthalpy holds exactly what the pieces bring: (C_m + C_s) T* + L_m f(T*) = C_m T_pour +
+L_m f(T_pour) + C_s T_mould (C = lumped rho c V / 4 sums, L_m the lumped rho L, f the smooth liquid fraction; H is
+increasing, bisection). Effect: 1-D Krajewski data, 3 mm elements 144 -> 182 s (0.5 mm elements 177 -> 182 s;
+Chvorinov 180.6 s); C2 shell error +2.7 % -> -0.4 %; C4 -2.8 % -> +0.75 %; C5 3-D 70.1 s -> 128 s (6 / 9 / 12 mm:
+see the README).
+
+F9. The Goldak load (my reasoning). The Galerkin load of a volume source is f_i = int q phi_i dx. Until 2026-12-14
+scikit-fem sampled q at the nodes (lumped: f_i = q(x_i) V_i) and FEniCSx integrated the P1 interpolant of q; both
+converge to f_i as h -> 0, but differ by O(h^2 / sigma^2) - large when the Goldak Gaussian sigma = c / sqrt 6 (B2:
+exp(-3 x^2 / c^2) = exp(-x^2 / (2 sigma^2))) spans two elements. Both now integrate q itself with a degree-4 rule
+(scikit-fem: LinearForm evaluating the NumPy Goldak at the quadrature points; DOLFINx: the Goldak density as a UFL
+expression of the spatial coordinate) and scale the sum to Q. W4 mesh study in the README.
+
+F10. Element birth in the thermo-plastic stage (my reasoning; checked by the exact case A4). A newly built element is
+strain-free at the moment it joins (its total strain, thermal part included, and its temperature become its
+references), and it is laid at its nominal place: nodes that no built element holds yet have zero displacement when
+the element joins (the machine deposits each layer at its programmed height); nodes shared with the part keep the
+part's displacement. CalculiX's *MODEL CHANGE, ADD (measured, A4 / A2): the reactivated element is strain-free with its
+reference taken at the end of the first increment after the ADD - the program therefore adds elements in a step of
+their own in which the temperature does not change. A4 exact answer: after the birth the bar is uniform and held at
+both ends, so its stress is the uniaxial answer of F6 for 0 -> -800 K everywhere (266.53 MPa).
