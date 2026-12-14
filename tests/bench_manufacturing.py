@@ -300,16 +300,21 @@ def weld_case(tag, thin, solvers):
             f"({p[0]:.1f}, {p[1]:.1f}, {p[2]:.1f}) {a:.1f} degC (exact {b:.1f}, {(a - b) / peak * 100:+.2f} %)"
             for p, a, b in rows) + " [band 3 % of the largest rise]")
         vals[n] = float(num[0])
-        # the quasi-steady far field: Rosenthal (point source thick / line source thin), behind the source
-        p = Pn[-1]
-        xi = (p[0] - (X0 + V * tt)) * 1e-3
-        ros = (exact.rosenthal_thin(xi, p[1] * 1e-3, Q, K, K / RHO / C, V * 1e-3, d * 1e-3) if thin else
-               exact.rosenthal_thick(xi, p[1] * 1e-3, p[2] * 1e-3, Q, K, K / RHO / C, V * 1e-3)) + 20.0
-        e_ = (num[-1] - ros) / (ros - 20.0)
-        report(tag, abs(e_) < 0.10, f"{n}: far field ({p[0]:.1f}, {p[1]:.1f}, {p[2]:.1f}) {num[-1]:.1f} degC vs "
-               f"Rosenthal {'line' if thin else 'point'} source {float(ros):.1f} degC ({e_ * 100:+.2f} % of the rise; "
-               "Rosenthal is quasi-steady, the plate started 4 s before) [sanity band 10 %]")
     agree(tag, vals, 0.02, "the temperature at P1")
+    # the reference reduces to Rosenthal: a point-like source (0.05 mm) after a long travel (quasi-steady), points
+    # behind and beside it - Rosenthal's point source (thick) / line source (thin plate)
+    tl = 400.0
+    pr = np.array([[V * tl - 4.0, 3.0, 0.0 if thin else -1.0], [V * tl - 10.0, 2.0, 0.0 if thin else -3.0],
+                   [V * tl + 1.5, 2.5, 0.0]])
+    ref = exact.gauss_source_T(pr * 1e-3, tl, Q, RHO, C, K, V * 1e-3, 5e-5, 0.0 if thin else 5e-5, 5e-5,
+                               thin=(d * 1e-3 if thin else None), n=8000)
+    xi = (pr[:, 0] - V * tl) * 1e-3
+    ros = (exact.rosenthal_thin(xi, pr[:, 1] * 1e-3, Q, K, K / RHO / C, V * 1e-3, d * 1e-3) if thin else
+           exact.rosenthal_thick(xi, pr[:, 1] * 1e-3, pr[:, 2] * 1e-3, Q, K, K / RHO / C, V * 1e-3))
+    e_ = np.abs(ref / ros - 1)
+    report(tag, float(e_.max()) < 0.002, "the exact reference with a 0.05 mm source after 400 s vs Rosenthal's "
+           f"{'line' if thin else 'point'} source: " + "; ".join(f"{a:.2f} K vs {b:.2f} K" for a, b in zip(ref, ros))
+           + f" (largest {float(e_.max()) * 100:.3f} %) [band 0.2 %]")
 
 
 def w1(solvers):
@@ -360,6 +365,15 @@ def a1(solvers):
                                                            f"{(a - b) / (TD - T0) * 100:+.2f} %)"
                                                            for p, a, b in zip(Pn, num, ex)) + " [band 1 %]")
         vals[n] = float(num[-1])
+        # during the build: 0.5 s after the 4th layer was laid (steep profile at the top)
+        f2, _m2, L2 = exact.layers_1d(10.0, 1.0, nl, 2.0, T0, TD, alpha, 6.5)
+        it = int(np.argmin(np.abs(r.mfg["probe_t"] - 6.5)))
+        num2 = r.mfg["probe_T"][it]
+        ex2 = f2(np.minimum(Pn[:, 2] + 10.0, L2))
+        good = all(abs(a - b) / (TD - T0) < 0.02 for a, b in zip(num2, ex2))
+        report("A1", good, f"{n}: T at {r.mfg['probe_t'][it]:g} s " + "; ".join(
+            f"z {p[2]:+.2f} mm {a:.2f} degC (exact {b:.2f}, {(a - b) / (TD - T0) * 100:+.2f} %)"
+            for p, a, b in zip(Pn, num2, ex2)) + " [band 2 %]")
     agree("A1", vals, 0.01, "the top temperature")
 
 

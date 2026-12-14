@@ -226,7 +226,7 @@ def layer_times(st, mesh):
     d = d / np.linalg.norm(d)
     cen = mesh.nodes[np.asarray(mesh.tets)[:, :4]].mean(axis=1) @ d
     on_plate = np.isin(tb, plate)
-    z0 = float(mesh.nodes[body_nodes(mesh, plate)] @ d).max() if len(plate) else float(cen.min())
+    z0 = float((mesh.nodes[body_nodes(mesh, plate)] @ d).max()) if len(plate) else float(cen.min())
     lay = np.floor((cen - z0) / float(c["layer"])).astype(int)
     t = np.where(on_plate, -np.inf, np.maximum(lay, 0) * float(c["layer_time"]))
     return t, lay

@@ -166,7 +166,7 @@ def solve(job):
     n = max(int(job["n_steps"]), 1)
     dt = float(job["t_end"]) / n
     T = np.asarray(z["T0"], float).copy()
-    active = (t_on <= 0.0).astype(float)
+    active = (t_on < 0.0).astype(float)             # (a layer due at t = 0 is born in the first step)
     S = build(active)
     held = S["D"][~S["idle"][S["D"]]]
     T[held] = S["Tval"][held]
@@ -183,12 +183,15 @@ def solve(job):
         t1 = kstep * dt
         new_act = (t_on < t1 - 1e-12).astype(float)
         if np.any(new_act != active):
-            fresh = (S["vol"] <= 1e-300)
+            C_old = S["C"]
             active = new_act
             S = build(active)
-            born = fresh & (S["vol"] > 1e-300)
-            T[born] = T_dep
-            Tpeak[born] = np.maximum(Tpeak[born], T_dep)
+            # the new elements bring their heat at T_dep: a node they share with the part so far takes the
+            # capacity-weighted mean (energy conserved exactly), a new node T_dep
+            add = S["C"] - C_old
+            grow = add > 1e-12 * max(float(S["C"].max()), 1e-300)
+            T[grow] = (C_old[grow] * T[grow] + add[grow] * T_dep) / S["C"][grow]
+            Tpeak[grow] = np.maximum(Tpeak[grow], T[grow])
             n_act += 1
             lu = None
         f = S["f"]

@@ -151,6 +151,7 @@ def main(job_path):
     Jf = fem.form(ufl.derivative(R, T, ufl.TrialFunction(V)))
     one_v = fem.form(act * w * dxv)
     q_tot = fem.form(act * Qf * dx)
+    cap_form = fem.form(act * rc * w * dxv)
     # interface heat transfer coefficient, lumped at the nodes
     pairs = []                                      # (dofs a, dofs b, h * nodal area)
     for tc in job.get("tcr", []):
@@ -268,13 +269,18 @@ def main(job_path):
     n_act = 0
     for kk in range(1, n + 1):
         t1 = kk * dt
-        a_new = set_active(t1)
+        a_new = (t_on_el < t1 - 1e-12).astype(float)
         if np.any(a_new != el_act):
+            cap_old = fem.assemble_vector(cap_form).array[:ndof].copy()
             el_act = a_new
+            set_active(t1)
             vol_new = volumes()
-            born = idle & (vol_new > 1e-300)
-            T0.x.array[born] = T_dep
-            Tpeak[born] = np.maximum(Tpeak[born], T_dep)
+            cap_new = fem.assemble_vector(cap_form).array[:ndof]
+            # energy-conserving birth: the added capacity comes in at T_dep (a shared node: the weighted mean)
+            gain = cap_new - cap_old
+            g_ = gain > 1e-12 * max(float(cap_new.max()), 1e-300)
+            T0.x.array[np.nonzero(g_)[0]] = (cap_old[g_] * T0.x.array[:ndof][g_] + gain[g_] * T_dep) / cap_new[g_]
+            Tpeak[g_] = np.maximum(Tpeak[g_], T0.x.array[:ndof][g_])
             vol, idle = vol_new, vol_new <= 1e-300
             n_act += 1
             cache.clear()
