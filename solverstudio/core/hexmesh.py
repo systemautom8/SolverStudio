@@ -68,8 +68,19 @@ def _child(job_path, out_path):
             gmsh.model.mesh.setRecombine(2, f)
         for v in vols:
             gmsh.model.mesh.setTransfiniteVolume(v)
-        gmsh.model.mesh.generate(3)
-    else:
+        try:
+            gmsh.model.mesh.generate(3)
+        except Exception:  # noqa: BLE001
+            # six faces with four edges each is not always a mappable block: opposite edges of different length
+            # (a trapezoid prism) get different node counts and Gmsh refuses ("Incompatible surface ... in transfinite
+            # volume"). Found 2026-12-13: the run failed; now the subdivided route meshes it instead.
+            # Gmsh's model is not usable after the failed mapped mesh: start again from the geometry, subdivided
+            gmsh.finalize()
+            p2 = job_path + ".subdivided.json"
+            with open(p2, "w", encoding="utf-8") as fh:
+                json.dump(dict(job, allow_structured=False), fh)
+            return _child(p2, out_path)
+    if not structured:
         gmsh.option.setNumber("Mesh.MeshSizeMax", 2.0 * size)        # subdivision halves the element size
         gmsh.option.setNumber("Mesh.MeshSizeMin", 2.0 * size * float(job.get("min_ratio", 0.2)))
         gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 12)

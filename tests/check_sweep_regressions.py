@@ -18,6 +18,8 @@ S10 domain verdicts: two Cantera solvers alone are "same_package"; a lone value 
     solvers makes it "partial"; two solvers that agree but miss the exact answer "disagree".
 S11 the coil's exact field uses |NI| as the solvers do (a negative NI gave the opposite sign).
 S12 a free-surface comparison with nothing to compare is "single", not "verified".
+S13 the hex mesher falls back to subdivided bricks when a six-faced body is not a mappable block (a trapezoid
+    prism crashed the run).
 """
 import glob
 import os
@@ -261,6 +263,25 @@ def s12():
     check("S12 free surface, nothing to compare: single", status == "single", status)
 
 
+def s13():
+    import subprocess
+    import tempfile
+    from solverstudio.core import hexmesh
+    d = tempfile.mkdtemp(prefix="ss_hex_")
+    step = os.path.join(d, "trap.step")
+    code = ("import gmsh, sys\ngmsh.initialize()\ngmsh.option.setNumber('General.Terminal', 0)\n"
+            "o = gmsh.model.occ\np = [o.addPoint(*xy, 0) for xy in ((0, 0), (20, 0), (15, 10), (5, 10))]\n"
+            "l = [o.addLine(p[i], p[(i + 1) % 4]) for i in range(4)]\ns = o.addPlaneSurface([o.addCurveLoop(l)])\n"
+            "o.extrude([(2, s)], 0, 0, 10)\no.synchronize()\ngmsh.write(sys.argv[1])\ngmsh.finalize()\n")
+    subprocess.run([sys.executable, "-c", code, step], check=True, capture_output=True)
+    m = hexmesh.run_hexmesher({"kind": "file", "path": step, "dims": {}, "scale_to_mm": 1.0}, 2.0, 0.3,
+                              os.path.join(d, "out"))
+    check("S13 a six-faced block that is not mappable (trapezoid prism) is meshed subdivided, not refused",
+          len(m.hexes) > 0 and not bool(m.structured), m.summary())
+    import shutil
+    shutil.rmtree(d, ignore_errors=True)
+
+
 if __name__ == "__main__":
     s1()
     s2()
@@ -274,5 +295,6 @@ if __name__ == "__main__":
     s10()
     s11()
     s12()
+    s13()
     print("ALL PASS" if ok else "SOME FAIL")
     sys.exit(0 if ok else 1)

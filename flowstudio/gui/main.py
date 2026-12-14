@@ -419,6 +419,12 @@ class MainWindow(QMainWindow):
 
     def _mark(self):
         self.dirty = True
+        if getattr(self, "res", None) is not None:
+            # results belong to the set-up they were run with: they read the study's boundary list and speeds live,
+            # so after a change they would show one patch's numbers under another's name (found 2026-12-13)
+            self.close_results()
+            self.res, self.cross = None, None
+            self.statusBar().showMessage("Set-up changed: the results were cleared - run the study again.", 15000)
         self._rebuild_tree()
         self.redraw()
         self.setWindowTitle(f"{APP} - {os.path.basename(self.project_path) if self.project_path else '(unsaved)'}*"
