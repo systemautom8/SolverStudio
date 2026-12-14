@@ -40,7 +40,7 @@ import numpy as np
 
 SOLVERS = ("scikit-fem", "FEniCSx")
 DEFAULTS = {"fluid_bodies": None, "plates": [], "center": None, "dir_radius": 0.0, "dir_axis": [0.0, 0.0, 1.0],
-            "dir_ref": [1.0, 0.0, 0.0], "dir_span": 180.0, "dir_step": 15.0, "modes": True}
+            "dir_ref": [1.0, 0.0, 0.0], "dir_span": 180.0, "dir_step": 15.0, "modes": True, "enclose": False}
 FLUID_FIX = ("open", "absorbing", "radiation")
 SOLID_FIX = ("fixed", "roller", "fix_x", "fix_y", "fix_z")
 EDGES = {"simply": "Simply supported (w = 0)", "clamped": "Clamped (w = 0, slope = 0)"}
@@ -84,7 +84,18 @@ def available():
 
 
 def has_radiation(st) -> bool:
-    return any(f.kind in ("absorbing", "radiation") for f in st.fixtures)
+    return bool(settings(st)["enclose"]) or any(f.kind in ("absorbing", "radiation") for f in st.fixtures)
+
+
+def enclose_faces(st, mesh) -> list:
+    """The outer face(s) of the fluid sphere made around the model ('Make a fluid sphere around the model'): open
+    space, the radiation condition is put there automatically."""
+    if not settings(st)["enclose"]:
+        return []
+    from ...core.mesher import ENCLOSE_NAME
+    _fl, kind = classify(st, mesh)
+    sph = {b for b, n in zip(mesh.bodies, mesh.body_names) if n == ENCLOSE_NAME}
+    return sorted(f for f, k in kind.items() if k == "fluid" and mesh.body_of_face(f) in sph)
 
 
 def sweep(st):
@@ -136,10 +147,14 @@ def issues(st, mesh=None) -> list:
         out.append("Gravity is not a vibrating load: remove it from the vibro-acoustic study.")
     if mesh is None:
         return out
-    if getattr(mesh, "is_hex", False) or not mesh.quadratic:
+    solved = len(getattr(mesh, "tets", [])) > 0           # a solve mesh (else the picking tessellation)
+    if solved and (getattr(mesh, "is_hex", False) or not mesh.quadratic):
         out.append("Vibro-acoustics needs a quadratic tetrahedral mesh (Mesh > quadratic elements).")
         return out
     fl, kind = classify(st, mesh)
+    if settings(st)["enclose"] and not enclose_faces(st, mesh):
+        out.append("The fluid sphere around the model is missing from the geometry (Fluid > Make a fluid sphere "
+                   "around the model).")
     if not fl:
         out.append("No fluid body: name a body 'Fluid' / 'Air' / 'Water', tick it under Fluid, or let the program "
                    "make a fluid sphere around the model (Fluid > Make the fluid around the model).")
@@ -153,16 +168,16 @@ def issues(st, mesh=None) -> list:
                 out.append(f"{fx.name or fx.kind}: face {f} is not an outer face of the fluid.")
             if fx.kind in FLUID_FIX and int(f) in plate_faces:
                 out.append(f"Face {f} carries a plate: it cannot be open / anechoic as well.")
-            if fx.kind in SOLID_FIX and k != "solid":
-                out.append(f"{fx.name or fx.kind}: face {f} is not an outer face of a structure body.")
+            if fx.kind in SOLID_FIX and k not in ("solid", "wet"):
+                out.append(f"{fx.name or fx.kind}: face {f} is not a face of a structure body.")
     for ld in st.loads:
         for f in ld.faces:
             k = kind.get(int(f))
             if ld.kind == "velocity" and (k != "fluid" or int(f) in plate_faces):
                 out.append(f"Vibrating face {f}: give a velocity on an outer face of the fluid (not a plate).")
-            if ld.kind in ("force", "pressure") and not (k == "solid" or int(f) in plate_faces):
-                out.append(f"{ld.kind.capitalize()} on face {f}: put structure loads on outer faces of a structure "
-                           "body or on a plate.")
+            if ld.kind in ("force", "pressure") and not (k in ("solid", "wet") or int(f) in plate_faces):
+                out.append(f"{ld.kind.capitalize()} on face {f}: put structure loads on faces of a structure body or "
+                           "on a plate.")
     for i, p in enumerate(c["plates"]):
         if float(p.get("thickness", 0) or 0) <= 0:
             out.append(f"Plate {i + 1}: give a positive thickness.")
@@ -183,8 +198,12 @@ def issues(st, mesh=None) -> list:
         out.append("The structure does not touch the fluid (no shared face): imprint the bodies (an assembly) or make "
                    "the fluid around the model.")
     if len(sweep(st)):
-        if not _inside(mesh, np.asarray(st.probe, float), fl):
-            out.append("The sound pressure probe (Sweep > probe) must lie inside the fluid.")
+        if solved and not _inside(mesh, np.asarray(st.probe, float), fl):
+            out.append("The microphone (Fluid > Probes) must lie inside the fluid.")
+        elif not solved:
+            lo, hi = mesh.nodes.min(0), mesh.nodes.max(0)
+            if any(not (lo[i] - 1e-9 <= st.probe[i] <= hi[i] + 1e-9) for i in range(3)):
+                out.append("The microphone (Fluid > Probes) is outside the model: it must lie inside the fluid.")
     return out
 
 
@@ -196,8 +215,10 @@ def plate_normal(mesh, faces):
     a = np.linalg.norm(nv, axis=1)
     if not len(t) or a.sum() <= 0:
         raise ValueError("the face has no triangles")
+    ref = nv[np.argmax(a)]
+    nv = np.where((nv @ ref)[:, None] < 0, -nv, nv)       # (a picking tessellation's triangles are not oriented)
     n = nv.sum(0) / np.linalg.norm(nv.sum(0))
-    if float((nv / a[:, None] @ n).min()) < 0.9999:
+    if float(np.abs(nv / a[:, None] @ n).min()) < 0.9999:
         raise ValueError("a plate must be flat (one plane)")
     return -n
 
@@ -259,7 +280,7 @@ def radiation_center(st, mesh):
     c = settings(st)
     if c["center"] is not None:
         return [float(x) for x in c["center"]]
-    rf = [f for fx in st.fixtures if fx.kind == "radiation" for f in fx.faces]
+    rf = [f for fx in st.fixtures if fx.kind == "radiation" for f in fx.faces] + enclose_faces(st, mesh)
     if rf:
         return [float(x) for x in sphere_fit(mesh.nodes[mesh.face_nodes(rf)])[0]]
     return [float(x) for x in mesh.nodes.mean(0)]
@@ -371,7 +392,8 @@ def prepare(st, mesh, workdir):
         "wet": wet, "fix": fix, "plates": plates, "loads": loads,
         "open": sorted({int(f) for fx in st.fixtures if fx.kind == "open" for f in fx.faces}),
         "absorbing": sorted({int(f) for fx in st.fixtures if fx.kind == "absorbing" for f in fx.faces}),
-        "radiation": sorted({int(f) for fx in st.fixtures if fx.kind == "radiation" for f in fx.faces}),
+        "radiation": sorted({int(f) for fx in st.fixtures if fx.kind == "radiation" for f in fx.faces}
+                            | set(enclose_faces(st, mesh))),
         "center": (np.asarray(radiation_center(st, mesh)) * 1e-3).tolist(),
         "freqs": [float(f) for f in freqs], "n_modes": int(st.n_modes) if wants_modes(st) else 0,
         "probe_p": (np.asarray(st.probe, float) * 1e-3).tolist(), "probe_u": node, "probe_kind": nk,

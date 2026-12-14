@@ -103,15 +103,30 @@ def main(job_path):
     two = np.nonzero(np.diff(offs) == 2)[0]
     ca, cb = arr[offs[two]], arr[offs[two] + 1]
     wetf = two[is_fl[ca] != is_fl[cb]].astype(np.int32)
-    itags = dmesh.meshtags(msh, tdim - 1, wetf, np.full(len(wetf), 10, np.int32))
+    # the wet facets carry their CAD face ids too (loads / supports may sit on a wet face of the structure)
+    wcad = np.full(len(wetf), 10, np.int32)
+    if len(wetf):
+        w2v = dmesh.entities_to_geometry(msh, tdim - 1, wetf)[:, :3]
+        dw, iw = cKDTree(X[tris].mean(axis=1)).query(msh.geometry.x[w2v].mean(axis=1))
+        if dw.max() > 1e-6 * L:
+            raise SystemExit(f"wet facet / face matching failed (max distance {dw.max():.3g})")
+        wcad = tri_face[iw].astype(np.int32)
+    order = np.argsort(wetf)
+    itags = dmesh.meshtags(msh, tdim - 1, wetf[order], wcad[order])
     dS = ufl.Measure("dS", domain=msh, subdomain_data=itags)
+    wet_ids = sorted({int(x) for x in wcad})
 
     def dsum(faces):
         faces = [int(f) for f in faces]
         return sum((ds(f) for f in faces[1:]), ds(faces[0]))
 
+    def dSsum(faces):
+        faces = [int(f) for f in faces]
+        return sum((dS(f) for f in faces[1:]), dS(faces[0]))
+
     def facets_of(faces):
-        return np.concatenate([ftags.find(int(f)) for f in faces]).astype(np.int32)
+        return np.concatenate([ftags.find(int(f)) for f in faces] +
+                              [itags.find(int(f)) for f in faces]).astype(np.int32)
 
     def csr(a):
         return fem.assemble_matrix(fem.form(a)).to_scipy().tocsr()
@@ -165,7 +180,7 @@ def main(job_path):
             wb = cKDTree(V.tabulate_dof_coordinates()).query(W.tabulate_dof_coordinates())[1]
             Cfull = sps.csr_matrix((W.dofmap.index_map.size_local, 3 * V.dofmap.index_map.size_local))
             for k in range(3):
-                Ck = csr(q_("+") * p_("+") * nsol[k] * dS(10)).tocoo()
+                Ck = csr(q_("+") * p_("+") * nsol[k] * dSsum(wet_ids)).tocoo()
                 Cfull = Cfull + sps.csr_matrix((Ck.data, (Ck.row, 3 * wb[Ck.col] + k)), shape=Cfull.shape)
             Cs = Cfull.tocsr()[fl_dofs][:, s_dofs]
         else:
@@ -310,11 +325,23 @@ def main(job_path):
             Fs[off_w[i]:off_w[i] + nw[i]] += ld["q"] * plates[i]["one"]
         else:
             v_ = ufl.TestFunction(V)
-            if ld["kind"] == "traction":
-                form = ufl.inner(ufl.as_vector([float(t) for t in ld["t"]]), v_) * dsum(ld["faces"])
-            else:
-                form = -float(ld["p"]) * ufl.inner(ufl.FacetNormal(msh), v_) * dsum(ld["faces"])
-            vec = fem.assemble_vector(fem.form(form)).array
+            ext = [f for f in ld["faces"] if len(ftags.find(int(f)))]
+            wet = [f for f in ld["faces"] if f not in ext]
+            vec = np.zeros(3 * V.dofmap.index_map.size_local)
+            if ext:
+                if ld["kind"] == "traction":
+                    form = ufl.inner(ufl.as_vector([float(t) for t in ld["t"]]), v_) * dsum(ext)
+                else:
+                    form = -float(ld["p"]) * ufl.inner(ufl.FacetNormal(msh), v_) * dsum(ext)
+                vec += fem.assemble_vector(fem.form(form)).array
+            if wet:
+                # a load on a wet face acts on the structure's side of it (normal: out of the structure)
+                vs = chi("+") * v_("+") + chi("-") * v_("-")
+                if ld["kind"] == "traction":
+                    form = ufl.inner(ufl.as_vector([float(t) for t in ld["t"]]), vs) * dSsum(wet)
+                else:
+                    form = -float(ld["p"]) * ufl.inner(nsol, vs) * dSsum(wet)
+                vec += fem.assemble_vector(fem.form(form)).array
             Fs[:ns] += vec[s_dofs]
 
     # probes: pressure as a FE function evaluated in a fluid cell; structure displacement at a mesh node

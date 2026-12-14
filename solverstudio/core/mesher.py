@@ -644,7 +644,7 @@ def _child(job_path: str, out_path: str):
     vols = [t for (_, t) in gmsh.model.getEntities(3)]
     if not vols:
         raise RuntimeError("The geometry has no solid bodies (is the file a closed solid?)")
-    if job["geometry"].get("enclose") and job.get("mode", "mesh") in ("mesh", "mesh2"):
+    if job["geometry"].get("enclose") and job.get("mode", "mesh") in ("mesh", "mesh2", "tess"):
         _enclose(gmsh, vols, job["geometry"]["enclose"])
         vols = [t for (_, t) in gmsh.model.getEntities(3)]
     if job["geometry"].get("fragment") and len(vols) > 1:

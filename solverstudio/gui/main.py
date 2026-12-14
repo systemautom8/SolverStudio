@@ -49,6 +49,8 @@ CATALOG = [
     ("Electromagnetics", "rf_wall", "Radio through a wall (Wi-Fi / phone signal loss)", "settings", None),
     ("Waves", "acoustic", "Acoustic modes (rooms, ducts)", "graph", None),
     ("Waves", "acoustic_harm", "Acoustic response (driven sweep)", "graph", None),
+    ("Waves", "vibroacoustic", "Vibro-acoustics: sound coupled to structure (cavities, plates, radiation)", "velocity",
+     None),
     ("Waves", "optics", "Optics / lens ray tracing", "probe", None),
     ("Waves", "illumination", "Illumination: lamps (lumens), mirrors, lenses -> lux", "light", None),
     ("Systems", "combustion", "Combustion", "warning", None),
@@ -339,7 +341,8 @@ class MainWindow(QMainWindow):
         k = d.choice
         try:
             if k in ("static", "frequency", "buckling", "thermal", "nonlinear", "fatigue", "acoustic", "em_cavity",
-                     "electric", "acoustic_harm", "contact", "thermal_stress", "piezo", "dynamic", "creep", "harmonic", "shock"):
+                     "electric", "acoustic_harm", "contact", "thermal_stress", "piezo", "dynamic", "creep", "harmonic", "shock",
+                     "vibroacoustic"):
                 self._new_structural(k)
             elif k == "composite":
                 self._new_structural("static")
@@ -463,6 +466,8 @@ class MainWindow(QMainWindow):
             d.study.t_end, d.study.n_steps = 0.01, 200
         if k == "harmonic":                      # a smooth response curve (the natural frequencies are added anyway)
             d.study.n_freq = 100
+        if k == "vibroacoustic":                 # air, 4 coupled modes, a 20-point sweep, 2 % structural damping
+            d.study.n_modes, d.study.n_freq = 4, 20
         if k == "shock" and not d.study.rs_table:   # a start spectrum to edit: rises to 10 g at 100 Hz, flat to 2 kHz
             d.study.rs_table = [[10.0, 1.0], [100.0, 10.0], [2000.0, 10.0]]
         wd = self._unique_workdir(d.study.name)

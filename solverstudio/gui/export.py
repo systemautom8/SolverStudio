@@ -18,6 +18,8 @@ def _frames_factors(study_type, n):
     """Animation factor per frame. Modes swing through a full cycle; everything else is loaded 0 -> 100 % and held."""
     if study_type in ("frequency", "buckling", "acoustic", "em_cavity"):
         return [float(np.sin(2 * np.pi * k / n)) for k in range(n)]
+    if study_type == "vibroacoustic":            # mode shapes and in-phase response fields swing through a cycle
+        return [float(np.sin(2 * np.pi * k / n)) for k in range(n)]
     if study_type == "harmonic":                # one cycle of the steady response: the fraction of the period
         return [k / n for k in range(n)]
     up = int(n * 0.7)
@@ -163,6 +165,10 @@ def report_html(panel, image_paths):
         setup.append(("Harmonic", harmonic_summary(st).split(": ", 1)[1] + "; loads = amplitudes of F sin(2 pi f t); "
                       "modal superposition" + (f"; response point ({pn[0]:.4g}, {pn[1]:.4g}, {pn[2]:.4g}) mm"
                                                if pn is not None else "")))
+    if st.type == "vibroacoustic":
+        from . import vibro_gui
+        setup.append(("Vibro-acoustics", vibro_gui.summary(st).split(": ", 1)[1] + "; monolithic u-p (structure "
+                      "displacement and fluid pressure solved together)"))
     if st.type == "shock":
         from .structural_ws import shock_summary
         setup.append(("Response spectrum", shock_summary(st).split(": ", 1)[1] + "; the fixtures are the base"))
@@ -286,6 +292,9 @@ def report_html(panel, image_paths):
                       "refined on that sum. The stress is that of the real displacement at the instant when the "
                       "response point moves most. Random: response PSD = |H|^2 x the PSD of the loads (fully "
                       "correlated), RMS = square root of its integral over the PSD's band.</p>")
+    if st.type == "vibroacoustic" and any(r.vibro for r in ws.results):
+        from . import vibro_gui
+        conv_html += "<h3>Vibro-acoustics</h3><p>" + vibro_gui.text(ws) + "</p>"
     if st.type == "shock" and any(r.shock for r in ws.results):
         from .structural_ws import shock_text, shock_mode_rows
         from ..modules.structural import spectrum as _rs
