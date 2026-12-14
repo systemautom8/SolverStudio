@@ -382,12 +382,49 @@ def scored(p):
     return [(k, lab, u, None, TOL_PERIODIC[k]) for k, lab, u, _r, _t in SCORED["FSI2"]], None
 
 
+END_ROWS = [("ux_end", "x-displacement of A at the end", "m"), ("uy_end", "y-displacement of A at the end", "m"),
+            ("drag_end", "drag at the end", "N/m"), ("lift_end", "lift at the end", "N/m")]
+TOL_END = 0.05            # short runs: the end values agree within 5 % of the signal's range over the run
+
+
+def compare_end(ok, p):
+    """A run over time too short for a periodic state: the solvers' histories compared at the end time (the spread
+    relative to the larger range the signal swept over the run - a value passing through zero stays comparable)."""
+    rows, agree = [], True
+    for key, lab, unit in END_ROWS:
+        vals = [r["out"].get(key) for r in ok]
+        have = [v for v in vals if v is not None]
+        sp = None
+        if len(have) >= 2:
+            base = key[:-4]
+            rng = max(max(abs(r["out"].get(base + "_max", 0.0)), abs(r["out"].get(base + "_min", 0.0)),
+                          r["out"].get(base + "_max", 0.0) - r["out"].get(base + "_min", 0.0)) for r in ok)
+            sp = (max(have) - min(have)) / max(rng, 1e-300)
+            agree &= sp <= TOL_END
+        else:
+            agree = False
+        rows.append((f"{lab} [{unit}]", vals, sp, TOL_END, None))
+    return rows, agree
+
+
 def compare(results, p):
     """Verdict over the solvers that ran. results: [dict(name, out (evaluate()), error?)].
     Returns dict(status, rows [(label, [values], spread / tol, tol, reference)], headline, notes, case)."""
     rows_def, case = scored(p)
     ok = [r for r in results if "error" not in r]
     rows, notes = [], []
+    if p.get("kind") == "transient" and ok and any(r["out"].get("uy_amp") is None for r in ok):
+        # no periodic state in (some) records: compare the histories' end values instead
+        rows, agree = compare_end(ok, p)
+        notes.append("No settled periodic vibration in the record (too short, or the flap comes to rest): the "
+                     "solvers are compared at the end time; run longer for the amplitude and frequency.")
+        if len(ok) >= 2:
+            status = "verified" if agree else "disagree"
+            headline = ("VERIFIED: FEniCSx and Elmer agree on the state at the end time (no periodic state to score "
+                        "yet)." if agree else None)
+        else:
+            status, headline = "single", None
+        return dict(status=status, rows=rows, headline=headline, notes=notes, case=case)
     agree_all, ref_all = True, {r["name"]: True for r in ok}
     missing = False
     for key, lab, unit, ref, tol in rows_def:
@@ -450,3 +487,126 @@ def save_json(path, obj):
 def ensure_dir(d):
     os.makedirs(d, exist_ok=True)
     return d
+
+
+# ------------------------------------------------------------------------------------------------ running
+SOLVERS = {
+    "fenicsx": ("FEniCSx", "FEniCSx (DOLFINx): one monolithic ALE system - Taylor-Hood fluid, St. Venant-Kirchhoff "
+                           "structure, harmonic mesh motion; Newton, time-shifted Crank-Nicolson"),
+    "elmer": ("Elmer", "Elmer (CSC): FlowSolve + ElasticSolve + MeshSolve, partitioned, iterated by Elmer's coupled "
+                       "loop inside every time step"),
+}
+
+
+def mode_of(p):
+    return "csm" if p.get("structure_only") else ("cfd" if p.get("rigid") else "fsi")
+
+
+def stream(args, cwd, env, log=None, prefix="PROGRESS"):
+    """Run a solver process of the study (through core.runctl: Stop ends its tree, its output is a sign of life),
+    passing its progress lines to log; returns (returncode, every output line)."""
+    import subprocess
+    from ...core import runctl
+    p = runctl.popen(args, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                     stdin=subprocess.DEVNULL)
+    lines = []
+    try:
+        for raw in iter(p.stdout.readline, b""):
+            line = raw.decode("utf-8", "replace").rstrip()
+            lines.append(line)
+            runctl.touch()
+            runctl.checkpoint()
+            if log is not None and prefix and line.startswith(prefix):
+                log(line[len(prefix):].strip())
+        p.wait()
+    except BaseException:
+        if p.poll() is None:
+            runctl._kill_tree(p, runctl.current())
+        raise
+    finally:
+        try:
+            p.stdout.close()
+        except OSError:
+            pass
+    runctl.checkpoint()
+    return p.returncode, lines
+
+
+def fenicsx_available():
+    from ...core import native
+    return native.has("fenicsx") and native.has("gcc") and native.python() is not None
+
+
+def run_fenicsx(p, mesh_path, workdir, log=None, frames=60, theta=None, f_guess=None):
+    """FEniCSx (flutter_fenicsx.py with the solver pack's Python). Returns the raw result dict (t, ux, uy, drag, lift,
+    info, frames)."""
+    from ...core import native
+    if not fenicsx_available():
+        raise RuntimeError("FEniCSx is not installed (Windows solver pack: Help > Install the Windows solver pack)")
+    ensure_dir(workdir)
+    job = dict(params={k: v for k, v in p.items() if isinstance(v, (int, float, str, bool))}, mesh=os.path.abspath(mesh_path),
+               out=os.path.join(os.path.abspath(workdir), "fenicsx_out.json"), mode=mode_of(p), frames=int(frames))
+    if theta is not None:
+        job["theta"] = float(theta)
+    if f_guess:
+        job["f_guess"] = float(f_guess)
+    jp = os.path.join(workdir, "fenicsx_job.json")
+    save_json(jp, job)
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "flutter_fenicsx.py")
+    if os.path.exists(job["out"]):
+        os.remove(job["out"])
+    rc, lines = stream([native.python(), "-E", "-s", "-u", script, jp], workdir,
+                       native.env({"OMP_NUM_THREADS": "4"}), log=log)
+    with open(os.path.join(workdir, "fenicsx.log"), "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines))
+    if rc != 0 or not os.path.exists(job["out"]):
+        raise RuntimeError("FEniCSx failed: " + " | ".join(lines[-8:])[-900:])
+    with open(job["out"], encoding="utf-8") as fh:
+        res = json.load(fh)
+    i = res["info"]
+    i["summary"] = (f"{i['cells']} triangles, {i['unknowns']} unknowns, {i['steps']} records, {i['newton']} Newton "
+                    f"iterations, {i['factorizations']} factorisations, {i['wall_s']:.0f} s")
+    return res
+
+
+def run_elmer(p, mesh_path, workdir, log=None, frames=60, **kw):
+    from . import flutter_elmer
+    return flutter_elmer.run(p, mesh_path, workdir, log=log, frames=frames, **kw)
+
+
+def solve(p, workdir, solvers=("fenicsx", "elmer"), level=2, log=None, frames=60):
+    """Mesh once, run every solver asked for, evaluate, compare. Returns dict(status, headline, rows, notes, results
+    [dict(name, key, out, raw, info | error)], mesh (path), case)."""
+    say = log or (lambda s: None)
+    ensure_dir(workdir)
+    issues = check(p)
+    if issues:
+        raise ValueError(" ".join(issues))
+    mesh_path = os.path.join(workdir, f"mesh_L{level}.npz")
+    m = make_mesh(p, level, mesh_path)
+    nt, nn, nf, ns = mesh_stats(m)
+    say(f"mesh level {level}: {nt} triangles ({nf} fluid, {ns} flap), {nn} nodes")
+    f_guess = None
+    case = which_case(p)
+    if case in ("FSI2", "FSI3"):
+        f_guess = {"FSI2": 1.93, "FSI3": 5.46}[case]
+    results = []
+    for key in solvers:
+        name = SOLVERS[key][0]
+        say(f"{name} ...")
+        try:
+            if key == "fenicsx":
+                raw = run_fenicsx(p, mesh_path, os.path.join(workdir, "fenicsx"),
+                                  log=lambda s, n=name: say(f"{n}: {s}"), frames=frames, f_guess=f_guess)
+            else:
+                raw = run_elmer(p, mesh_path, os.path.join(workdir, "elmer"), log=lambda s, n=name: say(f"{n}: {s}"),
+                                frames=frames, f_guess=f_guess)
+            results.append(dict(name=name, key=key, out=evaluate(raw, p), raw=raw, info=raw.get("info", {})))
+        except Exception as e:  # noqa: BLE001 - one solver's failure is reported, the other's result stands
+            from ...core import runctl
+            if isinstance(e, runctl.Stopped):
+                raise
+            results.append(dict(name=name, key=key, error=str(e)))
+    cmp_ = compare(results, p)
+    cmp_.update(results=results, mesh=mesh_path, level=level)
+    return cmp_

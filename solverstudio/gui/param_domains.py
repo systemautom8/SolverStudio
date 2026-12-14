@@ -3007,3 +3007,12 @@ def _electronics():
 
 
 SPECS["electronics"] = _electronics
+
+
+def _flutter():
+    """Flutter - transient fluid-structure interaction (close-out B14): its spec lives in flutter_ws.py."""
+    from .flutter_ws import FlutterSpec
+    return FlutterSpec()
+
+
+SPECS["flutter"] = _flutter
