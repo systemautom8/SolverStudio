@@ -85,9 +85,11 @@ class Run:
         self.reason = ""
         self.started = time.time()
         self.last_active = self.started
-        self.stage = ""                     # the solver now running (picks the hang limit)
+        # the solvers now running (pick the hang limit): a stack per thread - solvers may run side by side, each in
+        # its own thread; the innermost stage of each thread applies (2026-12-14, C2)
+        self._stages = {}
         self._event = threading.Event()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()       # (re-entrant: the stage is read while it may be held)
         self._procs = []                    # psutil.Process of every process started for this run (top level)
         self._seen = {}                     # pid -> psutil.Process: every descendant seen in a snapshot
         self._popen = []                    # (Popen, psutil.Process or None) - for the no-psutil fallback
@@ -123,20 +125,51 @@ class Run:
     @contextlib.contextmanager
     def staged(self, name):
         """The solver `name` is running (its hang limit applies) for the duration of the block."""
-        old, self.stage = self.stage, str(name)
+        tid = threading.get_ident()
+        with self._lock:
+            self._stages.setdefault(tid, []).append(str(name))
         self.touch()
         try:
             yield self
         finally:
-            self.stage = old
+            with self._lock:
+                st = self._stages.get(tid, [])
+                if st:
+                    st.pop()
+                if not st:
+                    self._stages.pop(tid, None)
 
-    def hang_limit(self):
-        s = (self.stage or "").lower()
+    def _current_stages(self):
+        with self._lock:
+            return [st[-1] for st in self._stages.values() if st]
+
+    @property
+    def stage(self):
+        """The solver(s) running now ("" between solvers): every thread's innermost stage."""
+        return " + ".join(self._current_stages())
+
+    @stage.setter
+    def stage(self, name):
+        """Set this thread's stage (until changed): the solver it runs from now on ("" = none)."""
+        tid = threading.get_ident()
+        with self._lock:
+            if name:
+                self._stages[tid] = [str(name)]
+            else:
+                self._stages.pop(tid, None)
+
+    @staticmethod
+    def _limit_of(name):
+        s = (name or "").lower()
         best = HANG_LIMITS[""]
         for k, v in HANG_LIMITS.items():
             if k and s.startswith(k):
                 best = v
         return best
+
+    def hang_limit(self):
+        # side by side: the most generous of the running solvers' limits
+        return max([self._limit_of(n) for n in self._current_stages()] or [self._limit_of("")])
 
     # ------------------------------------------------------------------ processes
     def add_process(self, popen):

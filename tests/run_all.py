@@ -278,6 +278,10 @@ CASES = [
     ("Run control (C3): Stop ends exactly a run's own processes - the Windows tree (venv launcher, interpreter, "
      "grandchild) and the Linux processes with the run's tag - never another; same results as subprocess.run; the "
      "hang watchdog stops a silent idle solver, not a busy one", "tests/check_runctl.py", [], ROOT, 900),
+    ("Solvers side by side (C2): order kept, overlap, errors, Stop while waiting, memory budget / serial, per-solver "
+     "watchdog stages", "tests/check_sidebyside.py", [], ROOT, 300),
+    ("Turnaround (C2): static / frequency / thermal through the window, solvers one after another vs side by side - "
+     "identical answers, times in tests/_out/perf_turnaround.json", "tests/perf_turnaround.py", [], ROOT, 7200),
     ("GUI: robust GUI (C3) - error report + plain message (slot, thread, failed run), Stop during WSL solvers, a hung "
      "solver marked failed, Run All stopped, a running tab closed, autosave and recovery after a crash",
      "tests/gui_smoke_robust.py", [], ROOT, 3600),

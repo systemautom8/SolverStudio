@@ -1,0 +1,120 @@
+"""Check (close-out C2): core/sidebyside.run_all - solvers side by side as memory allows.
+
+P1 results come back in the order of the names, and the work really overlaps (three 1 s solvers in about 1 s)
+P2 a solver's error reaches the caller after the others have ended (the first by the order of the names)
+P3 Stop while solvers wait for a slot: Stopped reaches the caller, no further solver starts
+P4 a tight memory budget runs them one after another; SOLVERSTUDIO_SERIAL=1 likewise
+P5 each solver's watchdog stage is its own (the run shows both while two run, the larger hang limit applies)
+"""
+import os
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from solverstudio.core import runctl, sidebyside  # noqa: E402
+
+fails = []
+
+
+def check(name, good, info=""):
+    print(f"{'PASS' if good else 'FAIL'}  {name}" + (f"  ({info})" if info else ""), flush=True)
+    if not good:
+        fails.append(name)
+
+
+def slow(n):
+    with runctl.stage(n):
+        time.sleep(1.0)
+    return n.upper()
+
+
+# P1
+run = runctl.Run("P1", "test")
+with runctl.active(run):
+    t = time.time()
+    out = sidebyside.run_all(["a", "b", "c"], slow, 1.0)
+    dt = time.time() - t
+run.end()
+check("P1 order kept, work overlaps", out == ["A", "B", "C"] and dt < 2.0, f"{out}, {dt:.2f} s")
+
+# P2
+def bad(n):
+    time.sleep(0.3 if n == "b" else 0.6)
+    if n in ("b", "c"):
+        raise ValueError(f"solver {n} failed")
+    return n
+
+
+run = runctl.Run("P2", "test")
+ended = []
+with runctl.active(run):
+    try:
+        sidebyside.run_all(["a", "b", "c"], lambda n: (bad(n), ended.append(n))[0], 1.0)
+        err = None
+    except ValueError as e:
+        err = str(e)
+run.end()
+check("P2 the first error by name order, after the others ended", err == "solver b failed" and "a" in ended, err)
+
+# P3
+run = runctl.Run("P3", "test")
+started = []
+
+
+def stoppable(n):
+    started.append(n)
+    for _ in range(30):
+        runctl.checkpoint()
+        time.sleep(0.1)
+    return n
+
+
+threading.Timer(0.5, lambda: run.stop("test stop")).start()
+with runctl.active(run):
+    try:
+        sidebyside.run_all(["a", "b", "c", "d"], stoppable, 1.0, max_parallel=2)
+        stopped = False
+    except runctl.Stopped:
+        stopped = True
+run.end()
+check("P3 Stop: Stopped reaches the caller, the waiting solvers never start", stopped and started == ["a", "b"],
+      f"started {started}")
+
+# P4
+run = runctl.Run("P4", "test")
+with runctl.active(run):
+    t = time.time()
+    out = sidebyside.run_all(["a", "b"], slow, 1e18)           # needs more than any PC has: one at a time
+    dt = time.time() - t
+    os.environ["SOLVERSTUDIO_SERIAL"] = "1"
+    t2 = time.time()
+    out2 = sidebyside.run_all(["a", "b"], slow, 1.0)
+    dt2 = time.time() - t2
+    del os.environ["SOLVERSTUDIO_SERIAL"]
+run.end()
+check("P4 too little memory / SOLVERSTUDIO_SERIAL: one after another", out == out2 == ["A", "B"] and dt > 1.9 and dt2 > 1.9,
+      f"{dt:.2f} s, {dt2:.2f} s")
+
+# P5
+run = runctl.Run("P5", "test")
+seen = []
+
+
+def staged(n):
+    with runctl.stage(n):
+        time.sleep(0.4)
+        seen.append((run.stage, run.hang_limit()))
+    return n
+
+
+with runctl.active(run):
+    sidebyside.run_all(["CalculiX", "scikit-fem"], staged, 1.0)
+run.end()
+both = [s for s, _ in seen if "CalculiX" in s and "scikit-fem" in s]
+lim = max(runctl.Run._limit_of("CalculiX"), runctl.Run._limit_of("scikit-fem"))
+check("P5 both stages shown while both run, the larger hang limit", bool(both) and all(l_ == lim for _s, l_ in seen),
+      f"{seen}")
+
+print("ALL PASS" if not fails else "SOME FAIL: " + ", ".join(fails))
+sys.exit(0 if not fails else 1)

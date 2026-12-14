@@ -3970,12 +3970,16 @@ class StructuralWorkspace(QMainWindow):
                 side["st_run"] = st_s
             else:
                 st_s = st
-            res = []
-            for n in names:
-                log(f"Solving with {n}...")
-                r = solvers.run(n, st_s, m, os.path.join(self.workdir, n.replace(" ", "_")))
-                log(f"  {n}: done in {r.seconds:.1f} s")
-                res.append(r)
+            # the solvers side by side as memory allows (each its own process and folder: the same answers as one
+            # at a time - close-out C2, 2026-12-14); results in the order of `names`
+            from ..core import sidebyside
+
+            def solve_one(n_):
+                log(f"Solving with {n_}...")
+                r_ = solvers.run(n_, st_s, m, os.path.join(self.workdir, n_.replace(" ", "_")))
+                log(f"  {n_}: done in {r_.seconds:.1f} s")
+                return r_
+            res = sidebyside.run_all(names, solve_one, sidebyside.estimate_bytes(len(m.nodes)), log=log)
             if full_crack and cf is not None:
                 # full-model crack: K_I, K_II, K_III at every tip; with growth steps every solver turns and
                 # advances the crack itself (new mesh and solve per step)
