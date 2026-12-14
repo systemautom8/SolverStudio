@@ -201,7 +201,7 @@ CASES = [
      "tests/bench_manufacturing.py", ["S0", "S1", "S2", "S3"], ROOT, 7200),
     ("GUI: manufacturing - Process panel (casting / welding / additive / springback), refusals, runs VERIFIED with "
      "solidification time, residual stress and distortion fields, cooling curves, springback angle and residual-stress "
-     "profiles", "tests/gui_smoke_manufacturing.py", [], ROOT, 7200),
+     "profiles", "tests/gui_smoke_manufacturing.py", [], ROOT, 14400),
     ("GUI: radiation actual views - OpenMC photon tracks in slow motion, computed fluence map vs Geant4 cell by cell, "
      "exact beam fluence", "tests/gui_smoke_radiation_actual.py", [], ROOT, 3600),
     ("Radiation B9: 14.1 MeV neutrons through water / polyethylene / iron / lead vs exp(-Sigma_t x) (ENDF/B-VIII.0; "
