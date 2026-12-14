@@ -6,8 +6,105 @@
 * plastic + nlgeom: finite-strain J2 (multiplicative F = Fe Fp, Hencky elastic strain, Kirchhoff stress,
   exponential-map return), total Lagrangian; stress output = Cauchy, plastic strain = logarithmic.
 Loads (force tractions, gravity) are ramped linearly over `increments` steps.
+The finite-strain J2 material is the class FiniteStrainJ2 below; the springback process of the Manufacturing study
+(modules/manufacturing/springback_fenicsx.py) uses the same class with its own boundary conditions.
 """
 import numpy as np
+
+
+def fupdate(F, Cpi, al, mu, K, sy, H, ftol=0.0):
+    """Finite-strain J2 at a batch of points: deformation gradients F (n, 3, 3), committed inverse plastic right
+    Cauchy-Green tensors Cpi (n, 3, 3) and equivalent plastic log strains al (n,) -> (P first Piola-Kirchhoff, tau
+    Kirchhoff, F^-1, principal directions Q, principal elastic log strains after the return ee, plastic increment dg,
+    J). Hencky elasticity tau = K tr(e) I + 2 mu dev(e), von Mises on the true stress tau / J with linear hardening
+    sy + H al, exponential-map return (the small-strain radial return in principal log strains). A point flows only
+    where its trial true von Mises exceeds the yield stress by more than ftol (MPa; 0 = the plain return)."""
+    Fi = np.linalg.inv(F)
+    be = F @ Cpi @ np.swapaxes(F, 1, 2)
+    be = 0.5 * (be + np.swapaxes(be, 1, 2))
+    w, Q = np.linalg.eigh(be)
+    e = 0.5 * np.log(w)                               # principal trial logarithmic elastic strains
+    tr = e.sum(1)
+    Je = np.exp(tr)                                   # = det F (the plastic flow keeps the volume)
+    dev = e - tr[:, None] / 3
+    q = np.sqrt(1.5) * 2 * mu * np.sqrt((dev * dev).sum(1))      # von Mises of the trial Kirchhoff stress
+    f = q / Je - (sy + H * al)
+    yld = f > ftol
+    dg = np.where(yld, f / (3 * mu / Je + H), 0.0)
+    fac = np.where(yld, 1 - 3 * mu * dg / np.maximum(q, 1e-300), 1.0)
+    tau_p = 2 * mu * dev * fac[:, None] + K * tr[:, None]
+    ee = dev * fac[:, None] + tr[:, None] / 3          # principal elastic logarithmic strains after return
+    tau = np.einsum("aik,ak,ajk->aij", Q, tau_p, Q)
+    P = tau @ np.swapaxes(Fi, 1, 2)
+    return P, tau, Fi, Q, ee, dg, Je
+
+
+class FiniteStrainJ2:
+    """Finite-strain J2 (multiplicative F = Fe Fp, Hencky elastic strain, Kirchhoff stress, exponential-map return) at
+    the quadrature points of a DOLFINx mesh, total Lagrangian. update() evaluates F = I + grad u, returns P and fills
+    the quadrature functions Pq (first Piola-Kirchhoff stress) and Aq (tangent dP/dF by forward differences of the
+    same update, all nine perturbations in one vectorised call); update(commit=True) also stores the state (Cp^-1,
+    alpha). forms() gives the internal virtual work and its Jacobian."""
+
+    def __init__(self, msh, u, mu, K, sy, H, qdeg=2):
+        import basix
+        import basix.ufl
+        import ufl
+        from dolfinx import fem
+        self.mu, self.K, self.sy, self.H, self.qdeg = float(mu), float(K), float(sy), float(H), int(qdeg)
+        qe = basix.ufl.quadrature_element(msh.basix_cell(), value_shape=(3, 3), degree=qdeg)
+        qe4 = basix.ufl.quadrature_element(msh.basix_cell(), value_shape=(3, 3, 3, 3), degree=qdeg)
+        W, W4 = fem.functionspace(msh, qe), fem.functionspace(msh, qe4)
+        self.Pq = fem.Function(W)
+        self.Aq = fem.Function(W4)
+        self.pts = basix.make_quadrature(msh.basix_cell(), qdeg)[0]
+        self.F_expr = fem.Expression(ufl.Identity(3) + ufl.grad(u), self.pts)
+        self.msh = msh
+        self.ncell = msh.topology.index_map(3).size_local
+        self.cells = np.arange(self.ncell, dtype=np.int32)
+        self.nq = len(self.pts)
+        self.npt = self.ncell * self.nq
+        self.Cpi = np.tile(np.eye(3), (self.npt, 1, 1))     # committed inverse plastic right Cauchy-Green tensor
+        self.alpha = np.zeros(self.npt)                      # committed equivalent plastic (logarithmic) strain
+        self.tau = np.zeros((self.npt, 3, 3))                # Kirchhoff stress of the last update
+        self.J = np.ones(self.npt)
+
+    def update(self, commit=False, tangent_ftol=0.0):
+        """tangent_ftol > 0 (MPa): the tangent treats a point whose trial stress is above the yield surface by at most
+        that much as elastic - a point just ON the surface (a committed state) then unloads with the elastic slope (an
+        unloading step, e.g. a springback release; the forward differences otherwise mix plastic and elastic slopes
+        there). The stress itself is always the plain return."""
+        F = self.F_expr.eval(self.msh, self.cells).reshape(self.npt, 3, 3)
+        args = (self.mu, self.K, self.sy, self.H)
+        P, tau, Fi, Q, ee, dg, Je = fupdate(F, self.Cpi, self.alpha, *args)
+        P0 = P if tangent_ftol <= 0 else fupdate(F, self.Cpi, self.alpha, *args, ftol=tangent_ftol)[0]
+        h = 1e-7
+        Fs = np.repeat(F[None], 9, axis=0)
+        for c_ in range(9):
+            Fs[c_, :, c_ // 3, c_ % 3] += h
+        Ps = fupdate(Fs.reshape(9 * self.npt, 3, 3), np.tile(self.Cpi, (9, 1, 1)), np.tile(self.alpha, 9), *args,
+                     ftol=tangent_ftol)[0]
+        A = np.moveaxis(((Ps.reshape(9, self.npt, 3, 3) - P0[None]) / h).reshape(3, 3, self.npt, 3, 3), (0, 1), (3, 4))
+        self.Pq.x.array[:] = P.ravel()
+        self.Aq.x.array[:] = A.ravel()
+        self.tau, self.J = tau, Je
+        self.n_yield = int((dg > 0).sum())                   # points flowing plastically in this update
+        if commit:
+            be = np.einsum("aik,ak,ajk->aij", Q, np.exp(2 * ee), Q)
+            self.Cpi[:] = Fi @ be @ np.swapaxes(Fi, 1, 2)
+            self.alpha[:] = self.alpha + dg
+        return P
+
+    def cauchy(self):
+        """Cauchy stress (npt, 3, 3) of the last update."""
+        return self.tau / self.J[:, None, None]
+
+    def forms(self, v, du, dx):
+        import ufl
+        fint = ufl.inner(self.Pq, ufl.grad(v)) * dx
+        i, j, k, l = ufl.indices(4)
+        Jac = ufl.inner(ufl.as_tensor(self.Aq[i, j, k, l] * ufl.grad(du)[k, l], (i, j)), ufl.grad(v)) * dx
+        return fint, Jac
 
 
 def solve_nonlinear(st, msh, tags, dsum, area, bcs, bdofs, V, out, X, to_nodes):
@@ -56,66 +153,11 @@ def solve_nonlinear(st, msh, tags, dsum, area, bcs, bdofs, V, out, X, to_nodes):
         # (Eterovic & Bathe 1990; Simo 1992; Simo & Hughes 1998 ch. 9): the small-strain radial return in principal
         # logarithmic strains, J unchanged by the isochoric return. Total Lagrangian: first Piola-Kirchhoff
         # P = tau F^-T, state Cp^-1 and alpha per quadrature point; tangent dP/dF by forward differences of the same
-        # update (all nine perturbations in one vectorised call).
-        sy = float(st["_sy"])
-        H = float(st["_H"])
-        qe = basix.ufl.quadrature_element(msh.basix_cell(), value_shape=(3, 3), degree=qdeg)
-        qe4 = basix.ufl.quadrature_element(msh.basix_cell(), value_shape=(3, 3, 3, 3), degree=qdeg)
-        W, W4 = fem.functionspace(msh, qe), fem.functionspace(msh, qe4)
-        Pq = fem.Function(W)
-        Aq = fem.Function(W4)
-        pts = basix.make_quadrature(msh.basix_cell(), qdeg)[0]
-        F_expr = fem.Expression(I + ufl.grad(u), pts)
-        ncell = msh.topology.index_map(3).size_local
-        cells = np.arange(ncell, dtype=np.int32)
-        nq = len(pts)
-        npt = ncell * nq
-        Cpi_c = np.tile(np.eye(3), (npt, 1, 1))         # committed inverse plastic right Cauchy-Green tensor
-        al_c = np.zeros(npt)                             # committed equivalent plastic (logarithmic) strain
-        fstate = {}
-
-        def fupdate(F, Cpi, al):
-            Fi = np.linalg.inv(F)
-            be = F @ Cpi @ np.swapaxes(F, 1, 2)
-            be = 0.5 * (be + np.swapaxes(be, 1, 2))
-            w, Q = np.linalg.eigh(be)
-            e = 0.5 * np.log(w)                               # principal trial logarithmic elastic strains
-            tr = e.sum(1)
-            Je = np.exp(tr)                                   # = det F (the plastic flow keeps the volume)
-            dev = e - tr[:, None] / 3
-            q = np.sqrt(1.5) * 2 * mu * np.sqrt((dev * dev).sum(1))      # von Mises of the trial Kirchhoff stress
-            f = q / Je - (sy + H * al)
-            yld = f > 0
-            dg = np.where(yld, f / (3 * mu / Je + H), 0.0)
-            fac = np.where(yld, 1 - 3 * mu * dg / np.maximum(q, 1e-300), 1.0)
-            tau_p = 2 * mu * dev * fac[:, None] + K * tr[:, None]
-            ee = dev * fac[:, None] + tr[:, None] / 3          # principal elastic logarithmic strains after return
-            tau = np.einsum("aik,ak,ajk->aij", Q, tau_p, Q)
-            P = tau @ np.swapaxes(Fi, 1, 2)
-            return P, tau, Fi, Q, ee, dg, Je
-
-        def constitutive(commit=False):
-            F = F_expr.eval(msh, cells).reshape(npt, 3, 3)
-            P, tau, Fi, Q, ee, dg, Je = fupdate(F, Cpi_c, al_c)
-            h = 1e-7
-            Fs = np.repeat(F[None], 9, axis=0)
-            for c_ in range(9):
-                Fs[c_, :, c_ // 3, c_ % 3] += h
-            Ps = fupdate(Fs.reshape(9 * npt, 3, 3), np.tile(Cpi_c, (9, 1, 1)), np.tile(al_c, 9))[0]
-            A = np.moveaxis(((Ps.reshape(9, npt, 3, 3) - P[None]) / h).reshape(3, 3, npt, 3, 3), (0, 1), (3, 4))
-            Pq.x.array[:] = P.ravel()
-            Aq.x.array[:] = A.ravel()
-            fstate.update(tau=tau, J=Je)
-            if commit:
-                be = np.einsum("aik,ak,ajk->aij", Q, np.exp(2 * ee), Q)
-                Cpi_c[:] = Fi @ be @ np.swapaxes(Fi, 1, 2)
-                al_c[:] = al_c + dg
-            return P
-
-        fint = ufl.inner(Pq, ufl.grad(v)) * dx
+        # update (all nine perturbations in one vectorised call) - class FiniteStrainJ2 above.
+        fmat = FiniteStrainJ2(msh, u, mu, K, float(st["_sy"]), float(st["_H"]), qdeg)
+        constitutive = fmat.update
+        fint, J = fmat.forms(v, du, dx)
         R = fint - lf * fext
-        i, j, k, l = ufl.indices(4)
-        J = ufl.inner(ufl.as_tensor(Aq[i, j, k, l] * ufl.grad(du)[k, l], (i, j)), ufl.grad(v)) * dx
     elif hyper:
         # rubber-like: W = C10 (I1bar - 3) + C01 (I2bar - 3) + (J - 1)^2 / D1, total Lagrangian, exact tangent
         c10, c01, d1 = [float(x) for x in hyper]
@@ -268,11 +310,11 @@ def solve_nonlinear(st, msh, tags, dsum, area, bcs, bdofs, V, out, X, to_nodes):
     if fplastic:
         # von Mises of the Cauchy stress sigma = tau / J and the equivalent plastic logarithmic strain,
         # cell means over the quadrature points -> node average
-        tau, Jd = fstate["tau"], fstate["J"]
+        tau, Jd, nq, ncell = fmat.tau, fmat.J, fmat.nq, fmat.ncell
         s_dev = tau - np.trace(tau, axis1=1, axis2=2)[:, None, None] * np.eye(3) / 3
         vm_q = np.sqrt(1.5 * np.einsum("aij,aij->a", s_dev, s_dev)) / Jd
         vm_c = vm_q.reshape(-1, nq).mean(1)
-        pe_c = al_c.reshape(-1, nq).mean(1)
+        pe_c = fmat.alpha.reshape(-1, nq).mean(1)
         geo = msh.geometry.dofmap[:ncell]
         xg = msh.geometry.x
         from scipy.spatial import cKDTree

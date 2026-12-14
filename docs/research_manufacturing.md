@@ -378,7 +378,38 @@ homework PDFs returned 404/HTML, the NYCU 1990 paper returned 404, and Machinery
 was not used. Citation as listed in search results: F.J. Gardiner, "The Springback of Metals", Trans. ASME
 79 (1957).
 
-Linear hardening M(κ): not found in a readable open source.
+Linear hardening M(κ): not found in a readable open source (derived, F11).
+
+**Plane-strain moduli of a wide sheet (added 2026-12-14 for the springback sub-type).** The closed form above is
+for a beam (fibres in uniaxial stress). A strip of a wide sheet bends in plane strain (no strain across the width); the
+two substitutions and their sources:
+
+*Elastic: the bending stiffness of a plate per unit width.* Quote (Wikipedia, "Bending of plates", wikitext):
+> "For a thin rectangular plate of thickness <math>H</math>, [[Young's modulus]] <math>E</math>,"
+> "The [[flexural rigidity]] is given by"
+> ":<math>D = \frac{EH^3}{12\left(1-\nu^2\right)}</math>"
+> "Cylindrical bending occurs when a rectangular plate that has dimensions <math>a \times b \times h</math>," ...
+> "Such a plate takes the shape of the surface of a cylinder."
+
+URL: https://en.wikipedia.org/w/index.php?title=Bending_of_plates&action=raw (read 2026-12-14)
+
+So per unit width M = D kappa = E' t^3 kappa / 12 with E' = E / (1 - nu^2): the beam's E I is replaced by E' t^3 / 12
+(the elastic unloading of the springback, Uzun and Korsunsky eq. 14b with E -> E').
+
+*Plastic: the yield stress in plane strain.* Quote (DoITPoMS, University of Cambridge, TLP "Metal forming 3", page
+"Plane strain"):
+> "one principal strain (say ε3) is zero so that δε3=0."
+> (σ1 − σ2) = 2k = 2Y/√3   [the page's equation; Y = uniaxial yield stress, k = shear yield stress]
+> [the Tresca and von Mises criteria] "have the same result expressed in terms of k."
+
+URL: https://doitpoms.ac.uk/tlplib/metal-forming-3/plane_strain.php (read 2026-12-14)
+
+With the stress through the thickness zero (free faces), the fibre along the strip yields at S = 2 sigma_y / sqrt 3 in
+plane strain (von Mises). Uzun and Korsunsky's eq. 12b / 15 with E -> E' and sigma_y -> S give the closed form the
+program calls `springback_exact.closed_form` (h_e = S R_i / E', x = R_i S / (E' t), R_i / R_f = 1 - 3x + 4x^3).
+These two substitutions are the classical idealisation (the von Mises fibre reaches S only gradually - sigma_2 / sigma_1
+goes from nu to 1/2 - and the strip is curved): F11 gives the exact answer without them, and bench S0 prints how far
+the closed form is from it (0.08 % on the moment, 0.007 % on R_i / R_f for S1).
 
 ### D2. NUMISHEET'93 U-channel (2-D draw bending)
 
@@ -477,7 +508,7 @@ text layer, so they are not transcribed here.
 - **B2 analytical transient solutions (Eagar–Tsai 1983, Nguyen et al. 1999 double ellipsoid).** These are paywalled. I did not find an open copy of the equations.
 - **B3 NeT TG1 measured values** (peak σ_L, σ_T, distortion, thermocouple peaks, arc efficiency). IJPVP is paywalled. oro.open.ac.uk and core.ac.uk returned 403. The JRC record has the abstract only. ANSTO/MDPI (TG6) and KIT (TG-related turning) do not give TG1 numbers.
 - **C1 Phan et al. 2019 IMMI.** Not read. The ridge-1 deflections come from the NIST page. The values for ridges 2–11 are in a figure only.
-- **D1 Gardiner 1957 formula verbatim**, and linear-hardening M(κ). The MIT OCW 2.008 PDFs returned 404/HTML and the NYCU paper returned 404. Uzun and Korsunsky eq. 15 reduces to the same expression (my algebra, see D1).
+- **D1 Gardiner 1957 formula verbatim**, and linear-hardening M(κ). The MIT OCW 2.008 PDFs returned 404/HTML and the NYCU paper returned 404 (tried again 2026-12-14: hmewrk_05_sol.pdf, hmewrk_05_04.pdf, the 2003 h6sol.pdf and the resource page - all 404; the riejournal air-bending paper returned 403; the boostkit copy of R. Chandramouli's lecture had no text layer). Uzun and Korsunsky eq. 15 reduces to the same expression (my algebra, see D1); the linear-hardening M(κ) is derived in F11 (the bilinear fibre with the plane-strain moduli, as B4's S4 for the uniaxial fibre).
 - **D2 NUMISHEET'93 experimental θ1/θ2/ρ means and the official material data.** The Abaqus example docs returned 410/403, Scribd was not used, and the proceedings are not online.
 - **E: A356 solidus, liquidus and latent heat** from a readable open source (MakeItFrom 403, NIST materialsdata 404). The A356 conductivity expression in arXiv 1507.06938 is evidently mis-scaled.
 
@@ -555,3 +586,52 @@ part's displacement. CalculiX's *MODEL CHANGE, ADD (measured, A4 / A2): the reac
 reference taken at the end of the first increment after the ADD - the program therefore adds elements in a step of
 their own in which the temperature does not change. A4 exact answer: after the birth the bar is uniform and held at
 both ends, so its stress is the uniaxial answer of F6 for 0 -> -800 K everywhere (266.53 MPa).
+
+F11. Sheet-forming springback, the exact answer (my derivation; `springback_exact.py`, checked in bench S0). A strip of
+a wide sheet in pure bending (plane strain, no load but the end moments) bends into a circular arc: the material line
+at reference position X (along the strip) lies on the radius at angle kappa0 X (kappa0 = bend angle per unit
+reference length), the fibre at reference depth zeta (from the inner face) at the radius r(zeta). Principal stretches:
+lambda_t = kappa0 r along the strip, lambda_r = dr / dzeta through the thickness, 1 across the width - their directions
+are fixed in the material, so the multiplicative J2 with Hencky strain and the exponential map (S2 of
+docs/research_nl_plastic_large.md: what fenicsx_nl.py implements; CalculiX's *PLASTIC with NLGEOM differs only in its
+hyperelastic law, second order in the elastic strain) reduces EXACTLY to the small-strain radial return in the
+principal log strains (ln lambda_t, ln lambda_r, 0) with Kirchhoff stresses, yield on tau / J. Equilibrium: the virtual
+work int (tau_t d ln lambda_t + tau_r d ln lambda_r) dzeta = 0 for every variation of r(zeta); its strong form is
+d(r sigma_r)/dr = sigma_t with sigma_r = 0 on both faces (radial equilibrium of a curved strip), and it implies zero net
+force int sigma_t dr = [r sigma_r] = 0. Moment per unit width M = int sigma_t r dr about the centre (any point: no net
+force) = the generalised force of kappa0. Bending: kappa0 in `steps` equal increments, each fibre's return from its
+committed state. Release: kappa0 free and M = 0 (the fibres unload elastically; the return map would catch reverse
+yielding). Discretisation: linear elements in zeta for w = r - 1/kappa0 (well conditioned: no large numbers cancel),
+one fibre at each element centre (the midpoint rule: a strip's fibre at the centre sees consistent lambda_t and
+lambda_r - two Gauss points with a constant lambda_r per element gave O(h) radial-stress errors of 10-17 MPa, seen in
+development), analytic consistent tangent (checked against finite differences to 1e-8), Newton (a fibre exactly on
+the yield surface gets the elastic slope in the release: it unloads). Surface stresses: the two outermost fibres
+extrapolated linearly. Convergence (S0): n 400 / 100 steps against n 800 / 200 steps 3e-6 (H 0) and 7e-6 (H 1500);
+elastic limit M = E' t^3 kappa / 12 to 0.003 %. Against the closed form (S1 case: E 70 GPa, nu 0.3, sigma_y 150 MPa,
+t 1 mm, R 25 mm): moment -0.076 %, R_i / R_f +0.007 %, mean of the two faces' residual stress -0.08 %; each face's
+residual differs by +-3.1 MPa = the curved-beam (Winkler) effect +-t/(3R) of the unloading stress, which the
+small-strain closed form leaves out.
+Linear hardening closed form (the bilinear fibre in plane strain, my algebra as B4's S4): fibre sigma = E' eps up to
+S, then S + Et' (eps - S/E') with the plane-strain plastic modulus P' = 4 H / 3 (sigma_1 = (2/sqrt3) sigma_eq and
+eps_1p = (sqrt3/2) eps_eq,p in fully developed plane-strain flow) and 1 / Et' = 1 / E' + 1 / P'; elastic core c = S /
+(E' kappa); M = 2 [E' kappa c^3 / 3 + (S - Et' S / E')(t^2 / 4 - c^2) / 2 + Et' kappa (t^3 / 8 - c^3) / 3] per unit width.
+
+F12. Sheet-forming springback, the finite-element model (my reasoning). Half the strip (x from the middle to one end)
+by symmetry; a slice of the width with u_y = 0 on both cut faces (plane strain - a strip of a wide sheet). End section:
+held in the plane through its middle line with the normal turned by the half bend angle, free to slide in it and to
+change its thickness: the uniform arc (F11) satisfies this exactly (every section of the arc is a radial plane), so the
+3-D model's answer IS the uniform bend, with no end zone - a rigid end section instead would stop the end's fibres from
+contracting in thickness, i.e. from yielding (estimated ~1 % on the end angle at L/t = 40, not used). Middle section:
+one plane x = const that may move along x (the chord shortens) with u_z = 0 on its mid-thickness line (position only).
+Release: the end condition removed, the middle plane held where it is. FEniCSx eliminates the constraints (rotated
+nodal bases at the end, master-slave on the middle plane) and spreads each increment's turn of the end plane through
+the strip with the converged tangent (lifting); CalculiX uses a PLANE *MPC through three auxiliary nodes turned by
+*AMPLITUDE tables, *EQUATIONs for the middle plane and *EQUATION, REMOVE for the release (CalculiX manual, *MPC and
+*EQUATION: https://web.mit.edu/calculix_v2.7/CalculiX/ccx_2.7/doc/ccx/node220.html, .../node200.html). Outputs: the
+moment from the end plane's reactions (CalculiX: the auxiliary nodes' RF), the bend radius as the length of the
+deformed mid-thickness line over its angle (R = s / theta, under load and after release: R_i / R_f), the angle after
+release from a plane fitted through the end section's nodes, the stress along the strip (rotated to the local
+direction of the arc) at the outer / inner faces averaged over the half of the strip next to the middle. The study's
+verdict compares the two solvers; after a bend that hardly yields the angle after release, R_i / R_f and the residual
+stresses are near zero and are judged on the springback angle, 1 - R_i / R_f and a tenth of the yield stress (bench
+S3).

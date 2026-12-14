@@ -1,6 +1,9 @@
 """Manufacturing study in the structural workspace (close-out item C5): the Process panel, the tree text and the results
-text / graphs. The study itself: modules/manufacturing/process.py."""
+text / graphs. The study itself: modules/manufacturing/process.py (springback: springback.py)."""
 from __future__ import annotations
+
+import math
+import threading
 
 import numpy as np
 from PySide6.QtCore import Qt
@@ -24,6 +27,14 @@ HELP = {
     "am": "The part is built in layers on the build plate along the build direction: each layer's elements join the "
           "model at their time (layer number x time per layer) at the deposition temperature; the plate is there from "
           "the start. Thermal Loads: hold the plate's bottom or cool it by convection.",
+    "springback": "A strip of a wide sheet (plane strain: no edge effects across the width) is bent in pure bending - "
+                  "both ends turned until the bend angle between them is reached, the bend radius is length / angle - "
+                  "and then released; it springs back. Material from Apply Material (E, Poisson's ratio, yield "
+                  "stress) with the hardening modulus below (true stress = yield + H x plastic strain; 0 = perfectly "
+                  "plastic). The model sets its own supports and its own mesh (structured, the elements through the "
+                  "thickness below): no Fixtures, Thermal Loads or Mesh are needed. Applying this process makes the "
+                  "study's part the strip (length x width x thickness). Solved by FEniCSx and CalculiX (finite-strain "
+                  "plasticity); the results show the exact pure-bending answer of the same strip next to them.",
 }
 
 
@@ -57,6 +68,10 @@ class ProcessPanel(Panel):
         self.proc = QComboBox()
         for k, v in mp.PROCESSES.items():
             self.proc.addItem(v, k)
+            self.proc.setItemData(self.proc.count() - 1, v, Qt.ToolTipRole)
+        # the long process names do not widen the panel past its pane (the list shows them in full)
+        self.proc.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.proc.setMinimumContentsLength(24)
         self.proc.setCurrentIndex(max(self.proc.findData(c["process"]), 0))
         g.addRow("Process", self.proc)
         self.t_end = dspin(st.t_end, 1e-6, 1e8, 3, "s", 10)
@@ -117,6 +132,34 @@ class ProcessPanel(Panel):
         a.addRow("Time per layer", self.layer_t)
         a.addRow("Deposition temperature", self.t_dep)
         a.addRow("Build direction", self.bdir)
+        # sheet-forming springback (springback.py)
+        sbf = self.group("Springback: a strip of a wide sheet, pure bending")
+        self.g_sb = sbf.parentWidget()
+        self.sb = {"L": dspin(float(c["sb_L"]), 0.01, 1e5, 3, "mm", 10), "b": dspin(float(c["sb_b"]), 0.01, 1e4, 3, "mm", 1),
+                   "t": dspin(float(c["sb_t"]), 0.001, 100, 4, "mm", 0.1),
+                   "angle": dspin(float(c["sb_angle"]), 0, 180, 3, "°", 5),
+                   "sy": dspin(float(c["sb_sy"]), 0, 1e5, 2, "MPa", 10),
+                   "H": dspin(float(c["sb_H"]), 0, 1e7, 2, "MPa", 100),
+                   "nt": dspin(int(c["sb_nt"]), 2, 16, 0, "", 1), "inc": dspin(int(c["sb_inc"]), 5, 2000, 0, "", 5),
+                   "rel": dspin(int(c["sb_rel"]), 1, 200, 0, "", 1)}
+        tips = {"sy": "0 = the yield stress of the material (Apply Material)",
+                "H": "True stress = yield stress + H x plastic (logarithmic) strain; 0 = perfectly plastic",
+                "nt": "The strip's own structured mesh: quadratic tetrahedra, this many through the thickness",
+                "inc": "Equal steps of the bend for FEniCSx; CalculiX takes at least 400 (plasticity with large "
+                       "rotation)", "rel": "Steps of the release (FEniCSx)"}
+        for k, lab in (("L", "Strip length"), ("b", "Strip width"), ("t", "Thickness"), ("angle", "Bend angle"),
+                       ("sy", "Yield stress (0: material)"), ("H", "Hardening modulus H"),
+                       ("nt", "Elements in the thickness"), ("inc", "Bending increments"), ("rel", "Release increments")):
+            sbf.addRow(lab, self.sb[k])
+            if k in tips:
+                self.sb[k].setToolTip(tips[k])
+        mat = st.material or {}
+        # two short lines of plain text, no wrapping (the group's last row; see the layout note at the end)
+        self.sb_mat = QLabel(f"Material: {mat.get('name', '?')}\nE {mat.get('E', 0):g} GPa, Poisson's ratio "
+                             f"{mat.get('nu', 0):g}, yield {mat.get('yield_mpa', 0) or 0:g} MPa")
+        self.sb_mat.setTextFormat(Qt.PlainText)
+        self.sb_mat.setStyleSheet("color:#555")
+        sbf.addRow(self.sb_mat)
         r = self.group("Residual stress and distortion")
         self.g_mech = r.parentWidget()
         self.mech = QCheckBox("Solve residual stress and distortion (thermo-elastic-plastic; needs Fixtures)")
@@ -125,12 +168,19 @@ class ProcessPanel(Panel):
         r.addRow(self.mech)
         r.addRow("Load steps (temperature frames)", self.mech_steps)
         p = self.group("Probes (cooling curves / thermal cycles)")
+        self.g_probes = p.parentWidget()
+        self.g_proc = g
         self.probes = QLineEdit(_pts_text(c["probes"]))
         self.probes.setPlaceholderText("x, y, z; x, y, z  (mm)")
         p.addRow("Points", self.probes)
         self.help = QLabel()
         self.help.setWordWrap(True)
         self.body.addWidget(self.help)
+        # top-aligned by a stretch, not by the layout's own alignment: an aligned layout is given its size hint, which
+        # does not count the wrapped help text's height at the panel's actual width - the groups above it were then
+        # squeezed below their own size (the springback group's last row was cut - real program, 2026-12-14)
+        self.body.setAlignment(Qt.AlignmentFlag(0))
+        self.body.addStretch(1)
         self.proc.currentIndexChanged.connect(self._show)
         self._show()
 
@@ -157,6 +207,10 @@ class ProcessPanel(Panel):
         self.g_weld.setVisible(k == "welding")
         self.g_am.setVisible(k == "am")
         self.g_mech.setVisible(k in ("welding", "am"))
+        self.g_sb.setVisible(k == "springback")
+        self.g_probes.setVisible(k != "springback")
+        for wdg in (self.t_end, self.n_steps, self.t_init):          # (springback: no time - it is a forming step)
+            self.g_proc.setRowVisible(wdg, k != "springback")
         self.help.setText(f"<span style='color:#555'>{HELP.get(k, '')}</span>")
 
     def apply(self):
@@ -165,7 +219,12 @@ class ProcessPanel(Panel):
         k = self.proc.currentData()
         c = dict(st.mfg or {})
         c["process"] = k
-        c["probes"] = _parse_pts(self.probes.text(), "Probes")
+        if k != "springback":
+            c["probes"] = _parse_pts(self.probes.text(), "Probes")
+        if k == "springback":
+            self._apply_springback(ws, st, c)
+            st.mfg = c
+            return
         if k == "casting":
             cb = self._checked(self.cast)
             if self.cast.count() and not cb:
@@ -213,12 +272,80 @@ class ProcessPanel(Panel):
         st.mfg = c
 
 
+    def _apply_springback(self, ws, st, c):
+        """Check the strip, store it, and make the study's part the strip (a box L x b x t, as the results show it)."""
+        from ..modules.manufacturing import springback as sbm
+        v = {k: w.value() for k, w in self.sb.items()}
+        L, b, t, ang = v["L"], v["b"], v["t"], v["angle"]
+        if min(L, b, t) <= 0:
+            raise ValueError("Give the strip's length, width and thickness.")
+        if L < 4 * t:
+            raise ValueError("The strip must be at least 4 thicknesses long.")
+        if not 0 < ang <= 150:
+            raise ValueError("The bend angle must be between 0 and 150 degrees.")
+        if L / math.radians(ang) < 2.5 * t:
+            raise ValueError("The bend is too tight for this model: the bend radius (length / angle in radians) must "
+                             "be at least 2.5 thicknesses - make the strip longer or the angle smaller.")
+        if v["sy"] <= 0 and not float((st.material or {}).get("yield_mpa") or 0) > 0:
+            raise ValueError("The material has no yield stress: give one here (Yield stress) or apply a metal.")
+        nt = int(v["nt"])
+        n_el = sbm.element_count(L, t, nt)
+        if n_el > sbm.MAX_ELEMENTS:
+            raise ValueError(f"About {n_el:,} elements: too many for this model (at most {sbm.MAX_ELEMENTS:,}) - fewer "
+                             "elements through the thickness, or a shorter / thicker strip.")
+        c.update(sb_L=L, sb_b=b, sb_t=t, sb_angle=ang, sb_sy=v["sy"], sb_H=v["H"], sb_nt=nt, sb_inc=int(v["inc"]),
+                 sb_rel=int(v["rel"]))
+        geo = {"kind": "box", "path": "", "dims": {"x": L, "y": b, "z": t}, "scale_to_mm": 1.0}
+        if ws.geometry != geo:
+            ws.geometry = geo
+            if st.fixtures or st.loads or st.connections:
+                st.fixtures, st.loads, st.connections = [], [], []
+                ws.statusBar().showMessage("Springback: the part is now the strip - fixtures, loads and connections "
+                                           "of the old part were removed (the process sets the strip's supports).",
+                                           15000)
+            ws.tess = None
+            threading.Thread(target=ws._load_geo, daemon=True).start()
+
+
 def summary(st) -> str:
     return mp.summary(st)
 
 
+def springback_text(ws) -> str:
+    """Springback: per solver the process's numbers; the exact pure-bending answer of the same strip and the classical
+    closed form below them (information - the verdict is the two solvers')."""
+    lines = []
+    ex = None
+    for r in ws.results:
+        m = r.mfg or {}
+        if m.get("exact") and ex is None:
+            ex = m["exact"]
+        bits = []
+        if "M" in m:
+            bits.append(f"bending moment {m['M']:.5g} N·mm per mm of width ({m['M_strip']:.5g} N·mm for the strip)")
+        bits.append(f"bend radius under load {m.get('R_i', float('nan')):.5g} mm, angle after release "
+                    f"{m.get('theta_f', float('nan')):.5g}° (springback {m.get('springback', float('nan')):.4g}°), "
+                    f"R_i / R_f {m.get('ratio', float('nan')):.5g}")
+        bits.append(f"residual stress {m.get('res_outer', float('nan')):.4g} MPa at the outer face, "
+                    f"{m.get('res_inner', float('nan')):.4g} MPa at the inner face")
+        lines.append(f"<b>{r.solver.split(' ')[0]}</b>: " + "; ".join(bits))
+    if ex:
+        cf = ex["closed"]
+        lines.append(f"<b>Exact</b> (pure bending of this strip, finite-strain plasticity, 1-D through the thickness): "
+                     f"moment {ex['M']:.5g} N·mm/mm, bend radius {ex['R_i']:.5g} mm, angle after release "
+                     f"{ex['theta_f']:.5g}° (springback {ex['springback']:.4g}°), R_i / R_f {ex['ratio']:.5g}, residual "
+                     f"stress {ex['res_outer']:.4g} / {ex['res_inner']:.4g} MPa (outer / inner)")
+        lines.append(f"<span style='color:#555'>Classical closed form (small strain, E' = E / (1 - nu²), yield "
+                     f"2 sigma_y / sqrt 3): moment {cf['M']:.5g} N·mm/mm, angle after release "
+                     f"{ex['closed_theta_f']:.5g}°, R_i / R_f {cf['ratio']:.5g}, residual stress "
+                     f"{cf['res_outer']:.4g} / {-cf['res_outer']:.4g} MPa. Sign: + tension along the strip.</span>")
+    return "<br>".join(lines)
+
+
 def text(ws) -> str:
     """Per solver: the process's main numbers (results panel)."""
+    if ws.results and (ws.results[0].mfg or {}).get("process") == "springback":
+        return springback_text(ws)
     lines = []
     for r in ws.results:
         m = r.mfg or {}
@@ -247,8 +374,24 @@ def text(ws) -> str:
 
 
 def curves(ws):
-    """[(title, unit, [(solver, x, y)], logy, xlabel)]: cooling curves / thermal cycles at the probes."""
+    """[(title, unit, [(solver, x, y)], logy, xlabel)]: cooling curves / thermal cycles at the probes; springback: the
+    tangential stress through the thickness after release and under load, every solver and the exact answer."""
     out = []
+    sb = [r for r in ws.results if (r.mfg or {}).get("process") == "springback" and "res_profile" in r.mfg]
+    if sb:
+        ex = next((r.mfg["exact"] for r in sb if r.mfg.get("exact")), None)
+        for key, title in (("res_profile", "Residual stress along the strip after release, through the thickness "
+                                           "(mm from the outer face)"),
+                           ("load_profile", "Stress along the strip under load, through the thickness (mm from the outer "
+                                            "face)")):
+            cv = [(r.solver.split(" ")[0], np.asarray(r.mfg["z_profile"]), np.asarray(r.mfg[key])) for r in sb
+                  if key in r.mfg]
+            if ex is not None:
+                o = np.argsort(ex["z_profile"])
+                cv.append(("exact", np.asarray(ex["z_profile"])[o], np.asarray(ex[key])[o]))
+            if cv:
+                out.append((title, "MPa", cv, False, "mm"))
+        return out
     rs = [r for r in ws.results if r.mfg and np.size(r.mfg.get("probe_T", []))]
     if not rs:
         return out

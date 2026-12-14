@@ -193,9 +193,15 @@ CASES = [
     ("Manufacturing (C5): casting (two-phase Neumann, mould three-region, interface coefficient, Chvorinov), welding "
      "(moving Goldak source vs exact kernel / Rosenthal, bead-on-plate residual stress), additive (layer activation "
      "exact, element birth stress), thermo-plastic exact bar - scikit-fem / FEniCSx / CalculiX",
-     "tests/bench_manufacturing.py", [], ROOT, 7200),
-    ("GUI: manufacturing - Process panel (casting / welding / additive), refusals, runs VERIFIED with solidification "
-     "time, residual stress and distortion fields, cooling curves", "tests/gui_smoke_manufacturing.py", [], ROOT, 3600),
+     "tests/bench_manufacturing.py", ["C1", "C2", "C3", "C4", "C5", "W1", "W2", "A1", "M1", "A2", "A4", "W3", "W4",
+                                      "A3"], ROOT, 7200),
+    ("Manufacturing (C5) sheet-forming springback: exact pure-bending reference (S0), elastic - perfectly plastic and "
+     "linearly hardening strips bent to 90 degrees and released (S1, S2), a bend below first yield and the study "
+     "verdict (S3) - FEniCSx finite-strain J2 and CalculiX *PLASTIC NLGEOM against the exact answer and each other",
+     "tests/bench_manufacturing.py", ["S0", "S1", "S2", "S3"], ROOT, 7200),
+    ("GUI: manufacturing - Process panel (casting / welding / additive / springback), refusals, runs VERIFIED with "
+     "solidification time, residual stress and distortion fields, cooling curves, springback angle and residual-stress "
+     "profiles", "tests/gui_smoke_manufacturing.py", [], ROOT, 7200),
     ("GUI: radiation actual views - OpenMC photon tracks in slow motion, computed fluence map vs Geant4 cell by cell, "
      "exact beam fluence", "tests/gui_smoke_radiation_actual.py", [], ROOT, 3600),
     ("Radiation B9: 14.1 MeV neutrons through water / polyethylene / iron / lead vs exp(-Sigma_t x) (ENDF/B-VIII.0; "

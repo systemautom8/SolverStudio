@@ -1951,8 +1951,10 @@ A **Manufacturing** study (New Study > Manufacturing) runs one process per study
   activation**, energy-conserving: a node shared with the part so far takes the capacity-weighted mean temperature);
   with Residual stress ticked every element is born strain-free at the temperature it has then, laid at its nominal
   place (its own new nodes start from zero displacement).
+* **Sheet forming springback** (the fourth process, its own pair of solvers FEniCSx + CalculiX): a strip of a wide
+  sheet bent in pure bending and released - see "Added 2026-12-14: sheet-forming springback" below.
 
-Two independent solvers for every output:
+Two independent solvers for every output (casting, welding, additive):
 | Stage | Solver 1 | Solver 2 |
 |---|---|---|
 | heat: enthalpy (latent heat), interface coefficient, moving source, activation | scikit-fem (`modules/manufacturing/heat_skfem.py`; the Thermal study's melting Newton step reused; Goldak load integrated per element on NumPy) | FEniCSx / DOLFINx 0.11 native (`heat_fenicsx.py`: UFL residual with automatic Jacobian, the Goldak density as a UFL expression, lumped interface, cell-indicator activation) |
@@ -2022,7 +2024,8 @@ said DISAGREE on the peak temperature (4695 / 3915 degC) - which led to the auto
   reactivated element's strain, thermal part included; the 73 % A3 difference came from adding the element at the
   START of its step (heated and stressed before it existed) and from the different displacement of not-yet-built nodes
   (A4, A3 above).
-* Sheet-forming springback (process 4 of the brief) is not built (see the plan status row).
+* Sheet-forming springback (process 4 of the brief): built 2026-12-14, see "Added 2026-12-14: sheet-forming springback"
+  below.
 
 ### Runs owed (the shared heavy-run lock was held by the main campaign all of the 2026-12-14 follow-up)
 * `python tests/bench_manufacturing.py W3` - full-chain verdict with the Galerkin source and the 0.7 mm path mesh.
@@ -2034,6 +2037,166 @@ said DISAGREE on the peak temperature (4695 / 3915 degC) - which led to the auto
   (C2 C3 C4 scikit-fem, C2 C4 FEniCSx, W1 W2 W4 scikit-fem, M1 A2 A4 re-run and PASS; gui_smoke --panels ALL PASS).
 * `python tests/gui_smoke_manufacturing.py` - the full GUI runs (G2 - G4; G4 additive was 'disagree' 45 % before the
   element-birth fix, G3 welding 13.6 % before the source fix).
+
+## Added 2026-12-14: sheet-forming springback (close-out C5, process 4)
+
+The **Manufacturing** study's Process panel has a fourth process, **Sheet forming springback**: a strip of a wide
+sheet (length, width, thickness; material from Apply Material - E, Poisson's ratio, yield stress - with a linear
+hardening modulus H in the panel, true stress = yield + H x plastic log strain, 0 = perfectly plastic) is bent in pure
+bending to a bend angle (bend radius = length / angle) and released. Applying the process makes the study's part the
+strip (a box length x width x thickness); the process sets its own supports and its own structured mesh (elements
+through the thickness in the panel, default 4), so no Fixtures, Thermal Loads or Mesh are needed (the study tree shows
+the strip's own mesh; Fixtures and loads appear there only if some were added, marked as not used).
+
+Outputs per solver (the value table, compared between the two solvers: 2 % on the angles, 1 % on R_i / R_f, 3 % on the
+moment, 5 % on stresses and the radius; after a bend that hardly yields, the angle after release, R_i / R_f and the
+residual stresses are near zero and judged on the springback angle, on 1 - R_i / R_f and on a tenth of the yield
+stress): bending moment under load (per mm of width; the strip's moment in the results text), bend radius under load
+(mid-thickness fibre), bend angle after release, springback angle, R_i / R_f, residual stress along the strip at the
+outer and inner faces. Views (the strip at its true shape, not exaggerated): residual stress along the strip after
+release, stress along the strip under load (bent shape), residual von Mises stress, equivalent plastic strain,
+displacement after release / under load (relative to the strip's middle). Graphs: the stress along the strip through
+the thickness after release and under load, every solver and the exact curve. The results text gives the exact answer
+of the same strip and the classical closed form next to the solvers' numbers (information; the verdict is the two
+solvers').
+
+The model (docs/research_manufacturing.md D1, F11, F12): half the strip by symmetry; a slice of the width with u_y = 0
+on both cut faces (plane strain: a strip of a WIDE sheet); the end section held in a plane through its middle line,
+turned by half the bend angle, free to slide in it and to change its thickness (the uniform arc of pure bending
+satisfies this exactly - no end zone); the middle section one plane that may move along the strip; bent in increments;
+released by removing the end condition.
+
+| Stage | FEniCSx (`springback_fenicsx.py`) | CalculiX (`springback_calculix.py`) |
+|---|---|---|
+| elements | P2 tetrahedra (DOLFINx 0.11, Windows solver pack) | C3D10 |
+| plasticity | the Nonlinear study's finite-strain J2, reused (`fenicsx_nl.FiniteStrainJ2`: multiplicative split, Hencky elastic strain, exponential-map return, yield on the true stress) | `*PLASTIC` with NLGEOM: Simo's multiplicative J2 with CalculiX's own hyperelastic law |
+| end condition | constraints eliminated: turned nodal bases at the end (normal component prescribed), master-slave on the middle plane; secant predictor, the plane's turn spread through the strip by the tangent (lifting) | a PLANE `*MPC` through three auxiliary nodes whose plane is turned by `*AMPLITUDE` tables; `*EQUATION`s for the middle plane |
+| bending | 40 increments (default), own Newton (SciPy), halving of a failing increment | at least 400 increments (B4), CalculiX's Newton and incrementation (`*CONTROLS`: no divergence cutback before 12 iterations) |
+| release | end reactions ramped to zero as dead loads (elastic slope on the yield surface) | `*EQUATION, REMOVE` on the end nodes, middle plane frozen (`*BOUNDARY, FIXED`) |
+
+They share only the mesh. The FEniCSx side reuses the Nonlinear study's material: its finite-strain J2 was moved into
+a class (`fenicsx_nl.FiniteStrainJ2`, used by `solve_nonlinear` and by the springback driver); the B4 cases with
+FEniCSx after the move: P1 bar 44.072716874173985 mm, bit for bit the value before the move (exact
+44.072716874174134), P2 cantilever v/L 0.305735 (-1.51 % of the beam law, as recorded at B4). Exact reference
+(`springback_exact.py`): the same strip in uniform bending reduced to 1-D through the thickness - finite-strain J2 in
+principal log strains, radial equilibrium of the curved strip, Newton, release with zero moment (F11); the classical
+closed form (small strain, E' = E / (1 - nu^2), S = 2 sigma_y / sqrt 3, Gardiner's R_i / R_f = 1 - 3x + 4x^3) is shown
+beside it.
+
+### Benchmark `tests/bench_manufacturing.py S0 S1 S2 S3` (in run_all), 2026-12-14
+Tolerances fixed before the first run: each solver against the exact answer - moment 1 %, bend radius 0.5 %, angle
+after release 0.5 %, springback angle 2 %, R_i / R_f 0.5 %, residual stress at each face 3 % of the plane-strain
+yield stress S = 2 sigma_y / sqrt 3; the same bands between the two solvers.
+
+S0 - the exact reference itself (no finite elements): converged (thickness mesh 400 / 800 elements, 100 / 200 load
+steps: 2.9e-6 (H 0) and 6.7e-6 (H 1500) largest change); a bend below first yield gives M = E' t^3 kappa / 12 to
+0.0027 % and springs back fully; Gardiner's 4x^3 - 3x + 1 equals the closed form's ratio to 1e-12. The classical closed
+form against the exact answer of the S1 / S2 strips: moment -0.076 / -0.158 %, R_i / R_f +0.007 / +0.027 %, the mean of
+the two faces' residual stress -0.08 / -0.16 %; each face's residual stress differs by +-3.06 / +-3.39 MPa (the curved
+strip: +-t / (3R) of the unloading stress, 3.45 / 3.88 MPa, which the small-strain closed form leaves out).
+
+S1 / S2: E 70 GPa, nu 0.3, yield 150 MPa (S = 173.21 MPa), thickness 1 mm, bent to 90 degrees at R = 25 mm (length
+39.27 mm), width 10 mm; S2 with H = 1500 MPa. Mesh: 1,728 quadratic tetrahedra, 3,783 nodes (6 through the thickness,
+48 along the half strip); FEniCSx 40 bending increments, CalculiX 400.
+
+| Case / output | exact | closed form | FEniCSx | CalculiX | solvers apart |
+|---|---|---|---|---|---|
+| S1 moment under load (N mm per mm) | 43.0857 | 43.1183 | 43.0172 (-0.159 %) | 43.0158 (-0.162 %) | 0.003 % |
+| S1 bend radius under load (mm) | 25.0087 | 25 | 25.0068 (-0.008 %) | 25.0068 (-0.008 %) | 0.000 % |
+| S1 bend angle after release (deg) | 74.8655 | 74.8655 | 74.9065 (+0.055 %) | 74.9069 (+0.055 %) | 0.001 % |
+| S1 springback angle (deg) | 15.1345 | 15.1345 | 15.0935 (-0.270 %) | 15.0931 (-0.273 %) | 0.003 % |
+| S1 R_i / R_f | 0.831894 | 0.831839 | 0.832347 (+0.054 %) | 0.832351 (+0.055 %) | 0.000 % |
+| S1 residual stress, outer face (MPa) | -82.371 | -85.505 | -82.061 (+0.18 % of S) | -82.052 (+0.18 % of S) | 0.00 % of S |
+| S1 residual stress, inner face (MPa) | 88.498 | 85.505 | 87.892 (-0.35 % of S) | 87.970 (-0.30 % of S) | 0.05 % of S |
+| S2 moment under load (N mm per mm) | 48.4468 | 48.5234 | 48.3808 (-0.136 %) | 48.3818 (-0.134 %) | 0.002 % |
+| S2 bend radius under load (mm) | 25.0086 | 25 | 25.0070 (-0.006 %) | 25.0070 (-0.006 %) | 0.000 % |
+| S2 bend angle after release (deg) | 72.9824 | 72.9683 | 73.0220 (+0.054 %) | 73.0226 (+0.055 %) | 0.001 % |
+| S2 springback angle (deg) | 17.0176 | 17.0317 | 16.9780 (-0.233 %) | 16.9774 (-0.236 %) | 0.003 % |
+| S2 R_i / R_f | 0.810975 | 0.810759 | 0.811413 (+0.054 %) | 0.811419 (+0.055 %) | 0.001 % |
+| S2 residual stress, outer face (MPa) | -79.815 | -83.338 | -79.637 (+0.10 % of S) | -79.642 (+0.10 % of S) | 0.00 % of S |
+| S2 residual stress, inner face (MPa) | 86.601 | 83.338 | 85.884 (-0.41 % of S) | 85.931 (-0.39 % of S) | 0.03 % of S |
+
+Run times on this (shared, busy) PC: FEniCSx 137 s (S1) and 130 s (S2), 40 bending increments with 144 / 121 Newton
+iterations; CalculiX 779 s (S1: 422 bending increments - 8 attempts between 93 % and 99.7 % of the bend cut back to a
+quarter) and 655 s (S2: 400, no cut-back), the release 13 increments. The two solvers agree far closer than either
+matches the exact answer: they solve the same discrete problem (the same quadratic tetrahedra with four integration
+points each); the 0.16 % on the moment is that mesh's discretisation error, which the exact answer measures.
+
+S3 - a bend below first yield: the same material bent to 10 degrees at R = 300 mm (0.76 of the first-yield
+curvature; length 52.36 mm, 1,008 tetrahedra, 4 through the thickness). Exact: moment 21.3673 N mm/mm (E' t^3 kappa /
+12 = 21.3675), and the strip springs all the way back. FEniCSx / CalculiX: moment 21.3674 / 21.3675 (+0.001 / +0.001
+%), bend radius 300.001 / 300.000 mm, springback angle 10.0000 / 10.0000 degrees, angle after release 1.1e-9 / 8e-29
+degrees, R_i / R_f 1.1e-10 / 8e-30, residual stresses 0.0000 MPa at both faces; FEniCSx 66 s, CalculiX 194 s (400
+increments, no cut-back). The study verdict is 'verified', with the angle after release, R_i / R_f and the residual
+stresses judged on the springback angle, 1 - R_i / R_f and a tenth of the yield stress (spreads below 1e-6 %). Judged
+on their own size, as before S3 was added, 1e-9 against 8e-29 degrees read as a 100 % disagreement: every gentle bend
+would have been reported as 'solvers disagree'.
+
+### GUI smoke `tests/gui_smoke_manufacturing.py` (G6; `--springback` runs only G6's solvers)
+G6: a casting study switched to Sheet forming springback in the Process panel (strip 40 x 10 x 1 mm, 90 degrees,
+Aluminum 6061-T6, 4 elements through the thickness); refusals (a material without yield stress, no bend angle, a strip
+shorter than 4 thicknesses, a bend tighter than 2.5 thicknesses); the part becomes the strip; the study tree lists the
+process line and the strip's own mesh, no Fixtures / loads; Solvers panel (FEniCSx, CalculiX), pre-run check; the
+panel re-opened shows the values; run -> verdict with every springback output in the table, the drawn strip in one
+piece (its middle section at x = 0, bent and released, both solvers), every field drawn for both solvers at the
+strip's true shape, the two through-thickness graphs with the exact curve, the results text with the exact answer; G5
+abuse now includes the springback process (48 steps).
+
+Result 2026-12-14, on the final code: ALL PASS - G6 panel (the refusals, the strip, the tree with the process line and
+the strip's own mesh and no Fixtures / loads, solvers FEniCSx + CalculiX), G6 run VERIFIED in 262 s (worst spread
+0.445 %; angle after release 62.2677 / 62.2678 degrees, exact 62.097 for this strip of 4 elements through the
+thickness and 20 FEniCSx increments), the drawn strip's middle at x = 0 to 9e-16 mm, 12 fields drawn, 2 graphs; G5 48
+abuse steps, no crash.
+
+Found by driving the real program (`python -m solverstudio`'s own start-up from the worktree; New Study >
+Manufacturing > Box 50 x 20 x 1 > Process > Sheet forming springback > OK > Run, timers inside the program pressing
+its buttons, screenshots): (1) the drawn strip came apart at its middle - the half model's middle plane slides along x
+as the chord shortens (5.4 mm on that strip), and mirroring carried the slide to the other half with the opposite
+sign, so one stretched row of elements joined two halves about 11 mm apart (the numbers were right: they come from the
+half model); the slide is now taken off before mirroring (`to_display_vec`; S0 checks every drawn node on its arc, G6
+the drawn middle at x = 0), and the displacement fields are relative to the strip's middle; (2) the springback group's
+last row (the material line) was cut: the Process panel's layout was aligned to the top, and an aligned layout is
+given its size hint, which leaves out the extra height the wrapped help text needs once the panel scrolls - the groups
+above it were squeezed below their own size; a stretch below the help text now does the aligning, and the material
+line is plain text on two lines (other panels built the same way may show this in small windows). After the fixes the
+real program's run was VERIFIED in 338 s (largest difference 0.41 %, the outer face's residual stress -142.1 / -141.5
+MPa; angle after release 55.601 / 55.601 degrees, the exact answer 55.439 for this 4-element-thick strip; moment
+77.389 / 77.392 N mm/mm, exact 77.701), the strip drawn in one piece, bent and released; a second drive without a run
+showed the panel's material line in full.
+
+### Tried and dropped
+* A rigid end section (`*RIGID BODY` / a fully prescribed end): it stops the end's fibres from contracting in
+  thickness, i.e. from yielding, and adds an end zone (estimated ~1 % on the end angle at L/t = 40) - replaced by the
+  turned plane the end may slide in (exact for pure bending).
+* The small-strain closed form as the scored reference: on the 25 mm / 1 mm strip it is 0.08 % (moment) to 0.17 % off
+  the exact answer, but each face's residual stress differs by +-t/(3R) of the unloading stress (+-3.1 MPa, 3.6 %: the
+  curved strip, Winkler) - the exact finite-strain 1-D answer is scored, the closed form printed (S0 bounds it).
+* The exact 1-D solver with two Gauss points per element (constant radial stretch per element): radial-stress errors
+  of 10-17 MPa O(h) in the plastic zone - one fibre at each element centre instead.
+* FEniCSx: moving the end nodes onto the turned plane before Newton (a strain spike at the end: the end elements
+  yielded and Newton diverged even in the elastic range); a secant predictor with that projection (diverged: the end
+  slides along the plane as the arc rises, ~1e-2 mm the extrapolation misses); lifting from the converged state alone
+  (3-11 iterations per increment, one increment halved at 27 degrees) - the secant predictor with the remaining jump
+  lifted through the strip takes 2-4. In the release the forward-difference tangent mixed plastic and elastic slopes
+  at points on the yield surface (diverged): the elastic slope there.
+* CalculiX's default incrementation: its divergence test (residual up twice in a row after 4 iterations) cut the
+  increment to a quarter at 68 % and 94 % of the bend although the iterations then converged, and increments only grow
+  after two of at most 4 iterations (here 5-8): 801 increment attempts instead of 400 - `*CONTROLS` (divergence checked
+  after 12 iterations, growth after up to 8; tolerances unchanged).
+* NUMISHEET'93 U-channel (published springback angles): the measured means are still not readable (D2).
+
+### Limits (springback)
+* Pure bending of a strip of a WIDE sheet (plane strain): no die, punch, contact or friction (no air / V-die
+  bending, no draw-bending with tension), no anticlastic curvature of a narrow strip; the width only scales the moment.
+* Isotropic linear hardening (no kinematic hardening: the Bauschinger effect is not modelled - it matters only if the
+  release yields the strip in reverse, which pure bending does not); temperature-independent properties.
+* Bend angle up to 150 degrees (CalculiX's PLANE constraint of the end section is solved for each end node's u_x -
+  its normal starts along x and would lie across x at 180 degrees), bend radius at least 2.5 thicknesses, at most
+  60,000 elements.
+* FEniCSx runs only from the Windows solver pack (its Python and form compiler); CalculiX from the pack or WSL.
+* CalculiX needs at least 400 increments and 5-8 iterations each: the slower solver (minutes on a busy PC).
+* The study's verdict compares the two solvers; the exact answer is information in the results text (the benchmark
+  scores it).
 
 ## Added 2026-12-14: magnetostatics on any CAD shape, with air (close-out B10)
 
