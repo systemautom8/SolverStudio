@@ -15,9 +15,14 @@ Welding
   W1 moving Goldak (Gaussian, c_f = c_r) source on a thick body: temperatures at points beside and below the path
      against the exact transient solution (time integral of the Gaussian heat kernel); far field vs Rosenthal
   W2 thin plate, source through the thickness: against the exact line-source solution (Rosenthal thin plate limit)
+  W3 bead on plate with melting + residual stress, the two full chains compared (study verdict)
+  W4 mesh convergence of the peak temperature and the fusion zone at the moving source, both solvers
 Additive
   A1 layer activation: layers deposited at T_dep on an insulated bar every dt_layer - the temperature against the
      exact 1-D solution (Fourier cosine series on the growing bar)
+  A2 / A4 element birth in the thermo-plastic stage: a bar built at once / a bar born against an older one (shared
+     nodes), exact uniaxial answers;  A3 a wall built in 4 layers with residual stress, the two chains compared
+  C5 published: Krajewski et al. 2014 Al plate in green sand (measured 186 s)
 
     python tests/bench_manufacturing.py [C1 C2 ...] [scikit-fem|FEniCSx]
 """
@@ -513,7 +518,7 @@ def w3(solvers):
     from solverstudio.modules.structural import solvers as ssv
     ss = materials.get("AISI 316 Stainless, annealed").to_dict()
     geo = {"kind": "box", "path": "", "dims": {"x": 20, "y": 12, "z": 3}, "scale_to_mm": 1.0,
-           "refine": [{"center": [x, 0, 3], "radius": 4.0, "size": 1.0} for x in np.arange(-8, 8.5, 2.0)]}
+           "refine": [{"center": [x, 0, 3], "radius": 3.0, "size": 0.7} for x in np.arange(-8, 8.5, 1.0)]}
     m = mesher.run_mesher(geo, "mesh2", 2.0, 0.2, os.path.join(OUT, "W3", "mesh"))
     st = model.StructStudy(name="w3", type="manufacturing", material=ss, quadratic=True,
                            conductivity=float(ss.get("k_wmk") or 16.3), cp=float(ss.get("cp") or 500.0))
@@ -551,6 +556,48 @@ def w3(solvers):
     worst2 = max(abs(a - b) / max(abs(a), abs(b), 1e-12) for _l, a, b in rows)
     report("W3", worst2 < 0.005, "same temperatures, scikit-fem J2 vs CalculiX *PLASTIC: " + "; ".join(
         f"{l_} {a:.5g} / {b:.5g}" for l_, a, b in rows) + f" (largest difference {worst2 * 100:.3f} %) [band 0.5 %]")
+
+
+def w4(solvers):
+    """Mesh convergence at the moving source (the W3 plate, source and material, a 6 mm path, thermal only): the peak
+    temperature and the fusion zone (peak above the liquidus) depth and width on quadratic elements of 1.0, 0.7 and
+    0.5 mm along the path (the Goldak sigma = a / sqrt 6 = 1.02 mm), time step proportional to the element size. Both
+    solvers integrate the Goldak density against the test functions (Galerkin load, degree-4 rule) - each its own code
+    (scikit-fem LinearForm on NumPy; UFL expression of the coordinate in DOLFINx). Checks: the solvers agree at every
+    mesh (0.5 %), and the two finest meshes differ by less than 2.5 % (converged)."""
+    ss = materials.get("AISI 316 Stainless, annealed").to_dict()
+    rows = {}
+    for h, nst in ((1.0, 12), (0.7, 17), (0.5, 24)):
+        geo = {"kind": "box", "path": "", "dims": {"x": 20, "y": 12, "z": 3}, "scale_to_mm": 1.0,
+               "refine": [{"center": [x, 0, 3], "radius": 2.0, "size": h} for x in np.arange(-5, 3.01, 0.5)]}
+        m = mesher.run_mesher(geo, "mesh2", 2.0, 0.2, os.path.join(OUT, "W4", f"mesh{h:g}"))
+        st = model.StructStudy(name="w4", type="manufacturing", material=ss, quadratic=True,
+                               conductivity=float(ss.get("k_wmk") or 16.3), cp=float(ss.get("cp") or 500.0))
+        st.t_init, st.t_end, st.n_steps = 20.0, 1.2, nst
+        st.mfg = {"process": "welding", "power": 500.0, "speed": 5.0, "path": [[-4, 0, 3], [2, 0, 3]],
+                  "depth_dir": [0, 0, -1], "a": 2.5, "b": 2.5, "cf": 2.5, "cr": 5.0, "ff": 2 / 3, "fr": 4 / 3,
+                  "probes": [[0, 3, 3]], "mech": False}
+        st.loads = [model.Load("convection", [m.find_face([0, 0, 0])], 3000.0, value2=20.0)]
+        res = runs(st, m, f"W4_{h:g}", solvers)
+        for n, r in res.items():
+            k = process.key_outputs(st, r)
+            rows[(n, h)] = (k["peak temperature (°C)"], k.get("fusion zone depth (mm)", float("nan")),
+                            k.get("fusion zone width (mm)", float("nan")))
+        print(f"  W4 h {h:g} mm ({len(m.nodes)} nodes): " + "; ".join(
+            f"{n} peak {v[0]:.1f} degC, depth {v[1]:.4f}, width {v[2]:.4f} mm"
+            for (n, hh), v in rows.items() if hh == h), flush=True)
+        if len(res) >= 2:
+            a_, b_ = (rows[(n, h)] for n in res)
+            sp = max(abs(x - y) / max(abs(x), abs(y)) for x, y in zip(a_, b_))
+            report("W4", sp < 0.005, f"h {h:g} mm: the two solvers agree on peak, depth, width within "
+                   f"{sp * 100:.3f} % [band 0.5 %]")
+    for n in solvers:
+        if (n, 0.7) in rows and (n, 0.5) in rows:
+            ch = [abs(x - y) / abs(y) for x, y in zip(rows[(n, 0.7)], rows[(n, 0.5)])]
+            report("W4", max(ch) < 0.025, f"{n}: 0.7 -> 0.5 mm changes peak {ch[0] * 100:.2f} %, depth "
+                   f"{ch[1] * 100:.2f} %, width {ch[2] * 100:.2f} % (1.0 -> 0.7: "
+                   + ", ".join(f"{abs(x - y) / abs(y) * 100:.2f} %" for x, y in zip(rows[(n, 1.0)], rows[(n, 0.7)]))
+                   + ") [converged: band 2.5 %]")
 
 
 def a3(solvers):
@@ -637,7 +684,7 @@ def c5(solvers):
     agree("C5", tt, 0.03, "the solidification time")
 
 
-CASES = {"C1": c1, "C2": c2, "C3": c3, "C4": c4, "C5": c5, "W1": w1, "W2": w2, "A1": a1, "M1": m1, "A2": a2, "A4": a4, "W3": w3, "A3": a3}
+CASES = {"C1": c1, "C2": c2, "C3": c3, "C4": c4, "C5": c5, "W1": w1, "W2": w2, "A1": a1, "M1": m1, "A2": a2, "A4": a4, "W3": w3, "W4": w4, "A3": a3}
 
 
 def main(args):

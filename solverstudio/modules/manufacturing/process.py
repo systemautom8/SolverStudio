@@ -126,12 +126,15 @@ def effective(study, geometry):
 
 
 def weld_refinement(st):
-    """Mesh refinement balls along the weld path: elements of half the smallest source size inside two source
-    lengths of the path (the source, its peak temperature and the fusion zone are resolved)."""
+    """Mesh refinement balls along the weld path: quadratic elements of 0.7 of the source's smallest Gaussian width
+    sigma = size / sqrt 6 (Goldak's exp(-3 x^2 / c^2)) inside two source lengths of the path. Mesh study 2026-12-14
+    (tests/bench_manufacturing.py W4, a = b = cf = 2.5 mm): peak temperature 1706.5 / 1756.3 / 1756.3 degC and
+    fusion depth 0.996 / 1.074 / 1.057 mm at 1.0 / 0.7 / 0.5 mm elements (= 1.0 / 0.7 / 0.5 sigma); the earlier
+    half the source size (1.2 sigma) left the peak about 3 % and the depth about 6 % low."""
     c = settings(st)
     P = np.asarray(c["path"], float)
     sizes = [float(c[k]) for k in ("a", "b", "cf") if float(c[k]) > 0]
-    h = 0.5 * min(sizes)
+    h = 0.7 * min(sizes) / np.sqrt(6.0)
     R = 2.0 * max(float(c["a"]), float(c["b"]), float(c["cr"]), float(c["cf"]))
     out = []
     for p0, p1 in zip(P[:-1], P[1:]):

@@ -9,8 +9,12 @@ the solidus to the liquidus, backward Euler. Added here for manufacturing proces
   * a different initial temperature per body (pour temperature of the casting, mould temperature);
   * interface heat transfer coefficient between two bodies (the two sides of a split interface, q = h (T_a - T_b),
     consistent P1 facet mass on side a, the dofs of side b paired by position);
-  * a moving volumetric heat source (Goldak double ellipsoid along a polyline path at a given speed; the nodal source
-    of each step is the mean over three instants of the step, scaled so that the discrete power is exactly Q);
+  * a moving volumetric heat source (Goldak double ellipsoid along a polyline path at a given speed): the Galerkin load
+    vector int q phi_i dx of the Goldak density itself, integrated with a degree-4 rule per linear tetrahedron (not
+    the density sampled at the nodes: that lumped load, used until 2026-12-14, put up to 6 % more peak temperature
+    under the source than FEniCSx's at the W3 bench mesh - the two loads differ by O(h^2 / sigma^2) and the Goldak
+    sigma = a / sqrt 6 was only two elements); the mean over three instants of the step, scaled so that its integral
+    is exactly Q;
   * element activation (additive manufacturing): each element joins the model at its activation time, its new nodes at
     the deposition temperature; nodes of no active element are held until then;
   * tracked at every step: the solidification time of every node (where the temperature falls through the solidus,
@@ -89,6 +93,16 @@ def solve(job):
     mr = fe.MeshTet(np.ascontiguousarray(P.T), np.ascontiguousarray(T4.T))
     b = fe.Basis(mr, fe.ElementTetP1())
     b0 = b.with_element(fe.ElementTetP0())
+    bq = fe.Basis(mr, fe.ElementTetP1(), intorder=4)    # the moving source: degree-4 rule (11 points per tet)
+    bq0 = bq.with_element(fe.ElementTetP0())
+
+    src_times = []                                      # the instants of the current step (set before assembling)
+
+    @fe.LinearForm
+    def src_load(v, w):
+        X3 = np.stack([np.asarray(w.x[i]) for i in range(3)], axis=-1)        # (nel, nq, 3)
+        g = sum(goldak_shape(X3.reshape(-1, 3), src, tq) for tq in src_times) / len(src_times)
+        return w["on"] * g.reshape(X3.shape[:2]) * v
 
     @fe.BilinearForm
     def cond(u, v, w):
@@ -196,11 +210,11 @@ def solve(job):
             lu = None
         f = S["f"]
         if src:
-            shp = sum(goldak_shape(P, src, t1 - dt + c_ * dt) for c_ in (1 / 6, 0.5, 5 / 6)) / 3.0
-            shp = shp * (S["vol"] > 1e-300)
-            tot = float((shp * S["vol"]).sum())
+            src_times[:] = [t1 - dt + c_ * dt for c_ in (1 / 6, 0.5, 5 / 6)]
+            ld = src_load.assemble(bq, on=bq0.interpolate(active))
+            tot = float(ld.sum())                        # = int q dx over the active part (the P1 functions sum to 1)
             if tot > 0:
-                f = f + float(src["Q"]) * shp * S["vol"] / tot
+                f = f + float(src["Q"]) * ld / tot
         Tval = S["Tval"].copy()
         Tval[S["idle"]] = T[S["idle"]]
         if S["linear"]:
