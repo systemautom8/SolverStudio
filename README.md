@@ -9,6 +9,39 @@ red UNVERIFIED banner), and every solver must pass closed-form benchmarks first.
 SolverStudio.bat      or      .venv\Scripts\python -m solverstudio
 ```
 
+## Install (Windows 10 / 11, 64-bit)
+
+**[⬇ Download SolverStudio-AllInOne.exe](https://github.com/systemautom8/SolverStudio/releases/latest/download/SolverStudio-AllInOne.exe)** (one file, about 1.5 GB) - or see all versions on the
+[Releases page](https://github.com/systemautom8/SolverStudio/releases/latest).
+
+1. Download the file and double-click it. Nothing else to install: it carries its own Python, every package and the
+   Windows solvers SU2, OpenRadioss (OpenCourant) and Elmer, plus scikit-fem, Kratos, Gmsh and SolverStudio's own
+   solvers.
+2. Windows SmartScreen may say *"Windows protected your PC"* (the file is not code-signed): click **More info ->
+   Run anyway**.
+3. The first start unpacks the program to `%LOCALAPPDATA%\SolverStudio\pkg\` (about a minute; later starts are
+   instant). Then **File > New Study**.
+
+Needs: Windows 10 or 11 (64-bit), 8 GB RAM (16 GB or more for large meshes), about 5 GB free disk.
+
+Studies whose second solver is not in the single file (CalculiX, FEniCSx, OpenFOAM, LAMMPS, openEMS, Geant4, ...)
+show it as *not installed* and say so in their banner - nothing is ever shown VERIFIED without two solvers. The full
+set comes from the **Windows solver pack** (no administrator rights; each solver downloaded from its official
+source): in a source checkout (below) run `.venv\Scripts\python packaging\build_windows_pack.py <folder>` (7-Zip
+needed; several GB), then put that folder next to the .exe as `SolverStudio-WindowsPack`, or at
+`%LOCALAPPDATA%\SolverStudio\native`. **Help > Solvers and verification status** lists what each study has.
+
+### From source
+```
+git clone https://github.com/systemautom8/SolverStudio.git
+cd SolverStudio
+py -3.12 -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+SolverStudio.bat
+```
+
+Third-party software and its licences: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and `packaging/licenses/`.
+
 ## Status (2026-12-05)
 
 | Study type | Solvers (cross-check) | Benchmarks | Status |
