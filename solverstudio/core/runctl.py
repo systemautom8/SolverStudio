@@ -36,6 +36,10 @@ TAG_ENV = "SOLVERSTUDIO_RUN_TAG"            # a run's child processes inherit it
 WSL_TAG = "SOLVERSTUDIO_JOB"                # the Linux processes of a run carry it in their environment
 RUNS_DIR = os.path.join(tempfile.gettempdir(), "solverstudio_runs")      # <tag>.wsl: the distros a run used
 NOWIN = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+# a run's solver processes start below normal priority (their own children inherit it): with the processor full the
+# window still gets its turn - the abuse test caught the 3-D view's drawing taking 2-7 s at 86 % host load while
+# solvers ran, and none with the machine idle (2026-12-14). A solver loses nothing when nothing else wants the CPU.
+SOLVER_PRIORITY = subprocess.BELOW_NORMAL_PRIORITY_CLASS if sys.platform == "win32" else 0
 
 # seconds without output AND without processor time before the solver counts as hung (per solver; the key is the
 # run's current stage, matched as a prefix, case-insensitive; "" = default). Generous on purpose.
@@ -472,6 +476,8 @@ def popen(args, run=None, **kw):
         kw["env"] = env
         args = tag_wsl(args, t)
     kw.setdefault("creationflags", NOWIN)
+    if run is not None:
+        kw["creationflags"] |= SOLVER_PRIORITY
     p = subprocess.Popen(args, **kw)
     if run is not None:
         run.add_process(p)

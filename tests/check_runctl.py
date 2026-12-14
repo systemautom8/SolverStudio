@@ -232,5 +232,28 @@ check("R5 a stopped run starts no new process", refused)
 check("R5 a stopped run's log call raises Stopped", raised)
 run.end()
 
+# ---------------------------------------------------------------- R7 solver processes below normal priority
+if sys.platform == "win32":
+    run = runctl.Run("R7", "test")
+    with runctl.active(run):
+        p = runctl.popen([PY, "-c", "import time; time.sleep(3)"])
+        time.sleep(0.5)
+        pc = psutil.Process(p.pid).nice()
+        # a process the solver starts in turn inherits it
+        g = runctl.popen([PY, "-c", "import subprocess,sys,time; c = subprocess.Popen([sys.executable, '-c', "
+                          "'import time; time.sleep(3)']); print(c.pid, flush=True); time.sleep(3)"],
+                         stdout=subprocess.PIPE, text=True)
+        cpid = int(g.stdout.readline().strip())
+        cc = psutil.Process(cpid).nice()
+    p.wait(); g.wait()
+    run.end()
+    q = subprocess.Popen([PY, "-c", "import time; time.sleep(2)"])
+    time.sleep(0.3)
+    qn = psutil.Process(q.pid).nice()
+    q.wait()
+    check("R7 a run's solver process starts below normal priority, its own child too; other processes normal",
+          pc == psutil.BELOW_NORMAL_PRIORITY_CLASS and cc == psutil.BELOW_NORMAL_PRIORITY_CLASS
+          and qn == psutil.NORMAL_PRIORITY_CLASS, f"solver {pc}, its child {cc}, outside a run {qn}")
+
 print("ALL PASS" if not fails else "SOME FAIL: " + ", ".join(fails))
 sys.exit(0 if not fails else 1)
