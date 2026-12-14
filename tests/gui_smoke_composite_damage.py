@@ -40,6 +40,7 @@ IM7_S = dict(Xt=2326.2, Xc=1200.1, Yt=160.2, Yc=199.8, S12=130.2, S23=0.0)
 
 def main():
     import numpy as np
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")   # the summaries print ΔT, α (Run All reads a pipe)
     QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
     app = QApplication(sys.argv)
     msgs = []

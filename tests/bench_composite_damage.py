@@ -283,9 +283,11 @@ def d4_exponential(which):
             s2 = float(np.interp(2 * e0, x, s)) if x[-1] >= 2 * e0 else float("nan")
             s2_ex = stress(2 * e0)
             ok_s2 = (abs(s2 - s2_ex) <= 0.01 * Xe) if math.isfinite(s2) else not math.isfinite(A)
+            s2_txt = (f"{s2:.5g} (exact {s2_ex:.5g})" if math.isfinite(s2)
+                      else "- (a vertical drop: the run ends at 1.5 e0)")
             check("D4", rel(pk, Xe) < 5e-3 and rel(en, en_ex) < 0.01 and ok_s2,
-                  f"{name:34s} {sname:10s}: peak {pk:.5g} MPa (exact {Xe:.5g}), sigma(2 e0) {s2:.5g} (exact "
-                  f"{s2_ex:.5g}), area to strain {x[-1]:.4g}: {en:.5g} mJ/mm3 (exact {en_ex:.5g}; G/Lc {Gc / Lc:.5g})")
+                  f"{name:34s} {sname:10s}: peak {pk:.5g} MPa (exact {Xe:.5g}), sigma(2 e0) {s2_txt}, "
+                  f"area to strain {x[-1]:.4g}: {en:.5g} mJ/mm3 (exact {en_ex:.5g}; G/Lc {Gc / Lc:.5g})")
 
 
 def d4(which):
@@ -718,8 +720,8 @@ def oht_case(which, d, tag):
               f"OHT d {d:g} mm, w {w:g} mm {name:10s}: far-field strength {r['strength']:.1f} MPa (test {test:g}: "
               f"{100 * (r['strength'] - test) / test:+.1f} %; Camanho et al. model {paper:g}); {r['n']} triangles, "
               f"{r['s']:.0f} s; every step to the peak converged: {r['to_peak']}; {it} iterations, {cut} halvings, "
-              f"{forced} unconverged step(s) after the peak; coarse points beyond the fracture zone damaged at the peak: "
-              f"{r['big_damaged']}")
+              f"{forced} unconverged step(s) after the peak; coarse points beyond the fracture zone damaged at the "
+              f"peak: {r['big_damaged']}")
     if len(res) >= 2:
         v = [r["strength"] for r in res.values()]
         check(tag, (max(v) - min(v)) / max(v) < OHT_SOLVERS,

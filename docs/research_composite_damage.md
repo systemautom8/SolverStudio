@@ -760,3 +760,35 @@ The same page adds: "A more accurate measure of the characteristic element lengt
 element projections for both possible crack directions, transverse and longitudinal" and "When the crack
 propagation path can be estimated in advance, it is recommended to align the mesh with the direction of crack
 propagation because cracks tend to evolve along the mesh lines." ([TM06] PDF p.26)
+Tried 2026-12-14 (scikit-fem, d 6 mm): crack-aligned elements 0.91 mm along the load by 0.25 mm along the ligament
+(the mesh made in stretched coordinates), the characteristic length set to the extent across the crack (1.0 mm),
+everything else as the benchmark: the strength rose to at least 521.3 MPa (still rising at 0.617 mm when the run
+was stopped; every step converged) against 495.5 with the 1.0 mm triangles - finer resolution of the hole-edge
+gradient along the ligament does not explain the gap of 12g; not kept.
+
+### 12g. Outcome (D6 / D6S, 2026-12-14) and the gap that remains (DERIVED)
+
+Both solvers, the 1.0 mm fracture zone of 12f, exponential softening, ΔT −155 °C, η = 1e-3 (12e); far-field strength
+in MPa (test [C07] Table 7; the paper's model [C07] Table 8):
+
+| d (mm) | test | [C07] model | scikit-fem | FEniCSx | against the test |
+|---|---|---|---|---|---|
+| 2 | 555.7 | 553.6 | 632.7 | 632.7 | +13.8 % |
+| 4 | 480.6 | 463.0 | 548.7 | 548.0 | +14.2 % |
+| 6 | 438.7 | 430.0 | 495.5 | 497.0 | +12.9 % |
+| 8 | 375.7 | 415.0 | 487.1 | 490.7 | +29.7 % |
+| 10 | 373.7 | 405.6 | 457.0 | 458.9 | +22.3 % |
+
+Reading: the app's size effect has the paper model's shape (strength over the d 2 mm strength: 1, 0.867, 0.783,
+0.770, 0.722 against 1, 0.836, 0.777, 0.750, 0.733) at a level 13-19 % above it at every diameter; the test drops more
+from d 6 to d 8 (−14.4 %) than either model (paper −3.5 %, app −1.7 %), which is why d 8 is the worst case of both.
+A uniform offset points at something every diameter shares rather than at the fracture energy (which would matter
+more for the large holes): the unnotched strength (the app's CLT gives 890.6 MPa for the cured laminate against the
+test's 845.1, +5.4 %, from the ply data alone), the 1.0 mm elements that the localisation of 12f requires (they
+smooth the stress concentration at the hole edge), and the parts of the paper's model the app does not have (12a:
+LaRC04 activation, threshold coupling, d6(r2+) with G6). Checked and not the cause: the strain-based fibre criterion
+of [C07] eq. 19 (φ1+ = E1 ε11/XT = (σ̃11 − υ12 σ̃22)/XT) equals the app's σ̃11/XT within 0.03 % in the 0° plies of this
+laminate; the residual stress (no net effect at d 2 mm); the LaRC04 matrix-tension activation φ2+ of [C07] eq. 24
+("φ2+ = √((1 − g) σ̃22/YT + g (σ̃22/YT)² + (σ̃12/SL)²) if σ̃22 ≥ 0 ... where g is the fracture toughness ratio
+defined as: g = G2+/G6", PDF p.14) in place of Hashin's: 636.4 / 489.9 MPa at d 2 / 6 mm against 644.7 / 488.5
+(1.0 mm, coarse elements keeping their strength; not kept in the app); the viscosity below 1e-3 (12e).

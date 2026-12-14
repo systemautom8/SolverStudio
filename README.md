@@ -1900,7 +1900,13 @@ graph, every damage field, report; G2 the same block under displacement control 
 (Puck): VERIFIED, first ply 730.8 N, ultimate 2847.7 N; G3 continuum damage, one 0 deg IM7-8552 ply, strain-
 controlled past the peak, energy preset: peak 2322.7 MPa (Xt 2326.2), VERIFIED; G4 dome options of the Composite
 panel (read-out, only the dome's own dimensions editable, impossible torisphere refused), continuum damage forces
-Hashin, a strain-controlled coupon with two resultants refused. No warnings, no crashes.
+Hashin, a strain-controlled coupon with two resultants refused; G5 (C6 follow-up, 2026-12-14) a cured [0/90]s
+IM7-8552 coupon (UD strengths) under Nx, continuum damage with exponential softening, crack band lowered, the
+IM7-8552 thermal preset (ΔT −155 °C, α1 −5.5, α2 25.8 ×10⁻⁶/°C): VERIFIED on scikit-fem + FEniCSx, first ply
+218.39986 N/mm on both (CLT on the thermal + load path 218.4; 625.024 without the cure), ultimate 1186.7302 N/mm
+(the strain-controlled CLT limit 1186.82), the results text names the cure, η stored and shown in the summary, a
+temperature change without expansion coefficients refused, softening / crack band / η off for ply discount.
+No warnings, no crashes: ALL PASS (32 checks, 2026-12-14; the test now writes UTF-8 - the summaries print ΔT).
 `tests/gui_abuse_all.py composite_damage` (the abuse box as a [0/90]s coupon): 231 steps, 0 crashes, 0 pauses over
 2 s (it found a zero modulus in the Composite panel dividing by zero - now refused with a plain message).
 `tests/gui_smoke_laminate.py`, `tests/bench_laminate_sphere.py` and `tests/sanity_sources.py` still ALL PASS; the
@@ -1919,9 +1925,9 @@ d_v)/η, a fraction of the load ramp; 0 = none): a matrix crack that pops in is 
 solution next to the last one - with a small η the halved steps converge, η → 0 is rate-independent. Both solvers
 (independent code): the thermal load from the damaged plies' thermal stresses (scikit-fem: element forces from its
 basis functions; FEniCSx: a DG0 stress field in a UFL form); the first failure on the thermal + load path -
-scikit-fem / CLT bisect each mode's convex exposure,
-FEniCSx solves Hashin's quadratics exactly (and bisects Puck's). Equilibrium: secant iterations with Anderson
-acceleration (Walker 2011); under a driven displacement a step that does not converge is retried from the last
+scikit-fem / CLT bisect each mode's convex exposure, FEniCSx solves Hashin's quadratics exactly (and bisects
+Puck's). Equilibrium: secant iterations with Anderson acceleration (Walker 2011); under a driven displacement a
+step that does not converge is retried from the last
 converged state at half the length, up to 6 times; the ultimate load is the largest load of the converged points;
 steps past an unstable failure are taken and marked. Sources: `docs/research_composite_damage.md` section 12.
 
@@ -1945,7 +1951,12 @@ New benchmark cases (`tests/bench_composite_damage.py`, both solvers):
   +40.531 MPa = the cross-ply closed form; ply discount (Hashin and Puck) first ply 114.442 N/mm (327.512 without the
   cure), ultimate 602.465 (609.464) - both FE solvers = CLT; continuum damage, exponential softening: first ply
   114.442, ultimate 621.847 N/mm on both (CLT 114.442, limit load 621.896).
-  `python tests/bench_composite_damage.py D4 D5 D8`: ALL PASS (577 s); D1-D3 and D7 unchanged (ALL PASS).
+* D4 viscous regularisation, single ply, matrix tension: η 0.03 of the ramp - peak 163.01 MPa on CLT and both
+  solvers (2.33 % above the rate-independent 159.3 on the same steps), area 3.1826 mJ/mm³ on all three; η 1e-4
+  gives the rate-independent 159.3.
+* D8 2-D membrane strip (12 x 4 mm, [90/0/±45] IM7-8552, ΔT −155 °C, exponential, Lc 0.15 mm): first failure
+  890.57 MPa (CLT 890.57), peak 905.13 MPa (CLT limit 904.73) on both solvers.
+  `python tests/bench_composite_damage.py` (D1-D5, D7, D8): ALL PASS, 73 checks, 442 s (2026-12-14).
 
 **Open-hole tension, what it took** (D6 / D6S, research 12; numbers in the table below). (1) Converged equilibria:
 with the paper's −155 °C cure and the brittle in-situ matrix (0.15-1 mm elements are close to or above the matrix
@@ -1980,10 +1991,14 @@ Exploration that led there (scikit-fem, far-field strength in MPa; test 555.7 / 
 | 1.0 mm, every element at the lowered strength, η 1e-3 / 3e-3 / 1e-2 | 611.7 | 465.6 / 493.8 / 602.1 | (too slow) |
 | 1.0 mm, lowered in the fracture zone only, η 1e-3 | 632.7 | 495.5 | 457.0 |
 | same, η 3e-4 / 1e-4 (stopped just past the peak) | - | 479.4 / ≈ 499 | - |
+| crack-aligned elements 0.91 mm along the load x 0.25 mm along the ligament, Lc 1.0 mm (TM p.26), η 1e-3 | - | ≥ 521.3 (still rising when stopped) | - |
 The strength does not trend with η below 1e-3 (495.5 / 479.4 / ≈ 499 MPa at d 6 mm): the spread of about ±2-3 % is
 the path of the unstable crack growth (which element row fails first), not a rate effect - the benchmark uses
 η = 1e-3, the fastest of them; with every element at the lowered strength η matters much more (the far-field
-cracking is delayed: 465.6 / 493.8 / 602.1 at 1e-3 / 3e-3 / 1e-2).
+cracking is delayed: 465.6 / 493.8 / 602.1 at 1e-3 / 3e-3 / 1e-2). Resolving the hole-edge gradient along the
+ligament with crack-aligned elements four times finer across (the TM's advice for a known crack path) raised the
+d 6 mm strength instead of lowering it (≥ 521.3 against 495.5 MPa; a likely reason, not checked: four times more
+elements for the crack to cross under the same η) - not kept.
 
 **D6 / D6S results** (`python tests/bench_composite_damage.py D6S`, 2026-12-14, 887 s; 1.0 mm fracture zone,
 exponential, ΔT −155 °C, η 1e-3; far-field strength = largest converged load / (w h), MPa; bands fixed before the
@@ -2022,7 +2037,9 @@ high at d 8 / 10. D6S: SOME FAIL (d 8 and d 10 outside the fixed 15 % band; not 
   more); much finer elements spread the fibre damage over many rows and overestimate the strength (research 12f).
   With in-situ matrix strengths such elements are far above the matrix snap-back size (0.2 mm for IM7-8552), so the
   matrix strength is lowered (TM eq. 41) or kept (the "keep" choice) - two approximations; the matrix energy is small
-  next to the fibre's, but the lowered strength lets the matrix crack early.
+  next to the fibre's, but the lowered strength lets the matrix crack early. The Damage panel's choice applies to
+  every element; the open-hole benchmark lowers the strength only in its fracture zone (a per-element mask,
+  `cb_lower`, in the solver job - not offered in the panel): lowered everywhere, the coarse far field cracks early.
 * Ply discount fails, together, every element within 1 % (`batch`) of the next failure load in a non-uniform part
   (exact event by event in a uniform one) - a speed / resolution trade.
 * Both solvers use the same elements and the same damage points, so they agree closely (D7: to the digits shown):
