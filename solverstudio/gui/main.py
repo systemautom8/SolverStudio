@@ -30,6 +30,7 @@ CATALOG = [
     ("Structural", "shock", "Response spectrum (shock / seismic base excitation, SRSS / CQC)", "graph", None),
     ("Structural", "buckling", "Buckling", "pressure", None),
     ("Structural", "thermal", "Thermal", "settings", None),
+    ("Structural", "electronics", "Electronics cooling (boards, components, heat sinks)", "settings", None),
     ("Impact / Explicit", "impact", "Drop Test / Impact / Crush", "drop", None),
     ("Fluid Flow", "flow", "Flow Simulation (internal / external)", "velocity", None),
     ("Nonlinear", "nonlinear", "Nonlinear (plasticity, large deflection)", "contact", None),
@@ -352,7 +353,7 @@ class MainWindow(QMainWindow):
             elif k == "illumination":
                 self._new_illum()
             elif k in ("rotor", "combustion", "battery", "multibody", "optimise", "antenna", "radiation", "magnetics",
-                       "optics", "sph", "magnet", "rf_wall", "corrosion"):
+                       "optics", "sph", "magnet", "rf_wall", "corrosion", "electronics"):
                 self._new_param(k)
         except Exception:  # noqa: BLE001 - reported in plain words, the traceback goes into the report
             crash.report_exception("New Study")
