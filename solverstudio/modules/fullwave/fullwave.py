@@ -349,7 +349,7 @@ def build_problem(st, mesh):
         # losses enter the eigenproblem itself: the walls' surface impedance (Robin B at a reference wavenumber -
         # the box's lowest mode estimate - corrected per mode afterwards: Rs ~ sqrt(omega)) and the dielectrics'
         # complex permittivity; the complex eigenvalue k^2 gives f and Q = Re k / (2 Im k)
-        k_ref = float(os.environ.get("FW_KREF") or np.sqrt(shift / 0.7))
+        k_ref = float(np.sqrt(shift / 0.7))
         prob["eigen"] = {"n": int(fw["n_modes"]), "shift": shift, "k_ref": k_ref}
         prob["metal_walls"] = [{"faces": fs, "sigma": s} for s, fs in metal.items()]
         prob["robin"] = [dict(g, B=[[b.real, b.imag]]) for g in robin if g["kind"] == "metal"

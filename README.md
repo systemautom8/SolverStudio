@@ -1564,3 +1564,43 @@ Both return nodal E and eta0 H; S-parameters (power waves of the normalised mode
 on the Huygens sphere), RCS, gain / directivity / radiated-over-accepted power and Q are computed from them by the same
 code (`modules/fullwave/fullwave.py`, `fw_core.py`). Plane waves are solved in the scattered-field form (the incident
 wave is never propagated through the mesh). Sources and quotes: docs/research_fullwave.md.
+
+### Benchmark `tests/bench_fullwave.py` (sources in docs/research_fullwave.md), 2026-12-13
+| Case | What | FEniCSx | Elmer | Exact / published |
+|---|---|---|---|---|
+| M0 | Mie series vs published | Q_ext 3.105426, Q_back 2.925341 (m 1.55); 2.86165188243 / 1.66424911991 / 0.20599534081 (1.55+0.1i); Wiscombe x 10 Q_sca 2.88200, x 100 2.09439; conducting x 0.101 0.000348 | - | B&H 3.10543 / 2.92534, 2.86165188243 / 1.66424911991 / 0.20599534080; MIEV0 2.8820, 2.0944, 0.000348 |
+| F0 | far-field transform, exact dipole field on the Huygens sphere | |r E_theta| within 2.2e-5 | (same code) | k^2 sin(theta) |
+| C1 | copper box 0.9 x 0.4 x 0.9 in, TE101 | 9.27487 GHz, Q 7740 | 9.27487 GHz, Q 7740 | 9.273 GHz, Q 7770 (COMSOL, analytic) |
+| C2 | copper cylinder R 0.48 in, h 0.4 in, TM010 | 9.43427 GHz, Q 7969 | 9.43427 GHz, Q 7969 | 9.412 GHz, Q 8065 |
+| C3 | copper sphere R 13.5 mm, TM (three-fold), 48 per circle | 9.71865 GHz, Q 14169 | 9.71865 GHz, Q 14169 | 9.698 GHz, Q 14594 |
+| W1 | WR-90 line 40 mm, 8-12 GHz | largest |S - exact| 0.0016 | 0.0016 | |S11| 0, S21 = exp(-j beta L) |
+| W2 | eps_r 2.2 block 10 mm filling WR-90 | 0.0013 (|S11| 0.5964 at 8 GHz) | 0.0013 | transmission-line solution (0.5963) |
+| W3 | 50-ohm coaxial air line, 2-6 GHz | 0.0053 | 0.0035 | |S11| 0, S21 = exp(-j k L) |
+| S1 | PEC sphere ka = 1, plane wave (measured during development, 16 per circle) | monostatic 1161.5 mm2, cuts within 1.6 % of the peak | 1161.9 mm2, 1.7 % | Mie 1142.8 mm2 (+1.6 %) |
+| S2, A1 | dielectric sphere eps_r 4; coax-fed monopole power balance | not run yet | not run yet | Mie; radiated = accepted power |
+Every case that ran is VERIFIED (the two solvers within 1e-5 on f and Q, 0.002 on |S|). S1 / S2 / A1 and the GUI
+scattering run (G4) need the shared heavy-run lock, which the main test campaign held all evening; run
+`python tests/bench_fullwave.py S1 S2 A1` and `python tests/gui_smoke_fullwave.py` when it is free.
+
+### GUI smoke `tests/gui_smoke_fullwave.py`
+G1 every panel (Materials, two Ports with TE10 shown, Boundary, Frequency, Solvers; plane wave refused in an interior
+study), G2 run VERIFIED (||S21| - 1| 0.0007, graphs, all fields for both solvers, Touchstone read back), G3 copper
+cavity VERIFIED (9.27496 GHz, Q 7744 / 7743 vs 7770; Elmer field note), G5 Run All kind / autosave restore / catalogue -
+ALL PASS. gui_smoke_new_study: "fullwave PASS tab: Full-wave 1". The real app (pythonw -m solverstudio) starts and stays up.
+
+### Limits (C7)
+* Ports must be flat cross-sections that end the field region: a rectangle (TE10) or an annulus (coaxial TEM); other
+  cross-sections would need a numerical port-mode solve (not built), and a port inside the region (a lumped gap port
+  between two faces) is not offered - feed an antenna through a short coaxial section closed by a conductor (as
+  `tests/bench_fullwave.py` A1 does). One mode per port.
+* Open boundary: a first-order absorbing condition on the air sphere (no PML); its reflections set the accuracy of the
+  radar cross-section and gain together with the mesh (Mie sphere ka = 1 at 5 elements per wavelength, 0.4 wavelengths
+  of air: 1.6 % monostatic). Scattering of a plane wave by metals with a surface impedance is not solved (set them to
+  perfect conductors); magnetic materials (mu_r) only inside the bulk, not on ports or the absorbing sphere.
+* Resonances (eigenmodes) for closed cavities only; for an open resonator (an antenna) the S11 minimum frequency is
+  given instead of an eigenvalue with Q.
+* Linear (flat-faceted) geometry in both solvers: curved walls need many elements per circle (default 32; a sphere's
+  Q is 2.9 % low at 48).
+* Elmer: UMFPack direct solves (its iterative solvers were slow here) - studies of more than a few ten thousand
+  elements take minutes per frequency in Elmer; Elmer's eigenmode fields are not drawn (its CalcFields of this build
+  gives none) - the resonance's frequency and Q are, and FEniCSx's mode shapes are shown.
