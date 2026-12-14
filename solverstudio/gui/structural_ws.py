@@ -4856,6 +4856,14 @@ class StructResultsPanel(QWidget):
                 vals = np.zeros(len(P))
                 label, unit = "not computed by this solver", ""
             elif key[0] in ("va_mu", "va_u"):
+                # the structure only (a fluid around a radiating part would hide it); a plate-only model keeps the
+                # fluid volume, whose plate face carries the deflection
+                from ..modules.structural import vibroacoustic as _va
+                solid_ = ~np.isin(m.tet_body, _va.fluid_bodies(ws.study, m))
+                if solid_.any() and not getattr(m, "is_hex", False):
+                    ts_ = m.tets[solid_]
+                    grid = pv.UnstructuredGrid(np.hstack([np.full((len(ts_), 1), ts_.shape[1]), ts_]).ravel(),
+                                               np.full(len(ts_), 24 if m.quadratic else 10, np.uint8), P.copy())
                 md = np.asarray(vv[arr][i], float) * (1.0 if key[0] == "va_mu" else 1e3)
                 vals = np.linalg.norm(md, axis=1)
                 mx = float(np.abs(md).max()) or 1.0
