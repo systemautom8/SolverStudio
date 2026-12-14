@@ -12,10 +12,11 @@ from GitHub at the tag named; nothing from archives).
 > `using Pkg; Pkg.add("BattMo")`"
 
 Registered versions (https://raw.githubusercontent.com/JuliaRegistries/General/master/B/BattMo/Versions.toml): the
-latest is `["0.2.10"] git-tree-sha1 = "0d3d48782fcfc195565f02148b4fa5ec4740f033"`. Its `Project.toml` (tag v0.2.10):
-`version = "0.2.10"`, `Jutul = "0.5.11"`, `julia = "1.9"` (compat), licence file "MIT License / Copyright (c) 2023
-SINTEF AS". Its CI tests `version: - "1"` (the current Julia release) on `ubuntu-latest`
-(`.github/workflows/CI.yml`).
+latest is `["0.2.10"] git-tree-sha1 = "0d3d48782fcfc195565f02148b4fa5ec4740f033"`. Its `Project.toml` (tag v0.2.10,
+https://codeload.github.com/BattMoTeam/BattMo.jl/tar.gz/refs/tags/v0.2.10): `version = "0.2.10"`, `Jutul = "0.5.9"`,
+`julia = "1.9"` (compat; the `main` branch has moved on to `Jutul = "0.5.11"` under the same version number), licence
+file "MIT License / Copyright (c) 2023 SINTEF AS". Its CI tests `version: - "1"` (the current Julia release) on
+`ubuntu-latest` (`.github/workflows/CI.yml`).
 
 **PyBattMo** (https://github.com/BattMoTeam/PyBattMo): README "PyBattMo is a Python wrapper around the Julia-based
 BattMo.jl", installed with `pip install battmo` (PyPI 0.2.3, 2025-11-14, `requires_dist: ['juliacall>=0.9',
@@ -64,6 +65,20 @@ BattMo 0.2.10 downloaded 161 packages and artifacts: depot 789 MB (artifacts 659
 brings a CPU OpenCL stack, pocl 60 MB and SPIR-V tools 53 MB compressed; packages 119 MB; registry 12 MB). Compiled
 images: see the B7 status row. All of it lives in the solver pack (`julia\`, `battmo\`), not in the all-in-one exe
 (the exe holds only the 50 kB Julia project and driver).
+
+**Found while installing - BattMo 0.2.10 does not load with the newest Jutul, so Jutul is pinned to 0.5.9.** The
+first resolution took Jutul 0.5.12 (allowed by BattMo's registered compat) and BattMo failed to precompile:
+> `ERROR: LoadError: UndefVarError: `Polyester` not defined in `Jutul`` ... `in expression starting at
+> ...\BattMo\vNQYB\src\solver\particle_schur.jl:246`
+BattMo v0.2.10 `src/solver/particle_schur.jl` line 257: `Jutul.Polyester.@batch for i in eachindex(remainder)`; its
+`Project.toml` at the tag: `Jutul = "0.5.9"`; the registry's compat for it
+(https://raw.githubusercontent.com/JuliaRegistries/General/master/B/BattMo/Compat.toml): `["0.2.10 - 0"]` ...
+`Jutul = "0.5.9 - 0.5"`. Jutul's registered dependencies
+(https://raw.githubusercontent.com/JuliaRegistries/General/master/J/Jutul/Deps.toml): `["0 - 0.5.9"]` `Polyester =
+"f517fe37-dbe3-4b94-8317-1923a5111588"` - from 0.5.10 on Jutul uses `ThreadTeams` instead (its Project.toml at v0.5.10:
+`ThreadTeams = "100744f9-5cbb-42a9-938e-f15a20f71997"`, no Polyester). So only Jutul 0.5.9 works with BattMo 0.2.10;
+SolverStudio's Julia project lists Jutul with `Jutul = "=0.5.9"` (an upstream compat bound that is too wide - worth
+reporting to the BattMo team). With it the environment has 197 packages (Polyester 0.7.19 and its helpers added).
 
 ## 3. Does BattMo ship the Chen 2020 set? Yes
 
@@ -135,7 +150,7 @@ BattMo's: the chen_2020.json above. The model code read to map them (BattMo.jl v
 | Temperature | isothermal 298.15 K (= reference: Arrhenius factors 1) | 298.15 K | same | same |
 | Current ramp | step | sinusoidal over 10 s | RampUp removed | **differs**, fixed |
 | SEI, current collectors, double layer, contact resistance | none (DFN defaults; contact 0) | none (p2d settings) | same | same |
-| Grid (x neg / sep / pos, r neg / pos) | var_pts 20 / 20 / 20, 10 / 10 | default 10 / 3 / 10, 10 / 10 | 20 / 20 / 20, 10 / 10 | both set to Chen 2020's discretisation (section 6) |
+| Grid (x neg / sep / pos, r neg / pos) | var_pts 20 / 20 / 20 and r as given | default 10 / 3 / 10, 10 / 10 | the same as PyBaMM | first run: Chen 2020's 10 per particle (section 6); final: 40 per particle up to 1C, 80 above, in both (sections 9-10) |
 
 Initial state for a study's initial state of charge s: x = x0 + s (x100 - x0), y = y0 - s (y0 - y100) in both
 (PyBaMM `get_initial_stoichiometries(0.5)` -> 0.468482, 0.558910 = the linear formula; BattMo
@@ -229,3 +244,33 @@ negative diffusivity 1.3e-14 at C/2 and 3.3e-14 at 1C, isothermal 298.15 K, the 
 * juliaup (Julia's version manager) as the installer: it installs per user into `%LOCALAPPDATA%\Programs\Julia` and
   the user's `~\.julia` - the solver pack keeps everything in its own folder instead (portable archive).
 * BattMo's MATLAB version: needs MATLAB (licensed).
+
+## 9. First run (2026-12-14, the set-up of section 7 unchanged) and what it showed
+
+`tests/bench_battery_battmo.py` at the pre-registered set-up (Chen 2020's grid: 10 cells per particle):
+* P0 parameter identity: 32 of 32 values equal to 1e-9, the four functions equal to 1e-12 at 160 points - PASS.
+* T1 capacity: 0.5C PyBaMM 5.06949 / BattMo 5.06834 Ah (-0.023 %), 1C 4.99264 / 4.98976 Ah (-0.058 %) - PASS.
+* **T2 voltage curve: FAIL** - largest difference 24.864 mV (0.5C) and 48.052 mV (1C), both at 0.004 Ah, i.e. in the
+  first seconds; mean -1.66 / -3.57 mV, RMS 2.21 / 4.76 mV. The study's verdict therefore "disagree".
+* D1-D3 against the measurements: all six PASS (numbers in section 10 for the final grid).
+
+Diagnosis (tests/_out/b7diag, not committed): BattMo's first voltages do not depend on its time step (6.12, 2 and 1 s
+give 3.99405, 3.99367, 3.99360 V at 5 s) - BattMo starts ~51 mV below PyBaMM (t = 0.5 s: 4.00207 vs 4.05303 V) and
+the gap decays over 60-120 s to 3-5 mV. That is the time for solid diffusion across one particle cell (positive
+particle: (0.522 um)^2 / 4e-15 m^2/s = 68 s). The two codes take the particle surface concentration from the cell
+next to the surface differently - BattMo through a half-cell flux (`hT[N + 1] * D * (c_N - c_surf)`, section 4: a
+jump at t = 0+), PyBaMM by extrapolation from the cell centres (its finite-volume default, printed from the installed
+package: `{'extrapolation': {'order': {'gradient': 'quadratic', 'value': 'linear'}, 'use bcs': False}}`). Both are
+first-order in the cell size and err on opposite sides at the start. Particle-grid convergence, 1C from 100 % SOC,
+largest difference over 0-95 % of the discharge (PyBaMM with 80 cells as the reference):
+
+| Cells per particle | BattMo - PyBaMM | the same after the first 60 s | PyBaMM vs PyBaMM-80 | BattMo vs PyBaMM-80 |
+|---|---|---|---|---|
+| 10 | -47.694 mV | -9.092 mV | +21.348 mV | -31.032 mV |
+| 20 | -22.089 mV | -1.875 mV | +11.086 mV | -11.221 mV |
+| 40 | -6.779 mV | -0.971 mV | +4.220 mV | -2.916 mV |
+
+So the codes agree on the model; the 10-cell particle grid's own error (21-31 mV in the first minute) is larger than
+the tolerance. Decision: both solvers use more cells per particle (section 10); the tolerances of section 7 are not
+changed. (Chen 2020's 10 cells were fine for its purpose - the paper's RMSE is tens of mV - but not for a 10 mV
+code-to-code check.)

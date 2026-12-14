@@ -143,10 +143,18 @@ def comb_exact(p):
 
 
 # ======================================================================= batteries
-# Both DFN solvers use Chen et al. 2020's own discretisation: "10 points in each particle, 20 points in each electrode
-# and 20 points in the separator" (docs/research_battmo_b7.md); BattMo.jl gets the same grid (battmo_jl.GRID)
-BATT_GRID = {"x_n": 20, "x_s": 20, "x_p": 20, "r_n": 10, "r_p": 10}
+# The grid of both DFN solvers (BattMo.jl gets the same, battmo_jl.case_for): 20 cells in each electrode and in the
+# separator (Chen et al. 2020's own discretisation), and in each particle 40 cells up to 1C, 80 above - Chen 2020's 10
+# cells per particle err by 21-31 mV in the first minute of a 1C discharge (the two codes take the surface
+# concentration from the cell next to the surface in different first-order ways; measured 2026-12-14:
+# docs/research_battmo_b7.md section 9): 40 cells bring that to 3-4 mV at 1C, 2C needs 80
+BATT_PARTICLE_CELLS = ((1.0, 40), (float("inf"), 80))       # (C-rate up to, cells per particle)
 BATT_POINTS = 600            # output points over a full discharge (the voltage curves are compared point by point)
+
+
+def batt_grid(c_rate):
+    n = next(n for c, n in BATT_PARTICLE_CELLS if float(c_rate) <= c + 1e-12)
+    return {"x_n": 20, "x_s": 20, "x_p": 20, "r_n": n, "r_p": n}
 
 
 def batt_cutoff_message(p):
@@ -162,22 +170,36 @@ def batt_energy(t_h, V, I):
 
 
 def _pybamm(p, model_name, pv=None, initial=None):
-    """PyBaMM's discharge. initial: None = the study's initial state of charge (PyBaMM's window from the 2.5-4.2 V
-    open-circuit limits), "set" = the parameter set's own initial concentrations (Chen 2020's 100 % SOC)."""
+    """PyBaMM's discharge: a constant current (C-rate x the nominal capacity) that ends at the cut-off voltage (the
+    model's voltage event), output at ~BATT_POINTS times plus every 0.25 s in the first minute - the voltage falls
+    steeply in the first seconds, and the comparison with BattMo interpolates between output points (found
+    2026-12-14: one point every 6 s added ~4.5 mV of interpolation error at 1C; docs/research_battmo_b7.md).
+    initial: None = the study's initial state of charge (PyBaMM's window from the 2.5-4.2 V open-circuit limits),
+    "set" = the parameter set's own initial concentrations (Chen 2020's 100 % SOC)."""
     import pybamm
     model = {"DFN": pybamm.lithium_ion.DFN, "SPMe": pybamm.lithium_ion.SPMe, "SPM": pybamm.lithium_ion.SPM}[model_name]()
-    pv = pv or pybamm.ParameterValues("Chen2020")
+    pv = (pv or pybamm.ParameterValues("Chen2020")).copy()
     q_nom = float(pv["Nominal cell capacity [A.h]"])
     soc = float(p.get("SOC0", 100.0)) / 100.0
-    period = max(0.5, round(soc * 1.02 * 3600.0 / float(p["C_rate"]) / BATT_POINTS, 3))
-    exp = pybamm.Experiment([f"Discharge at {p['C_rate']}C until {p['V_cut']} V ({period:g} second period)"])
-    sim = pybamm.Simulation(model, parameter_values=pv, experiment=exp, var_pts=dict(BATT_GRID))
+    current = float(p["C_rate"]) * q_nom
+    pv.update({"Current function [A]": current, "Lower voltage cut-off [V]": float(p["V_cut"])})
+    t_end = max(soc, 0.05) * 1.25 * q_nom * 3600.0 / current           # beyond any discharge from this charge
+    t_eval = np.unique(np.r_[np.arange(0.0, min(60.0, t_end), 0.25), np.linspace(0.0, t_end, BATT_POINTS + 1)])
+    sim = pybamm.Simulation(model, parameter_values=pv, var_pts=batt_grid(p["C_rate"]))
     # the initial state of charge sets the starting electrode concentrations (PyBaMM, from the cell's OCV data)
-    sol = sim.solve() if initial == "set" else sim.solve(initial_soc=soc)
+    try:
+        sol = sim.solve(t_eval) if initial == "set" else sim.solve(t_eval, initial_soc=soc)
+    except pybamm.SolverError as e:
+        if "initial conditions" in str(e) or "non-positive" in str(e):
+            # the voltage event already holds at the start: the cell is at or below the cut-off under the load
+            raise ValueError(batt_cutoff_message(p)) from None
+        raise
     if sol is None or type(sol).__name__ == "EmptySolution" or not hasattr(sol, "__getitem__"):
         # PyBaMM skips a discharge that cannot start: the cell is already at or below the cut-off (found 2026-12-13:
         # this ended in "TypeError: 'EmptySolution' object is not subscriptable")
         raise ValueError(batt_cutoff_message(p))
+    if "Minimum voltage" not in str(getattr(sol, "termination", "")):
+        raise RuntimeError(f"PyBaMM stopped before the cut-off voltage ({getattr(sol, 'termination', '?')})")
     t = np.asarray(sol["Time [h]"].entries)
     V = np.asarray(sol["Voltage [V]"].entries)
     Q = np.asarray(sol["Discharge capacity [A.h]"].entries)

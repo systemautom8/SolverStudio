@@ -608,8 +608,8 @@ class BatterySpec(SystemsSpec):
                   note="The cell's parameters come from Chen et al. 2020 (PyBaMM set 'Chen2020', an LG M50 21700 "
                        "cell). Two independent codes solve the same Doyle-Fuller-Newman model of it: PyBaMM and "
                        "BattMo.jl (SINTEF), which is given PyBaMM's values and initial state; PyBaMM's simpler SPMe "
-                       "model is shown for reference. Both compute through the electrode thickness (1-D, 20 cells per "
-                       "electrode and separator, 10 per particle, as in Chen 2020); the 3-D view colours the whole "
+                       "model is shown for reference. Both compute through the electrode thickness (1-D: 20 cells per "
+                       "electrode and separator, 40 per particle up to 1C and 80 above); the 3-D view colours the whole "
                        "cell by its state of charge - no variation along the cell is computed."),
             Group("discharge", "Discharge", "graph", ["SOC0", "C_rate", "V_cut"],
                   lambda p: f"from {p['SOC0']:g} % charge, {p['C_rate']:g} C until {p['V_cut']:g} V"),

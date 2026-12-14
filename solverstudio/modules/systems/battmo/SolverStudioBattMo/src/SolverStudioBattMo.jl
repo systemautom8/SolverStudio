@@ -21,7 +21,10 @@ using PrecompileTools
 
 export run_job, run_case, selftest, main
 
-const DEFAULT_GRID = Dict{String, Any}("x_n" => 20, "x_s" => 20, "x_p" => 20, "r_n" => 10, "r_p" => 10)
+# the study's grids (solverstudio/modules/systems/domains.batt_grid): 20 cells per electrode and separator, 40 per
+# particle up to 1C and 80 above - both are compiled by the precompile workload below
+const DEFAULT_GRID = Dict{String, Any}("x_n" => 20, "x_s" => 20, "x_p" => 20, "r_n" => 40, "r_p" => 40)
+const PRECOMPILED_PARTICLE_CELLS = (40, 80)
 
 # entries that are counts, kept as integers; every other number of the cell parameters is made Float64 (floatify!)
 const INTEGER_KEYS = ("NumberOfElectronsTransfered", "ChargeNumber", "NumberOfLayersInParallel")
@@ -236,20 +239,26 @@ function main(args)
     return 0
 end
 
-# the exact code path of a study run, compiled into the precompiled image (a short coarse discharge: the types -
-# model settings without ramp-up, 10-point particles, a constant-current policy - are what a study run uses)
+# the exact code path of a study run, compiled into the precompiled image (short coarse discharges: the types -
+# model settings without ramp-up, 40- and 80-cell particles, a constant-current policy - are what study runs use;
+# the particle grid size is part of BattMo's model type)
 @setup_workload begin
-    case = Dict{String, Any}(
-        "label" => "precompile", "current_A" => 5.0, "soc0" => 1.0, "v_cut" => 2.5, "v_max" => 4.2, "dt_s" => 120.0,
-        "overrides" => Any[Any[Any["PositiveElectrode", "ActiveMaterial", "VolumetricSurfaceArea"], 382183.908045977]],
-    )
+    cases = [
+        Dict{String, Any}(
+            "label" => "precompile", "current_A" => 5.0, "soc0" => 1.0, "v_cut" => 2.5, "v_max" => 4.4,
+            "dt_s" => 120.0, "grid" => Dict{String, Any}("r_n" => n, "r_p" => n),
+            "overrides" => Any[Any[Any["PositiveElectrode", "ActiveMaterial", "VolumetricSurfaceArea"], 382183.908045977]],
+        ) for n in PRECOMPILED_PARTICLE_CELLS
+    ]
     @compile_workload begin
-        try
-            redirect_stdout(devnull) do
-                run_case(case; quiet = true)
+        for case in cases
+            try
+                redirect_stdout(devnull) do
+                    run_case(case; quiet = true)
+                end
+            catch e
+                @warn "SolverStudioBattMo: precompile workload failed" exception = e
             end
-        catch e
-            @warn "SolverStudioBattMo: precompile workload failed" exception = e
         end
     end
 end

@@ -22,8 +22,8 @@ set differs from PyBaMM's (docs/research_battmo_b7.md, "Same parameter set"):
 Identical already: thicknesses, area, particle radii, diffusivities, maximum concentrations, porosities, open-circuit
 potentials, electrolyte conductivity and diffusivity (Nyman 2008), transference number, Bruggeman 1.5 in the
 electrolyte, charge-transfer coefficient 0.5, 298.15 K, no SEI, no current collectors, no double layer.
-Grid: both solvers 20 cells in each electrode and the separator, 10 in each particle - Chen et al. 2020's own
-discretisation ("10 points in each particle, 20 points in each electrode and 20 points in the separator").
+Grid: both solvers the same (domains.batt_grid): 20 cells in each electrode and the separator, 40 per particle up to
+1C and 80 above (Chen 2020's 10 per particle were too coarse for a 10 mV comparison - research file section 9).
 """
 from __future__ import annotations
 
@@ -37,7 +37,6 @@ PROJECT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "battmo")   #
 BATTMO_F = 96485.3329          # BattMo.jl's Faraday constant (src/utils/physical_constants.jl)
 DENSITY = {"NegativeElectrode": 2260.0, "PositiveElectrode": 4950.0}  # BattMo chen_2020 active-material densities
 BRUGGEMAN_COATING = 1.5        # BattMo chen_2020 coating Bruggeman coefficient (used on the solid conductivity)
-GRID = {"x_n": 20, "x_s": 20, "x_p": 20, "r_n": 10, "r_p": 10}
 STEPS = 600                    # BattMo time steps over a full discharge at the chosen rate
 NAME = "BattMo"
 
@@ -193,19 +192,32 @@ def parameter_values():
 
 def case_for(p, pv=None, label="", soc0=None, dt_s=None, win=None, extra=None):
     """The BattMo job of a study's values (SOC0 %, C_rate, V_cut) - PyBaMM's cell and initial state."""
+    from . import domains as D
     pv = pv or parameter_values()
     win = win or window(pv)
     q_nom = float(pv["Nominal cell capacity [A.h]"])
     current = float(p["C_rate"]) * q_nom
     soc = float(p.get("SOC0", 100.0)) / 100.0 if soc0 is None else float(soc0)
-    if dt_s is None:     # ~STEPS steps over the expected discharge (at least 0.5 s)
-        dt_s = max(0.5, soc * 1.02 * q_nom * 3600.0 / current / STEPS)
+    if dt_s is None:     # ~STEPS steps over the expected discharge; BattMo's schema: TimeStepDuration minimum = 1 s
+        dt_s = max(1.0, soc * 1.02 * q_nom * 3600.0 / current / STEPS)
     case = {"label": label or f"{float(p['C_rate']):g}C", "current_A": current, "soc0": soc,
             "v_cut": float(p["V_cut"]), "v_max": 4.4, "dt_s": dt_s, "T_K": 298.15, "ramp": False,
-            "grid": dict(GRID), "overrides": [[list(k), v] for k, v in pybamm_overrides(pv, win)]}
+            "grid": D.batt_grid(p["C_rate"]), "overrides": [[list(k), v] for k, v in pybamm_overrides(pv, win)]}
     if extra:
         case.update(extra)
     return case
+
+
+def open_circuit_voltage(pv, case):
+    """The cell's open-circuit voltage at the case's initial state (PyBaMM's open-circuit potentials - the same
+    functions BattMo evaluates), V."""
+    ov = {tuple(k): v for k, v in case["overrides"]}
+    s = case["soc0"]
+    x = ov[("NegativeElectrode", "ActiveMaterial", "StoichiometricCoefficientAtSOC0")]
+    x += s * (ov[("NegativeElectrode", "ActiveMaterial", "StoichiometricCoefficientAtSOC100")] - x)
+    y = ov[("PositiveElectrode", "ActiveMaterial", "StoichiometricCoefficientAtSOC0")]
+    y += s * (ov[("PositiveElectrode", "ActiveMaterial", "StoichiometricCoefficientAtSOC100")] - y)
+    return _f(pv["Positive electrode OCP [V]"](y)) - _f(pv["Negative electrode OCP [V]"](x))
 
 
 # ------------------------------------------------------------------ running Julia
@@ -248,9 +260,15 @@ def end_of_discharge(t, V, Q, v_cut, dt=None):
     import numpy as np
     t, V, Q = (np.asarray(a, float) for a in (t, V, Q))
     below = np.nonzero(V <= v_cut)[0]
-    if len(t) < 2 or (len(below) and below[0] == 0):
+    if len(t) == 0:
+        # only the state at rest came back: BattMo's nonlinear solver could not take the first step (found
+        # 2026-12-14 at 5C with 80 cells per particle) - an error, never a result
+        raise RuntimeError("BattMo's nonlinear solver did not converge on the first time step - no result")
+    if len(below) and below[0] == 0:
         # (the phrase is what domains.batt_battmo turns into the study's plain "already at the cut-off" reason)
         raise RuntimeError("no valid states: the cell reached the cut-off voltage in its first step")
+    if len(t) < 2:
+        raise RuntimeError(f"BattMo stopped after its first step at {V[-1]:.4f} V, above the cut-off {v_cut:g} V")
     if len(below):
         i = int(below[0])
         f = (V[i - 1] - v_cut) / (V[i - 1] - V[i]) if V[i - 1] != V[i] else 1.0
@@ -305,6 +323,9 @@ def solve(p):
     """The battery study's BattMo solver: one constant-current discharge of PyBaMM's Chen2020 cell."""
     pv = parameter_values()
     case = case_for(p, pv)
+    if open_circuit_voltage(pv, case) <= case["v_cut"]:
+        # (the phrase is what domains.batt_battmo turns into the study's plain "already at the cut-off" reason)
+        raise RuntimeError("no valid states: the open-circuit voltage at the initial state is below the cut-off")
     out = run_job([case])
     c = out["cases"][0]
     name = f"{NAME} {out.get('battmo_version', '')} P2D".strip()

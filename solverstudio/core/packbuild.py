@@ -114,7 +114,10 @@ NOWIN = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 
 def say(*a):
-    print(*a, flush=True)
+    """print that never fails on a character the console cannot show (Julia prints UTF-8 box drawing; found
+    2026-12-14: a cp1252 console ended the build with UnicodeEncodeError)."""
+    enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+    print(*(str(x).encode(enc, "replace").decode(enc, "replace") for x in a), flush=True)
 
 
 def download(url, dest):
@@ -337,13 +340,16 @@ def get_battmo(pack, src=None):
     tasks = os.environ.get("SOLVERSTUDIO_JULIA_PRECOMPILE_TASKS", "2")
     base = [exe, f"--project={home}", "--startup-file=no", "--history-file=no", "--color=no"]
     say("Julia packages: BattMo.jl", BATTMO_VERSION, "and its dependencies (General registry), then precompile")
-    subprocess.run(base + ["-e", "using Pkg; Pkg.instantiate(); Pkg.precompile(); Pkg.status()"], cwd=home,
+    # (gc: package versions an older Manifest of the pack used are deleted at once - a pack updated in place keeps
+    # only what this Manifest names)
+    subprocess.run(base + ["-e", "using Pkg, Dates; Pkg.instantiate(); Pkg.gc(collect_delay=Dates.Day(0)); "
+                                 "Pkg.precompile(); Pkg.status()"], cwd=home,
                    env=battmo_jl.julia_env(home, offline=False, precompile_tasks=tasks), check=True,
                    creationflags=NOWIN)
     say("BattMo self-test")
     r = subprocess.run(base + [os.path.join(home, "battmo_run.jl"), "--selftest"], cwd=home,
-                       env=battmo_jl.julia_env(home), capture_output=True, text=True, errors="replace",
-                       creationflags=NOWIN)
+                       env=battmo_jl.julia_env(home), capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", creationflags=NOWIN)
     out = (r.stdout or "") + (r.stderr or "")
     say(out.strip())
     if r.returncode != 0:

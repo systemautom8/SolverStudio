@@ -2245,3 +2245,53 @@ turbulent one, one process on Windows). These are the heavy runs owed below.
     python tests/bench_gas_plate.py turbulent
     python tests/bench_su2.py pipe ; python tests/bench_fsi.py ; python tests/gui_smoke_fsi.py ;
     python tests/gui_smoke_run_all_other.py        (SU2's incompressible internal meshes changed: rim refinement)
+
+## Added 2026-12-14: batteries - BattMo.jl, an independent second solver (close-out B7)
+
+The battery study (Systems > Batteries) had two models of one package (PyBaMM's DFN and SPMe: amber "consistent").
+It now has two independent codes solving the same Doyle-Fuller-Newman (P2D) model of the same cell:
+* **PyBaMM DFN** (built in, PyBaMM 26.11) and
+* **BattMo.jl 0.2.10** (SINTEF; Julia, MIT licence) from the Windows solver pack - the official portable Julia 1.13.5
+  and BattMo from the Julia General registry, every package pinned by `solverstudio/modules/systems/battmo/Manifest.toml`.
+  It runs as a child process (`battmo_run.jl job.json out.json`, like the pack's other solvers: Stop and the watchdog
+  reach it); the program never loads Julia. A small driver package (SolverStudioBattMo, `depot\dev` of the pack) is
+  precompiled with exactly the study's code path, so a run does not wait for Julia's compiler.
+* PyBaMM's **SPMe** stays as a reference-only curve (a reduced model of the same package; never in the verdict).
+
+**The same cell**: BattMo's own `chen_2020` set is overwritten with PyBaMM's Chen2020 values. Real differences were
+found and fixed (docs/research_battmo_b7.md section 4, parameter by parameter): BattMo reduces the solid conductivity
+by (volume fraction)^1.5, PyBaMM's set does not (effective negative 215 vs 139.6 S/m, positive 0.18 vs 0.098 S/m);
+BattMo's file gives the positive electrode the negative's surface area (383,959 instead of 3 x 0.665 / 5.22 um =
+382,184 1/m) and a volume fraction of 0.66505 (0.665); its exchange-current constants are rounded (up to -0.012 %);
+its stoichiometry window is Chen 2020's table (0.0279-0.9014 / 0.9084-0.27), while PyBaMM's initial state of charge
+uses its own window from the 2.5-4.2 V open-circuit limits (0.0263-0.9106 / 0.8540-0.2638) - BattMo gets PyBaMM's;
+BattMo's C-rate refers to its own computed capacity (the job gives amperes, C-rate x 5.0 A, and the driver checks the
+current BattMo applies); BattMo ramps the current up over 10 s (switched off: a step, as in PyBaMM). Grid in both:
+Chen 2020's own discretisation, 20 cells per electrode and in the separator, 10 per particle.
+
+**Results panel**: verdict banner; value table per solver - delivered capacity and discharge time (1 %), energy (1 %),
+average voltage (0.3 %) and a row for the whole voltage curve: the largest difference from PyBaMM's DFN at the same
+discharged capacity over 0-95 % of the discharge (10 mV; the last 5 % - the knee - is scored by the capacity); graphs of
+voltage vs capacity and vs time (the full models solid, SPMe dashed) and of the voltage difference with its tolerance
+band. Without BattMo in the pack the study still runs, on PyBaMM alone: **not cross-checked** (amber), and says why
+(the ready text before the run, the banner after it). Help > Install the Windows solver pack offers an installed pack
+that has no BattMo just that step, added in place (the same as `python -m solverstudio.core.packbuild <pack> --only
+battmo`; `--battmo-from <pack>` copies a built one).
+
+### Benchmark `tests/bench_battery_battmo.py` (in run_all; tolerances fixed before the first run, commit 5306824)
+TBD-RESULTS
+
+### GUI smoke
+TBD-GUI
+
+### Install size and run time (measured on this PC)
+TBD-SIZES
+
+### Limits (B7)
+* Isothermal at 298.15 K in both solvers (Chen 2020's model is isothermal too): the measured cell warms by 7-8 K at C/2
+  and 16-19 K at 1C, which neither model follows - the comparison with the measurements is held to the published
+  model's own agreement, not tighter.
+* Constant-current discharges only (the study's protocol): no charge, rest, CCCV or drive cycles; no ageing / SEI.
+* One parameter set (Chen 2020 LG M50). The PyBaMM -> BattMo mapping needs a constant particle diffusivity, porosity +
+  active volume fraction = 1 and thermodynamic factor 1 (checked; anything else is refused with the reason).
+* BattMo needs the Windows solver pack (Julia + BattMo, see the sizes above); without it the study is PyBaMM's alone.
