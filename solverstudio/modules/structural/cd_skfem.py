@@ -123,9 +123,19 @@ class Model:
             self.dxm = np.asarray(self.b.dx)                # (nel, nq) weights x |J|
             ed = np.asarray(self.b.element_dofs)            # (nloc, nel)
             nloc = ed.shape[0]
+            self.ed = ed.T
             self.rows = np.repeat(ed.T, nloc, axis=1).ravel()
             self.cols = np.tile(ed.T, (1, nloc)).ravel()
         return self.Bm
+
+    def assemble_force(self, S):
+        """Nodal forces of element-constant stresses: 3-D (M, 6) engineering Voigt 11 22 33 23 13 12 (stress), 2-D
+        (M, 3) membrane resultants (N/mm): f_e = sum_q B^T S w |J| over scikit-fem's quadrature."""
+        B = self._B()
+        fe = np.einsum("eqai,ea,eq->ei", B, S, self.dxm, optimize=True)
+        f = np.zeros(self.N)
+        np.add.at(f, self.ed, fe)
+        return f
 
     def assemble(self, Cel):
         """Stiffness for element tensors: 3-D (M, 3, 3, 3, 3) global, 2-D (M, 3, 3) membrane A (N/mm):
@@ -251,9 +261,20 @@ class Reduced:
             return x
         return apply
 
-    def solve(self, K, f, lam, s):
-        """Displacements for the load factor lam (f = the reference load, reduced) and the driven value s. Returns
-        (u, generalised reaction on the driven set, q) or raises RuntimeError on a singular matrix. The last direct
+    def solve_free(self, K, fr):
+        """The driven set left free with no reaction (the temperature change before the load: the part expands
+        freely): two solves with the same matrix, u = u(s = 0) + s* u(s = 1) with the reaction of the sum zero.
+        Returns (u, 0, q, s*). Without a driven set: one solve."""
+        ua, ra, qa = self.solve(K, fr, 0.0)
+        if not len(self.d):
+            return ua, 0.0, qa, 0.0
+        ub, rb, qb = self.solve(K, np.zeros(self.nq), 1.0)
+        s = -ra / rb
+        return ua + s * ub, 0.0, qa + s * qb, s
+
+    def solve(self, K, fr, s):
+        """Displacements for the reduced load vector fr (nq,) and the driven value s. Returns (u, generalised
+        reaction on the driven set, q) or raises RuntimeError on a singular matrix. The last direct
         factorisation is kept: the next system (the same mesh, a little more damage) is solved by conjugate gradients
         preconditioned with it, and factorised anew when that needs more than 40 iterations."""
         Kr = (self.T.T @ K @ self.T).tocsr()
@@ -261,7 +282,7 @@ class Reduced:
         q[self.d] = s * self.g[self.d]
         o = self.o
         A = Kr[o][:, o].tocsr()
-        b = (lam * f - Kr[:, self.d] @ q[self.d])[o]
+        b = (fr - Kr[:, self.d] @ q[self.d])[o]
         x = None
         if getattr(self, "_pre", None) is not None and np.any(b):
             it = [0]
@@ -279,8 +300,37 @@ class Reduced:
                 self._pre = None
                 raise RuntimeError("singular stiffness")
         q[o] = x
-        r = Kr[self.d] @ q - lam * f[self.d]
+        r = Kr[self.d] @ q - fr[self.d]
         return self.T @ q, float(self.g[self.d] @ r), q
+
+
+def anderson(m):
+    """Anderson acceleration (type II, Walker & Ni 2011) of the secant fixed-point iteration u <- G(u) = K(d(u))^-1 f:
+    the next iterate mixes the last m images so that the combined residual G(u) - u is least in the 2-norm; the
+    history restarts when the residual grows. m = 0: the plain secant iteration."""
+    xs, gs = [], []
+
+    def step(u, g):
+        if m <= 0:
+            return g
+        r = g - u
+        if len(xs) and np.linalg.norm(r) > 2.0 * np.linalg.norm(gs[-1] - xs[-1]):
+            xs.clear()
+            gs.clear()
+        xs.append(u)
+        gs.append(g)
+        if len(xs) > m + 1:
+            xs.pop(0)
+            gs.pop(0)
+        if len(xs) < 2:
+            return g
+        F = np.stack([b - a for a, b in zip(xs, gs)], axis=1)
+        dF = np.diff(F, axis=1)
+        dG = np.diff(np.stack(gs, axis=1), axis=1)
+        gam = np.linalg.lstsq(dF, F[:, -1], rcond=None)[0]
+        out = g - dG @ gam
+        return out if np.all(np.isfinite(out)) else g
+    return step
 
 
 def main(job_path):
@@ -292,6 +342,11 @@ def main(job_path):
     dim = model.dim
     M = model.nel
     method, crit = job["method"], job["criterion"]
+    law = job.get("softening", "linear")
+    keep = job.get("crack_band", "lower") == "keep"
+    dT = float(job.get("dT", 0) or 0)
+    cte = np.asarray(job.get("cte", [0.0, 0.0, 0.0]), float)
+    thermal = dT != 0 and bool(np.any(cte))
     ctl = job["control"]
     red = Reduced(model, job)
     f_full = model.load_vector(job.get("loads", [])) if dim == 3 else np.zeros(model.N)
@@ -301,13 +356,16 @@ def main(job_path):
         if ctl.get("ctrl") is not None:
             f[red.nfree:] = 0.0
     load_ctrl = not len(red.d)
-    log(f"scikit-fem: {M} elements, {model.N} dofs, {len(red.o)} unknowns; {method}, {crit}, "
+    log(f"scikit-fem: {M} elements, {model.N} dofs, {len(red.o)} unknowns; {method}, {crit}"
+        f"{', ' + law + ' softening' if method == 'cdm' else ''}{f', dT {dT:g} degC' if thermal else ''}, "
         f"{'load' if load_ctrl else 'displacement'} control ({time.time() - t0:.1f} s)")
     Q = clt.Q0(p)
+    eth = np.array([cte[0] * dT, cte[1] * dT, 0.0]) if thermal else np.zeros(3)   # ply axes (e11, e22, g12)
     # ---- points where damage lives: one per element (3-D), one per element and ply (2-D)
     if dim == 3:
         R = np.asarray(z["R"], float)                   # (M, 3, 3) rows = material axes 1, 2, 3
         npl = 1
+        eth6 = np.array([cte[0], cte[1], cte[2], 0.0, 0.0, 0.0]) * dT if thermal else np.zeros(6)
     else:
         plies = [(float(t), float(a)) for t, a in job["plies"]]
         npl = len(plies)
@@ -316,17 +374,22 @@ def main(job_path):
     lc = float(job.get("lc", 0) or 0)
     Lc = np.full(M, lc) if lc > 0 else (np.cbrt(model.size) if dim == 3 else 2.0 * np.sqrt(model.size / np.sqrt(3.0)))
     Lc_pt = np.repeat(Lc, npl)
+    big = Lc_pt[:, None] > clt.snap_limit(p)[None, :]   # (P, 4) element larger than the mode's crack band allows
 
-    def ply_strain(u):
-        """(M * npl, 3) ply strains (e11, e22, g12) in material axes."""
+    def ply_strain(u, mech=True):
+        """(M * npl, 3) ply strains (e11, e22, g12) in material axes: mechanical (minus the free thermal strain)."""
         e = model.centroid_strain(u)
         if dim == 3:
             em = np.einsum("mip,mpq,mjq->mij", R, e, R)
-            return np.stack([em[:, 0, 0], em[:, 1, 1], 2 * em[:, 0, 1]], axis=1)
-        return np.einsum("kij,mj->mki", Tp, e).reshape(-1, 3)
+            out = np.stack([em[:, 0, 0], em[:, 1, 1], 2 * em[:, 0, 1]], axis=1)
+        else:
+            out = np.einsum("kij,mj->mki", Tp, e).reshape(-1, 3)
+        return out - eth if mech else out
 
-    def tensors(d4, e_pt):
-        """Element stiffness from the damage of its points and their strains (sign of the effective stress)."""
+    def material(d4, e_pt):
+        """Element stiffness tensors (3-D: (M, 3, 3, 3, 3) global; 2-D: (M, 3, 3) membrane A) from the damage of its
+        points and their mechanical strains (sign of the effective stress), and the thermal stresses of the free
+        thermal strain (3-D: (M, 6) global Voigt; 2-D: (M, 3) resultants) - None without a temperature change."""
         sh = e_pt @ Q.T
         act = np.stack(clt.active_v(d4, sh), axis=1)                        # (P, 3): df, dm, ds
         if dim == 3:
@@ -342,126 +405,199 @@ def main(job_path):
             S[:, 3, 3] = 1.0 / ((1 - act[:, 1]) * p["G23"])
             S[:, 4, 4] = 1.0 / ((1 - act[:, 2]) * p["G13"])
             S[:, 5, 5] = 1.0 / ((1 - act[:, 2]) * p["G12"])
-            Cl = voigt_to_tensor(np.linalg.inv(S))
+            C6 = np.linalg.inv(S)
+            Cl = voigt_to_tensor(C6)
             t = np.einsum("mls,mijkl->mijks", R, Cl)
             t = np.einsum("mkr,mijks->mijrs", R, t)
             t = np.einsum("mjq,mijrs->miqrs", R, t)
-            return np.einsum("mip,miqrs->mpqrs", R, t)
+            C = np.einsum("mip,miqrs->mpqrs", R, t)
+            if not thermal:
+                return C, None
+            sm = C6 @ eth6                                                   # (M, 6) material axes
+            st_ = np.zeros((M, 3, 3))
+            for a, (i, j) in enumerate(_V):
+                st_[:, i, j] = st_[:, j, i] = sm[:, a]
+            sg = np.einsum("mip,mij,mjq->mpq", R, st_, R)                    # global = R^T s R
+            return C, np.stack([sg[:, i, j] for i, j in _V], axis=1)
         Qd = clt.ply_Q(p, d4, sh).reshape(M, npl, 3, 3)
-        return np.einsum("k,kji,mkjl,klo->mio", tp, Tp, Qd, Tp)
+        A = np.einsum("k,kji,mkjl,klo->mio", tp, Tp, Qd, Tp)
+        if not thermal:
+            return A, None
+        return A, np.einsum("k,kji,mkjl,l->mi", tp, Tp, Qd, eth)
+
+    zero = np.zeros((M * npl, 3))
+
+    def system(d4, e_pt, lam):
+        """(K, reduced right-hand side lam f + the thermal forces) for this damage."""
+        C, Sth = material(d4, e_pt)
+        K = model.assemble(C)
+        fr = lam * f
+        if Sth is not None:
+            fr = fr + red.T.T @ model.assemble_force(Sth)
+        return K, fr
+
+    def probe(u):
+        pr = job["probe"]
+        return float((u[model.dof[np.asarray(pr["nodes"], np.int64)]] @ np.asarray(pr["dir"], float)[:model.dim]).mean())
+
+    U_th = [0.0, np.zeros(3)]                                              # probe / macro strains of the thermal state
 
     def measure(u, lam, reac, q):
-        """(load, displacement) of a curve point."""
+        """(load, displacement) of a curve point (the displacement from the free thermal state)."""
         if red.macro:
-            mac = q[red.nfree:]
+            mac = q[red.nfree:] - U_th[1]
             if ctl.get("ctrl") is not None:
                 return reac / float(ctl["area"]), float(mac[int(ctl["ctrl"])])
             k = int(np.argmax(np.abs(ctl["N"])))
             return lam * float(ctl["N"][k]), float(mac[k])
-        pr = job["probe"]
-        U = float((u[model.dof[np.asarray(pr["nodes"], np.int64)]] @ np.asarray(pr["dir"], float)[:model.dim]).mean())
-        return (lam if load_ctrl else reac), U
+        return (lam if load_ctrl else reac), probe(u) - U_th[0]
 
     d4 = np.zeros((M * npl, 4))
-    st = clt.CDMState(M * npl, clt.crack_band_r(p, Lc_pt) if method == "cdm" else None)
+    st = clt.CDMState(M * npl, clt.crack_band_r(p, Lc_pt, keep) if method == "cdm" else None)
     curve, events = [], []
     notes = []
-    zero = np.zeros(M * npl * 3).reshape(-1, 3)
-    K = model.assemble(tensors(d4, zero))
-    u1, r1, q1 = red.solve(K, f, 1.0 if load_ctrl else 0.0, 0.0 if load_ctrl else 1.0)
-    e1 = ply_strain(u1)
-    fac0 = clt.factors(e1 @ Q.T, p, "hashin" if method == "cdm" else crit)
+    K, _fr = system(d4, zero, 0.0)
+    u1, r1, q1 = red.solve(K, f if load_ctrl else 0.0 * f, 0.0 if load_ctrl else 1.0)
+    P1, U1 = measure(u1, 1.0, r1, q1)
+
+    def thermal_state(d4_, e_pt):
+        """The free part at dT with this damage (no load: load control at 0, the driven set free)."""
+        K_, fr_ = system(d4_, e_pt, 0.0)
+        return red.solve_free(K_, fr_)
+    if thermal:
+        u_th, _r, q_th, s_th = thermal_state(d4, zero)
+    else:
+        u_th, q_th, s_th = 0.0 * u1, 0.0 * q1, 0.0
+    e1 = ply_strain(u1, mech=False)
+    crit0 = "hashin" if method == "cdm" else crit
+    if thermal:
+        fac0 = clt.affine_events(ply_strain(u_th) @ Q.T, e1 @ Q.T, p, crit0)
+    else:
+        fac0 = clt.factors(e1 @ Q.T, p, crit0)
     k0 = int(np.argmin(fac0.min(axis=1)))
     x_fpf = float(fac0.min())
     fpf_pt = (k0 % npl, int(np.argmin(fac0[k0])), k0 // npl)
-    U1, P1 = measure(u1, 1.0, r1, q1)[1], measure(u1, 1.0, r1, q1)[0]
     log(f"first failure at driver {x_fpf:.6g} (point {k0}, mode {clt.MODES[fpf_pt[1]]})")
     x_max = float(job.get("x_max", 0) or 0) or (np.inf if method == "discount" else 20.0 * x_fpf)
     curve.append((0.0, 0.0, 0.0, 0.0))
-    u_peak, d_peak, best = u1 * 0, d4.copy(), -np.inf
+    u_peak, d_peak, best = u_th.copy(), d4.copy(), -np.inf
     converged = True
     bad = []                                   # driver values whose increment did not converge
+    stats = {"iterations": 0, "cutbacks": 0, "forced": 0}
     if method == "discount":
         x, u_ref, r_ref = 0.0, np.linalg.norm(u1), r1
+        U_th[0] = probe(u_th) if not red.macro else 0.0
+        U_th[1] = q_th[red.nfree:].copy() if red.macro else U_th[1]
         batch = float(job.get("batch", 1e-6))
         for it in range(int(job.get("max_events", 2000))):
             if it:
-                K = model.assemble(tensors(d4, zero))
+                K, _fr = system(d4, zero, 0.0)
                 try:
-                    u1, r1, q1 = red.solve(K, f, 1.0 if load_ctrl else 0.0, 0.0 if load_ctrl else 1.0)
+                    u1, r1, q1 = red.solve(K, f if load_ctrl else 0.0 * f, 0.0 if load_ctrl else 1.0)
+                    if thermal:
+                        u_th, _r, q_th, s_th = thermal_state(d4, zero)
                 except RuntimeError:
                     break
                 if x > 0:                          # the same driver after the failures: the load dropped / moved
-                    P, U = measure(u1 * x, x, r1 * x, q1 * x)
+                    P, U = measure(u_th + u1 * x, x, r1 * x, q_th + q1 * x)
                     curve.append((x, P, U, 0.0))
             if load_ctrl and np.linalg.norm(u1) > float(job.get("collapse", 1e3)) * u_ref:
                 break
             if not load_ctrl and abs(r1) < 1e-6 * abs(r_ref):
                 break
-            fac = clt.factors(ply_strain(u1) @ Q.T, p, crit)
+            if thermal:
+                fac = clt.affine_events(ply_strain(u_th) @ Q.T, ply_strain(u1, mech=False) @ Q.T, p, crit, x0=x)
+            else:
+                fac = clt.factors(ply_strain(u1) @ Q.T, p, crit)
             fac = np.where(clt.discount_open(d4), fac, np.inf)
             if not np.isfinite(fac).any():
                 break
             xe = max(x, float(fac.min()))
             if xe > x_max:
-                P, U = measure(u1 * x_max, x_max, r1 * x_max, q1 * x_max)
+                P, U = measure(u_th + u1 * x_max, x_max, r1 * x_max, q_th + q1 * x_max)
                 curve.append((x_max, P, U, 0.0))
                 break
             x = xe
-            P, U = measure(u1 * x, x, r1 * x, q1 * x)
+            P, U = measure(u_th + u1 * x, x, r1 * x, q_th + q1 * x)
             if abs(P) > best:
-                best, u_peak, d_peak = abs(P), u1 * x, d4.copy()
-            hit = fac <= x * (1 + batch)
+                best, u_peak, d_peak = abs(P), u_th + u1 * x, d4.copy()
+            hit = fac <= x * (1 + batch) if x > 0 else fac <= 0.0
             curve.append((x, P, U, float(hit.sum())))
             plies_hit = sorted({int(i) % npl if dim == 2 else int(i) for i in np.nonzero(hit.any(axis=1))[0]})
             events.append((x, P, int(hit[:, 0].sum() + hit[:, 1].sum()), int(hit[:, 2].sum() + hit[:, 3].sum())))
             clt.discount(d4, hit)
             if len(events) % 25 == 0:
                 log(f"  event {len(events)}: driver {x:.6g}, load {P:.6g}, {len(plies_hit)} point(s)")
-        u_end = u1 * x
+        u_end = u_th + u1 * x
     else:
         steps = int(job.get("steps", 50))
         tol, maxit = float(job.get("tol", 1e-6)), int(job.get("maxit", 30 if load_ctrl else 60))
         drop = float(job.get("drop", 0.05))
         dtol = float(job.get("dtol", 1e-6))             # largest change of a damage variable in the last iteration
-        u = u1 * 0.0
+        aa_m = int(job.get("aa", 5))                    # Anderson acceleration memory (0: plain secant iterations)
+        n_cut = int(job.get("cutbacks", 6))             # displacement control: a step is halved up to n_cut times
 
-        def equilibrium(xv, u_start):
-            """Secant iterations at driver value xv from u_start -> (ok, u, reaction, q, d)."""
+        def equilibrium(xv, u_start, stage="load"):
+            """Secant iterations at driver xv from u_start (Anderson-accelerated) -> (ok, u, reaction, q, d).
+            stage "thermal": the temperature change alone (the driven set free, no load)."""
             ut = u_start
+            mix = anderson(aa_m)
+            rn, qn, un = 0.0, np.zeros(red.nq), ut
+            d = st.d
             for _ in range(maxit):
+                stats["iterations"] += 1
                 e = ply_strain(ut)
-                d = clt.cdm_update(st, e, p, Lc_pt)
-                Kt = model.assemble(tensors(d, e))
+                d = clt.cdm_update(st, e, p, Lc_pt, law=law)
+                lam = xv if load_ctrl and stage == "load" else 0.0
+                Kt, fr = system(d, e, lam)
                 try:
-                    un, rn, qn = red.solve(Kt, f, xv if load_ctrl else 0.0, 0.0 if load_ctrl else xv)
+                    if stage == "thermal":
+                        un, rn, qn, _s = red.solve_free(Kt, fr)
+                    else:
+                        un, rn, qn = red.solve(Kt, fr, 0.0 if load_ctrl else s_th + xv)
                 except RuntimeError:
-                    return False, ut, 0.0, None, d
+                    return False, ut, rn, qn, d
                 if not np.all(np.isfinite(un)) or np.linalg.norm(un) > 1e4 * max(np.linalg.norm(ut), 1e-12):
                     return False, un, rn, qn, d
                 dn = np.linalg.norm(un - ut)
-                ut = un
                 if dn <= tol * max(np.linalg.norm(un), 1e-30):
-                    e = ply_strain(ut)
-                    d2 = clt.cdm_update(st, e, p, Lc_pt)
+                    d2 = clt.cdm_update(st, ply_strain(un), p, Lc_pt, law=law)
                     if np.max(np.abs(d2 - d)) <= dtol:
-                        return True, ut, rn, qn, d2
-            return False, ut, rn, qn, d
+                        return True, un, rn, qn, d2
+                ut = mix(ut, un)
+            return False, un, rn, qn, d
+
+        def commit(u):
+            return clt.cdm_update(st, ply_strain(u), p, Lc_pt, commit=True, law=law)
+        if thermal:                                     # the temperature change first, no load
+            ok, u_th, _r, q_th, _d = equilibrium(0.0, u_th, stage="thermal")
+            commit(u_th)
+            if not ok:
+                converged = False
+                notes.append("The temperature change alone did not converge (secant iterations).")
+            if (st.d > 0).any():
+                notes.append(f"{int((st.d > 0).any(axis=1).sum())} damage point(s) already damaged by the temperature "
+                             "change alone.")
+            if not load_ctrl:
+                s_th = float(red.g[red.d] @ q_th[red.d]) / float(red.g[red.d] @ red.g[red.d])
+        U_th[0] = probe(u_th) if not red.macro else 0.0
+        U_th[1] = q_th[red.nfree:].copy() if red.macro else U_th[1]
+        u_peak = u_th.copy()
         if load_ctrl:
             # steps of x_fpf / steps, doubled after each converged one (at most 8 x) until the first step that does not
             # converge; from then on halved at each failure down to 1e-3 x_fpf: the last converged load is the peak
             x, h = x_fpf, x_fpf / max(steps, 1)
             h0, halved = h, False
-            u = u1 * x_fpf
-            P, U = measure(u, x, 0.0, q1 * x)
+            u = u_th + u1 * x_fpf
+            P, U = measure(u, x, 0.0, q_th + q1 * x)
             curve.append((x, P, U, 0.0))
             best, u_peak, d_peak = P, u.copy(), st.d.copy()
             while x < x_max and h > 1e-3 * x_fpf:
-                ok, un, rn, qn, d = equilibrium(x + h, u * (x + h) / x)
+                ok, un, rn, qn, d = equilibrium(x + h, u_th + (u - u_th) * (x + h) / x)
                 if ok:
                     x += h
                     u = un
-                    clt.cdm_update(st, ply_strain(u), p, Lc_pt, commit=True)
+                    commit(u)
                     P, U = measure(u, x, rn, qn)
                     curve.append((x, P, U, float((st.d > 0).sum())))
                     best, u_peak, d_peak = P, u.copy(), st.d.copy()
@@ -472,48 +608,72 @@ def main(job_path):
                     halved = True
             u_end = u
         else:
-            xs = np.linspace(0.0, x_max, steps + 1)[1:]
-            xprev = 0.0
-            for xv in xs:
-                ok, un, rn, qn, d = equilibrium(xv, u * (xv / xprev) if xprev > 0 else u1 * xv)
-                sub = 0
-                while not ok and sub < 2:          # the step in halves, quarters
-                    sub += 1
-                    n_sub = 2 ** sub
-                    ok, uu = True, u
-                    for j in range(1, n_sub + 1):
-                        xj = xprev + (xv - xprev) * j / n_sub
-                        okj, uu, rn, qn, d = equilibrium(xj, uu)
-                        ok &= okj
-                        clt.cdm_update(st, ply_strain(uu), p, Lc_pt, commit=True)
-                    un = uu
+            # displacement / strain control: steps of x_max / steps; a step that does not converge is tried again
+            # from the last converged state with half the length, down to 1 / 2^cutbacks of a step; if even that
+            # does not converge (the equilibrium path turns back - an unstable failure), the step is taken
+            # unconverged (marked; the next step is tried once) and the run goes on past the peak. The peak is the
+            # largest load of the converged points.
+            h0 = x_max / max(steps, 1)
+            h, x = h0, 0.0
+            u, u_prev, h_prev = u_th.copy(), None, h0
+            forced_last = False
+            best_any = -np.inf
+            while abs(x) < abs(x_max) * (1 - 1e-12):
+                h = h if abs(x + h) <= abs(x_max) else x_max - x
+                pred = u + u1 * h if u_prev is None else u + (u - u_prev) * (h / h_prev)
+                ok, un, rn, qn, d = equilibrium(x + h, pred)
+                if not ok and not forced_last and abs(h) > abs(h0) / 2 ** n_cut * (1 + 1e-9):
+                    h *= 0.5
+                    stats["cutbacks"] += 1
+                    continue
                 if not ok:
                     converged = False
-                    bad.append(float(xv))
-                u = un
-                clt.cdm_update(st, ply_strain(u), p, Lc_pt, commit=True)
+                    bad.append(float(x + h))
+                    stats["forced"] += 1
+                x += h
+                u_prev, u, h_prev = u, un, h
+                commit(u)
                 P, U = measure(u, 0.0, rn, qn)
-                curve.append((float(xv), P, U, float((st.d > 0).sum())))
-                if abs(P) > best:
+                curve.append((float(x), P, U, float((st.d > 0).sum())))
+                best_any = max(best_any, abs(P))
+                if ok and abs(P) > best:
                     best, u_peak, d_peak = abs(P), u.copy(), st.d.copy()
-                log(f"  step {len(curve) - 1}: driver {xv:.6g}, load {P:.6g}, damaged points {int((st.d > 0).sum())}"
+                log(f"  step {len(curve) - 1}: driver {x:.6g}, load {P:.6g}, damaged points {int((st.d > 0).sum())}"
                     f"{'' if ok else ' (not converged)'} ({time.time() - t0:.1f} s)")
-                xprev = xv
-                if abs(P) < drop * best:           # the load has fallen away after the peak: the run is over
+                forced_last = not ok
+                # after a converged step the step grows back to its full length; after an unconverged one (the
+                # path turned back: cut-backs did not help) the run goes on with full steps
+                h = h * 2.0 if ok and abs(2.0 * h) <= abs(h0) * (1 + 1e-9) else h0
+                if abs(P) < drop * max(best, best_any):  # the load has fallen away after the peak: the run is over
                     break
             u_end = u
         d4 = st.d
+        if keep and (st.snap & big).any():
+            notes.append(f"{int((st.snap & big).any(axis=1).sum())} damage point(s) larger than the crack band allows "
+                         "(2 E G / X^2) failed at once at their full strength: they dissipate more than G - refine "
+                         "the mesh there.")
         if (st.r < 1).any():
             notes.append(f"{int((st.r < 1).any(axis=1).sum())} damage point(s) start at a lowered strength "
                          "sqrt(2 E G / Lc): the element is larger than the crack band allows - refine the mesh.")
+        log(f"  {stats['iterations']} secant iterations, {stats['cutbacks']} step halvings, {stats['forced']} "
+            "unconverged step(s) taken")
     cv = np.array(curve, float)
-    ip = int(np.argmax(np.abs(cv[:, 1])))
+    if method == "cdm" and not load_ctrl and np.isfinite(best):
+        # the peak: the largest load of the converged points
+        okp = np.ones(len(cv), bool)
+        for xb in bad:
+            okp &= ~np.isclose(cv[:, 0], xb, rtol=1e-12, atol=0.0)
+        ip = int(np.flatnonzero(okp)[np.argmax(np.abs(cv[okp, 1]))])
+    else:
+        ip = int(np.argmax(np.abs(cv[:, 1])))
     nodes_u = lambda u: np.stack([u[model.dof[:, c]] for c in range(model.dof.shape[1])], axis=1)  # noqa: E731
     out = dict(solver="scikit-fem", curve=cv, x_fpf=x_fpf, fpf_ply=fpf_pt[0] if dim == 2 else -1,
                fpf_elem=fpf_pt[2], fpf_mode=fpf_pt[1], peak=cv[ip], d_end=d4.reshape(M, npl, 4),
                d_peak=d_peak.reshape(M, npl, 4), u_peak=nodes_u(u_peak), u_end=nodes_u(u_end),
                P1=P1, U1=U1, events=np.array(events, float).reshape(-1, 4), converged=converged, bad=np.array(bad, float),
-               lc=Lc, notes=np.array(notes + [f"scikit-fem: {M} elements, {model.N} dofs, {time.time() - t0:.1f} s"]))
+               lc=Lc, big=big.reshape(M, npl, 4), snap=st.snap.reshape(M, npl, 4) if method == "cdm" else
+               np.zeros((M, npl, 4), bool), stats=np.array([stats["iterations"], stats["cutbacks"], stats["forced"]]),
+               notes=np.array(notes + [f"scikit-fem: {M} elements, {model.N} dofs, {time.time() - t0:.1f} s"]))
     np.savez(job["out"], **out)
     log(f"scikit-fem done in {time.time() - t0:.1f} s: peak load {cv[ip, 1]:.6g}")
 

@@ -16,12 +16,21 @@ docs/research_composite_damage.md. Units: MPa, mm, N/mm (fracture energies N/mm 
     ply discount: a failed mode sets its damage to D_MAX at once (fibre failure: the whole ply; matrix failure: the
     transverse and shear stiffness);
     continuum damage (Matzenmiller-Lubliner-Taylor stiffness, Lapczyk-Hurtado / Abaqus evolution): four damage
-    variables d_ft, d_fc, d_mt, d_mc, each with linear softening in its equivalent displacement, regularised by the
-    characteristic element length L_c (crack band): the energy dissipated per unit volume of a mode is G_c / L_c.
+    variables d_ft, d_fc, d_mt, d_mc, each softening in its equivalent displacement - linearly (Abaqus) or
+    exponentially (Maimi, Camanho, Mayugo & Davila, NASA/TM-2006-214282 eq. 33: d = 1 - exp(A (1 - r)) / r,
+    r = delta / delta0) - regularised by the characteristic element length L_c (crack band): the energy
+    dissipated per unit volume of a mode is G_c / L_c with either law (the exponential law's A from the same
+    energy: A = 2 delta0 / (delta_f - delta0), TM eq. 38 in equivalent-displacement form; its initial softening
+    slope is twice the linear law's).
   The damaged compliance (MLT) of a ply:
     S = [[1 / ((1-df) E1), -nu21 / E2, 0], [-nu12 / E1, 1 / ((1-dm) E2), 0], [0, 0, 1 / ((1-ds) G12)]]
   with df = d_ft or d_fc (sign of sigma_hat11), dm = d_mt or d_mc (sign of sigma_hat22),
   ds = 1 - (1-d_ft)(1-d_fc)(1-d_mt)(1-d_mc).
+* Residual thermal stress (curing): a temperature change dT with the ply's expansion coefficients a1, a2 gives the
+  free thermal strain (a1 dT, a2 dT, 0) in the ply axes; every stress, criterion and damage law works on the
+  mechanical strain (total minus thermal; Camanho, Maimi & Davila 2007 eq. 14: eps = H : sigma + alpha dT).
+  The temperature change is applied first with no load (the laminate free), then the load grows: the ply stresses
+  are then affine in the load factor - the first failure along that path comes from affine_events().
 """
 from __future__ import annotations
 
@@ -56,7 +65,15 @@ def ply_props(o, dmg=None) -> dict:
         p[k] = float(d.get(k, 0) or 0)
     p["p_pl_t"] = float(d.get("p_pl_t", 0) or 0) or PUCK_CFRP["p_pl_t"]
     p["p_pl_c"] = float(d.get("p_pl_c", 0) or 0) or PUCK_CFRP["p_pl_c"]
+    # thermal expansion of the ply (settings in 1e-6 / degC; here 1 / degC), a3 = a2 (transversely isotropic)
+    p["a1"] = float(d.get("cte1", 0) or 0) * 1e-6
+    p["a2"] = float(d.get("cte2", 0) or 0) * 1e-6
     return p
+
+
+def thermal_strain(p, dT) -> np.ndarray:
+    """Free thermal strain of a ply in its axes (e11, e22, g12) for the temperature change dT (degC)."""
+    return np.array([p.get("a1", 0.0) * dT, p.get("a2", 0.0) * dT, 0.0])
 
 
 def has_strengths(p) -> bool:
@@ -201,6 +218,86 @@ def factors(s, p, criterion):
     return out
 
 
+_COMP = np.array([0, 0, 1, 1])                  # the stress component whose sign decides each mode (ft fc mt mc)
+_POS = np.array([True, False, True, False])     # the mode needs that component >= 0 (else < 0)
+
+
+def affine_events(sa, sb, p, criterion, x0=0.0, x_cap=1e12, iters=200):
+    """(n, 4) smallest load factor x >= x0 at which each mode (ft, fc, mt, mc) of each point fails when its effective
+    stress follows the affine path s(x) = sa + x sb (sa: the residual thermal stress, sb: the stress per unit load);
+    inf when the mode does not fail before x_cap. Each mode is active on one interval of x (the sign of s11 or s22,
+    linear in x); on it the mode's exposure 1 / lambda (lambda = factors()) is of degree 1 in the stress and convex
+    (a norm plus a linear term for Hashin's modes, Puck's A / B / C), so along the path the stress leaves the mode's
+    envelope at most once: bracketed by doubling, then bisection to the last bit. sa = 0 gives 1 / exposure(sb)."""
+    sa, sb = np.asarray(sa, float), np.asarray(sb, float)
+    n = len(sa)
+    A_, B_ = sa[:, _COMP], sb[:, _COMP]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        xz = np.where(B_ != 0, -A_ / np.where(B_ != 0, B_, 1.0), np.nan)       # the sign changes at xz
+    up = B_ > 0
+    lo = np.full((n, 4), float(x0))
+    hi = np.full((n, 4), float(x_cap))
+    # positive modes: active for x >= xz when B > 0, x <= xz when B < 0; negative modes the other way round
+    rising = np.where(_POS, up, B_ < 0)
+    falling = np.where(_POS, B_ < 0, up)
+    lo = np.where(rising, np.maximum(lo, xz), lo)
+    hi = np.where(falling, np.minimum(hi, xz), hi)
+    still = B_ == 0
+    lo = np.where(still & np.where(_POS, A_ < 0, A_ >= 0), np.inf, lo)
+    valid = lo < hi
+
+    def expo(x):
+        """(n, 4) exposure of mode m at s(x[:, m]) (0 where the mode is not active there)."""
+        out = np.zeros((n, 4))
+        for m in range(4):
+            xm = np.where(np.isfinite(x[:, m]), x[:, m], 0.0)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                f = factors(sa + xm[:, None] * sb, p, criterion)[:, m]
+                out[:, m] = np.where(np.isfinite(f) & (f > 0), 1.0 / np.where(f > 0, f, 1.0), 0.0)
+        return out
+    lo_f = np.where(valid, lo, 0.0)
+    hi_f = np.where(valid, hi, 1.0)
+    eps = np.maximum(np.abs(lo_f), 1.0) * 1e-13
+    # evaluation points strictly inside the active interval (at its ends the mode may just be switching on or off);
+    # the start itself where the interval begins at x0 and the mode is already active there
+    start_in = np.where(lo_f > x0, lo_f + eps, lo_f)
+    res = np.full((n, 4), np.inf)
+    e0 = expo(start_in)
+    now = valid & (e0 >= 1.0)
+    res[now] = lo_f[now]
+    todo = valid & ~now
+    # bracket [a, b]: a first guess from the growth of the exposure over one unit of x (a convex function lies below
+    # that secant inside it, so the guess does not pass the crossing), doubled until the mode fails or its interval
+    # ends without a failure
+    rate = expo(np.minimum(start_in + 1.0, hi_f - eps)) - e0
+    step = np.where(todo & (rate > 0), (1.0 - e0) / np.where(rate > 0, rate, 1.0), 1.0)
+    step = np.maximum(step, eps)
+    a = start_in.copy()
+    b = np.full((n, 4), np.inf)
+    found = np.zeros((n, 4), bool)
+    for _ in range(iters):
+        if not todo.any():
+            break
+        tryx = np.minimum(a + step, hi_f - eps)
+        e = expo(np.where(todo, tryx, start_in))
+        hit = todo & (e >= 1.0)
+        end = todo & ~hit & (tryx >= hi_f - eps)
+        b = np.where(hit, tryx, b)
+        found |= hit
+        todo = todo & ~hit & ~end
+        a = np.where(todo, tryx, a)
+        step = np.where(todo, 2.0 * step, step)
+    for _ in range(iters):
+        mid = np.where(found, 0.5 * (a + b), start_in)
+        e = expo(mid)
+        f_ = found & (e >= 1.0)
+        b = np.where(f_, mid, b)
+        a = np.where(found & ~f_, mid, a)
+        if not np.any(found & (b - a > 1e-15 * np.maximum(np.abs(b), 1e-300))):
+            break
+    return np.where(found, b, res)
+
+
 def discount(d4, mode):
     """Ply discount (research 9, NASA TP-1999-209107): fibre failure degrades E11 (and with it nu12, and G12 through
     d_s), matrix failure E22 (and nu12, G12) - each to D_MAX at once and for good, in tension and compression alike.
@@ -257,26 +354,41 @@ class CDMState:
         return c
 
 
-def crack_band_r(p, Lc) -> np.ndarray:
-    """(n, 4) strength factors of the crack band model: a mode whose element is larger than 2 E G / X^2 (it would snap
-    back) starts at the lowered strength sqrt(2 E G / Lc) (research 10, NASA TM-2006-214282 eqs. 40-41); 1 otherwise."""
+def snap_limit(p) -> np.ndarray:
+    """(4,) largest characteristic length 2 E G / X^2 of each mode (ft, fc, mt, mc) without a snap-back (research 10,
+    NASA TM-2006-214282 eq. 40); E = E1 for the fibre modes, E2 for the matrix modes."""
     E = np.array([p["E1"], p["E1"], p["E2"], p["E2"]])
     X = np.array([p["Xt"], p["Xc"], p["Yt"], p["Yc"]])
     G = np.array([p["Gft"], p["Gfc"], p["Gmt"], p["Gmc"]])
-    Lc = np.atleast_1d(np.asarray(Lc, float))
     with np.errstate(divide="ignore", invalid="ignore"):
-        r = np.sqrt(2 * E * G / (Lc[:, None] * X ** 2))
+        return np.nan_to_num(2 * E * G / X ** 2, nan=np.inf)
+
+
+def crack_band_r(p, Lc, keep=False) -> np.ndarray:
+    """(n, 4) strength factors of the crack band model: a mode whose element is larger than 2 E G / X^2 (it would snap
+    back) starts at the lowered strength sqrt(2 E G / Lc) (research 10, NASA TM-2006-214282 eqs. 40-41); 1 otherwise.
+    keep: the strength is kept everywhere (1) - such an element then drops at once when its full strength is reached
+    (cdm_update's snap-back rule: it dissipates more than G per unit crack area)."""
+    Lc = np.atleast_1d(np.asarray(Lc, float))
+    if keep:
+        return np.ones((len(Lc), 4))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        r = np.sqrt(snap_limit(p)[None, :] / Lc[:, None])
     return np.minimum(np.nan_to_num(r, nan=1.0, posinf=1.0), 1.0)
 
 
-def cdm_update(state, e, p, Lc, commit=False):
-    """Mode damages (n, 4) for the ply strains e (n, 3) after the history in `state` (changed only with commit).
+def cdm_update(state, e, p, Lc, commit=False, law="linear"):
+    """Mode damages (n, 4) for the ply strains e (n, 3) after the history in `state` (changed only with commit);
+    e = the MECHANICAL strains (total minus the free thermal strain).
     Initiation: Hashin's index of the effective stress reaches 1; delta0 and sigma0 are the equivalent displacement
     and stress ON the initiation surface for the current strain direction (the current values times the mode's load
-    factor - 1 / sqrt(F) for the quadratic modes), delta_f = 2 G_c / sigma0; then
-        d = delta_f (delta - delta0) / (delta (delta_f - delta0)),  never decreasing  (research 2).
+    factor - 1 / sqrt(F) for the quadratic modes), delta_f = 2 G_c / sigma0; then, never decreasing,
+      law "linear" (Abaqus, research 2):  d = delta_f (delta - delta0) / (delta (delta_f - delta0));
+      law "exponential" (Maimi et al., NASA/TM-2006-214282 eq. 33):  d = 1 - exp(A (1 - r)) / r,  r = delta / delta0,
+        A = 2 delta0 / (delta_f - delta0) - the same energy G_c per unit crack area as the linear law (TM eq. 38:
+        A = 2 l* X^2 / (2 E G - l* X^2) for one stress component, with delta0 = l* X / E, delta_f = 2 G / X).
     A mode whose delta_f would not exceed delta0 (element too large for the fracture energy: snap-back) is set to
-    D_MAX at once and flagged in state.snap."""
+    D_MAX at once and flagged in state.snap (with either law: A -> infinity, TM eq. 41)."""
     e = np.asarray(e, float)
     s = e @ Q0(p).T
     lam = hashin_factor(s, p) * state.r               # crack band: initiation at the lowered strength
@@ -291,9 +403,15 @@ def cdm_update(state, e, p, Lc, commit=False):
     snap = np.where(new0, dfn <= d0 * (1 + 1e-9), state.snap)
     dfn = np.where(new0 & snap, d0, dfn)
     on = d0 > 0
-    with np.errstate(divide="ignore", invalid="ignore"):
-        dn = dfn * (dl - d0) / (np.maximum(dl, 1e-300) * np.maximum(dfn - d0, 1e-300))
-    dn = np.where(on & (dl > d0), np.where(snap | (dl >= dfn), D_MAX, dn), 0.0)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        if law == "exponential":
+            r = dl / np.maximum(d0, 1e-300)
+            A = 2.0 * d0 / np.maximum(dfn - d0, 1e-300)
+            dn = 1.0 - np.exp(-A * (r - 1.0)) / np.maximum(r, 1e-300)
+            dn = np.where(on & (dl > d0), np.where(snap, D_MAX, dn), 0.0)
+        else:
+            dn = dfn * (dl - d0) / (np.maximum(dl, 1e-300) * np.maximum(dfn - d0, 1e-300))
+            dn = np.where(on & (dl > d0), np.where(snap | (dl >= dfn), D_MAX, dn), 0.0)
     d = np.clip(np.maximum(state.d, dn), 0.0, D_MAX)
     # a point whose fibres have failed completely is removed (Abaqus/Explicit's rule, research 2: failure when a fibre
     # mode reaches d_max): all its modes at D_MAX - otherwise the effective transverse stress of a ply with no fibre
@@ -335,18 +453,23 @@ def ply_Q(p, d4, s_hat) -> np.ndarray:
 # ------------------------------------------------------------------------------------------ laminate analyses
 class Laminate:
     """A flat layup under uniform in-plane load: classical lamination theory for the membrane part (the curvatures
-    held at zero, exact for symmetric laminates). plies = [(thickness mm, angle deg)], first ply at the bottom."""
+    held at zero, exact for symmetric laminates). plies = [(thickness mm, angle deg)], first ply at the bottom.
+    dT: a temperature change applied first with no load (residual thermal stress; the ply expansion a1, a2 in p)."""
 
-    def __init__(self, p, plies):
+    def __init__(self, p, plies, dT=0.0):
         self.p = p
         self.plies = [(float(t), float(a)) for t, a in plies]
         self.h = sum(t for t, _a in self.plies)
         self.T = np.array([T_strain(a) for _t, a in self.plies])        # (n, 3, 3)
         self.t = np.array([t for t, _a in self.plies])
         self.Q = Q0(p)
+        self.eth = thermal_strain(p, float(dT or 0.0))                  # (3,) ply axes, the same in every ply
+        self.thermal = bool(np.any(self.eth))
 
-    def ply_strains(self, e0):
-        return np.einsum("kij,j->ki", self.T, np.asarray(e0, float))
+    def ply_strains(self, e0, thermal=True):
+        """Ply strains in the ply axes for the mid-plane strain e0: mechanical (total minus thermal) by default."""
+        e = np.einsum("kij,j->ki", self.T, np.asarray(e0, float))
+        return e - self.eth if thermal else e
 
     def A(self, d4=None, e0=None):
         """Membrane stiffness (N/mm). With mode damages d4 (n, 4) the active damage of each ply follows the sign of
@@ -357,6 +480,20 @@ class Laminate:
         Qd = ply_Q(self.p, d4, sh)
         return np.einsum("k,kji,kjl,klm->im", self.t, self.T, Qd, self.T)
 
+    def Nth(self, d4=None, e0=None):
+        """Thermal resultant sum_k t_k T_k^T Q_k eth (N/mm): the resultant is A e0 - Nth (zero without dT)."""
+        if not self.thermal:
+            return np.zeros(3)
+        if d4 is None:
+            Qd = np.broadcast_to(self.Q, (len(self.t), 3, 3))
+        else:
+            Qd = ply_Q(self.p, d4, self.ply_strains(np.zeros(3) if e0 is None else e0) @ self.Q.T)
+        return np.einsum("k,kji,kjl,l->i", self.t, self.T, Qd, self.eth)
+
+    def resultant(self, e0, d4=None):
+        """In-plane resultant (N/mm) at the mid-plane strain e0: A e0 - Nth."""
+        return self.A(d4, e0) @ np.asarray(e0, float) - self.Nth(d4, e0)
+
     def ply_stresses(self, e0, d4=None):
         e = self.ply_strains(e0)
         sh = e @ self.Q.T
@@ -366,8 +503,9 @@ class Laminate:
 
     def discount_path(self, N, criterion="hashin", tol=1e-9, collapse=1e3, max_events=500):
         """Ply-discount progressive failure under the resultants N (3,) N/mm grown in proportion. Exact: between two
-        failures the response is linear, so each failure load is found from the criterion's load factor. Every
-        mode that the redistributed load brings to failure at the same load fails there too (a cascade).
+        failures the response is linear (affine with a residual thermal stress), so each failure load is found from
+        the criterion's load factor (affine_events with dT). Every mode that the redistributed load brings to failure
+        at the same load fails there too (a cascade).
         Returns (events [(load factor, ply, mode, mid-plane strain (3,) at that load before the failure)],
         first-ply failure factor, last-ply (ultimate) factor, final damage). Ultimate = the largest load factor
         reached: after it the laminate cannot carry the load (its compliance under N grew more than `collapse`
@@ -378,55 +516,78 @@ class Laminate:
         e_ref = np.linalg.solve(self.A(), N)
         lam, events = 0.0, []
         for _ in range(max_events):
-            e1 = np.linalg.solve(self.A(d4), N)              # discounted plies: the sign does not matter
+            A = self.A(d4)                                    # discounted plies: the sign does not matter
+            e1 = np.linalg.solve(A, N)
             if np.linalg.norm(e1) > collapse * np.linalg.norm(e_ref):
                 break
-            f = factors(self.ply_strains(e1) @ self.Q.T, self.p, criterion)
+            if self.thermal:
+                eT = np.linalg.solve(A, self.Nth(d4))         # the free laminate at dT with this damage
+                f = affine_events(self.ply_strains(eT) @ self.Q.T, self.ply_strains(e1, False) @ self.Q.T, self.p,
+                                  criterion, x0=lam)
+            else:
+                eT = np.zeros(3)
+                f = factors(self.ply_strains(e1) @ self.Q.T, self.p, criterion)
             f = np.where(discount_open(d4), f, np.inf)
             if not np.isfinite(f).any():
                 break
             k, m = np.unravel_index(int(np.argmin(f)), f.shape)
             lam = max(lam, float(f[k, m]))
-            events.append((lam, int(k), int(m), (lam * e1).tolist()))
-            hit = (f <= lam * (1 + tol))
+            events.append((lam, int(k), int(m), (eT + lam * e1).tolist()))
+            hit = (f <= lam * (1 + tol)) if lam > 0 else (f <= tol)
             discount(d4, hit)
         if not events:
             return events, float("inf"), float("inf"), d4
         return events, events[0][0], max(e[0] for e in events), d4
 
-    def cdm_path(self, N, Lc, ctrl=None, x_max=3.0, steps=300, tol=1e-9, maxit=500):
+    def cdm_path(self, N, Lc, ctrl=None, x_max=3.0, steps=300, tol=1e-9, maxit=500, law="linear", keep=False):
         """Continuum damage. Load control (ctrl None): N grown as x N, x from 0 to x_max times the first-ply load, up
         to the last load with equilibrium (the peak, within one step). Strain control (ctrl = 0, 1, 2): that mid-plane
-        strain prescribed, 0 .. x_max, the other two resultants zero. Returns rows (x, N (3,), e0 (3,), d4 (n, 4),
+        strain prescribed, 0 .. x_max from the free thermal state, the other two resultants zero. With dT the
+        temperature change comes first (no load). Returns rows (x, N (3,), e0 - e0_thermal (3,), d4 (n, 4),
         converged) and the damage state."""
         with np.errstate(all="ignore"):
-            return self._cdm_path(N, Lc, ctrl, x_max, steps, tol, maxit)
+            return self._cdm_path(N, Lc, ctrl, x_max, steps, tol, maxit, law, keep)
 
-    def _cdm_path(self, N, Lc, ctrl, x_max, steps, tol, maxit):
+    def _cdm_path(self, N, Lc, ctrl, x_max, steps, tol, maxit, law="linear", keep=False):
         N = np.asarray(N, float)
         n = len(self.t)
-        st = CDMState(n, crack_band_r(self.p, np.full(n, Lc)))
+        st = CDMState(n, crack_band_r(self.p, np.full(n, Lc), keep))
         rows = []
+        eT = np.zeros(3)
+        if self.thermal:                                     # the free laminate at dT (secant iterations)
+            for _ in range(maxit):
+                d4 = cdm_update(st, self.ply_strains(eT), self.p, Lc, law=law)
+                e1 = np.linalg.solve(self.A(d4, eT), self.Nth(d4, eT))
+                done = np.linalg.norm(e1 - eT) <= tol * max(np.linalg.norm(e1), 1e-30)
+                eT = e1
+                if done:
+                    break
+            cdm_update(st, self.ply_strains(eT), self.p, Lc, commit=True, law=law)
         if ctrl is None:
             e1 = np.linalg.solve(self.A(), N)
-            lam0 = float(np.min(hashin_factor(self.ply_strains(e1) @ self.Q.T, self.p)))
+            if self.thermal:
+                lam0 = float(np.min(affine_events(self.ply_strains(eT) @ self.Q.T,
+                                                  self.ply_strains(e1, False) @ self.Q.T, self.p, "hashin")))
+            else:
+                lam0 = float(np.min(hashin_factor(self.ply_strains(e1) @ self.Q.T, self.p)))
             grid = lam0 * np.linspace(0.0, x_max, steps + 1)[1:]
         else:
             grid = np.linspace(0.0, x_max, steps + 1)[1:]
-        e0 = np.zeros(3)
+        e0 = eT.copy()
         for x in grid:
             ok = False
-            e_try = e0 * (x / max(rows[-1][0], 1e-300)) if rows else e0
+            e_try = eT + (e0 - eT) * (x / max(rows[-1][0], 1e-300)) if rows else e0
             for _ in range(maxit):
-                d4 = cdm_update(st, self.ply_strains(e_try), self.p, Lc)
+                d4 = cdm_update(st, self.ply_strains(e_try), self.p, Lc, law=law)
                 A = self.A(d4, e_try)
+                Nt = self.Nth(d4, e_try)
                 if ctrl is None:
-                    e1 = np.linalg.solve(A, x * N)
+                    e1 = np.linalg.solve(A, x * N + Nt)
                 else:
                     fr = [i for i in range(3) if i != ctrl]
                     e1 = np.zeros(3)
-                    e1[ctrl] = x
-                    e1[fr] = np.linalg.solve(A[np.ix_(fr, fr)], -A[fr, ctrl] * x)
+                    e1[ctrl] = eT[ctrl] + x
+                    e1[fr] = np.linalg.solve(A[np.ix_(fr, fr)], Nt[fr] - A[fr, ctrl] * e1[ctrl])
                 done = np.linalg.norm(e1 - e_try) <= tol * max(np.linalg.norm(e1), 1e-30)
                 e_try = e1
                 if done:
@@ -437,6 +598,6 @@ class Laminate:
             if not ok and ctrl is None:
                 break
             e0 = e_try
-            d4 = cdm_update(st, self.ply_strains(e0), self.p, Lc, commit=True)
-            rows.append((float(x), self.A(d4, e0) @ e0, e0.copy(), d4.copy(), ok))
+            d4 = cdm_update(st, self.ply_strains(e0), self.p, Lc, commit=True, law=law)
+            rows.append((float(x), self.resultant(e0, d4), e0 - eT, d4.copy(), ok))
         return rows, st

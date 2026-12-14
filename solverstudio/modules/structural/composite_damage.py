@@ -6,9 +6,16 @@ st.damage holds the settings (DEFAULTS below):
   method     "discount"  ply discount: a ply mode that fails loses its stiffness at once (fibre failure: the whole
                          ply; matrix failure: transverse and shear stiffness);
              "cdm"       continuum damage: Matzenmiller-Lubliner-Taylor stiffness with four damage variables, each
-                         softening linearly after Hashin initiation (Lapczyk-Hurtado / Abaqus), the fracture
-                         energies Gft, Gfc, Gmt, Gmc (N/mm) regularised by the element's characteristic length
-                         (lc > 0: that length in mm; 0: the cube root of the element volume);
+                         softening after Hashin initiation, the fracture energies Gft, Gfc, Gmt, Gmc (N/mm)
+                         regularised by the element's characteristic length (lc > 0: that length in mm; 0: the cube
+                         root of the element volume);
+  softening  "linear" (Lapczyk-Hurtado / Abaqus) | "exponential" (Maimi et al., NASA/TM-2006-214282: the same
+             energy, twice the initial softening slope) - continuum damage;
+  crack_band "lower" an element larger than 2 E G / X^2 starts at the lowered strength sqrt(2 E G / Lc) (energy
+             kept, TM eq. 41) | "keep" it keeps its strength and fails at once when that is reached (initiation
+             kept, more energy dissipated - for coarse elements away from the damage);
+  dT, cte1, cte2  residual thermal stress (curing): the temperature change dT (degC) applied first with no load,
+             the ply's expansion coefficients along / across the fibre in 1e-6 / degC (cte3 = cte2);
   criterion  "hashin" | "puck" (initiation; continuum damage always uses Hashin's modes);
   control    "load"      the study's loads times a load factor (up to the ultimate load: the peak);
              "disp"      the faces of the (one) Force load move along its axis direction, 0 .. x_max mm (the
@@ -24,8 +31,11 @@ Solvers (two independent implementations of the same equations, each assembling 
   scikit-fem (cd_skfem.py; the ply law from clt.py, shared with the exact CLT reference) and FEniCSx (cd_fenicsx.py,
   DOLFINx of the Windows solver pack, its own ply law, Bond-matrix rotation, UFL stiffness form).
 Every damage point is one element (in 2-D membrane jobs one element and ply); its damage is evaluated from the strain
-at the element centroid. Limits: plane-stress ply criteria (no through-thickness stress in the criteria), no
-delamination, small strains, implicit secant iterations (no viscous regularisation).
+at the element centroid. Equilibrium: secant iterations (Anderson-accelerated); under a driven displacement / strain
+a step that does not converge is halved (from the last converged state) up to 6 times, the ultimate load is the
+largest load of the converged points. Limits: plane-stress ply criteria (no through-thickness stress in the
+criteria), no delamination, small strains, quasi-static (no viscous regularisation, no dynamics after an unstable
+failure: the curve past it is marked approximate).
 """
 from __future__ import annotations
 
@@ -38,9 +48,14 @@ import numpy as np
 SOLVERS = ("scikit-fem", "FEniCSx")
 DEFAULTS = {"method": "discount", "criterion": "hashin", "control": "load", "x_max": 0.0, "steps": 50, "lc": 0.0,
             "alpha": 0.0, "ST": 0.0, "Gft": 0.0, "Gfc": 0.0, "Gmt": 0.0, "Gmc": 0.0, "p_pl_t": 0.0, "p_pl_c": 0.0,
-            "N": [100.0, 0.0, 0.0], "coupon_ctrl": None, "batch": 0.01}
+            "N": [100.0, 0.0, 0.0], "coupon_ctrl": None, "batch": 0.01, "softening": "linear",
+            "crack_band": "lower", "dT": 0.0, "cte1": 0.0, "cte2": 0.0}
 METHODS = {"discount": "Ply discount (instant stiffness loss)",
            "cdm": "Continuum damage (energy-based softening, mesh-regularised)"}
+SOFTENING = {"linear": "Linear (Lapczyk-Hurtado / Abaqus)",
+             "exponential": "Exponential (Maimí et al.: same energy, twice the initial slope)"}
+CRACK_BAND = {"lower": "Lower its strength to √(2EG/Lc) (energy kept)",
+              "keep": "Keep its strength, fail at once (initiation kept)"}
 CRITERIA = {"hashin": "Hashin (fibre / matrix, tension / compression)", "puck": "Puck (fibre fracture, IFF A / B / C)"}
 CONTROLS = {"load": "Load control: the study's loads x a load factor",
             "disp": "Displacement control: the Force load's faces move along its axis",
@@ -100,6 +115,17 @@ def issues(st, mesh=None) -> list:
                        "discount).")
         if any(float(c[k] or 0) <= 0 for k in ("Gft", "Gfc", "Gmt", "Gmc")):
             out.append("Continuum damage needs the four fracture energies Gft, Gfc, Gmt, Gmc (N/mm = kJ/m²).")
+        if c["softening"] not in SOFTENING:
+            out.append("Softening after initiation: linear or exponential.")
+        if c["crack_band"] not in CRACK_BAND:
+            out.append("Elements larger than the crack band: lower their strength or keep it.")
+    try:
+        dT, a1, a2 = (float(c[k] or 0) for k in ("dT", "cte1", "cte2"))
+    except (TypeError, ValueError):
+        dT, a1, a2 = 1.0, 0.0, 0.0
+    if dT != 0 and a1 == 0 and a2 == 0:
+        out.append("Residual thermal stress: give the ply's thermal expansion along and across the fibre "
+                   "(1e-6 / °C), or set the temperature change to 0.")
     if c["control"] not in CONTROLS:
         out.append("Loading: load, displacement or laminate coupon control.")
     if getattr(st, "element", "tet") == "hex":
@@ -237,8 +263,15 @@ def job_for(st, mesh, workdir):
     job = {"dim": 3, "mat": p, "method": c["method"], "criterion": c["criterion"] if c["method"] == "discount"
            else "hashin", "lc": float(c["lc"] or 0), "fix": fix, "loads": loads, "control": ctl, "probe": probe,
            "x_max": x_max, "steps": int(c["steps"]), "batch": float(c["batch"]) if c["control"] != "coupon" else 1e-6}
-    arrays = {"X": mesh.nodes, "cells": mesh.tets, "R": material_axes(st, mesh)}
-    return job, arrays
+    job.update(thermal_job(c))
+    return job, {"X": mesh.nodes, "cells": mesh.tets, "R": material_axes(st, mesh)}
+
+
+def thermal_job(c) -> dict:
+    """The job keys of the softening law, the crack band choice and the residual thermal stress (both solvers)."""
+    a1, a2 = float(c.get("cte1", 0) or 0) * 1e-6, float(c.get("cte2", 0) or 0) * 1e-6
+    return {"softening": c.get("softening", "linear") or "linear", "crack_band": c.get("crack_band", "lower") or
+            "lower", "dT": float(c.get("dT", 0) or 0), "cte": [a1, a2, a2]}
 
 
 def run_job(name, job, arrays, workdir, log=None):
@@ -314,11 +347,15 @@ def run(name, study, mesh, workdir, log=None):
     if len(bad) and np.any(np.abs(bad) <= abs(x_pk) * (1 + 1e-12)):
         # an increment up to the ultimate load did not converge: the ultimate is not a solution (verdict: unconverged)
         r.coupling = {"converged": False, "message": f"{int((np.abs(bad) <= abs(x_pk)).sum())} increment(s) up to "
-                      "the ultimate load did not converge (secant iterations)"}
+                      "the ultimate load did not converge (secant iterations, even at 1/64 of a step)"}
         r.notes.append(r.coupling["message"] + ".")
     elif len(bad):
-        r.notes.append(f"{len(bad)} increment(s) after the ultimate load did not converge (secant iterations): the "
-                       "curve past the peak is approximate there; the first-ply and ultimate values are not affected.")
+        r.notes.append(f"{len(bad)} increment(s) after the ultimate load did not converge even at 1/64 of a step "
+                       "(the equilibrium path turns back: an unstable failure): the curve past the peak is approximate "
+                       "there; the first-ply and ultimate values come from converged points.")
+    if "stats" in z and len(np.asarray(z["stats"])) == 3 and int(np.asarray(z["stats"])[0]):
+        it, cut, forced = (int(x) for x in np.asarray(z["stats"]))
+        r.notes.append(f"{it} secant iterations, {cut} step halving(s), {forced} unconverged step(s) taken.")
     r.seconds = time.time() - t0
     return r
 
@@ -364,6 +401,8 @@ def summary(st) -> str:
     c = settings(st)
     bits = [METHODS.get(c["method"], c["method"]).split(" (")[0],
             "Hashin" if c["method"] == "cdm" else CRITERIA.get(c["criterion"], "").split(" (")[0],
+            f"{c['softening']} softening" if c["method"] == "cdm" else "",
             {"load": "load control", "disp": f"displacement control to {c['x_max']:g} mm",
-             "coupon": "laminate coupon N = (" + ", ".join(f"{x:g}" for x in c["N"]) + ") N/mm"}.get(c["control"], "")]
+             "coupon": "laminate coupon N = (" + ", ".join(f"{x:g}" for x in c["N"]) + ") N/mm"}.get(c["control"], ""),
+            f"cured with ΔT {float(c['dT'] or 0):g} °C" if float(c["dT"] or 0) else ""]
     return "Damage: " + ", ".join(b for b in bits if b)
