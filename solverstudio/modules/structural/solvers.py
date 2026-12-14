@@ -389,10 +389,16 @@ def verdict(study, results):
     within = worst <= tol
     if study.type in KEY_TOL:                # every output against its own tolerance (key_tol)
         within = all(sp <= key_tol(study.type, k) for k, v, sp in rows if sp is not None)
-    if len(results) < 2:
+    compared = [sp for _k, _v, sp in rows if sp is not None]
+    lone = [k for k, v, sp in rows if sp is None and any(x is not None for x in v)]
+    if len(results) < 2 or not compared:
+        # nothing that two solvers both gave (found 2026-12-13: two solvers with no common output were "verified")
         status = "single"
-    elif within:
-        status = "verified"
-    else:
+    elif not within:
         status = "disagree"
+    elif lone:
+        # some outputs came from one solver only (e.g. a mode one eigen solver did not find): not all cross-checked
+        status = "partial"
+    else:
+        status = "verified"
     return status, list(outs), rows, worst

@@ -96,6 +96,11 @@ def check(study, geometry, workdir, base_size, solver=None, levels=3, ratio=1.5,
     if solver not in names:
         raise RuntimeError(f"{solver} cannot run this study.")
     say = log or (lambda s: None)
+    if st.type == "static" and st.crack and (st.crack or {}).get("model") != "embedded":
+        # a crack's K / J need the run's own crack mesh (front refinement, the crack surface): these meshes would
+        # not have them and the check would judge the displacement alone (found 2026-12-13)
+        raise RuntimeError("The mesh convergence check does not cover crack studies: refine the crack front instead "
+                           "(Crack > J-integral radius / front element size) and compare K between runs.")
     if (st.ortho or {}).get("layup"):
         # laminate: every mesh is cut at the ply interfaces (the picking tessellation gives the part's extent)
         from . import laminate
@@ -121,8 +126,12 @@ def check(study, geometry, workdir, base_size, solver=None, levels=3, ratio=1.5,
         say(f"  {m.summary()}; solving with {solver} ...")
         r = solvers.run(solver, st, m, os.path.join(wd, solver.replace(" ", "_")))
         o = dict(sm.key_outputs(st, r))
-        if st.type == "static" and r.disp is not None and not st.ortho and not st.temp_field:
-            o["max von Mises stress (MPa)"] = float(np.max(stress.study_stress(st, m, r.disp)[0]))
+        if st.type in ("static", "fatigue") and r.disp is not None and not st.ortho and not st.temp_field:
+            vm_ = stress.study_stress(st, m, r.disp)[0]
+            o["max von Mises stress (MPa)"] = float(np.max(vm_))
+            if st.type == "fatigue":                     # (key_outputs needs the stress: as the run's _run_done)
+                r.vm = vm_
+                o = dict(sm.key_outputs(st, r), **o)
         outs.append(o)
         cells.append(ncell)
         nodes.append(len(m.nodes))
@@ -146,6 +155,8 @@ def summary(res, tol=0.02):
 
     A sequence that is flagged (oscillating / not converging) carries the conservative band 3 x the last change, so
     a result that merely wobbles in the 4th digit still counts as converged, while one that keeps moving does not."""
+    if not res["rows"]:                     # nothing comparable on all three meshes: no claim (found 2026-12-13)
+        return "check", "No result was available on all three meshes - the convergence could not be judged."
     worst = max((r["gci"] for _, _, r in res["rows"]), default=0.0)
     bad = [(k, r) for k, _, r in res["rows"] if r["gci"] > tol]
     if not bad:

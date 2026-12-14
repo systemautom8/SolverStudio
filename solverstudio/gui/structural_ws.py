@@ -3358,6 +3358,15 @@ class StructuralWorkspace(QMainWindow):
             if any(l.kind in sm.ELECTRIC_LOADS for l in st.loads):
                 issues.append("Joule heating (voltage / current loads) needs one material for all bodies: the "
                               "electrical conductivity is a study value, not a per-body material property.")
+        if st.ortho and any(c.get("type") == "contact" for c in (st.connections or [])):
+            # contact connections turn the study into a contact solve, which has no composite material - it would be
+            # solved isotropic and shown with composite values (found 2026-12-13)
+            issues.append("A composite (orthotropic) material cannot be combined with Contact connections: set the "
+                          "connections to Bonded or Free, or switch the composite off.")
+        if has_body_materials(st) and (st.type == "fatigue" or st.adaptive or (st.crack and st.type == "static")):
+            # the S-N curve, the adaptive error estimate and the crack's J / K use one material (found 2026-12-13)
+            issues.append("Fatigue, adaptive refinement and crack studies use one material for the whole part: "
+                          "apply one material to all bodies (right-click Parts > Apply Material to All Bodies).")
         if st.type == "thermal" and getattr(st, "phase_change", False) and st.element == "hex":
             issues.append("Melting (latent heat) is solved on tetrahedra only (Mesh > Element type).")
         if self.tess is not None:
@@ -3864,13 +3873,18 @@ class StructResultsPanel(QWidget):
         outer.addWidget(self._scroll)
         lay = QVBoxLayout(inner)
         status, names, rows, worst = ws.verdict
-        tol = solvers.tol_text(st.type)
+        # the tolerance of the study as it was solved (a Static study with contact connections runs as Contact)
+        tol = solvers.tol_text((getattr(ws, "_st_run", None) or st).type)
         txt = {"verified": f"VERIFIED by {len(names)} independent solvers (largest difference {worst * 100:.2g} %, "
                            f"tolerance {tol})",
                "disagree": f"UNVERIFIED: the solvers disagree by {worst * 100:.3g} % (tolerance {tol}). "
                            f"Do not use these numbers until the cause is found.",
-               "single": "NOT CROSS-CHECKED: only one solver is installed for this study type."}[status]
-        col = {"verified": "#1e7d32", "disagree": "#c62828", "single": "#b26a00"}[status]
+               "single": ("NOT CROSS-CHECKED: only one solver is installed for this study type." if len(names) < 2 else
+                          "NOT CROSS-CHECKED: the solvers gave no result in common to compare."),
+               "partial": f"PARTLY CROSS-CHECKED: the solvers agree where both gave a value (largest difference "
+                          f"{worst * 100:.2g} %, tolerance {tol}); some results came from one solver only (see the "
+                          "table)."}[status]
+        col = {"verified": "#1e7d32", "disagree": "#c62828", "single": "#b26a00", "partial": "#b26a00"}[status]
         ban = QLabel(f"<b>{txt}</b>")
         ban.setWordWrap(True)
         ban.setStyleSheet(f"color:white;background:{col};padding:8px;border-radius:4px;")
@@ -4031,12 +4045,26 @@ class StructResultsPanel(QWidget):
             self.time.valueChanged.connect(self.redraw)
         self.hist = None
         if st.type == "dynamic" and r0 is not None and r0.hist_u is not None:
-            hu = np.asarray(r0.hist_u)
-            self.hist = HistoryPlot(r0.hist_t, [("X", hu[:, 0], "#c62828"), ("Y", hu[:, 1], "#2e7d32"),
-                                                ("Z", hu[:, 2], "#1565c0")])
+            def curves(r):
+                hu = np.asarray(r.hist_u)
+                return [("X", hu[:, 0], "#c62828"), ("Y", hu[:, 1], "#2e7d32"), ("Z", hu[:, 2], "#1565c0")]
+            self.hist = HistoryPlot(r0.hist_t, curves(r0))
             pn = ws.mesh.nodes[sm.dyn_probe_node(st, ws.mesh)]
-            f.addRow(QLabel(f"Displacement of the point ({pn[0]:.4g}, {pn[1]:.4g}, {pn[2]:.4g}) mm over time:"))
+            hl = QLabel()
+            f.addRow(hl)
             f.addRow(self.hist)
+
+            def follow(_i=None):
+                # the history of the solver shown in the 3-D view (found 2026-12-13: always the first solver's)
+                r = ws.results[self.solver.currentIndex()]
+                if r.hist_u is None:
+                    return
+                self.hist.t, self.hist.curves = np.asarray(r.hist_t, float), curves(r)
+                self.hist.update()
+                hl.setText(f"Displacement of the point ({pn[0]:.4g}, {pn[1]:.4g}, {pn[2]:.4g}) mm over time "
+                           f"({r.solver.split(' ')[0]}):")
+            follow()
+            self.solver.currentIndexChanged.connect(follow)
         self.resp = self.psd_plot = self.harm_lab = None
         if st.type == "harmonic" and r0 is not None and r0.harm:
             from ..modules.structural import harmonic as hm
@@ -4196,10 +4224,14 @@ class StructResultsPanel(QWidget):
                    line_width=1.5), "cap": None, "in_bounds": False}]
         umax = float(np.linalg.norm(fr[i], axis=1).max())
         el = float(np.linalg.norm(fr[0], axis=1).max()) if len(fr) > 1 else umax
+        # the first stored frame is the instant the load went on only when it is at t = 0 (CalculiX writes its first
+        # frame at its first time point; found 2026-12-13)
+        first = "when the load went on" if float(tt[0]) == 0.0 else f"at t = {float(tt[0]):.4g} h"
+        self._plot = None                                   # (probe / values need the simulation view)
         self.actual_lab.setText(
             f"<b>Computed by {r.solver}:</b> the part after {tt[i]:.4g} h under its loads at {st.creep_T:g} °C, at "
-            f"true scale (the dark outline is its shape before loading). Largest movement {umax:.4g} mm (when the "
-            f"load went on: {el:.4g} mm). Creep rate {st.creep_A:.3g} q<sup>{st.creep_n:g}</sup>"
+            f"true scale (the dark outline is its shape before loading). Largest movement {umax:.4g} mm ({first}: "
+            f"{el:.4g} mm). Creep rate {st.creep_A:.3g} q<sup>{st.creep_n:g}</sup>"
             + (f" t<sup>{st.creep_m:g}</sup>" if st.creep_m else "") + f" per hour, q in MPa ({st.creep_src or 'entered'}). "
             "Not modelled: the last (tertiary) creep stage and rupture, oxidation, large-rotation geometry.")
         ws.viewer.show_shapes(shapes, reset=reset)
@@ -4471,12 +4503,15 @@ class StructResultsPanel(QWidget):
             mat = ws.study.material
             if key == "vm":
                 Ct = None
-                if ws.study.ortho:
+                # the material as solved: a composite left over on a study type without it was not used
+                # (solvers.without_stale_ortho; found 2026-12-13 the stress here applied it anyway)
+                o_ = solvers.without_stale_ortho(getattr(ws, "_st_run", None) or ws.study).ortho
+                if o_:
                     from ..modules.structural.ortho import C_tensor
-                    Ct = C_tensor(ws.study.ortho)
-                if (ws.study.ortho or {}).get("layup"):
+                    Ct = C_tensor(o_)
+                if (o_ or {}).get("layup"):
                     from ..modules.structural import laminate      # ply by ply; larger value at an interface node
-                    vals = laminate.nodal_von_mises(m, u, ws.study.ortho)
+                    vals = laminate.nodal_von_mises(m, u, o_)
                 elif has_body_materials(ws.study) and not getattr(m, "is_hex", False):
                     # each body with its own material (a joint node takes the larger of its bodies' values)
                     vals, _sy = stress.study_stress(ws.study, m, u, temp=r.temp if ws.study.type == "thermal_stress"
@@ -4495,6 +4530,11 @@ class StructResultsPanel(QWidget):
             umax = np.abs(u).max() or 1.0
             sc = 1.0 if (ws.study.type == "nonlinear" and ws.study.nlgeom) else self.scale.value() / 100 * 0.08 * bb / umax
             grid.point_data["Displacement"] = u * sc
+        elif isinstance(key, tuple) and key[1] >= len(r.freqs if r.freqs is not None else (r.factors if r.factors
+                                                                                          is not None else [])):
+            # the list of modes comes from the first solver: this one found fewer (found 2026-12-13: IndexError)
+            vals = np.zeros(len(P))
+            label, unit = f"Mode {key[1] + 1}: not found by this solver", ""
         elif isinstance(key, tuple) and ws.study.type == "em_cavity":
             if r.modes is None or len(r.modes) <= key[1]:
                 vals = np.zeros(len(P))
@@ -4550,6 +4590,7 @@ class StructResultsPanel(QWidget):
             self.time_lab.setText(f"t = {tt[i]:.4g} h of {tt[-1]:.4g} h")
             if key == "creep_u":
                 vals = mags[i]
+                u = fr[i]                                 # (the displacement shown: the CSV writes it)
                 label, unit = f"Displacement at t = {tt[i]:.4g} h", "mm"
                 self._clim = (0.0, umax)
                 grid.point_data["Displacement"] = fr[i] * (self.scale.value() / 100 * 0.08 * bb / umax)
@@ -4598,8 +4639,16 @@ class StructResultsPanel(QWidget):
             del grid.point_data["Displacement"]
         vals = np.asarray(vals, float)
         Pd = np.asarray(grid.points)
+        # the displacement that goes with the plotted values: the slider's frame for a result over time, none for a
+        # mode shape (found 2026-12-13: the CSV wrote the last frame beside values at the slider's time)
+        if key in ("dyn_u", "dyn_vm", "creep_u") and "u" in locals():
+            d_shown = u
+        elif isinstance(key, tuple):
+            d_shown = None
+        else:
+            d_shown = r.disp
         self._plot = dict(P=P, Pd=Pd, vals=vals, label=label, unit=unit, solver=r.solver,
-                          disp=r.disp if (r.disp is not None and np.shape(r.disp) == np.shape(P)) else None)
+                          disp=d_shown if (d_shown is not None and np.shape(d_shown) == np.shape(P)) else None)
         self._tree_cache = None
         ws.viewer.show_result(grid, vals, "point", label, unit, (lo, hi if hi > lo else lo + 1e-12),
                               deform_scale=1.0, reset=reset)
@@ -4699,9 +4748,14 @@ class StructResultsPanel(QWidget):
 
     # ------------------------------------------------------------------ mesh convergence
     def base_size(self):
-        """Element size (mm) the study is meshed with (the value Run uses)."""
-        bb = self.ws.tess.nodes.max(0) - self.ws.tess.nodes.min(0)
-        return self.ws.study.mesh_size or max(float(np.sort(bb)[0]) / 4, float(np.linalg.norm(bb)) / 60)
+        """Element size (mm) the study is meshed with (the value Run uses: its automatic size, including the
+        acoustic wavelength limit, and the layup's two-ply cap - found 2026-12-13 they were left out here)."""
+        st = self.ws.study
+        size = st.mesh_size or self.ws.auto_mesh_size()
+        if (st.ortho or {}).get("layup") and not st.mesh_size:
+            from ..modules.structural import laminate
+            size = min(size, 2.0 * min(t for t, _a in laminate.plies(st.ortho)))
+        return size
 
     def convergence_check(self, blocking=False):
         """Re-solve on two finer meshes (one solver) and show the extrapolated values and error bands.

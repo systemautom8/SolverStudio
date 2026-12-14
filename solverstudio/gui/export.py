@@ -30,7 +30,9 @@ def export_video(panel, path, frames=48, fps=16, progress=None):
     ws = panel.ws
     from PySide6.QtWidgets import QApplication
     fac = _frames_factors(ws.study.type, frames)
-    timed = getattr(panel, "has_time", False) and panel.field.currentData() in ("temp", "dyn_u", "dyn_vm")
+    # (every field with a time history: found 2026-12-13 creep and liquid fraction played a ramp of one frame)
+    timed = getattr(panel, "has_time", False) and panel.field.currentData() in ("temp", "dyn_u", "dyn_vm", "creep_u",
+                                                                                 "liquid")
     if timed:                                   # transient result: play the saved time history itself
         fac = list(range(panel.time.maximum() + 1))
         t_was = panel.time.value()
@@ -76,13 +78,15 @@ def report_html(panel, image_paths):
     st, mesh = ws.study, ws.mesh
     status, names, rows, worst = ws.verdict if ws.verdict else ("single", [r.solver for r in ws.results], [], 0.0)
     from ..modules.structural import solvers
-    tol = solvers.tol_text(st.type)
+    tol = solvers.tol_text((getattr(ws, "_st_run", None) or st).type)     # as solved (static + contact -> contact)
     col = {"verified": "#1e7d32", "disagree": "#c62828", "single": "#b26a00"}.get(status, "#b26a00")
     head = {"verified": f"VERIFIED - {len(names)} independent solvers agree (largest difference {worst * 100:.2g} %, "
                         f"tolerance {tol})",
             "disagree": f"UNVERIFIED - the solvers differ by {worst * 100:.3g} % (tolerance {tol}). "
                         "Do not use these numbers until the cause is found.",
-            "single": "NOT CROSS-CHECKED - only one solver ran this study"}.get(status, status)
+            "single": "NOT CROSS-CHECKED - only one solver ran this study, or the solvers had no result in common",
+            "partial": f"PARTLY CROSS-CHECKED - the solvers agree where both gave a value (largest difference "
+                       f"{worst * 100:.2g} %, tolerance {tol}); some results came from one solver only"}.get(status, status)
     e = html.escape
     m = st.material
     geo = ws.geometry
@@ -91,7 +95,11 @@ def report_html(panel, image_paths):
                                                if isinstance(v, (int, float))))
     setup = [("Study", f"{st.name} - {sm.STUDY_TYPES.get(st.type, st.type)}"), ("Geometry", gtxt),
              ("Material", f"{m.get('name', '?')}: E {m.get('E', 0):g} GPa, nu {m.get('nu', 0):g}, "
-                          f"density {m.get('density', 0):g} kg/m3"),
+                          f"density {m.get('density', 0):g} kg/m3" + "".join(
+                              f"; body {b}: {bm.get('name', '?')} (E {bm.get('E', 0):g} GPa, nu {bm.get('nu', 0):g}, "
+                              f"density {bm.get('density', 0):g} kg/m3)"
+                              for b, bm in sorted((getattr(st, "body_materials", None) or {}).items())
+                              if bm and bm != m)),
              ("Mesh", mesh.summary() + (", 27-node bricks" if getattr(mesh, "is_hex", False) else
                                         ", 10-node tetrahedra" if mesh.quadratic else ", 4-node tetrahedra"))]
     if st.type in ("thermal", "thermal_stress"):
@@ -157,24 +165,41 @@ def report_html(panel, image_paths):
     if st.type == "dynamic" and all(r.frames is not None for r in ws.results):
         # peak stress over time: the frame with the largest displacement of each solver's own history
         from ..modules.structural import stress
-        vms = []
+        vms, dfos = [], []
         for r in ws.results:
             fr = np.asarray(r.frames)
             ip = int(np.argmax(np.linalg.norm(fr, axis=2).max(axis=1)))
-            vms.append(float(np.max(stress.study_stress(st, mesh, fr[ip])[0])))
+            vm_, sy_n = stress.study_stress(st, mesh, fr[ip])
+            vms.append(float(np.max(vm_)))
+            ok_ = (sy_n > 0) & (vm_ > 0)                 # each body against its own yield (found 2026-12-13)
+            dfos.append(float(np.min(sy_n[ok_] / vm_[ok_])) if ok_.any() else None)
         sp = (max(vms) - min(vms)) / (max(vms) or 1.0) if len(vms) > 1 else None
         rows_html += ("<tr><td>max von Mises stress at the largest deflection (MPa)</td>"
                       + "".join(f"<td align='right'>{_fmt(v)}</td>" for v in vms)
                       + f"<td align='right'>{'' if sp is None else f'{sp * 100:.2g} %'}</td></tr>")
-        sy = float(m.get("yield_mpa", 0) or 0)
-        if sy:
+        if any(f is not None for f in dfos):
             rows_html += ("<tr><td>factor of safety on yield at that instant</td>"
-                          + "".join(f"<td align='right'>{_fmt(sy / v) if v > 0 else '-'}</td>" for v in vms) + "<td></td></tr>")
+                          + "".join(f"<td align='right'>{_fmt(f) if f is not None else '-'}</td>" for f in dfos)
+                          + "<td></td></tr>")
     if st.type in ("static", "thermal_stress", "contact", "fatigue") and all(r.disp is not None for r in ws.results):
         from ..modules.structural import stress
         vms, foss = [], []
+        o_ = st.ortho if st.type in ("static", "fatigue") else {}          # (the solved material: see solvers)
+        Ct = None
+        if o_ and not o_.get("layup"):
+            from ..modules.structural.ortho import C_tensor
+            Ct = C_tensor(o_)
         for r in ws.results:
-            vm, sy_n = stress.study_stress(st, mesh, r.disp, temp=r.temp if st.type == "thermal_stress" else None)
+            if o_ and o_.get("layup"):                   # each ply in its own axes, as the results panel
+                from ..modules.structural import laminate
+                vm = laminate.nodal_von_mises(mesh, r.disp, o_)
+                sy_n = np.zeros_like(vm)
+            else:
+                # the composite tensor when there is one, as the results panel (found 2026-12-13: isotropic here)
+                vm, sy_n = stress.study_stress(st, mesh, r.disp, temp=r.temp if st.type == "thermal_stress" else None,
+                                               C=Ct)
+                if o_:
+                    sy_n = np.zeros_like(vm)              # a yield strength means nothing for a composite
             vms.append(float(np.max(vm)))
             ok_ = (sy_n > 0) & (vm > 0)                  # each body against its own yield strength
             foss.append(float(np.min(sy_n[ok_] / vm[ok_])) if ok_.any() else None)
@@ -184,10 +209,11 @@ def report_html(panel, image_paths):
         sy = float(m.get("yield_mpa", 0) or 0)
         from ..modules.structural.model import has_body_materials
         if has_body_materials(st) and any(f is not None for f in foss):
-            rows_html += ("<tr><td>factor of safety on yield (each body against its own yield strength)</td>"
+            rows_html += ("<tr><td>factor of safety on yield (each body against its own yield strength; a body without "
+                          "one - elastic only, brittle - is not included)</td>"
                           + "".join(f"<td align='right'>{_fmt(f) if f is not None else '-'}</td>" for f in foss)
                           + "<td></td></tr>")
-        elif sy > 0:
+        elif sy > 0 and not o_:                          # (a composite: the strength ratio, not a yield factor)
             rows_html += ("<tr><td>factor of safety on yield (" + _fmt(sy) + " MPa)</td>"
                           + "".join(f"<td align='right'>{_fmt(sy / v) if v > 0 else '-'}</td>" for v in vms) + "<td></td></tr>")
     conv_html = ""
@@ -295,6 +321,12 @@ def export_report(panel, path):
     os.makedirs(img_dir, exist_ok=True)
     shots = []
     cur = panel.field.currentIndex()
+    vw = getattr(panel, "view", None)
+    v_was = vw.currentIndex() if vw is not None else None
+    if vw is not None and vw.currentData() == "actual":
+        # the Actual view ignores the field: capture the fields in the simulation view (found 2026-12-13: three
+        # identical pictures under three captions)
+        vw.setCurrentIndex(next((i for i in range(vw.count()) if vw.itemData(i) != "actual"), v_was))
     try:
         for i in range(min(panel.field.count(), 3)):
             panel.field.setCurrentIndex(i)
@@ -305,6 +337,8 @@ def export_report(panel, path):
             shots.append((p, f"{panel.field.itemText(i)} - {panel.solver.currentText()}"))
     finally:
         panel.field.setCurrentIndex(cur)
+        if vw is not None and v_was is not None:
+            vw.setCurrentIndex(v_was)
         panel.redraw()
     for wdg, cap in ((getattr(panel, "resp", None), "Response curve at the response point (amplitude, every solver)"),
                      (getattr(panel, "psd_plot", None), "Random vibration: response PSD at the response point"),
