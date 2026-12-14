@@ -40,6 +40,15 @@ def resample_uniform(t, series):
     return tu, [np.interp(tu, t, np.asarray(s, float)[keep]) for s in series]
 
 
+def cfc_tag(t_ms, cfc, short=False):
+    """How a series filtered with cfc_filter is to be labelled: the class, or 'unfiltered' when it was sampled too
+    coarsely for the filter (found 2026-12-13: such series were still labelled CFC 1000)."""
+    t = np.asarray(t_ms, float)
+    if len(t) >= 2 and (t[1] - t[0]) * 1e-3 * cfc * 10.0 > 1.0:
+        return "unfiltered" if short else f"unfiltered - sampled too coarsely for CFC {cfc:g}"
+    return f"CFC{cfc:g}" if short else f"SAE J211 CFC {cfc:g}"
+
+
 def cfc_filter(x, dt_s, cfc):
     """SAE J211-1 (Appendix C) channel frequency class filter: 2-pole
     Butterworth run forward then backward (phaseless, 4-pole overall).

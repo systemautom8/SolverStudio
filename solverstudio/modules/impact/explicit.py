@@ -112,7 +112,8 @@ def run(study, mesh, frames=None, log=None, stop=None):
     dt = 0.85 * float(h.min()) / cd
     t_end = study.run.end_time_ms
     if study.type == "drop":          # same end time as ImpactStudio's deck (deck.write)
-        t_end = float(study.drop.time_after_impact_ms) + max(study.drop.gap_mm, 0.0) / max(float(np.linalg.norm(v0)), 1e-6)
+        from impactstudio import deck as _dk
+        t_end = float(study.drop.time_after_impact_ms) + _dk.drop_fall_ms(study, mesh)     # (as the deck; 2026-12-13)
     nsteps = int(math.ceil(t_end / dt))
     nframes = frames or study.run.frames
     frame_every = max(nsteps // max(nframes, 1), 1)

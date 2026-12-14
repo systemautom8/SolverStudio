@@ -3000,7 +3000,8 @@ class StructuralWorkspace(QMainWindow):
         it.setIcon(0, icon("settings"))
         it.setData(0, Qt.UserRole, ("solvers", None))
         r = QTreeWidgetItem(root, ["Results" + ({"verified": " - VERIFIED", "disagree": " - UNVERIFIED (solvers disagree)",
-                                                 "single": " - single solver (not cross-checked)"}.get(
+                                                 "single": " - single solver (not cross-checked)",
+                                                 "partial": " - partly cross-checked"}.get(
                                                      self.verdict[0], "") if self.verdict else
                                                 {"running": " (running...)", "stopped": " - stopped",
                                                  "failed": " - run failed"}.get(self.run_status, " (not run)"))])
@@ -3286,6 +3287,7 @@ class StructuralWorkspace(QMainWindow):
 
     # ------------------------------------------------------------------ geometry
     def _load_geo(self):
+        self.geo_error = None                 # (a new load: the last one's error no longer applies)
         try:
             t = mesher.run_mesher(self.geometry, "tess", 1.0, 0.3, os.path.join(self.workdir, "geometry"))
             self.bridge.tess.emit(t, "")
@@ -3564,6 +3566,9 @@ class StructuralWorkspace(QMainWindow):
         v.addLayout(row)
         self._dlg = dlg
         dlg.finished.connect(dlg.deleteLater)     # closed = gone (it held the whole run log; 2026-12-13)
+        # ... and forgotten: a dialog closed by the user mid-run must not be touched when the run ends (found
+        # 2026-12-13: _run_done raised on the deleted dialog and the results were lost)
+        dlg.finished.connect(lambda *_a, d=dlg: setattr(self, "_dlg", None) if self._dlg is d else None)
         g = self._guard = RunGuard(self, self.study.name, "struct")
         g.line.connect(log_view.appendPlainText)
         g.ended.connect(self._guard_ended)

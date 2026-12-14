@@ -556,6 +556,7 @@ class IllumWorkspace(QMainWindow):
         return [float(x) for x in 0.5 * (P.min(axis=0) + P.max(axis=0))]
 
     def _load_geo(self):
+        self.geo_error = None                 # (a new load: the last one's error no longer applies)
         try:
             t = mesher.run_mesher(self.study.geometry, "tess", 1.0, MIN_RATIO, os.path.join(self.workdir, "geometry"),
                                   curvature=CURVATURE)
@@ -870,6 +871,9 @@ class IllumWorkspace(QMainWindow):
         v.addLayout(row)
         self._dlg = dlg
         dlg.finished.connect(dlg.deleteLater)     # closed = gone (it held the whole run log; 2026-12-13)
+        # ... and forgotten: a dialog closed by the user mid-run must not be touched when the run ends (found
+        # 2026-12-13: _run_done raised on the deleted dialog and the results were lost)
+        dlg.finished.connect(lambda *_a, d=dlg: setattr(self, "_dlg", None) if self._dlg is d else None)
         self.results, self.verdict = [], None
         g = self._guard = RunGuard(self, st.name, "illum")
         g.line.connect(log_view.appendPlainText)

@@ -160,6 +160,13 @@ def main():
     # G5
     t0 = time.time()
     ws.run()
+    # the user closes the "Running" dialog (Esc) while the run goes on: the results must still arrive (found
+    # 2026-12-13: the closed dialog was deleted, and _run_done raised on it)
+    app.processEvents()
+    if ws._dlg is not None:
+        ws._dlg.reject()
+    for _ in range(5):
+        app.processEvents()
     wait(app, lambda: ws.results_panel is not None or ws.outcome is not None and ws.outcome[0] == "failed", 1800)
     if ws.results_panel is None:
         print("G5 RUN FAILED", ws.outcome, msgs)

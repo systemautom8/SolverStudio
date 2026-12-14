@@ -854,6 +854,7 @@ class MainWindow(QMainWindow):
         self.load_geometry(new=True, then=setup)
 
     def load_geometry(self, new=False, then=None):
+        self.geo_error = None                 # (a new load: the last one's error no longer applies)
         st = self.study
         wd = self.workdir()
         self.statusBar().showMessage("Loading geometry...")
@@ -1594,7 +1595,8 @@ class MainWindow(QMainWindow):
         if self.th is not None:
             for n, (t, a, _v) in self.th.body_acceleration(1000).items():
                 k = int(np.argmax(a))
-                peaks += (f"<tr><td>Whole-body acceleration, {html.escape(n)} (SAE J211 CFC 1000)</td>"
+                from ..results import cfc_tag as _cfc_tag
+                peaks += (f"<tr><td>Whole-body acceleration, {html.escape(n)} ({_cfc_tag(t, 1000)})</td>"
                           f"<td>{a[k]:.4g} g</td><td>{t[k]:.4g}</td></tr>")
             ff = self.th.floor_force()
             if ff is not None and ff[1].max() > 0:

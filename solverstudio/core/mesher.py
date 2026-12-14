@@ -855,6 +855,10 @@ def _child(job_path: str, out_path: str):
             return np.unique(np.concatenate(got)) if got else np.zeros(0, np.int64)
         bonded = [(f2, a2, b2) for f2, a2, b2 in interfaces if f2 not in split]
         bonded_nodes = {f2: face_nodes_of(f2) for f2, _a, _b in bonded}
+        # two bodies split from each other never end up with the same copy: where three bodies meet (a|b split, b-c
+        # and c-a bonded) one bond gives way along that edge instead - re-gluing the split there put the same nodes
+        # in both contact surfaces (review 2026-12-13)
+        split_pair = {frozenset((a2, b2)) for f2, a2, b2 in interfaces if f2 in split}
         changed = True
         while changed and bonded:
             changed = False
@@ -867,6 +871,9 @@ def _child(job_path: str, out_path: str):
                     for n0 in bonded_nodes[f2]:
                         n0 = int(n0)
                         if n0 in mx and n0 not in my:
+                            if any(frozenset((y, z)) in split_pair and dup.get(z, {}).get(n0, n0) == mx[n0]
+                                   for z in list(dup) + [z_ for pr in split_pair for z_ in pr]):
+                                continue
                             my[n0] = mx[n0]
                             changed = True
         dup = {k: v for k, v in dup.items() if v}

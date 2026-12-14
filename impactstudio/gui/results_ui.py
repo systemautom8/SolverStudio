@@ -168,7 +168,8 @@ class ResultsPanel(QWidget):
         if th is not None:
             for n, (t, a, _v) in th.body_acceleration(1000).items():
                 k = int(np.argmax(a))
-                rows.append((f"Body accel. {n} (CFC1000)", f"{a[k]:.4g} g", f"{t[k]:.4g}"))
+                from ..results import cfc_tag as _cfc_tag
+                rows.append((f"Body accel. {n} ({_cfc_tag(t, 1000, short=True)})", f"{a[k]:.4g} g", f"{t[k]:.4g}"))
             ff = th.floor_force()
             if ff is not None and ff[1].max() > 0:
                 k = int(np.argmax(ff[1]))
@@ -413,8 +414,10 @@ class GraphDialog(QDialog):
                         if n in raw:
                             ax.plot(raw[n][0], raw[n][1], color="#b8c2cc", lw=0.8, label=f"{n} raw")
                         k = int(np.argmax(a))
-                        ax.plot(t, a, lw=2, label=f"{n} CFC 1000 (peak {a[k]:.4g} g at {t[k]:.3g} ms)")
-                        out.append((f"{n} accel CFC1000 [g]", t, a))
+                        from ..results import cfc_tag as _cfc_tag
+                        tag = _cfc_tag(t, 1000, short=True)
+                        ax.plot(t, a, lw=2, label=f"{n} {tag} (peak {a[k]:.4g} g at {t[k]:.3g} ms)")
+                        out.append((f"{n} accel {tag} [g]", t, a))
                     ax.set_xlabel("Time [ms]")
                     ax.set_ylabel("Acceleration [g]")
                     ax.set_title("Whole-body (centre of mass) acceleration, SAE J211 CFC 1000")

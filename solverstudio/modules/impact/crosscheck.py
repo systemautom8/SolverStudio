@@ -59,14 +59,19 @@ def common_window(t_a, t_b):
 def radioss_eroded(workdir, job="model"):
     """Elements OpenRadioss deleted (erosion, brittle failure) by its last frame - the check solver keeps every
     element, so such a run cannot be cross-checked."""
-    from impactstudio.results import Frames
+    # numpy only (read_legacy_vtk): this runs in the cross-check's worker thread - no VTK there (core.vtk_safe)
+    from impactstudio.results import Frames, read_legacy_vtk, _SOLID_TYPES
     fr = Frames(workdir, job)
     if not len(fr):
         return 0
-    try:
-        return int(fr.broken(len(fr) - 1)[0])
-    except Exception:  # noqa: BLE001
+    d = read_legacy_vtk(fr.files[-1])
+    cd, types = d["cell_data"], d["types"]
+    solids = np.isin(types, _SOLID_TYPES)
+    if "PART_ID" in cd:
+        solids &= np.asarray(cd["PART_ID"]) > 0
+    if "EROSION_STATUS" not in cd:
         return 0
+    return int((solids & (np.asarray(cd["EROSION_STATUS"]) == 0)).sum())
 
 
 def compare(a: dict, b: dict):

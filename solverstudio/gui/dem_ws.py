@@ -311,6 +311,7 @@ class DemWorkspace(QMainWindow):
             self.panel.faces.toggle(f)
 
     def _load_geo(self):
+        self.geo_error = None                 # (a new load: the last one's error no longer applies)
         try:
             self.bridge.tess.emit(mesher.run_mesher(self.study.geometry, "tess", 1.0, 0.3,
                                                     os.path.join(self.workdir, "geometry")), "")
@@ -386,6 +387,9 @@ class DemWorkspace(QMainWindow):
         v.addLayout(row)
         self._dlg = dlg
         dlg.finished.connect(dlg.deleteLater)     # closed = gone (it held the whole run log; 2026-12-13)
+        # ... and forgotten: a dialog closed by the user mid-run must not be touched when the run ends (found
+        # 2026-12-13: _run_done raised on the deleted dialog and the results were lost)
+        dlg.finished.connect(lambda *_a, d=dlg: setattr(self, "_dlg", None) if self._dlg is d else None)
         g = self._guard = RunGuard(self, self.study.name, "dem")
         g.line.connect(log_view.appendPlainText)
         g.ended.connect(self._guard_ended)

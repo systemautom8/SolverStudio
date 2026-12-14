@@ -334,7 +334,11 @@ def _load_installed_libraries():
         return
     LOAD_LOG.extend(log)
     for m in mats:
-        key = m.name if m.name not in LIBRARY else f"{m.name} [installed library]"
+        key = m.name
+        if key in LIBRARY:                    # same name as a curated or an earlier library entry: keep both
+            key, k_ = f"{m.name} [{m.category}]", 2      # (found 2026-12-13: one key for all - entries lost)
+            while key in LIBRARY:
+                key, k_ = f"{m.name} [{m.category} {k_}]", k_ + 1
         LIBRARY[key] = m
     LOAD_LOG.append(f"{len(mats)} materials loaded from the installed material libraries")
 

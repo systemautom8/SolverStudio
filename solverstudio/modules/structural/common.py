@@ -53,15 +53,19 @@ def roller_axis(mesh: MeshData, faces, strict=True, tol=0.999):
     P = mesh.nodes
     t = face_corner_tris(mesh, faces)
     nv = np.cross(P[t[:, 1]] - P[t[:, 0]], P[t[:, 2]] - P[t[:, 0]])
-    s = nv.sum(0)
-    ns = np.linalg.norm(s)
-    ok = len(t) > 0 and ns > 0
+    ok = len(t) > 0
     ax = 0
     if ok:
-        u = s / ns
-        each = nv / np.maximum(np.linalg.norm(nv, axis=1), 1e-300)[:, None]
+        # the direction from the area-weighted normal tensor (sign-free): two opposite parallel faces (a slab held on
+        # both sides) or triangles of the picking tessellation that are not oriented count as one direction
+        # (found 2026-12-13: a summed normal refused them, or cancelled to nothing)
+        a = np.linalg.norm(nv, axis=1)
+        each = nv / np.maximum(a, 1e-300)[:, None]
+        Mn = np.einsum("i,ij,ik->jk", a, each, each)
+        w_, V_ = np.linalg.eigh(Mn)
+        u = V_[:, -1]
         ax = int(np.argmax(np.abs(u)))
-        ok = abs(u[ax]) > tol and float((each @ u).min()) > 0.999
+        ok = abs(u[ax]) > tol and float(np.abs(each @ u).min()) > 0.999
     if ok:
         return ax
     if strict:

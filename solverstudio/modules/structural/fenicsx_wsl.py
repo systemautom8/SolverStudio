@@ -470,11 +470,11 @@ def main(job_path, mesh_path, out_path):
                 else:
                     t = tris[np.isin(tri_face, fx["faces"])]
                 nv_ = np.cross(X[t[:, 1]] - X[t[:, 0]], X[t[:, 2]] - X[t[:, 0]])
-                nn = nv_.sum(0)
-                nn = nn / np.linalg.norm(nn)
-                each_ = nv_ / np.maximum(np.linalg.norm(nv_, axis=1), 1e-300)[:, None]
+                a_ = np.linalg.norm(nv_, axis=1)
+                each_ = nv_ / np.maximum(a_, 1e-300)[:, None]
+                nn = np.linalg.eigh(np.einsum("i,ij,ik->jk", a_, each_, each_))[1][:, -1]   # sign-free (= roller_axis)
                 c = int(np.argmax(np.abs(nn)))
-                if abs(nn[c]) < 0.999 or float((each_ @ nn).min()) < 0.999:
+                if abs(nn[c]) < 0.999 or float(np.abs(each_ @ nn).min()) < 0.999:
                     raise SystemExit("Roller fixtures are supported on flat axis-aligned faces only")
             else:
                 c = "xyz".index(fx["kind"][-1])

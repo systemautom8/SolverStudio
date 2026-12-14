@@ -267,8 +267,20 @@ def resolve_drop(study: Study, mesh: MeshData):
     point = lowest + g * gap
     # the part starts `gap` above the target and falls that bit under gravity too: it starts slower by exactly that,
     # so it HITS at v (found 2026-12-13: it hit at sqrt(2 g (h + gap)) - +4.9 % for 100 mm with a 10 mm gap)
+    if d.use_velocity and v * v < 2.0 * 9.80665 * gap / 1000.0:
+        raise DeckError(f"An impact speed of {v:g} m/s is less than the fall across the {gap:.3g} mm start gap gives "
+                        f"({math.sqrt(2.0 * 9.80665 * gap / 1000.0):.3g} m/s): make the gap smaller.")
     v = math.sqrt(max(v * v - 2.0 * 9.80665 * gap / 1000.0, 0.0))
     return point, -g, v, g
+
+
+def drop_fall_ms(study: Study, mesh: MeshData):
+    """Time (ms) the part needs to fall across the start gap: (v_impact - v_start) / g (found 2026-12-13: gap / v of
+    the start speed - unbounded when the part starts at rest)."""
+    v0 = resolve_drop(study, mesh)[2]
+    gap = max(study.drop.gap_mm, 0.0) + 0.01
+    v_imp = math.sqrt(v0 * v0 + 2.0 * 9.80665 * gap / 1000.0)
+    return (v_imp - v0) / 9.80665 * 1000.0
 
 
 def active_bodies(study: Study, mesh: MeshData):
@@ -340,8 +352,7 @@ def timestep_plan(study: Study, mesh: MeshData) -> dict:
     t_end = study.run.end_time_ms
     if study.type == "drop":
         try:
-            t_end = float(study.drop.time_after_impact_ms) + max(study.drop.gap_mm, 0.0) / max(
-                resolve_drop(study, mesh)[2], 1e-6)
+            t_end = float(study.drop.time_after_impact_ms) + drop_fall_ms(study, mesh)
         except Exception:
             pass
     return {"dt_natural": float(dts[0]) * 0.9, "dt_target": target, "dt_run": eff, "scaled": bool(scaled),
@@ -358,8 +369,7 @@ def write(study: Study, mesh: MeshData, workdir: str, job: str = "model"):
     run = study.run
     t_end = float(run.end_time_ms)
     if study.type == "drop":
-        t_end = float(study.drop.time_after_impact_ms) + max(study.drop.gap_mm, 0.0) / max(
-            resolve_drop(study, mesh)[2], 1e-6)
+        t_end = float(study.drop.time_after_impact_ms) + drop_fall_ms(study, mesh)
     if t_end <= 0:
         raise DeckError("End time must be positive")
 

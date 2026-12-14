@@ -115,6 +115,11 @@ def s2():
         raised = True
     check("S2 half-cylinder (summed normal exactly on -y): refused, not a y roller", raised)
     check("S2 Elmer's lenient form returns None (normal-tangential roller)", roller_axis(m, [2], strict=False) is None)
+    Pb = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1.0]])
+    Tb = np.array([[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7]])
+    fb = np.array([1, 1, 2, 2])
+    mb = types.SimpleNamespace(nodes=Pb, is_hex=False, face_tris=lambda f: Tb[np.isin(fb, list(f))])
+    check("S2 two opposite parallel faces (a slab held on both sides): roller along z", roller_axis(mb, [1, 2]) == 2)
 
 
 def s3():
@@ -225,7 +230,13 @@ def s10():
         check("S10 Cantera + NASA CEA agreeing: verified", st == "verified", st)
         dom["exact"] = lambda p: {"Tad": 2400.0}
         st = D.run("combustion", D.defaults("combustion"))[0]
-        check("S10 solvers agree but miss the exact answer: disagree", st == "disagree", st)
+        check("S10 solvers agree, a limit-only reference (combustion) missed: not failed against it", st == "verified", st)
+        D._LIMIT_REFERENCE.discard("combustion")       # as a domain whose exact answer is exact for every input
+        try:
+            st = D.run("combustion", D.defaults("combustion"))[0]
+        finally:
+            D._LIMIT_REFERENCE.add("combustion")
+        check("S10 solvers agree but miss a true exact answer: disagree", st == "disagree", st)
     finally:
         dom["solvers"], dom["exact"] = saved
     rot = D.DOMAINS["rotor"]
@@ -312,6 +323,19 @@ def s14():
         torn = len(fn - nb) + len(fn - nc) if len(split) == 1 else 0
         check(f"S14 three blocks, {label}: every interface triangle on its own body's tets, bonded face not torn",
               bad == 0 and torn == 0, f"misplaced {bad}, torn nodes {torn}")
+    # three bodies around one edge (A|B split, B-C and C-A bonded): the split must stay split along that edge -
+    # A and B share no node (one bond gives way along the edge line instead)
+    geo3 = dict(geo, dims={"parts": [{"kind": "box", "p0": [0, 0, 0], "size": [10, 10, 10]},
+                                     {"kind": "box", "p0": [10, 0, 0], "size": [10, 10, 10]},
+                                     {"kind": "box", "p0": [0, 0, 10], "size": [20, 10, 10]}]})
+    t3 = mesher.run_mesher(geo3, "tess", 1.0, 0.3, os.path.join(d, "tess3"))
+    A3, B3, C3 = t3.bodies
+    fab = [int(f) for f, a, b in t3.interfaces if {a, b} == {A3, B3}][0]
+    m3 = mesher.run_mesher(dict(geo3, split_faces=[fab]), "mesh2", 2.5, 0.4, os.path.join(d, "edge"))
+    na, nb3, nc3 = (set(np.unique(m3.tets[m3.tet_body == x]).tolist()) for x in (A3, B3, C3))
+    check("S14 three bodies round one edge, A|B split: A and B share no node (the split is not re-glued there)",
+          not (na & nb3) and len(na & nc3) > 0 and len(nb3 & nc3) > 0,
+          f"shared A-B {len(na & nb3)}, A-C {len(na & nc3)}, B-C {len(nb3 & nc3)}")
     shutil.rmtree(d, ignore_errors=True)
 
 

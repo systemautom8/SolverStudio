@@ -1292,6 +1292,11 @@ def outputs(key, p):
     return dom["outputs_for"](p) if "outputs_for" in dom else dom["outputs"]
 
 
+# domains whose reference holds only in a limit (a small loop's uniform current, fitted buildup tables, a literature
+# flame temperature): two solvers that agree are not failed against it - it still scores a lone solver (2026-12-13)
+_LIMIT_REFERENCE = {"antenna", "radiation", "combustion"}
+
+
 def run(key, p, skip=()):
     """Run the domain's solvers (all but those named in skip: function names) and compare them."""
     dom = DOMAINS[key]
@@ -1335,7 +1340,7 @@ def run(key, p, skip=()):
                 vs_exact.append(abs(v[0] - ex) / (max(abs(v[0]), abs(ex)) or 1) / tol)
             else:
                 unchecked += 1
-        elif len(v) >= 2 and tol and ex is not None:
+        elif len(v) >= 2 and tol and ex is not None and key not in _LIMIT_REFERENCE:
             # with an exact answer every solver is held to it too: two solvers that share a weak form can agree
             # with each other and both be wrong (found 2026-12-13: that was only looked at with one solver)
             vs_exact.append(max(abs(x - ex) / (max(abs(x), abs(ex)) or 1) for x in v) / tol)

@@ -419,7 +419,7 @@ class MainWindow(QMainWindow):
 
     def _mark(self):
         self.dirty = True
-        if getattr(self, "res", None) is not None:
+        if getattr(self, "res", None) is not None and self._setup_key() != getattr(self, "_res_key", None):
             # results belong to the set-up they were run with: they read the study's boundary list and speeds live,
             # so after a change they would show one patch's numbers under another's name (found 2026-12-13)
             self.close_results()
@@ -467,6 +467,7 @@ class MainWindow(QMainWindow):
         return self.study.work_dir(self.project_path)
 
     def load_geometry(self, then=None):
+        self.geo_error = None                 # (a new load: the last one's error no longer applies)
         st = self.study
         self.tess = None
         self.viewer.clear_all()
@@ -861,7 +862,17 @@ class MainWindow(QMainWindow):
             status, _rows, worst, msg = self.cross
             cb(status, f"largest difference {worst * 100:.2g} %" if status in ("verified", "disagree") else str(msg))
 
+    def _setup_key(self):
+        """The set-up as text: results are cleared only when it really changed (OK on an unchanged panel kept them)."""
+        import dataclasses
+        import json as _json
+        try:
+            return _json.dumps(dataclasses.asdict(self.study), sort_keys=True, default=str)
+        except Exception:  # noqa: BLE001
+            return None
+
     def _load_results(self, quiet=False):
+        self._res_key = self._setup_key()
         try:
             self.res = results.Results(self.workdir(), self.study)
         except Exception as e:  # noqa: BLE001
