@@ -12,7 +12,9 @@ tangent  K 1x1 + 2 G theta 1_dev - 2 G theta_bar N x N,  theta = 1 - 3 G dep / q
 - (1 - theta) (checked against finite differences of the residual), with a backtracking line search; the tangent and
 the internal forces are contracted from the basis functions' strains kept per element. Element birth (additive
 manufacturing): an element joins at the end of the load step it is due in, strain-free at the temperature it then has
-(its strain and temperature become its references); before that it has 1e-6 of its stiffness. Nodal stresses: the
+(its strain and temperature become its references); before that it has 1e-6 of its stiffness; its nodes that no built
+element holds yet start from zero displacement (the layer is laid at its nominal place, not where the soft unbuilt
+elements dragged them - the CalculiX chain does the same; tests/bench_manufacturing.py A4, A3). Nodal stresses: the
 4 point values extrapolated to the corners, mid-side nodes the mean of their corners, averaged over the elements
 around a node (the usual C3D10 recovery). Outputs: the displacement (distortion) and von Mises stress at the end
 (residual), the equivalent plastic strain, the displacement at every frame.
@@ -198,8 +200,15 @@ def solve(job):
             continue
         born = (~alive) & (t_on < times[k] - 1e-12)
         if born.any():
+            # the new material is laid at its NOMINAL place (the machine deposits each layer at its programmed
+            # height): a node that no built element holds yet starts from zero displacement - it does not ride on
+            # the soft not-yet-built elements' drag; a node it shares with the part keeps the part's displacement
+            old = np.unique(edofs[:, alive])
+            fresh = np.setdiff1d(np.unique(edofs[:, born]), old)
+            fresh = np.setdiff1d(fresh, D)
+            u[fresh] = 0.0
             # strain-free birth at the end of the step it is due in: the strain and temperature then become the
-            # element's references (CalculiX: *MODEL CHANGE ADD with the node's birth temperature as reference)
+            # element's references (CalculiX: *MODEL CHANGE ADD in a step of its own at constant temperature)
             e_birth[:, :, born] = strain(u)[:, :, born]
             T_birth[born] = Tq[born]
             alive |= born

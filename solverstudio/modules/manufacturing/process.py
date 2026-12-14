@@ -263,6 +263,49 @@ def n_layers(st, mesh):
     return int(lay[part].max()) + 1 if part.any() else 0
 
 
+def interface_start(mesh, em, has, T4, parent, nodes, cb, t_pour, t_mould):
+    """Start temperature of the nodes a casting shares with its mould (perfect contact, one conformal mesh). Both
+    thermal solvers lump capacity and latent heat at the nodes (vertex rule), so a shared node carries a quarter of
+    each metal AND each mould element around it. It is given the temperature at which its lumped enthalpy holds
+    exactly what those pieces bring: the metal at the pour temperature, liquid (latent heat included), the mould at
+    its own temperature. (The plain mean of the two temperatures used before started that node's share of the metal
+    solid, its latent heat and superheat gone at t = 0: an energy loss of order (element size / casting modulus),
+    -62 % on the coarse published plate C5, -20 % on a 1-D bar with 3 mm elements.)"""
+    from ..structural.run_skfem import smooth_fraction
+    nodes = np.asarray(nodes, np.int64)
+    if not len(nodes):
+        return np.zeros(0)
+    X = mesh.nodes[T4]
+    vol = np.abs(np.einsum("mi,mi->m", X[:, 1] - X[:, 0], np.cross(X[:, 2] - X[:, 0], X[:, 3] - X[:, 0]))) / 6.0
+    N = len(mesh.nodes)
+    metal = np.isin(np.asarray(mesh.tet_body)[parent], cb)
+    rc = (em["dens"] * em["cp"])[parent] * vol / 4.0
+    rl = np.where(has, em["dens"] * np.nan_to_num(em["L"]), 0.0)[parent] * vol / 4.0
+    Cm, Cs, Lm, w, tsw, tlw = (np.zeros(N) for _ in range(6))
+    for j in range(4):
+        np.add.at(Cm, T4[metal, j], rc[metal])
+        np.add.at(Cs, T4[~metal, j], rc[~metal])
+        np.add.at(Lm, T4[:, j], rl)
+        m_ = has[parent]
+        np.add.at(w, T4[m_, j], vol[m_])
+        np.add.at(tsw, T4[m_, j], (np.nan_to_num(em["Ts"])[parent] * vol)[m_])
+        np.add.at(tlw, T4[m_, j], (np.nan_to_num(em["Tl"])[parent] * vol)[m_])
+    Cm, Cs, Lm, w = Cm[nodes], Cs[nodes], Lm[nodes], w[nodes]
+    on = w > 0
+    ts = np.where(on, tsw[nodes] / np.where(on, w, 1.0), 0.0)
+    rng = np.maximum(np.where(on, tlw[nodes] / np.where(on, w, 1.0), 1.0) - ts, 1e-9)
+    target = Cm * t_pour + Lm * smooth_fraction(np.full(len(nodes), t_pour), ts, rng, on)[0] + Cs * t_mould
+
+    def H(T):
+        return (Cm + Cs) * T + Lm * smooth_fraction(T, ts, rng, on)[0]
+    lo, hi = np.full(len(nodes), min(t_pour, t_mould)), np.full(len(nodes), max(t_pour, t_mould))
+    for _ in range(80):                                   # H is increasing in T: bisection, exact to 1e-20 K
+        mid = 0.5 * (lo + hi)
+        up = H(mid) < target
+        lo, hi = np.where(up, mid, lo), np.where(up, hi, mid)
+    return 0.5 * (lo + hi)
+
+
 def prepare_heat(st, mesh, workdir):
     """Write the thermal job (one for both solvers): mm, W, degC."""
     from ..structural.model import element_materials
@@ -294,8 +337,8 @@ def prepare_heat(st, mesh, workdir):
         nm = body_nodes(mesh, [b for b in mesh.bodies if b not in cb])
         T0[nm] = float(c["t_mould"])
         T0[nc] = float(c["t_pour"])
-        both = np.intersect1d(nc, nm)                       # bonded interface: between the two at t = 0
-        T0[both] = 0.5 * (float(c["t_pour"]) + float(c["t_mould"]))
+        both = np.intersect1d(nc, nm)                       # bonded interface: shared by metal and mould at t = 0
+        T0[both] = interface_start(mesh, em, has, T4, parent, both, cb, float(c["t_pour"]), float(c["t_mould"]))
         job["probes"] = nearest_nodes(mesh, probes_xyz)
     elif c["process"] == "welding":
         job["source"] = {"Q": float(c["power"]), "v": float(c["speed"]), "path": [list(map(float, p)) for p in c["path"]],
