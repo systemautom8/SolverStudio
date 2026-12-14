@@ -1323,11 +1323,26 @@ def run_mesher(geometry: dict, mode: str, size: float, min_ratio: float, out_dir
     os.makedirs(out_dir, exist_ok=True)
     job = os.path.join(out_dir, f"{mode}_job.json")
     out = os.path.join(out_dir, f"{mode}.npz")
+    spec = {"geometry": geometry, "mode": mode, "size": size, "min_ratio": min_ratio,
+            "size_field": size_field, "curvature": int(curvature)}
+    # mesh cache (close-out C2): the same geometry (file contents), settings and mesher code give the same mesh -
+    # reuse it instead of meshing again (a run after a change of loads, a second solver set, a re-run)
+    keyp = os.path.join(out_dir, f"{mode}.key")
+    key = mesh_key(spec)
+    if (key and os.path.exists(out) and os.path.exists(keyp) and os.environ.get("SOLVERSTUDIO_NO_MESH_CACHE") != "1"):
+        try:
+            if open(keyp, encoding="utf-8").read().strip() == key:
+                m = MeshData(out)
+                if log:
+                    log("Mesh reused (same geometry and settings as the last mesh)")
+                return m
+        except Exception:  # noqa: BLE001 - an unreadable cached mesh: mesh again
+            pass
     with open(job, "w", encoding="utf-8") as fh:
-        json.dump({"geometry": geometry, "mode": mode, "size": size, "min_ratio": min_ratio,
-                   "size_field": size_field, "curvature": int(curvature)}, fh)
-    if os.path.exists(out):
-        os.remove(out)
+        json.dump(spec, fh)
+    for f_ in (out, keyp):
+        if os.path.exists(f_):
+            os.remove(f_)
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     from . import runctl                    # inside a run: Stop ends the mesher too
     with runctl.stage("meshing"):
@@ -1340,7 +1355,54 @@ def run_mesher(geometry: dict, mode: str, size: float, min_ratio: float, out_dir
     if p.returncode != 0 or not os.path.exists(out):
         from impactstudio.mesher import child_error
         raise RuntimeError("Meshing failed: " + child_error(p.stderr or p.stdout))
+    if key:
+        with open(keyp, "w", encoding="utf-8") as fh:
+            fh.write(key)
     return MeshData(out)
+
+
+def _file_digest(path, h):
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+
+
+def mesh_key(spec):
+    """A content hash of everything that shapes a mesh: the job (geometry, mode, sizes), the bytes of every file it
+    names (CAD files, a size field) and the meshers' own code. '' when a named file cannot be read (no reuse)."""
+    import hashlib
+    h = hashlib.sha256()
+    h.update(json.dumps(spec, sort_keys=True, default=str).encode("utf-8"))
+    paths = []
+
+    def walk(o):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                if k in ("path", "size_field") and isinstance(v, str) and v:
+                    paths.append(v)
+                else:
+                    walk(v)
+        elif isinstance(o, (list, tuple)):
+            for v in o:
+                walk(v)
+    walk(spec)
+    try:
+        for p_ in sorted(set(paths)):
+            _file_digest(p_, h)
+        here = os.path.dirname(os.path.abspath(__file__))
+        for code in (os.path.join(here, "mesher.py"), os.path.join(os.path.dirname(here), "..", "impactstudio",
+                                                                  "mesher.py"),
+                     os.path.join(os.path.dirname(here), "modules", "structural", "stress.py")):
+            if os.path.exists(code):
+                _file_digest(code, h)
+        try:                                   # a gmsh update can change the mesh too
+            from importlib.metadata import version
+            h.update(("gmsh " + version("gmsh")).encode())
+        except Exception:  # noqa: BLE001
+            h.update(b"gmsh ?")
+    except OSError:
+        return ""
+    return h.hexdigest()
 
 
 if __name__ == "__main__":

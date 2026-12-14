@@ -280,6 +280,8 @@ CASES = [
      "hang watchdog stops a silent idle solver, not a busy one", "tests/check_runctl.py", [], ROOT, 900),
     ("Solvers side by side (C2): order kept, overlap, errors, Stop while waiting, memory budget / serial, per-solver "
      "watchdog stages", "tests/check_sidebyside.py", [], ROOT, 300),
+    ("Mesh cache (C2): same geometry and settings reuse the mesh; a new size, a CAD file changed under the same "
+     "name, or SOLVERSTUDIO_NO_MESH_CACHE=1 mesh again", "tests/check_mesh_cache.py", [], ROOT, 300),
     ("Turnaround (C2): static / frequency / thermal through the window, solvers one after another vs side by side - "
      "identical answers, times in tests/_out/perf_turnaround.json", "tests/perf_turnaround.py", [], ROOT, 7200),
     ("GUI: robust GUI (C3) - error report + plain message (slot, thread, failed run), Stop during WSL solvers, a hung "
