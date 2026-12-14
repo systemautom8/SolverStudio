@@ -3,6 +3,8 @@
 * nlgeom, elastic: Saint Venant-Kirchhoff, total Lagrangian, Newton per load increment.
 * plastic, small strain: J2 (von Mises) with linear isotropic hardening; radial return at the
   quadrature points with the consistent tangent (Simo & Hughes 1998, box 3.2), Newton per increment.
+* plastic + nlgeom: finite-strain J2 (multiplicative F = Fe Fp, Hencky elastic strain, Kirchhoff stress,
+  exponential-map return), total Lagrangian; stress output = Cauchy, plastic strain = logarithmic.
 Loads (force tractions, gravity) are ramped linearly over `increments` steps.
 """
 import numpy as np
@@ -45,7 +47,76 @@ def solve_nonlinear(st, msh, tags, dsum, area, bcs, bdofs, V, out, X, to_nodes):
     hyper = st.get("_hyper")
     cauchy = None
     plastic = bool(st.get("plastic")) and not st.get("nlgeom") and not hyper
-    if hyper:
+    fplastic = bool(st.get("plastic")) and bool(st.get("nlgeom")) and not hyper     # finite-strain J2
+    if fplastic:
+        # Finite-strain J2: multiplicative split F = Fe Fp, Hencky (logarithmic) elastic strain
+        # eps_e = 1/2 ln(be), be = Fe Fe^T, Kirchhoff stress tau = K tr(eps_e) I + 2 mu dev(eps_e); von Mises yield on
+        # the true (Cauchy) stress sigma = tau / J (as CalculiX's and Abaqus' *PLASTIC tables: true stress against
+        # equivalent plastic logarithmic strain) with linear isotropic hardening; return map by the exponential map
+        # (Eterovic & Bathe 1990; Simo 1992; Simo & Hughes 1998 ch. 9): the small-strain radial return in principal
+        # logarithmic strains, J unchanged by the isochoric return. Total Lagrangian: first Piola-Kirchhoff
+        # P = tau F^-T, state Cp^-1 and alpha per quadrature point; tangent dP/dF by forward differences of the same
+        # update (all nine perturbations in one vectorised call).
+        sy = float(st["_sy"])
+        H = float(st["_H"])
+        qe = basix.ufl.quadrature_element(msh.basix_cell(), value_shape=(3, 3), degree=qdeg)
+        qe4 = basix.ufl.quadrature_element(msh.basix_cell(), value_shape=(3, 3, 3, 3), degree=qdeg)
+        W, W4 = fem.functionspace(msh, qe), fem.functionspace(msh, qe4)
+        Pq = fem.Function(W)
+        Aq = fem.Function(W4)
+        pts = basix.make_quadrature(msh.basix_cell(), qdeg)[0]
+        F_expr = fem.Expression(I + ufl.grad(u), pts)
+        ncell = msh.topology.index_map(3).size_local
+        cells = np.arange(ncell, dtype=np.int32)
+        nq = len(pts)
+        npt = ncell * nq
+        Cpi_c = np.tile(np.eye(3), (npt, 1, 1))         # committed inverse plastic right Cauchy-Green tensor
+        al_c = np.zeros(npt)                             # committed equivalent plastic (logarithmic) strain
+        fstate = {}
+
+        def fupdate(F, Cpi, al):
+            Fi = np.linalg.inv(F)
+            be = F @ Cpi @ np.swapaxes(F, 1, 2)
+            be = 0.5 * (be + np.swapaxes(be, 1, 2))
+            w, Q = np.linalg.eigh(be)
+            e = 0.5 * np.log(w)                               # principal trial logarithmic elastic strains
+            tr = e.sum(1)
+            Je = np.exp(tr)                                   # = det F (the plastic flow keeps the volume)
+            dev = e - tr[:, None] / 3
+            q = np.sqrt(1.5) * 2 * mu * np.sqrt((dev * dev).sum(1))      # von Mises of the trial Kirchhoff stress
+            f = q / Je - (sy + H * al)
+            yld = f > 0
+            dg = np.where(yld, f / (3 * mu / Je + H), 0.0)
+            fac = np.where(yld, 1 - 3 * mu * dg / np.maximum(q, 1e-300), 1.0)
+            tau_p = 2 * mu * dev * fac[:, None] + K * tr[:, None]
+            ee = dev * fac[:, None] + tr[:, None] / 3          # principal elastic logarithmic strains after return
+            tau = np.einsum("aik,ak,ajk->aij", Q, tau_p, Q)
+            P = tau @ np.swapaxes(Fi, 1, 2)
+            return P, tau, Fi, Q, ee, dg, Je
+
+        def constitutive(commit=False):
+            F = F_expr.eval(msh, cells).reshape(npt, 3, 3)
+            P, tau, Fi, Q, ee, dg, Je = fupdate(F, Cpi_c, al_c)
+            h = 1e-7
+            Fs = np.repeat(F[None], 9, axis=0)
+            for c_ in range(9):
+                Fs[c_, :, c_ // 3, c_ % 3] += h
+            Ps = fupdate(Fs.reshape(9 * npt, 3, 3), np.tile(Cpi_c, (9, 1, 1)), np.tile(al_c, 9))[0]
+            A = np.moveaxis(((Ps.reshape(9, npt, 3, 3) - P[None]) / h).reshape(3, 3, npt, 3, 3), (0, 1), (3, 4))
+            Pq.x.array[:] = P.ravel()
+            Aq.x.array[:] = A.ravel()
+            fstate.update(tau=tau, J=Je)
+            if commit:
+                be = np.einsum("aik,ak,ajk->aij", Q, np.exp(2 * ee), Q)
+                Cpi_c[:] = Fi @ be @ np.swapaxes(Fi, 1, 2)
+                al_c[:] = al_c + dg
+            return P
+
+        fint = ufl.inner(Pq, ufl.grad(v)) * dx
+        R = fint - lf * fext
+        i, j, k, l = ufl.indices(4)
+        J = ufl.inner(ufl.as_tensor(Aq[i, j, k, l] * ufl.grad(du)[k, l], (i, j)), ufl.grad(v)) * dx
+    elif hyper:
         # rubber-like: W = C10 (I1bar - 3) + C01 (I2bar - 3) + (J - 1)^2 / D1, total Lagrangian, exact tangent
         c10, c01, d1 = [float(x) for x in hyper]
         Fg = ufl.variable(I + ufl.grad(u))
@@ -125,11 +196,17 @@ def solve_nonlinear(st, msh, tags, dsum, area, bcs, bdofs, V, out, X, to_nodes):
     ksp.getPC().setType("lu")
     dU = fem.Function(V)
     fnorm = None
+    import time as _time
+    t_mat = t_asm = t_lin = 0.0
+    t_start = _time.time()
     for inc in range(1, n_inc + 1):
         lf.value = inc / n_inc
         for it in range(50):
+            t0 = _time.time()
             if constitutive:
                 constitutive(False)
+            t1 = _time.time()
+            t_mat += t1 - t0
             A = assemble_matrix(Jf, bcs=bcs)
             A.assemble()
             b = assemble_vector(Rf)
@@ -138,6 +215,8 @@ def solve_nonlinear(st, msh, tags, dsum, area, bcs, bdofs, V, out, X, to_nodes):
             b.ghostUpdate(addv=PETSc.InsertMode.ADD, mode=PETSc.ScatterMode.REVERSE)
             set_bc(b, bcs, xvec(u), 1.0)
             res = b.norm()
+            t2 = _time.time()
+            t_asm += t2 - t1
             if fnorm is None:
                 fnorm = max(res, 1e-30)
             if it > 0 and res < 1e-9 * fnorm:
@@ -145,6 +224,7 @@ def solve_nonlinear(st, msh, tags, dsum, area, bcs, bdofs, V, out, X, to_nodes):
             ksp.setOperators(A)
             ksp.solve(b, xvec(dU))
             dU.x.scatter_forward()
+            t_lin += _time.time() - t2
             u.x.array[:] += dU.x.array
             if xvec(dU).norm() < 1e-12 * max(xvec(u).norm(), 1e-30):
                 if constitutive:
@@ -152,8 +232,11 @@ def solve_nonlinear(st, msh, tags, dsum, area, bcs, bdofs, V, out, X, to_nodes):
                 break
         else:
             raise SystemExit(f"Newton did not converge in increment {inc}")
+        print(f"increment {inc}/{n_inc}: {it} Newton iterations, residual {res / fnorm:.2e}", flush=True)
         if constitutive:
             constitutive(True)
+    print(f"Newton total {_time.time() - t_start:.1f} s (material {t_mat:.1f}, assembly {t_asm:.1f}, "
+          f"linear solves {t_lin:.1f})", flush=True)
     # reactions = internal nodal forces at the constrained dofs, at full load
     if constitutive:
         constitutive(False)
@@ -182,6 +265,26 @@ def solve_nonlinear(st, msh, tags, dsum, area, bcs, bdofs, V, out, X, to_nodes):
             np.add.at(cnt, geo[:, k], 1)
         cnt[cnt == 0] = 1
         out["vm"] = (acc / cnt)[cKDTree(xg).query(X)[1]]
+    if fplastic:
+        # von Mises of the Cauchy stress sigma = tau / J and the equivalent plastic logarithmic strain,
+        # cell means over the quadrature points -> node average
+        tau, Jd = fstate["tau"], fstate["J"]
+        s_dev = tau - np.trace(tau, axis1=1, axis2=2)[:, None, None] * np.eye(3) / 3
+        vm_q = np.sqrt(1.5 * np.einsum("aij,aij->a", s_dev, s_dev)) / Jd
+        vm_c = vm_q.reshape(-1, nq).mean(1)
+        pe_c = al_c.reshape(-1, nq).mean(1)
+        geo = msh.geometry.dofmap[:ncell]
+        xg = msh.geometry.x
+        from scipy.spatial import cKDTree
+        idx = cKDTree(xg).query(X)[1]
+        acc_v, acc_p, cnt = np.zeros(len(xg)), np.zeros(len(xg)), np.zeros(len(xg))
+        for k in range(geo.shape[1]):
+            np.add.at(acc_v, geo[:, k], vm_c)
+            np.add.at(acc_p, geo[:, k], pe_c)
+            np.add.at(cnt, geo[:, k], 1)
+        cnt[cnt == 0] = 1
+        out["vm"] = (acc_v / cnt)[idx]
+        out["peeq"] = (acc_p / cnt)[idx]
     if plastic:
         # cell values (mean over quadrature points) -> node average
         sg = sig.x.array.reshape(-1, nq, 3, 3).mean(1)
