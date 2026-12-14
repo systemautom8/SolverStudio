@@ -14,14 +14,22 @@ ENERGY_PRESETS = {
     "IM7-8552 (Camanho et al. 2007; Gmc = G6)": dict(Gft=81.5, Gfc=106.3, Gmt=0.2774, Gmc=0.7879),
     "T300 family (Maimi et al., NASA TM-2006-214282)": dict(Gft=89.83, Gfc=78.27, Gmt=0.23, Gmc=0.76),
 }
+# residual thermal stress (curing): ply expansion along / across the fibre (1e-6 / degC) and the temperature change
+# from the stress-free temperature (degC), with sources (docs/research_composite_damage.md sections 6, 6b)
+THERMAL_PRESETS = {
+    "IM7-8552 (Camanho et al. 2007: -5.5 / 25.8, ΔT -155 °C)": dict(cte1=-5.5, cte2=25.8, dT=-155.0),
+}
 HELP = ("<span style='color:#555'>The laminate, its plies and the strengths Xt, Xc, Yt, Yc, S12 are set in "
         "Composite. Initiation: Hashin's four modes (fibre / matrix, tension / compression) or Puck's action-plane "
         "criterion (fibre fracture, inter-fibre modes A, B, C). Ply discount: a failed mode loses its stiffness at "
-        "once (fibre: E1; matrix: E2; both take G12 and nu12). Continuum damage: each mode softens linearly after "
-        "initiation; its fracture energy is spread over the element (characteristic length: the cube root of the "
-        "element volume, or the length given), and an element too large for its energy starts at the lowered "
-        "strength sqrt(2 E G / Lc). First-ply failure = the first mode that fails; ultimate = the largest load "
-        "reached. Two independent solvers (scikit-fem, FEniCSx). No delamination; plane-stress ply criteria.</span>")
+        "once (fibre: E1; matrix: E2; both take G12 and nu12). Continuum damage: each mode softens after initiation, "
+        "linearly (Abaqus) or exponentially (Maimí et al.: the same fracture energy, twice the initial slope); its "
+        "fracture energy is spread over the element (characteristic length: the cube root of the element volume, "
+        "or the length given). An element too large for its energy (Lc > 2 E G / X²) either starts at the lowered "
+        "strength √(2 E G / Lc) or keeps its strength and fails at once (use that for coarse elements away from the "
+        "damage). Residual thermal stress: the temperature change from curing is applied first with no load. First-"
+        "ply failure = the first mode that fails; ultimate = the largest load reached (converged). Two independent "
+        "solvers (scikit-fem, FEniCSx). No delamination; plane-stress ply criteria.</span>")
 
 
 class DamagePanel(Panel):
@@ -63,6 +71,28 @@ class DamagePanel(Panel):
             e.addRow(lab, self.G[k])
         self.lc = dspin(float(c["lc"] or 0), 0, 1e4, 4, "mm", 0.1)
         e.addRow("Characteristic length (0 = from each element)", self.lc)
+        self.soft = QComboBox()
+        for k, v in cd.SOFTENING.items():
+            self.soft.addItem(v, k)
+        self.soft.setCurrentIndex(max(self.soft.findData(c["softening"]), 0))
+        e.addRow("Softening after initiation", self.soft)
+        self.cband = QComboBox()
+        for k, v in cd.CRACK_BAND.items():
+            self.cband.addItem(v, k)
+        self.cband.setCurrentIndex(max(self.cband.findData(c["crack_band"]), 0))
+        e.addRow("Element larger than 2EG/X²", self.cband)
+        t = self.group("Residual thermal stress (curing)")
+        self.tpre = QComboBox()
+        self.tpre.addItem("(values below)", "")
+        for k in THERMAL_PRESETS:
+            self.tpre.addItem(k, k)
+        self.tpre.currentIndexChanged.connect(self._thermal_preset)
+        t.addRow("Preset", self.tpre)
+        self.dT = dspin(float(c["dT"] or 0), -1000, 1000, 1, "°C", 5)
+        t.addRow("Temperature change (0 = none)", self.dT)
+        self.cte = {k: dspin(float(c[k] or 0), -1000, 1000, 3, "×10⁻⁶/°C", 0.5) for k in ("cte1", "cte2")}
+        t.addRow("Thermal expansion along the fibre α1", self.cte["cte1"])
+        t.addRow("Thermal expansion across the fibre α2", self.cte["cte2"])
         g = self.group("Loading")
         self.ctl = QComboBox()
         for k, v in cd.CONTROLS.items():
@@ -91,9 +121,14 @@ class DamagePanel(Panel):
         for kk, v in ENERGY_PRESETS.get(k, {}).items():
             self.G[kk].setValue(v)
 
+    def _thermal_preset(self, *_):
+        k = self.tpre.currentData()
+        for kk, v in THERMAL_PRESETS.get(k, {}).items():
+            (self.dT if kk == "dT" else self.cte[kk]).setValue(v)
+
     def _enable(self, *_):
         cdm = self.method.currentData() == "cdm"
-        for w in list(self.G.values()) + [self.lc, self.steps, self.epre]:
+        for w in list(self.G.values()) + [self.lc, self.steps, self.epre, self.soft, self.cband]:
             w.setEnabled(cdm)
         if cdm:
             self.crit.setCurrentIndex(max(self.crit.findData("hashin"), 0))
@@ -111,10 +146,15 @@ class DamagePanel(Panel):
             if len(nz) != 1:
                 raise ValueError("Strain control of a coupon: give one non-zero resultant.")
             ctrl = nz[0]
+        if self.dT.value() != 0 and not any(w.value() for w in self.cte.values()):
+            raise ValueError("Residual thermal stress: give the thermal expansion along and across the fibre "
+                             "(×10⁻⁶/°C), or set the temperature change to 0.")
         st.damage = {"method": self.method.currentData(), "criterion": self.crit.currentData(),
                      "control": self.ctl.currentData(), "x_max": self.xmax.value(), "steps": int(self.steps.value()),
                      "lc": self.lc.value(), "alpha": self.alpha.value(), "ST": self.st_.value(),
                      "p_pl_t": self.ppt.value(), "p_pl_c": self.ppc.value(), "N": N, "coupon_ctrl": ctrl,
+                     "softening": self.soft.currentData(), "crack_band": self.cband.currentData(),
+                     "dT": self.dT.value(), **{k: w.value() for k, w in self.cte.items()},
                      **{k: w.value() for k, w in self.G.items()}}
 
 
@@ -153,7 +193,13 @@ def text(ws) -> str:
         lines.append(f"<b>{r.solver.split(' ')[0]}</b>: first-ply failure {v['P_fpf']:.5g} {pu} ({where}, "
                      f"{'Hashin' if crit == 'hashin' else 'Puck'}); ultimate {v['P_ult']:.5g} {pu} at "
                      f"{v['U_ult']:.5g} {du}" + (f"; largest damage per ply at the ultimate - {dtxt}" if dtxt else ""))
-    meth = cd.METHODS.get(cd.settings(st)["method"], "")
+    c = cd.settings(st)
+    meth = cd.METHODS.get(c["method"], "")
+    if c["method"] == "cdm":
+        meth += f", {c['softening']} softening"
+    if float(c["dT"] or 0):
+        meth += (f"; residual thermal stress of ΔT {float(c['dT']):g} °C (α1 {float(c['cte1'] or 0):g}, "
+                 f"α2 {float(c['cte2'] or 0):g} ×10⁻⁶/°C) before the load")
     return "<br>".join(lines) + f"<br><span style='color:#555'>{meth}. Damage 0 = intact, 1 = fully failed.</span>"
 
 

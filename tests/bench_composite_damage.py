@@ -22,18 +22,34 @@ D4  Continuum damage, closed forms (research 2, 10): single plies under one stre
     energy dissipated per unit volume is G / Lc (fibre tension / compression in a 0 deg ply, matrix tension /
     compression in a 90 deg ply); a crack-band case (Lc above 2 E G / X^2: the strength is lowered to
     sqrt(2 E G / Lc)). CLT and both FE solvers, peak 0.5 %, energy 1 %.
+    Exponential softening (research 12a, NASA/TM-2006-214282 eqs. 33, 38, 41): the same four modes and the crack
+    band case lowered / kept (keep: the full strength, then a vertical drop, energy X^2 / (2 E)): peak 0.5 %, the
+    stress at twice the peak strain X exp(-A) 1 % of X, the area under the curve up to its last point 1 %.
 D5  Continuum damage, load control, [0/90]s and [0/45/-45/90]s IM7-8552 with its unidirectional strengths (YT 62.3,
     SL 92.3: the matrix cracks long before the fibres fail): the first-ply and the ultimate resultant of both FE
-    solvers within 0.5 % of CLT integrated with the same law and the same load steps (exact for uniform stress).
-D6  Open-hole tension, IM7-8552 [90/0/+-45]3s, d = 6 mm, w = 36 mm (Camanho, Maimi, Davila 2007, research 6, 7):
+    solvers within 0.1 % / 0.5 % of CLT: the first ply exact, the ultimate = the laminate's limit load, the first
+    maximum of its strain-controlled CLT path (exact for uniform stress; load control cannot pass it).
+D6  Open-hole tension, IM7-8552 [90/0/+-45]3s, d = 6 mm, w = 36 mm (Camanho, Maimi, Davila 2007, research 6, 7, 12):
     measured 438.7 MPa. Continuum damage on the laminate as a membrane (2-D, every ply in every element, P1
-    triangles 0.15 mm at the hole, 2 mm far away), both solvers, displacement control (secant iterations to 1e-4,
-    damage to 1e-3; the run stops when the load has fallen below half its peak): the far-field strength within 15 %
-    of the test and the solvers within 3 %. A HEAVY run (minutes per solver): not in the default run - ask for it by
-    name, `python tests/bench_composite_damage.py D6`, with the shared heavy-run lock.
+    triangles 0.15 mm within 3 mm of the hole edge and in the net section |x| < 1.5 mm, growing to 2 mm over 6 mm),
+    the paper's exponential softening and residual thermal stress (dT -155 degC), elements outside the fine zone
+    keeping their strength (they must stay undamaged up to the peak - counted), both solvers, displacement control
+    (secant iterations with Anderson acceleration to 1e-4, damage to 1e-3; a step that does not converge is halved
+    from the last converged state up to 6 times; the ultimate = the largest converged load; the run stops when the
+    load has fallen below half its peak): the far-field strength within 15 % of the test and the solvers within 3 %.
+    A HEAVY run (minutes per solver): not in the default run - ask for it by name,
+    `python tests/bench_composite_damage.py D6`, with the shared heavy-run lock.
+D6S Size effect (research 6, Tables 7 and 8): the same coupon at d = 2, 4, 6, 8, 10 mm, w/d = 6 (OHT11, OHT10, OHT3,
+    OHT6, OHT9; measured 555.7, 480.6, 438.7, 375.7, 373.7 MPa; the paper's own model 553.6, 463.0, 430.0, 415.0,
+    405.6): each within 15 % of its test, the solvers within 3 %, and the strength falls as the hole grows on each
+    solver (bands fixed before the first run). HEAVY: `python tests/bench_composite_damage.py D6S`.
 D7  A 3-D laminate strip under displacement control through the study's own fixtures and Force faces (free edges:
     no exact answer): both solvers agree on the first-ply and the ultimate load (3 %), and the strip study is
     VERIFIED by the app's verdict.
+D8  Residual thermal stress (research 12b), IM7-8552 [0/90]s, dT -155 degC: the free thermal strain and the ply
+    residual stresses = the cross-ply closed form (1e-9); ply discount (Hashin, Puck) first-ply and ultimate of both
+    FE solvers = CLT on the thermal + load path (0.1 %); continuum damage with exponential softening = CLT (0.1 % /
+    0.5 % of the limit load).
 """
 import math
 import os
@@ -487,18 +503,21 @@ def oht_mesh(d, w, length, h_fine, h_coarse, r_fine=None, band=1.5, ramp=6.0):
     f.setNumber(th, "SizeMax", h_coarse)
     f.setNumber(th, "DistMin", r_fine - d / 2)
     f.setNumber(th, "DistMax", r_fine - d / 2 + ramp)
-    dl = f.add("Distance")
-    f.setNumbers(dl, "CurvesList", lines)
-    f.setNumber(dl, "Sampling", int((w - d) / 2 / 0.05) + 20)
-    tl = f.add("Threshold")
-    f.setNumber(tl, "InField", dl)
-    f.setNumber(tl, "SizeMin", h_fine)
-    f.setNumber(tl, "SizeMax", h_coarse)
-    f.setNumber(tl, "DistMin", band)
-    f.setNumber(tl, "DistMax", band + ramp)
-    mn = f.add("Min")
-    f.setNumbers(mn, "FieldsList", [th, tl])
-    f.setAsBackgroundMesh(mn)
+    if band is None:                                 # no net-section band: the fine disk only
+        f.setAsBackgroundMesh(th)
+    else:
+        dl = f.add("Distance")
+        f.setNumbers(dl, "CurvesList", lines)
+        f.setNumber(dl, "Sampling", int((w - d) / 2 / 0.05) + 20)
+        tl = f.add("Threshold")
+        f.setNumber(tl, "InField", dl)
+        f.setNumber(tl, "SizeMin", h_fine)
+        f.setNumber(tl, "SizeMax", h_coarse)
+        f.setNumber(tl, "DistMin", band)
+        f.setNumber(tl, "DistMax", band + ramp)
+        mn = f.add("Min")
+        f.setNumbers(mn, "FieldsList", [th, tl])
+        f.setAsBackgroundMesh(mn)
     gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
     gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
     gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)

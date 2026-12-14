@@ -9,6 +9,10 @@ of the whole layup, every ply with its own damage), P1 triangles.
 The damage of an element (each ply of it in 2-D) is evaluated from the strain at its centroid and kept constant over
 the element; the stiffness is assembled by scikit-fem with the element's damaged tensor (4th-order tensor rotated to
 global axes with the element's material axes). Linear algebra: SciPy (SuperLU).
+Job extras (C6 follow-up): "softening" linear | exponential, "crack_band" lower | keep, "dT" (degC) and "cte"
+[a1, a2, a3] (1 / degC): the temperature change is applied first with no load (the thermal stresses of the damaged
+plies as element forces; the driven set free), then the load; "aa" (Anderson memory, 0 = plain secant),
+"cutbacks" (halvings of a step that does not converge under a driven displacement).
 """
 from __future__ import annotations
 

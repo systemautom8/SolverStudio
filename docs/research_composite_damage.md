@@ -568,5 +568,129 @@ Written by the implementer, not quoted. Where the app had to choose something th
 - **Ply discount (section 9).** Fibre failure: d_f = 1 - 1e-6 in tension and compression (E11, and through the MLT stiffness ν12 and, by d_s, G12); matrix failure: d_m the same (E22, ν12, G12). A failed mode stays failed; every mode that the same load brings to failure fails at that load (cascade) before the load grows; the ultimate (last-ply) load is the largest load reached.
 - **IM7-8552 matrix-compression energy.** Not in the open preprint (gap 5): the app's IM7-8552 energy preset uses G6 = 0.7879 kJ/m² (the measured in-plane shear value) for G_mc - an assumption, stated in the panel's preset name.
 - **WWFE ply data not given openly** (gap 1): the [0/±45/90]s AS4/3501-6 laminate uses eight equal plies of 1.1/8 mm; E3 = E2, G13 = G12, ν13 = ν12, G23 = E2 / (2 (1 + ν23)) with ν23 = 0.4 (the "Through thickness" Poisson ratio of section 4a) - these do not enter the uniform in-plane results.
-- **Open-hole tension (section 6).** The app models the [90/0/±45]3s laminate as a membrane with one ply per orientation of 6 × 0.131 mm (in a membrane the order of the plies does not matter), in-situ strengths of a thin embedded ply (Table 4: YT 160.2, SL 130.2) and S_T = 75.3 MPa, no residual thermal stress (the paper applies −155 °C), linear softening (the paper uses its own laws). Specimen length: not given (gap 6) - the model is 2w long.
+- **Open-hole tension (section 6).** The app models the [90/0/±45]3s laminate as a membrane with one ply per orientation of 6 × 0.131 mm (in a membrane the order of the plies does not matter), in-situ strengths of a thin embedded ply (Table 4: YT 160.2, SL 130.2) and S_T = 75.3 MPa. Since the 2026-12-14 follow-up (section 12): exponential softening (TM eq. 33) and the residual thermal stress of −155 °C, as the paper. Specimen length: not given (gap 6) - the model is 2w long.
 - **Domes (section 8, B16).** The membrane resultants are compared at the mid-surface; the meridional resultant is checked by the exact axial equilibrium of the cap, ∫σ_φ ρ ds = p ρ_i² / (2 sin φ) (statics, DERIVED here from the free-body of the cap: any wall thickness), which holds where the shell carries no transverse shear.
+
+---
+
+## 12. Open-hole tension accuracy (C6 follow-up, 2026-12-14): the paper's damage laws, residual stress, solution
+
+The open-hole benchmark (D6) gave 548.0 MPa on both solvers against the test's 438.7 MPa. The quotes below are what the
+follow-up relied on. Sources, read with PyMuPDF from the PDF text layers (equations re-read on the rendered pages where
+marked):
+
+- **[C07]** Camanho, Maimí, Dávila, "Prediction of size effects in notched laminates using continuum damage mechanics",
+  NASA NTRS preprint (accepted in Composites Science and Technology, 21 February 2007):
+  https://ntrs.nasa.gov/api/citations/20070035071/downloads/20070035071.pdf (the same paper as section 6).
+- **[TM06]** Maimí, Camanho, Mayugo, Dávila, "A thermodynamically consistent damage model for advanced composites",
+  NASA/TM-2006-214282: https://ntrs.nasa.gov/api/citations/20060008658/downloads/20060008658.pdf - reference [19] of
+  [C07], where [C07] points for the damage laws ("The specific damage evolution laws for each damage variable are
+  presented in [19], [39]-[44]", [C07] PDF p.15).
+- **[W11]** H. F. Walker, "Anderson Acceleration: Algorithms and Implementations", Worcester Polytechnic Institute
+  Mathematical Sciences Department Research Report MS-6-15-50, June 2011:
+  https://users.wpi.edu/~walker/Papers/anderson_accn_algs_imps.pdf
+
+### 12a. The damage laws of the paper's model are exponential
+
+> "The exponential damage evolution laws proposed by the authors [19],[39],[44] are expressed in the following general
+> form: dM = 1 − 1/fN(rN) exp{AM [1 − fN(rN)]} f(rK) (27) where the function fN(rN) is selected to force the softening
+> of the constitutive relation and it is taken as being independent of the material. The term f(rK) represents the
+> coupling factor between damage laws and elastic threshold domains." ([C07] PDF p.15)
+
+> "The regularization of the energy dissipated is performed by integrating the rate of energy dissipation for each
+> failure mode. The energy dissipated in each failure mode must be independent of the element size, and must be equal
+> to the fracture energy measured in the experiments: ∫1^∞ ∂G/∂dM ∂dM/∂rM drM = GM/l∗, M = 1+, 1−, 2+, 2−, 6 (28)"
+> ([C07] PDF p.16)
+
+The specific laws, **[read from rendered page]** ([TM06] PDF p.27, printed p.23):
+
+> "The damage evolution laws for each damage variable are:
+> d1+ = 1 − (1/r1+) exp[A1+(1 − r1+)]
+> d1− = 1 − (1/r1−) exp[A1−(1 − r1−)] f(A±1, r1+)
+> d2+ = 1 − (1/f2+(r2+)) exp[A2+(1 − f2+(r2+))]
+> d2− = 1 − (1/r2−) exp[A2−(1 − r2−)]
+> d6(r2+) = 1 − (1/r2+) exp[A6(1 − r2+)] (33)"
+
+> "The energy dissipated per unit volume for uniaxial stress conditions is obtained by integrating the rate of
+> dissipation, equation (18): gM = ∫0^∞ YM ḋM dt = ∫1^∞ ∂G/∂dM ∂dM/∂rM drM (36)" ... "Applying the crack band model,
+> equation (29): ∫1^∞ ∂G/∂dM ∂dM/∂rM drM = GM/l∗ (37)" ([TM06] PDF p.27)
+
+> "It is possible to obtain analytical closed form solutions for two of the equations (37): A1+ = 2l∗X²T/(2E1G1+ −
+> l∗X²T) (38) A6 = 2l∗S²L/(2G12G6 − l∗S²L) (39) The remaining parameters, A2± and A1−, are calculated numerically
+> using the algorithm presented in Appendixes A and B." ([TM06] PDF p.28)
+
+The thresholds rN start at 1: "The elastic domain thresholds rN (N = 1+, 1−, 2+, 2−) take an initial value of 1 when
+the material is undamaged, and they increase with damage." ([C07] PDF p.13); for fibre tension the loading function is
+"φ1+ = E1/XT ε11 = (σ̃11 − υ12σ̃22)/XT (19) where the effective stress tensor σ̃ is computed as σ̃ = H0^−1 : ε. H0 is
+the undamaged compliance tensor." ([C07] PDF p.13) - so for one stress component r = ε/ε0 = δ/δ0.
+
+**DERIVED (how the app uses it).** The app keeps its own initiation (Hashin) and equivalent displacements (section 2)
+and offers the [TM06] law in place of the linear one, per mode: d = 1 − (1/r) exp[A(1 − r)] with r = δ_eq/δ_eq^0.
+For one stress component the stress is then σ = (1 − d) E ε = X exp[A(1 − r)], and the energy per unit crack area is
+X δ0/2 + X δ0/A. Setting it equal to G (the linear law's δ_f = 2G/X, section 2) gives A = 2δ0/(δ_f − δ0) =
+2 σ0 δ0 / (2G − σ0 δ0); with δ0 = l∗X/E this is exactly [TM06] eq. 38 (A1+ = 2l∗X²/(2EG − l∗X²)). The initial
+softening slope dσ/dε at r = 1 is −A E for the exponential law and −X² l∗ E/(2GE − X² l∗) for the linear one: the
+exponential law starts twice as steep for the same energy. The snap-back limit is the same for both laws (A > 0 ⟺
+l∗ < 2EG/X², [TM06] eq. 40, section 10); a lowered strength X = √(2EG/l∗) gives δ_f = δ0, i.e. A → ∞ (eq. 41).
+What the app does NOT take from [TM06]: the LaRC03/04 activation functions φN, the threshold coupling of r1+ with φ1−
+and of r2+ with φ2− (eqs. 24, 26), the separate shear damage d6(r2+) regularised by G6 and SL (eqs. 28, 33, 39) - the
+app's shear damage stays the MLT product of section 2 - and the d1− coupling f(A±1, r1+) (eq. 35).
+
+### 12b. Residual thermal stresses
+
+> "The difference between the working and reference temperatures used to calculate the residual thermal stresses was
+> −155◦C. An implicit dynamic analysis was subsequently performed, and the loading rate used in the experiments,
+> 2mm/min, was also applied to the numerical models. The use of an implicit dynamic finite element model enables the
+> prediction of the load drop that occurs when the specimens fail catastrophically." ([C07] PDF p.17)
+
+> "The strain tensor is equal to the derivative of the complementary free energy density with respect to the stress
+> tensor: ε = ∂G/∂σ = H : σ + α∆T + β∆M (14)" ([C07] PDF p.12), with the free energy of eq. (13) containing
+> "+ (α11σ11 + α22σ22) ∆T + (β11σ11 + β22σ22) ∆M" ([C07] PDF p.11), and "The coefficients of thermal expansion were
+> measured using a dilatometer and the resulting values are α11 = −5.5 × 10−6 /◦C for the longitudinal direction, and
+> α22 = 25.8 × 10−6 /◦C for the transverse direction." ([C07] PDF p.4). "the effects of damage on the coefficients of
+> thermal expansion are neglected." ([C07] PDF p.11)
+
+**DERIVED (CLT with a free thermal strain).** Each ply's mechanical strain is its total strain minus (α1ΔT, α2ΔT, 0)
+in the ply axes (eq. 14), so the laminate resultant is N = A ε0 − N_T with N_T = Σk tk T_k^T Q_k (α1ΔT, α2ΔT, 0)
+(damaged Q_k in the damage models). The free laminate after curing has N = 0: ε0 = A⁻¹ N_T. For a cross-ply or any
+laminate of equal plies symmetric in the plane (equal strains in x and y): ε_L = ΔT ((Q11 + Q12)α1 + (Q12 + Q22)α2) /
+(Q11 + 2Q12 + Q22) and in every ply σ11 = −σ22 = (Q11 + Q12) ε_L − (Q11 α1 + Q12 α2) ΔT. For IM7-8552 (E1 171.42,
+E2 9.08, G12 5.29 GPa, ν12 0.32) and ΔT = −155 °C: ε_L = +5.404e-4 (the quasi-isotropic laminate expands on cooling
+because α11 < 0), σ11 = −40.53 MPa and σ22 = +40.53 MPa in every ply - a quarter of the in-situ transverse strength
+160.2 MPa and two thirds of the unidirectional 62.3 MPa. The temperature change is applied first with no load (the
+part expands freely: the driven faces move with no reaction), then the load grows; the ply stresses are then affine in
+the load factor, and the first failure is where that straight path in stress space leaves the criterion (each Hashin
+mode is a convex quadratic along it, each Puck mode convex: one exit).
+
+### 12c. The equilibrium iterations (secant, Anderson-accelerated)
+
+> "Suppose we want to solve x = g(x) for some g : IRn → IRn." ... "We define ∆fi = fi+1 − fi for each i and set
+> Fk = (∆fk−mk, . . . , ∆fk−1). Then the least-squares problem is equivalent to min γ ∥fk − Fkγ∥2" ... "xk+1 = g(xk)
+> − Σ γ(k)i [g(xk−mk+i+1) − g(xk−mk+i)] = g(xk) − Gkγ(k), where Gk = (∆gk−mk, . . . , ∆gk−1) with ∆gi = g(xi+1) −
+> g(xi) for each i." ... "Algorithm AA: Anderson Acceleration. Given x0 and m ≥ 1. Set x1 = g(x0). For k = 1, 2, . . .
+> Set mk = min {m, k}. Determine γ(k) that solves minγ ∥fk − Fkγ∥2. Set xk+1 = g(xk) − Gkγ(k)." ([W11] PDF pp.1-2,
+> fi = g(xi) − xi)
+
+**App use.** g(u) = K(d(u))⁻¹ f is the secant step of the damage solvers (the damaged stiffness of the current iterate);
+both solvers mix the last m = 5 iterates this way and restart the history when the residual grows by more than 2 x.
+Acceleration only changes how fast the iterations reach the solution, not the solution: a step counts as converged
+only when the secant step itself changes the displacements by less than the tolerance and no damage variable by more
+than dtol. The plain secant iterations of the first C6 version stalled close to limit points: the open-hole run's
+reported peak (548.0 MPa) was an unconverged step (the last converged step carried 534.1 MPa), and the CLT reference of
+D5 stopped at 879.4 N/mm for the quasi-isotropic laminate whose limit load is 996.6 N/mm (the first maximum of its
+strain-controlled curve).
+
+### 12d. Other numbers of [C07] used as checks
+
+> "For a hole diameter of 2 mm, the application of the maximum stress criterion results in an error of -49.1%."
+> ([C07] PDF p.19) - DERIVED: 555.7 × (1 − 0.491) = 282.9 MPa, the same for every hole size at w/d = 6 ([C07] eq. 5,
+> "the application of the maximum stress criterion results in the same strength prediction for different hole
+> diameters when the d/w ratio is held constant", PDF p.9). The app's first failure (0 deg fibre, Hashin, no residual
+> stress) of the d 6 mm coupon is at 282.1 MPa.
+
+> "The models simulate the fracture process from the onset of damage up to structural collapse." and "Delamination is
+> not simulated by the model." ([C07] PDF p.17)
+
+The paper's mesh near the hole and its element size are not given (only "ABAQUS [45] four-node S4 shell elements",
+[C07] PDF p.17; the mesh-objectivity study of a [90]24 notched specimen used "6 and 20 elements along the fracture
+plane", PDF p.16).

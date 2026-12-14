@@ -1906,15 +1906,57 @@ Hashin, a strain-controlled coupon with two resultants refused. No warnings, no 
 `tests/gui_smoke_laminate.py`, `tests/bench_laminate_sphere.py` and `tests/sanity_sources.py` still ALL PASS; the
 app (`python -m solverstudio`) starts with no error output.
 
+### C6 follow-up (2026-12-14): exponential softening, residual thermal stress, converged stepping, open-hole accuracy
+Damage panel (continuum damage): **Softening after initiation** - linear (Abaqus) or **exponential** (Maimí, Camanho,
+Mayugo & Dávila, NASA/TM-2006-214282 eq. 33: d = 1 − exp(A (1 − r)) / r, r = δ/δ0, A from the same fracture energy
+per unit crack area - the law of Camanho et al.'s open-hole model; it starts twice as steep); **Element larger than
+2EG/X²** - lower its strength to √(2EG/Lc) (energy kept, TM eq. 41, as before) or keep its strength and fail at once
+(initiation kept: for coarse elements away from the damage - the run counts the ones that failed). New group
+**Residual thermal stress (curing)**: temperature change ΔT and the ply's thermal expansion α1, α2 (×10⁻⁶/°C; preset
+IM7-8552 −5.5 / 25.8, ΔT −155 °C from the paper); applied first with no load (the part expands freely), then the load
+grows; with ply discount and continuum damage, Hashin and Puck. Both solvers (independent code): the thermal load from
+the damaged plies' thermal stresses (scikit-fem: element forces from its basis functions; FEniCSx: a DG0 stress field
+in a UFL form); the first failure on the thermal + load path - scikit-fem / CLT bisect each mode's convex exposure,
+FEniCSx solves Hashin's quadratics exactly (and bisects Puck's). Equilibrium: secant iterations with Anderson
+acceleration (Walker 2011); under a driven displacement a step that does not converge is retried from the last
+converged state at half the length, up to 6 times; the ultimate load is the largest load of the converged points;
+steps past an unstable failure are taken and marked. Sources: `docs/research_composite_damage.md` section 12.
+
+**Why**: the first open-hole run (D6) reported 548.0 MPa on both solvers against the test's 438.7 MPa. Its peak was
+an unconverged step (step 37 of 60; the last converged step carried 534.1 MPa, +21.7 %), and the plain secant
+iterations also stopped the D5 CLT reference early (879.4 N/mm for the quasi-isotropic laminate, whose limit load is
+996.6 N/mm - D5's reference is now that limit, the first maximum of the strain-controlled CLT path). The rest of the
+gap was the model: linear softening (the paper's laws are exponential), no residual thermal stress (the paper's
+−155 °C puts +40.5 MPa across the fibres of every ply), and the crack band lowering the matrix strength of the coarse
+far-field elements (up to 2 mm: √(2E2G2+/Lc) = 50 MPa against 160.2 in situ) - in that run the 90° and ±45° matrix
+had failed everywhere outside the fine zone.
+
+New benchmark cases (`tests/bench_composite_damage.py`, both solvers):
+* D4 exponential law and crack band choice, single ply, strain control: fibre tension peak 2325.8 MPa (Xt 2326.2),
+  σ(2ε0) 1877.2 (exact Xt e^−A = 1877.3), area 155.67 mJ/mm³ (exact 155.67); fibre compression 1199.5 / 1152.6 /
+  202.19 (exact 1200.1 / 1152.7 / 202.21); matrix tension 159.94 / 20.073 / 2.7067 (exact 160.2 / 20.073 / 2.7067);
+  matrix compression 198.85 / 92.14 / 7.5982 (exact 199.8 / 92.148 / 7.5988); crack band lowered 70.798, 0.27724
+  (exact 70.976, G/Lc 0.2774); kept 159.8, 1.4114 (exact 160.2, X²/2E 1.4132) - scikit-fem = FEniCSx to the digits.
+* D5 ultimate against the exact limit load: [0/90]s 624.321 (limit 624.461), [0/45/−45/90]s 994.056 (996.559) N/mm.
+* D8 residual thermal stress, IM7-8552 [0/90]s, ΔT −155 °C: free strain 5.403978e-4 and ply stresses −40.531 /
+  +40.531 MPa = the cross-ply closed form; ply discount (Hashin and Puck) first ply 114.442 N/mm (327.512 without the
+  cure), ultimate 602.465 (609.464) - both FE solvers = CLT; continuum damage, exponential softening: first ply
+  114.442, ultimate 621.847 N/mm on both (CLT 114.442, limit load 621.896).
+  `python tests/bench_composite_damage.py D4 D5 D8`: ALL PASS (577 s); D1-D3 and D7 unchanged (ALL PASS).
+
 ### Limits
 * Plane-stress ply criteria and damage (the through-thickness stresses of solid elements do not enter); no
   delamination (no cohesive interfaces between plies), no in-situ strength correction (enter in-situ values when
-  they apply), small strains, no residual thermal stress.
-* Continuum damage: linear softening only; secant iterations without viscous regularisation - deep in a softening
-  branch an increment may not converge (flagged; an unconverged increment before the ultimate load turns the verdict
-  to "unconverged"); under load control the curve ends at the peak. The characteristic length of a tetrahedron is the
-  cube root of its volume (no source gives one for solids); a point whose fibres have failed is removed (Abaqus/
-  Explicit's rule).
+  they apply), small strains; residual thermal stress from one uniform temperature change (no moisture, expansion
+  not changed by damage - as Camanho et al.).
+* Continuum damage: Hashin initiation with the Abaqus / Lapczyk-Hurtado equivalent displacements and the MLT shear
+  damage for both softening laws (not the paper's LaRC03/04 activation functions, threshold coupling and separate
+  shear damage d6 with G6); quasi-static secant iterations without viscous regularisation or dynamics - an unstable
+  failure (the path turning back) ends the converged curve, the steps after it are marked approximate; an unconverged
+  increment before the ultimate load turns the verdict to "unconverged"; under load control the curve ends at the
+  peak. The characteristic length of a tetrahedron is the cube root of its volume (no source gives one for solids);
+  a point whose fibres have failed completely is removed (Abaqus/Explicit's rule) - with the exponential law the
+  fibres approach that only slowly.
 * Ply discount fails, together, every element within 1 % (`batch`) of the next failure load in a non-uniform part
   (exact event by event in a uniform one) - a speed / resolution trade.
 * Both solvers use the same elements and the same damage points, so they agree closely (D7: to the digits shown):

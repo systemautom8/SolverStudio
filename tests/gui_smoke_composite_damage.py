@@ -11,6 +11,12 @@ G3  Continuum damage, one 0 deg ply, strain-controlled coupon past the peak, IM7
 G4  Composite panel: the ellipsoidal / torispherical dome options (read-out, impossible dimensions refused, the dome
     stored with the layup); the Damage panel refuses Puck with continuum damage (it switches to Hashin) and a
     strain-controlled coupon with two resultants.
+G5  (C6 follow-up) Damage panel: exponential softening, the crack band choice and the residual thermal stress preset
+    (IM7-8552: -5.5 / 25.8 x 1e-6 / degC, dT -155 degC); a cured [0/90]s IM7-8552 coupon (unidirectional strengths)
+    under Nx, continuum damage: VERIFIED, the first-ply resultant = CLT on the thermal + load path (0.1 %) and the
+    ultimate = the laminate's limit load (first maximum of the strain-controlled CLT path, 0.5 %), the results text
+    names the temperature change; a temperature change without expansion coefficients is refused; the softening and
+    crack band choices are off for ply discount.
 """
 import os
 import sys
@@ -216,6 +222,75 @@ def main():
     except ValueError as e:
         two = "one non-zero" in str(e)
     check("G4 strain-controlled coupon with two resultants refused", two)
+    # ---------------------------------------------------------------- G5
+    st5, ws5 = workspace("Cured coupon", {"x": 4.0, "y": 4.0, "z": 1.0}, "g5")
+    ud = dict(IM7_S, Yt=62.3, S12=92.3)                 # unidirectional strengths: the residual stress matters
+    composite(ws5, IM7, ud, "0.25 0\n0.25 90\n0.25 90\n0.25 0")
+    d = damage_gui.DamagePanel(ws5)
+    d.method.setCurrentIndex(d.method.findData("discount"))
+    check("G5 softening and crack band off for ply discount", not d.soft.isEnabled() and not d.cband.isEnabled())
+    d.method.setCurrentIndex(d.method.findData("cdm"))
+    check("G5 softening and crack band on for continuum damage", d.soft.isEnabled() and d.cband.isEnabled())
+    d.epre.setCurrentIndex(d.epre.findData(next(k for k in damage_gui.ENERGY_PRESETS if k.startswith("IM7"))))
+    d.soft.setCurrentIndex(d.soft.findData("exponential"))
+    d.cband.setCurrentIndex(d.cband.findData("lower"))
+    d.tpre.setCurrentIndex(d.tpre.findData(next(k for k in damage_gui.THERMAL_PRESETS if k.startswith("IM7"))))
+    check("G5 thermal preset", d.dT.value() == -155.0 and d.cte["cte1"].value() == -5.5
+          and d.cte["cte2"].value() == 25.8, f"{d.dT.value()} {d.cte['cte1'].value()} {d.cte['cte2'].value()}")
+    d.ctl.setCurrentIndex(d.ctl.findData("coupon"))
+    for wd, v in zip(d.N, (1.0, 0.0, 0.0)):
+        wd.setValue(v)
+    d.strain_ctl.setChecked(False)
+    d.lc.setValue(0.1)
+    d.steps.setValue(50)
+    d.apply()
+    check("G5 settings stored", st5.damage["softening"] == "exponential" and st5.damage["crack_band"] == "lower"
+          and st5.damage["dT"] == -155.0 and st5.damage["cte1"] == -5.5 and st5.damage["cte2"] == 25.8,
+          str({k: st5.damage.get(k) for k in ("softening", "crack_band", "dT", "cte1", "cte2")}))
+    check("G5 summary", "exponential softening" in cdm.summary(st5) and "-155" in cdm.summary(st5), cdm.summary(st5))
+    ws5._changed()
+    issues, names = ws5.preflight()
+    check("G5 ready", not issues and len(names) == 2, f"{issues} {names}")
+    if not run(ws5):
+        print("G5 RUN FAILED", msgs)
+        os._exit(1)
+    status, names, rows, worst = ws5.verdict
+    for k, vals, sp in rows:
+        print(f"    {k}: {[None if v is None else round(v, 6) for v in vals]}")
+    G = dict(damage_gui.ENERGY_PRESETS[next(k for k in damage_gui.ENERGY_PRESETS if k.startswith("IM7"))])
+    p = clt.ply_props(dict(IM7, **ud), dict(G, cte1=-5.5, cte2=25.8))
+    lay = [(0.25, 0), (0.25, 90), (0.25, 90), (0.25, 0)]
+    L = clt.Laminate(p, lay, dT=-155.0)
+    eT = np.linalg.solve(L.A(), L.Nth())
+    e1 = np.linalg.solve(L.A(), [1.0, 0, 0])
+    x0 = float(np.min(clt.affine_events(L.ply_strains(eT) @ L.Q.T, L.ply_strains(e1, False) @ L.Q.T, p, "hashin")))
+    x0_free = float(np.min(clt.hashin_factor(L.ply_strains(e1, False) @ L.Q.T, p)))
+    path, _st = L.cdm_path([1.0, 0, 0], 0.1, ctrl=0, x_max=0.04, steps=4000, law="exponential")
+    Nx = np.array([r_[1][0] for r_ in path])
+    kk = np.nonzero(Nx[1:] < Nx[:-1] * (1 - 1e-9))[0]
+    ult = float(Nx[kk[0]] if len(kk) else Nx.max())
+    got = {k: vals for k, vals, _sp in rows}
+    f_ = got["first-ply failure: resultant (N/mm)"]
+    u_ = got["ultimate (last-ply) failure: resultant (N/mm)"]
+    check("G5 verdict and values = CLT", status == "verified" and all(abs(x - x0) / x0 < 1e-3 for x in f_)
+          and all(abs(x - ult) / ult < 5e-3 for x in u_),
+          f"{status}; first ply {f_} (CLT on the thermal + load path {x0:.6g}; without the cure {x0_free:.6g}), "
+          f"ultimate {u_} (CLT limit {ult:.6g}) N/mm")
+    rp = ws5.results_panel
+    check("G5 results text names the cure", rp.cd_lab is not None and "ΔT -155" in rp.cd_lab.text(),
+          rp.cd_lab.text()[-300:] if rp.cd_lab else "")
+    ws5.close_results()
+    d = damage_gui.DamagePanel(ws5)
+    d.tpre.setCurrentIndex(0)
+    d.dT.setValue(-100.0)
+    for wd in d.cte.values():
+        wd.setValue(0.0)
+    refused = False
+    try:
+        d.apply()
+    except ValueError as e:
+        refused = "thermal expansion" in str(e)
+    check("G5 temperature change without expansion refused", refused)
     check("no warnings", not [m_ for m_ in msgs if m_[0] != "information"], str(msgs)[:300])
     check("no crashes", not crashes, str(crashes)[:300])
     print("ALL PASS" if ok else "SOME FAIL")

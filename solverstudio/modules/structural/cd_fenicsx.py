@@ -9,6 +9,10 @@ and Puck initiation, ply discount, Lapczyk-Hurtado softening), its own rotation 
 element's material axes), the stiffness form in UFL with the damaged stiffness as a piecewise-constant (DG0) 6 x 6
 (3-D) or 3 x 3 (2-D membrane A) tensor, strains at the element centroids from a DOLFINx Expression, element volumes
 from an assembled DG0 form, loads as facet integrals over tagged facets.
+C6 follow-up: exponential softening (Maimi et al.), the crack band choice (lower / keep the strength), residual
+thermal stress (a DG0 thermal-stress field in a UFL load form; the first failure on the thermal + load path from the
+exact roots of Hashin's quadratics, Puck by bisection), Anderson-mixed secant iterations and step halving under a
+driven displacement - written independently of cd_skfem.py / clt.py.
 """
 import json
 import os
