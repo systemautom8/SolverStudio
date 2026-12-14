@@ -1,4 +1,4 @@
-You are working on SolverStudio (C:\Users\MMATT\Documents\SolverStudio), a PySide6 SOLIDWORKS-Simulation-style
+You are working on SolverStudio (%USERPROFILE%\Documents\SolverStudio), a PySide6 SOLIDWORKS-Simulation-style
 multi-solver CAE app (Windows 11, Python venv at .venv). Your task is the open part of close-out item **B12: response
 spectrum (shock) analysis** (docs/plan_closeout_2026-12-10.md; the owner listed "harmonic, random and shock-spectrum
 vibration" as not built - harmonic and random are done, merged in b2f8805).

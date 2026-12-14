@@ -311,5 +311,5 @@ I found **no** paywalled or licensed full copy containing personal or licensee d
 - Neither is a licensee watermark.
 
 Raw copies are in:
-- `C:\Users\MMATT\.claude\projects\C--Users-MMATT\e7b453ee-5aca-4414-a732-2aec6063a8da\tool-results\` (webfetch-*.pdf)
+- `%USERPROFILE%\.claude\projects\C--Users-<user>\e7b453ee-5aca-4414-a732-2aec6063a8da\tool-results\` (webfetch-*.pdf)
 - this session's scratchpad (`dl_*` folders)

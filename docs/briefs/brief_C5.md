@@ -1,4 +1,4 @@
-You are working on SolverStudio (C:\Users\MMATT\Documents\SolverStudio), a PySide6 SOLIDWORKS-Simulation-style
+You are working on SolverStudio (%USERPROFILE%\Documents\SolverStudio), a PySide6 SOLIDWORKS-Simulation-style
 multi-solver CAE app (Windows 11, Python venv at .venv). Your task is close-out item **C5 "Manufacturing simulation"**
 (docs/plan_closeout_2026-12-10.md, section C). The owner's words: "Implement ... Manufacturing simulation".
 

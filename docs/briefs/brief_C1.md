@@ -1,4 +1,4 @@
-You are working on SolverStudio (C:\Users\MMATT\Documents\SolverStudio), a PySide6 SOLIDWORKS-Simulation-style
+You are working on SolverStudio (%USERPROFILE%\Documents\SolverStudio), a PySide6 SOLIDWORKS-Simulation-style
 multi-solver CAE app (Windows 11, no admin rights, Python venv at .venv). Your task is close-out item **C1 "No WSL
 dependency"** from docs/plan_closeout_2026-12-10.md (read section C and the rules at the top first, and the README
 chapters on the solver pack and the all-in-one exe). The owner's words: "Implement No WSL dependency".
@@ -15,7 +15,7 @@ VERIFIED only when two independent solvers agree or one solver matches an exact 
 * EM / radiation in `modules/systems/domains.py` via `_wsl_job`: PyNEC (NEC-2), Meep, openEMS, OpenMC, Geant4
 * anything else `grep -rn wsl` finds (GetDP for magnetics?) - make the full list first and put it in the plan.
 Native today (keep): Elmer, SU2, OpenRadioss, Kratos (pip), scikit-fem, Mitsuba, Cantera, PyBaMM, ROSS, own codes.
-Found on this PC: `C:\Users\MMATT\SolverStudioTools\elmer` and `...\openems` (a native Windows openEMS is already
+Found on this PC: `%USERPROFILE%\SolverStudioTools\elmer` and `...\openems` (a native Windows openEMS is already
 there - the app still runs openEMS through WSL's `oems` conda env; check why and switch if the native one works);
 no Windows conda / Miniforge is installed (micromamba is a single exe that needs no admin rights, if conda-forge
 win-64 packages are the way for some solver).

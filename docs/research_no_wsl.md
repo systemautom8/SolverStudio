@@ -117,7 +117,7 @@ From https://pypi.org/pypi/<name>/json (file names and upload dates as listed):
   CSXCAD_INSTALL_PATH C:\openEMS - This has to be the folder containing CSXCAD.dll". The pack's Python is 3.13 for this
   reason (wheels csxcad-0.7.0-cp313 and openems-0.37.0-cp313); core/native.env() sets CSXCAD_INSTALL_PATH for its
   child processes instead of setx (nothing changed in the user's settings). The copy used here was already on this PC
-  (C:\Users\MMATT\SolverStudioTools\openems\openEMS, README: "Package: openEMS_x64_v0.37.0_msvc").
+  (%USERPROFILE%\SolverStudioTools\openems\openEMS, README: "Package: openEMS_x64_v0.37.0_msvc").
 
 ## 5. Geant4 data sets
 
