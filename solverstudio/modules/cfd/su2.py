@@ -83,13 +83,6 @@ def friction_force(workdir, study):
 # The dead-area ratio fell to 1.020 as intended, so the plug speed-up is not what sets SU2's pressure drop. B3 open.
 RIM_REFINE = 0.0
 
-# How SU2 averages the static pressure on an opening (liquids). SU2 keeps values at mesh nodes; the rim nodes of a
-# velocity inlet sit exactly on the corner where the plug meets the no-slip wall - a pressure singularity whose
-# area-averaged share grows as the rim is refined (rim refinement raised SU2's pipe pressure drop 10.49 -> 14.26
-# Pa). Weighting by mass flux gives those zero-velocity nodes no weight; for a uniform inlet it is exactly what
-# OpenFOAM's face-centred area average measures (2026-12-14, B3).
-INC_ANALYZE_AVERAGE = "MASSFLUX"
-
 
 def make_mesh(study, plan, workdir, h_surf=None, log=None, also_msh=False):
     """Write mesh.su2 for the study. plan = flowstudio.case.plan(study, surf)."""
@@ -415,7 +408,7 @@ def write_cfg(study, plan, workdir, iters=3000, surf=None, grad="GREEN_GAUSS"):
                   "MARKER_OUTLET= ( " + ", ".join(outl) + " )",
                   "MARKER_HEATFLUX= ( walls, 0.0 )", "MARKER_MONITORING= ( walls )",
                   "MARKER_ANALYZE= ( " + ", ".join(f"bc{i}" for i in range(len(study.boundaries))) + " )",
-                  f"MARKER_ANALYZE_AVERAGE= {INC_ANALYZE_AVERAGE}", f"INC_DENSITY_REF= {fl.density:.9g}",
+                  "MARKER_ANALYZE_AVERAGE= AREA", f"INC_DENSITY_REF= {fl.density:.9g}",
                   f"INC_VELOCITY_REF= {max(uin, 1e-6):.9g}", "REF_AREA= 1.0"]
     open(os.path.join(workdir, "su2.cfg"), "w").write("\n".join(lines) + "\n")
 
