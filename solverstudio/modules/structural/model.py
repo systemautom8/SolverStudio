@@ -32,6 +32,7 @@ STUDY_TYPES = {
     "composite_damage": "Composite damage (progressive ply failure: first-ply and ultimate load)",
     "manufacturing": "Manufacturing (casting solidification, welding, additive manufacturing)",
 }
+STUDY_TYPES["mag3d"] = "Magnetostatics on any CAD shape (3-D, with air: magnets, coils, iron)"   # B10
 ELECTRIC = {"voltage": "Voltage (V)", "current": "Current into the face (A) / charge (C, electrostatics)"}
 EPS0 = 8.8541878128e-12
 MU0 = 1.25663706212e-6
@@ -226,6 +227,9 @@ class StructStudy:
     damage: dict = field(default_factory=dict)
     # manufacturing (modules/manufacturing/process.py DEFAULTS): process, casting / welding / additive settings
     mfg: dict = field(default_factory=dict)
+    # 3-D magnetostatics (modules/mag3d/mag3d.py DEFAULTS): body kinds (air, linear, B-H curve, magnet, coil), the
+    # applied field, probes, forces, mesh size and air sphere (B10)
+    mag3d: dict = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------- common result
@@ -274,6 +278,7 @@ class StructResult:
     # manufacturing study (modules/manufacturing/process.run): solidification times, peak temperatures, cooling
     # curves, fusion zone, residual stress / distortion stage
     mfg: dict | None = None
+    mag: dict | None = None               # 3-D magnetostatics (modules/mag3d/mag3d.evaluate): B, H, forces, energy
     notes: list = field(default_factory=list)
     seconds: float = 0.0
 
@@ -380,6 +385,9 @@ def key_outputs(study: StructStudy, r: StructResult) -> dict:
     if study.type == "manufacturing":
         from ..manufacturing import process as _mfg
         return _mfg.key_outputs(study, r)
+    if study.type == "mag3d":
+        from ..mag3d import mag3d as _m3
+        return _m3.key_outputs(study, r)
     if study.type == "creep" and r.disp is not None:
         out["max displacement at the end (mm)"] = float(np.linalg.norm(r.disp, axis=1).max())
         if r.vm is not None:
