@@ -27,6 +27,8 @@ from solverstudio.modules.fullwave import exact as ex  # noqa: E402
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_out", "gui_fullwave")
 os.makedirs(OUT, exist_ok=True)
 INCH = 25.4
+WANT = [a.upper() for a in sys.argv[1:]]
+REPORTED = [True]
 
 
 def main():
@@ -44,6 +46,7 @@ def main():
     def report(tag, good, txt):
         nonlocal ok
         ok &= bool(good)
+        REPORTED[0] &= bool(good)
         print(f"{tag}: {txt}  {'PASS' if good else 'FAIL'}", flush=True)
 
     def make(name, geo):
@@ -150,7 +153,8 @@ def main():
         path = rp.export_touchstone(os.path.join(OUT, "guide.s2p"))
         lines = [l for l in open(path, encoding="utf-8").read().splitlines() if l and l[0] not in "!#"]
         tsv = np.array([[float(x) for x in l.split()] for l in lines])
-        ts_ok = tsv.shape == (3, 9) and abs(np.hypot(tsv[0, 3], tsv[0, 4]) - abs(S[0][0, 1, 0])) < 1e-6
+        s_sel = S[rp.solver.currentIndex()]               # the file holds the solver chosen in the panel
+        ts_ok = tsv.shape == (3, 9) and abs(np.hypot(tsv[0, 3], tsv[0, 4]) - abs(s_sel[0, 1, 0])) < 1e-6
         w.grab().save(os.path.join(OUT, "g2_guide.png"))
         report("G2 run", status == "verified" and max(s21) < 0.01 and "S" in kinds and nfield == 4 and ts_ok,
                f"verdict {status} on {names}, ||S21| - 1| {s21}, graphs {kinds}, fields {nfield}, Touchstone {tsv.shape}")
@@ -195,6 +199,9 @@ def main():
     else:
         report("G3 resonances", False, f"panels {r3m} {r3f}, no results")
     # ---------------------------------------------------------------- G4 open, plane wave
+    if WANT and "G4" not in WANT:
+        print("G4 skipped (not asked for)")
+        return finish(w, ws, st, report, ok_ref=lambda: ok)
     R = 10.0
     ws4, st4 = make("Sphere", {"kind": "sphere", "path": "", "dims": {"r": R}, "scale_to_mm": 1.0})
     tag = int(ws4.tess.bodies[0])
@@ -229,7 +236,12 @@ def main():
                f"verdict {status}, monostatic errors {[round(e * 100, 2) for e in errs]} %, graphs {kinds}")
     else:
         report("G4 scattering", False, f"panels {r4m} {r4p} {r4f}, no results")
-    # ---------------------------------------------------------------- G5 Run All kind, autosave / restore, catalogue
+    return finish(w, ws, st, report, ok_ref=lambda: ok)
+
+
+def finish(w, ws, st, report, ok_ref):
+    """G5 Run All kind, autosave / restore, catalogue - then the overall result."""
+    app = QApplication.instance()
     kind = w._queue_kind(ws)
     rec = recovery.to_record(ws, "Guide")
     ws_r = recovery.restore(w, rec)
@@ -239,8 +251,9 @@ def main():
            and ws_r.study.fw.get("ports") == st.fw.get("ports") and "fullwave" in cat,
            f"Run All kind '{kind}', restored {type(ws_r).__name__}, ports kept "
            f"{ws_r.study.fw.get('ports') == st.fw.get('ports')}, catalogue has it {'fullwave' in cat}")
-    print("ALL PASS" if ok else "SOME FAIL")
-    return 0 if ok else 1
+    good = ok_ref() and REPORTED[0]
+    print("ALL PASS" if good else "SOME FAIL")
+    return 0 if good else 1
 
 
 if __name__ == "__main__":

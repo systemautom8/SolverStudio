@@ -1524,3 +1524,43 @@ stayed up; every GUI module imports.
 * Elmer's property tables span -273 .. 4000 °C (held constant outside); runs are judged on their own temperatures.
 * No radiation or temperature-dependent convection in the coupled study, so the ANSYS VM223 microactuator (radiation
   + 8 h(T) tables) was not reproduced (research note 3).
+
+## Added 2026-12-13: full-wave electromagnetics on any CAD shape (close-out C7)
+
+New Study > Electromagnetics > **Full-wave EM on any CAD shape** (study type `fullwave`): the time-harmonic Maxwell
+equations on the meshed CAD (STEP / IGES / BREP / STL or a box / cylinder / tube), frequency domain. The workspace is
+the structural one (geometry, picking, 3-D view, Section View, Stop, Run All, autosave) with its own toolbar and tree:
+* **Materials**: the study is *Interior* (the bodies are the field region - a cavity, waveguide or filter: air or a
+  dielectric inside metal walls; walls perfect conductors or a metal by its surface impedance, conductivity in MS/m)
+  or *Open* (the bodies sit in an automatic air sphere: perfect conductors and metals are holes, dielectrics are
+  meshed; first-order absorbing boundary on the sphere). Each body: air / dielectric (eps_r, loss tangent) / perfect
+  conductor / metal (sigma).
+* **Port**: a waveguide or coaxial port on a flat face of the region's boundary; the mode is found from the face's
+  shape - a rectangle gives TE10 (E along the short side), an annulus the coaxial TEM - and shown with its cut-off /
+  impedance. **Plane Wave**: direction, polarisation, amplitude (open studies). **Boundary**: perfect conductor, metal
+  (surface impedance) or absorbing on any faces.
+* **Frequency**: sweep (start, end, points), **Resonances** (eigenmodes of a closed cavity with their Q), and the
+  mesh rule: h = lambda / (elements per wavelength, default 8) in every region with lambda the wavelength in that
+  material at the highest frequency; port faces and the far-field sphere h / 2; curved faces >= 32 elements per circle;
+  next to bodies in air <= a fifth of their overall size; no element below lambda / (16 x elements per wavelength).
+* **Results**: verdict banner and the value table per solver (each output with its own tolerance: 1 % on frequencies,
+  0.02 on |S|, 5 % on Q and radar cross-section, 0.3 dB on gain); graphs - |S| (dB) against frequency, bistatic RCS
+  (E- and H-plane cuts, dBsm), gain cuts (dBi), Q of the resonances; the field |E| / |eta0 H| on the model for every
+  excitation (the Section View gives the field on a cut plane) or the mode shapes; **Export S-parameters (Touchstone
+  .sNp)**.
+
+Two independent solvers on the same mesh (10-node tetrahedra, straight mid-edges):
+* **FEniCSx** (DOLFINx 0.11 of the Windows solver pack, `modules/fullwave/fx_fullwave.py`): Nedelec N1curl degree 2.
+  DOLFINx for Windows has no complex kernels (FFCx refuses C99 complex on win32), so every form is real and the complex
+  system is put together in SciPy: A = K - k0^2 sum eps_b M_b - sum B_g G_g; SuperLU in symmetric mode (16 x faster
+  than its default here); eigenmodes by ARPACK shift-and-invert, complex when the walls or dielectrics are lossy, each
+  mode re-solved with the wall impedance at its own frequency.
+* **Elmer** (VectorHelmholtz, `modules/fullwave/run_elmer_fw.py`): quadratic Nedelec edge elements with the Piola
+  transform, Robin coefficients for ports / absorbing / metals, MATC expressions for the port modes and the incident
+  wave, UMFPack. Elmer's eigen solver takes no Robin terms (its source says so), so a lossy cavity's resonances come
+  from Elmer's eigen solve and their Q from Elmer's own driven solves next to each resonance (a current source, 2n + 2
+  wavenumbers per cluster of n close modes, the poles of the rational response).
+Both return nodal E and eta0 H; S-parameters (power waves of the normalised modes), the far field (equivalent currents
+on the Huygens sphere), RCS, gain / directivity / radiated-over-accepted power and Q are computed from them by the same
+code (`modules/fullwave/fullwave.py`, `fw_core.py`). Plane waves are solved in the scattered-field form (the incident
+wave is never propagated through the mesh). Sources and quotes: docs/research_fullwave.md.

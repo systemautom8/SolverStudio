@@ -112,9 +112,11 @@ zero of [r j1(kr)]', k R = 2.7437) - the same numbers.
   geometry for both); nodal fields are P2 L2-projections (FEniCSx: own projection; Elmer: VectorHelmholtzCalcFields).
   A P1 projection put |S21| of a matched guide 1-3 % above 1; the P2 one 0.1 %.
 * Element size: h = lambda / epw in every region (lambda in that material at the highest frequency), default 8, port
-  faces and the Huygens sphere h / 2, curved faces >= 16 elements per circle; open studies: next to the bodies h <=
-  (smallest body dimension) / 5, growing to the wavelength rule over two elements (without it a ka = 1 sphere had air
-  elements larger than its radius and the RCS was 15-40 % off).
+  faces and the Huygens sphere h / 2, curved faces >= 32 elements per circle (16 put a cylinder's TM010 1.1 % and a
+  sphere's TM mode 1.7 % high; the geometry is flat-faceted in both solvers), no element below lambda / (16 epw);
+  open studies: next to the bodies h <= D / 5 (D the largest side of the bodies' bounding box), growing to the
+  wavelength rule over two elements (without it a ka = 1 sphere had air elements larger than its radius and the RCS was
+  15-40 % off).
 * Plane waves: scattered-field formulation (conductors hold -Einc, dielectrics carry k0^2 (eps - 1) Einc, the
   absorbing sphere is homogeneous); a total-field formulation left |r Es| = 1.15 V of spurious backscatter in an empty
   air sphere at 5 elements per wavelength (12 % of a ka = 1 conductor's), the scattered-field one 0.

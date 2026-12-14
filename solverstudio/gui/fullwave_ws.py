@@ -695,7 +695,7 @@ class FullwaveResultsPanel(QWidget):
         lay.addWidget(self.banner)
         tbl = QTableWidget(len(rows), len(names) + 2)
         tbl.setMinimumHeight(min(60 + 30 * len(rows), 240))
-        tbl.setHorizontalHeaderLabels(["Result"] + [n.split(" ")[0] for n in names] + ["Difference (tolerance)"])
+        tbl.setHorizontalHeaderLabels(["Result"] + [n.split(" ")[0] for n in names] + ["Diff. (tol.)"])
         for i, (k, vals, spread) in enumerate(rows):
             tbl.setItem(i, 0, QTableWidgetItem(k))
             for j, v in enumerate(vals):
@@ -703,8 +703,11 @@ class FullwaveResultsPanel(QWidget):
             t_, ab = fwm.tol_of(k)
             txt = "" if spread is None else (f"{spread:.3g} ({t_:g})" if ab else f"{spread * 100:.3g} % ({t_ * 100:g} %)")
             tbl.setItem(i, len(names) + 1, QTableWidgetItem(txt))
+        tbl.setTextElideMode(Qt.ElideNone)          # whole numbers and names (the table scrolls sideways)
+        tbl.setWordWrap(False)
+        for i in range(tbl.rowCount()):
+            tbl.item(i, 0).setToolTip(tbl.item(i, 0).text())
         tbl.resizeColumnsToContents()
-        tbl.horizontalHeader().setStretchLastSection(True)
         tbl.verticalHeader().setVisible(False)
         tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table = tbl
@@ -780,9 +783,8 @@ class FullwaveResultsPanel(QWidget):
             f = np.asarray(res.get("freqs", []), float) / GHZ
             if k == "S":
                 S = np.asarray(res["S"])
-                for a in range(S.shape[1]):
-                    for b in range(S.shape[2]):
-                        curves.append((f"{nm} S{a + 1}{b + 1}", f, 20 * np.log10(np.maximum(np.abs(S[:, a, b]), 1e-12))))
+                for a in range(S.shape[1]):            # port 1 driven: S11, S21, ... (the table has every S_ij)
+                    curves.append((f"{nm} S{a + 1}1", f, 20 * np.log10(np.maximum(np.abs(S[:, a, 0]), 1e-12))))
                 yl = "|S|"
             elif k in ("rcsE", "rcsH"):
                 arr = np.asarray(res["rcs_" + k[-1]])

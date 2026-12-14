@@ -104,15 +104,20 @@ def _sif(prob, mesh, i_f, exc, eigen, groups, roles, name, quad=True, k_at=None,
         # solves in under 3 s, and ILU1 had not converged after 3 minutes on 1,867 elements (2026-12-13)
         L += ['  Linear System Symmetric = False',
               '  Linear System Solver = Direct', '  Linear System Direct Method = UMFPack']
-    L += ['  Steady State Convergence Tolerance = 1e-9', 'End', '',
+    L += ['  Steady State Convergence Tolerance = 1e-9', '  Solver Timing = True', 'End', '',
           'Solver 2', '  Equation = "calcfields"', '  Procedure = "VectorHelmholtz" "VectorHelmholtzCalcFields"',
           '  Calculate Elemental Fields = False', '  Calculate Nodal Fields = True',
           '  Calculate Electric field = True',
           # (eigen: H = curl E / (i omega) with omega = sqrt of each eigenvalue - NaN for the null space; H of the
           # eigenmodes is computed from E by fullwave.evaluate instead, for both solvers)
-          f'  Calculate Magnetic Field Strength = {"False" if eigen else "True"}',
-          '  Linear System Solver = Direct', '  Linear System Direct Method = UMFPack',
-          '  Steady State Convergence Tolerance = 1', 'End', '',
+          f'  Calculate Magnetic Field Strength = {"False" if eigen else "True"}']
+    # the nodal projections are 12 mass-matrix solves (re / im of 3 + 3 components): conjugate gradients (the mass
+    # matrix is well conditioned); eigen runs: UMFPack (the null-space modes made CG diverge)
+    L += (['  Linear System Solver = Direct', '  Linear System Direct Method = UMFPack'] if eigen else
+          ['  Linear System Solver = Iterative', '  Linear System Iterative Method = CG',
+           '  Linear System Preconditioning = Diagonal', '  Linear System Max Iterations = 10000',
+           '  Linear System Convergence Tolerance = 1.0e-12', '  Linear System Abort Not Converged = True'])
+    L += ['  Steady State Convergence Tolerance = 1', '  Solver Timing = True', 'End', '',
           'Solver 3', '  Equation = "result output"', '  Procedure = "ResultOutputSolve" "ResultOutputSolver"',
           '  Output File Name = case', '  Vtu Format = True', '  Ascii Output = True', '  Save Geometry Ids = True']
     if eigen:

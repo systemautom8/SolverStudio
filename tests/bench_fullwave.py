@@ -144,8 +144,9 @@ def c2():
 
 
 def c3():
-    # the faceted sphere converges as (1 / elements per circle)^2: 32 gave f +0.48 %, Q -3.9 % (2026-12-13)
-    cavity("C3 sphere", {"kind": "sphere", "dims": {"r": 13.5}}, 9.698e9, 14594.0, n=3, f_tol=0.004, q_tol=0.03,
+    # the faceted sphere converges as (1 / elements per circle)^2: 32 gave f +0.48 %, Q -3.9 %; 48 gives +0.21 %,
+    # -2.9 % (2026-12-13; the two solvers agree to 1e-5 on both - the error is the flat facets', shared)
+    cavity("C3 sphere", {"kind": "sphere", "dims": {"r": 13.5}}, 9.698e9, 14594.0, n=3, f_tol=0.004, q_tol=0.035,
            extra=[(1, 9.698e9), (2, 9.698e9)], circle=48)
 
 

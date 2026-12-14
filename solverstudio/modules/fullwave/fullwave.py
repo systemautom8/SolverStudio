@@ -106,11 +106,21 @@ def issues(st, tess=None) -> list:
         if not p.get("faces"):
             out.append(f"Port {i + 1} has no face.")
     if tess is not None:
+        fb = np.asarray(tess.face_body)
         for i, p in enumerate(fw["ports"]):
             try:
                 detect_port(tess, p["faces"])
             except ValueError as e:
                 out.append(f"Port {i + 1}: {e}")
+            # a port is on the boundary of the field region: its face may touch one field body only (the other side,
+            # if any, a conductor - a hole in the mesh); open studies: never the air
+            for f in p.get("faces", []):
+                own = [int(b) for b in fb[fb[:, 0] == int(f), 1]]
+                field = [b for b in own if body_kind(fw, b) in ("vacuum", "dielectric")]
+                if len(field) != 1 or (fw["mode"] == "open" and len(own) == 1):
+                    out.append(f"Port {i + 1}: face {f} is not on the boundary of the field region - a port must be "
+                               "a cross-section that ends the guide (backed by a conductor in an open study).")
+                    break
     return out
 
 
