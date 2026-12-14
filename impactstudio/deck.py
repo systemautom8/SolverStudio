@@ -73,8 +73,10 @@ class _W:
 
 def _curve_points(curve: str, rise: float, t_end: float):
     te = max(t_end, 1e-6)                  # the run's end time (ms)
-    t_end = te * 1.5 + 1.0                 # the curve runs on past the end (the engine may step a little beyond it)
     rise = max(rise, 1e-6)
+    # the curve runs on past the end (the engine may step a little beyond it) - and past the rise time, or the
+    # abscissa went backwards for a rise longer than the run (found 2026-12-13)
+    t_end = max(te * 1.5 + 1.0, rise + 1.0)
     if curve == "constant":
         return [(0, 1), (t_end, 1)]
     if curve == "ramp":
@@ -108,8 +110,13 @@ def published_sets(m: Material):
     whose library failure strain is 0 (the published Johnson-Cook entries) that switches on its published D1-D5."""
     from . import materials as _mats
     full = jc.full_set(m.name)
-    if full and not (abs(m.yield_mpa - full["A"]) <= 1e-6 * max(1.0, full["A"]) and abs(m.E - full["E"]) <= 1e-6 * full["E"]
-                     and abs(m.density - full["rho"]) <= 1e-6 * full["rho"]):
+    lib0 = _mats.LIBRARY.get(m.name)
+
+    def same(a, b):
+        return abs(float(a) - float(b)) <= 1e-6 * max(1.0, abs(float(b)))
+    if full and not (same(m.yield_mpa, full["A"]) and same(m.E, full["E"]) and same(m.density, full["rho"])
+                     # the hardening shown (tensile strength, uniform elongation) unchanged too (found 2026-12-13)
+                     and (lib0 is None or (same(m.uts_mpa, lib0.uts_mpa) and same(m.eps_u, lib0.eps_u)))):
         full = None
     fail = jc.fail_set(m.name) if m.fail_strain > 0 else None
     lib = _mats.LIBRARY.get(m.name)
@@ -258,6 +265,9 @@ def resolve_drop(study: Study, mesh: MeshData):
         v = math.sqrt(2 * 9.80665 * fall / 1000.0)
     gap = max(d.gap_mm, 0.0) + 0.01
     point = lowest + g * gap
+    # the part starts `gap` above the target and falls that bit under gravity too: it starts slower by exactly that,
+    # so it HITS at v (found 2026-12-13: it hit at sqrt(2 g (h + gap)) - +4.9 % for 100 mm with a 10 mm gap)
+    v = math.sqrt(max(v * v - 2.0 * 9.80665 * gap / 1000.0, 0.0))
     return point, -g, v, g
 
 
@@ -454,9 +464,20 @@ def write(study: Study, mesh: MeshData, workdir: str, job: str = "model"):
     # ---------------------------------------------------------------- loads
     w.sep("LOADS")
     surf_id = 0
+    face_owner = {}
+    for f_, b_ in getattr(mesh, "face_body", []):
+        face_owner.setdefault(int(f_), set()).add(int(b_))
+    act = set(int(t_) for t_ in active_bodies(study, mesh))
     for k, ld in enumerate(study.loads, start=1):
         if not ld.faces:
             continue
+        if ld.kind in ("pressure", "force") and face_owner:
+            off = [f_ for f_ in ld.faces if not (face_owner.get(int(f_), set()) & act)]
+            if off:
+                # a force / pressure on a body that is not in the study would name nodes the deck does not have
+                # (found 2026-12-13: written anyway)
+                raise DeckError(f"Load {ld.name or ld.kind}: {len(off)} of its faces belong to a body that is not "
+                                "included in the study - remove those faces or include the body.")
         pts = _curve_points(ld.curve, ld.rise_ms, t_end)
         fid = new_funct(f"load_{k}_{ld.curve}", pts)
         name = _title(ld.name or f"load_{k}")
@@ -575,7 +596,8 @@ def write(study: Study, mesh: MeshData, workdir: str, job: str = "model"):
     # ---------------------------------------------------------------- contact
     if study.run.self_contact:
         w.sep("CONTACT")
-        w.add("/SURF/PART/EXT/9001", "all_external", "".join(_i(part_of[b]) for b in bodies))
+        ids = [_i(part_of[b]) for b in bodies]        # ten ids per line, as every other list (2026-12-13: one line)
+        w.add("/SURF/PART/EXT/9001", "all_external", *["".join(ids[k:k + 10]) for k in range(0, len(ids), 10)])
         w.add("/INTER/TYPE25/1", "general_contact",
               "# Surf_ID1  Surf_ID2      Istf      Ithe      Igap   Irem_i2                Idel     Iedge",
               _i(9001) + _i(0) + _i(0) + _i(0) + _i(0) + _i(0) + " " * 10 + _i(1) + _i(0),

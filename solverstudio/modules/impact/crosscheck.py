@@ -24,7 +24,8 @@ def peak_force(t_ms, imp, window_ms=None):
 def metrics_explicit(r, window_ms=None):
     v0n = float(np.dot(r["v0"], r["normal"]))
     out = {"impulse": float(r["impulse"][-1]), "rebound": float(r["v_n"][-1]),
-           "peak_force": peak_force(r["t"], r["impulse"], window_ms)}
+           "peak_force": peak_force(r["t"], r["impulse"], window_ms),
+           "_speed": abs(v0n), "_impulse_scale": float(r["mass"]) * abs(v0n)}       # (scales, not compared)
     if r["peeq_max"] > 0:
         out["peeq"] = r["peeq_max"]
     return out
@@ -43,7 +44,7 @@ def metrics_radioss(workdir, mass_kg, v0n, job="model", window_ms=None, g_n=0.0)
     th = TimeHistory.find(workdir, job)
     t, f, imp = th.floor_force()
     out = {"impulse": float(imp[-1]), "rebound": float(imp[-1] / mass_kg + v0n + g_n * float(t[-1]) * 1e-3),
-           "peak_force": peak_force(t, imp, window_ms)}
+           "peak_force": peak_force(t, imp, window_ms), "_speed": abs(v0n), "_impulse_scale": mass_kg * abs(v0n)}
     fr = Frames(workdir, job)
     pk = fr.peak("peeq")[0] if len(fr) else 0.0
     if pk and pk > 0:
@@ -55,13 +56,34 @@ def common_window(t_a, t_b):
     return max(0.002, 3 * float(np.max(np.diff(t_a))), 3 * float(np.max(np.diff(t_b))))
 
 
+def radioss_eroded(workdir, job="model"):
+    """Elements OpenRadioss deleted (erosion, brittle failure) by its last frame - the check solver keeps every
+    element, so such a run cannot be cross-checked."""
+    from impactstudio.results import Frames
+    fr = Frames(workdir, job)
+    if not len(fr):
+        return 0
+    try:
+        return int(fr.broken(len(fr) - 1)[0])
+    except Exception:  # noqa: BLE001
+        return 0
+
+
 def compare(a: dict, b: dict):
     rows, worst = [], 0.0
+    scale = max(a.get("_impulse_scale", 0.0), b.get("_impulse_scale", 0.0))
+    if scale > 0 and max(abs(a.get("impulse", 0.0)), abs(b.get("impulse", 0.0))) < 1e-3 * scale:
+        # neither body reached the floor within the run: the rows would agree trivially (found 2026-12-13)
+        return "unsupported", rows
     for k in ("impulse", "rebound", "peak_force", "peeq"):
         va, vb = a.get(k), b.get(k)
         if va is None or vb is None:
             continue
         ref = max(abs(va), abs(vb))
+        if k == "rebound":
+            # a rebound near zero (a plastic impact) judged against the impact speed, not against itself (found
+            # 2026-12-13: 0.02 vs -0.03 m/s read as a 250 % difference)
+            ref = max(ref, a.get("_speed", 0.0), b.get("_speed", 0.0))
         sp = abs(va - vb) / ref if ref else 0.0
         worst = max(worst, sp / TOL[k])
         rows.append((LABELS[k], va, vb, sp, TOL[k]))

@@ -31,6 +31,17 @@ def strain(x, T, B0, R_out, eps_out, th_out):
             for i in range(3):
                 for j in range(3):
                     F[i, j] += x[n, i] * B0[e, a, j]
+        detF = (F[0, 0] * (F[1, 1] * F[2, 2] - F[1, 2] * F[2, 1]) - F[0, 1] * (F[1, 0] * F[2, 2] - F[1, 2] * F[2, 0])
+                + F[0, 2] * (F[1, 0] * F[2, 1] - F[1, 1] * F[2, 0]))
+        if not detF > 0.0:
+            # an element turned inside out: the polar iteration would converge to a mirror (det R = -1) and treat it
+            # as a compressed one (found 2026-12-13). NaN makes the run's finite check refuse it, as the numpy path.
+            th_out[e] = np.nan
+            for i in range(3):
+                for j in range(3):
+                    R_out[e, i, j] = np.nan
+                    eps_out[e, i, j] = np.nan
+            continue
         # polar decomposition, Higham iteration R <- (R + R^-T) / 2
         R = F.copy()
         Ri = np.zeros((3, 3))
@@ -76,12 +87,12 @@ def stress(eps, dth, eps_p, peeq, R, B0, V0, G, K, A, B, nh, plastic, sig_out, f
         q = math.sqrt(1.5 * q2)
         if plastic:
             p0 = peeq[e]
-            sy = A + B * max(p0, 1e-12) ** nh
+            sy = A + B * max(p0, 0.0) ** nh                # (0^n = 0: yield at A; 2026-12-13)
             if q > sy:
                 dg = 0.0
                 for it in range(40):
                     pe = max(p0 + dg, 1e-12)
-                    r = q - 3 * G * dg - (A + B * pe ** nh)
+                    r = q - 3 * G * dg - (A + B * max(p0 + dg, 0.0) ** nh)
                     dr = -3 * G - B * nh * pe ** (nh - 1)
                     st = r / dr
                     dg = max(dg - st, 0.0)

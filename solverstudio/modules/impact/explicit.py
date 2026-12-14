@@ -45,6 +45,11 @@ def _setup(study, mesh):
     if _deck.published_sets(_imats.Material.from_dict(body.material))[0]:   # (only while the published set is used)
         raise Unsupported("the strain-rate and temperature terms of a published Johnson-Cook material are not "
                           "modelled by the cross-check solver")
+    from impactstudio import jc as _jc
+    if float(body.material.get("yield_mpa") or 0) <= 0 and _jc.brittle_strength(body.material.get("name", ""),
+                                                                                body.material):
+        # OpenRadioss breaks it (/FAIL/GENE1); the check solver would keep it elastic (found 2026-12-13)
+        raise Unsupported("brittle fracture (elements deleted) is not modelled by the cross-check solver")
     if study.type == "drop":
         point, normal, v, g = deck.resolve_drop(study, mesh)
         v0 = g * v                                 # m/s = mm/ms
@@ -183,14 +188,16 @@ def run(study, mesh, frames=None, log=None, stop=None):
         s_tr = 2 * G * dev
         q = np.sqrt(1.5 * np.einsum("eij,eij->e", s_tr, s_tr))
         if math.isfinite(A):
-            sy = A + B * np.power(np.maximum(peeq, 1e-12), nh)
+            # yield at A on first loading (0^n = 0): the 1e-12 clamp belongs in the derivative only (found 2026-12-13:
+            # A + B 1e-12^n - +60 MPa for 4140, n = 0.1 - delayed yielding against OpenRadioss's law 2)
+            sy = A + B * np.power(np.maximum(peeq, 0.0), nh)
             yld = q > sy
             if np.any(yld):
                 qy, py = q[yld], peeq[yld].copy()
                 dg = np.zeros_like(qy)
                 for _ in range(25):                    # Newton on q - 3G dg - sy(p + dg) = 0
                     pe = np.maximum(py + dg, 1e-12)
-                    r = qy - 3 * G * dg - (A + B * pe ** nh)
+                    r = qy - 3 * G * dg - (A + B * np.maximum(py + dg, 0.0) ** nh)
                     dr = -3 * G - B * nh * pe ** (nh - 1)
                     step = r / dr
                     dg = np.maximum(dg - step, 0.0)

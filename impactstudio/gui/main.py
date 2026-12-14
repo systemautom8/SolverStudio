@@ -1334,10 +1334,14 @@ class MainWindow(QMainWindow):
                                                g_n=r.get("g_n", 0.0))
                 status, rows = crosscheck.compare(b, a)
                 info = r["info"]
-                fs = study.bodies[0].material.get("fail_strain", 0) if study.bodies else 0
-                if fs and a.get("peeq", 0) >= fs:
-                    status, info = "unsupported", ("plastic strain reached the failure strain: OpenRadioss erodes "
-                                                   "elements, the check solver does not")
+                if status == "unsupported" and not rows:
+                    info = "the body did not reach the floor within the run - nothing to compare"
+                # decided from what OpenRadioss did (found 2026-12-13: the first body's constant failure strain was
+                # compared with the check's plastic strain - wrong for published failure sets and brittle parts)
+                n_er = crosscheck.radioss_eroded(wd)
+                if n_er:
+                    status, info = "unsupported", (f"OpenRadioss deleted {n_er} eroded element(s); the check solver "
+                                                   "keeps every element")
                 bridge.done.emit((status, rows, info))
             except Exception as e:  # noqa: BLE001
                 if run is not None and run.stopped:
@@ -1568,7 +1572,8 @@ class MainWindow(QMainWindow):
             d = st.drop
             try:
                 from .. import deck as _deck
-                v = _deck.resolve_drop(st, self.mesh)[2]
+                v0 = _deck.resolve_drop(st, self.mesh)[2]       # the start speed: the report states the impact speed
+                v = (v0 * v0 + 2 * 9.80665 * (max(d.gap_mm, 0.0) + 0.01) / 1000.0) ** 0.5
             except Exception:  # noqa: BLE001 - no mesh: from the values as entered
                 v = d.impact_velocity if d.use_velocity else (2 * 9.80665 * d.height_mm / 1000) ** 0.5
             how = ("velocity at impact" if d.use_velocity else
