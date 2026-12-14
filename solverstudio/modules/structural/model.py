@@ -30,7 +30,7 @@ STUDY_TYPES = {
     "vibroacoustic": "Vibro-acoustics (sound coupled to structure: coupled modes, frequency sweep, radiation)",
     "fullwave": "Full-wave electromagnetics (S-parameters, resonances, far field, RCS)",
     "composite_damage": "Composite damage (progressive ply failure: first-ply and ultimate load)",
-    "manufacturing": "Manufacturing (casting solidification, welding, additive manufacturing)",
+    "manufacturing": "Manufacturing (casting solidification, welding, additive manufacturing, sheet-forming springback)",
 }
 STUDY_TYPES["mag3d"] = "Magnetostatics on any CAD shape (3-D, with air: magnets, coils, iron)"   # B10
 ELECTRIC = {"voltage": "Voltage (V)", "current": "Current into the face (A) / charge (C, electrostatics)"}

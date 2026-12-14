@@ -10,13 +10,23 @@ G2 casting: an aluminium plate casting on a sand mould block (two bodies), Proce
 G3 welding: a 316-type steel plate, a Goldak source along a straight path (Process panel), probes; bad path refused;
    run -> VERIFIED with peak temperature and fusion zone width / depth in the table; thermal cycle graphs.
 G4 additive: a wall built in layers on a build plate (two bodies), Process panel, residual stress; run -> VERIFIED.
-G5 abuse: the Process panel of every workspace in every process with numbers at their minimum / maximum and nonsense
-   text - only the panel's own message may come back; the pre-run check and the tree never raise.
-    python tests/gui_smoke_manufacturing.py [--panels]     (--panels: every panel and check, no solver runs)
+G6 sheet-forming springback: a casting study switched to springback in the Process panel (strip 40 x 10 x 1 mm, 90
+   degrees, aluminium 6061-T6); refusals (no bend angle, a strip shorter than 4 thicknesses, a bend tighter than 2.5
+   thicknesses, a material without yield stress); the study's part becomes the strip; the Solvers panel lists FEniCSx
+   and CalculiX; run -> VERIFIED with the bend angle after release, springback angle, R_i / R_f, moment and residual
+   stresses in the table, every field drawn at the strip's true shape, the two through-thickness graphs with the exact
+   curve, the results text with the exact answer.
+G5 abuse: the Process panel of every workspace in every process (springback included) with numbers at their minimum /
+   maximum and nonsense text - only the panel's own message may come back; the pre-run check and the tree never
+   raise.
+    python tests/gui_smoke_manufacturing.py [--panels | --springback]
+      --panels: every panel and check, no solver runs; --springback: every panel and check, only the G6 run
 """
 import os
 import sys
 import time
+
+import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from PySide6.QtCore import Qt  # noqa: E402
@@ -27,6 +37,7 @@ from solverstudio.modules.structural import model as sm  # noqa: E402
 from solverstudio.core import materials  # noqa: E402
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_out", "gui_manufacturing")
+SKIP = "--panels" in sys.argv or "--springback" in sys.argv          # G2 - G4 runs skipped
 os.makedirs(OUT, exist_ok=True)
 
 
@@ -54,14 +65,15 @@ def main():
             time.sleep(0.05)
         return ws.tess is not None
 
-    def run_wait(ws, tag):
-        if "--panels" in sys.argv:              # panels only (no solver runs: e.g. while the heavy-run lock is held)
-            print(f"  {tag}: run skipped (--panels)", flush=True)
+    def run_wait(ws, tag, limit=1500):
+        if "--panels" in sys.argv or ("--springback" in sys.argv and tag != "G6"):
+            # panels only (no solver runs: e.g. while the heavy-run lock is held); --springback: the G6 run only
+            print(f"  {tag}: run skipped ({'--panels' if '--panels' in sys.argv else '--springback'})", flush=True)
             return False
         n0 = len(msgs)
         ws.run()
         t1 = time.time()
-        while (ws.is_running() or ws.results_panel is None) and time.time() - t1 < 1500:
+        while (ws.is_running() or ws.results_panel is None) and time.time() - t1 < limit:
             app.processEvents()
             time.sleep(0.05)
             if not ws.is_running() and ws.run_status in ("failed", "stopped"):
@@ -166,8 +178,7 @@ def main():
                                f"graphs {len(rp.mfg_plots)}; {rp.mfg_lab.text()[:300]}")
         w.grab().save(os.path.join(OUT, "g2_results.png"))
     else:
-        report("G2 run", "--panels" in sys.argv, "no results" + (" (--panels: not run)" if "--panels" in sys.argv
-                                                                   else ""))
+        report("G2 run", SKIP, "no results" + (" (not run: --panels / --springback)" if SKIP else ""))
 
     # ---- G3 welding
     ss = materials.get("AISI 316 Stainless, annealed").to_dict()
@@ -222,8 +233,7 @@ def main():
                                f"{rp.mfg_lab.text()[:300]}")
         w.grab().save(os.path.join(OUT, "g3_results.png"))
     else:
-        report("G3 run", "--panels" in sys.argv, "no results" + (" (--panels: not run)" if "--panels" in sys.argv
-                                                                   else ""))
+        report("G3 run", SKIP, "no results" + (" (not run: --panels / --springback)" if SKIP else ""))
 
     # ---- G4 additive
     st4 = sm.StructStudy(name="Build", type="manufacturing", material=ss, conductivity=float(ss.get("k_wmk") or 16.3),
@@ -263,14 +273,94 @@ def main():
                                                 f"drawn {n_drawn}; {rp.mfg_lab.text()[:200]}")
         w.grab().save(os.path.join(OUT, "g4_results.png"))
     else:
-        report("G4 run", "--panels" in sys.argv, "no results" + (" (--panels: not run)" if "--panels" in sys.argv
+        report("G4 run", SKIP, "no results" + (" (not run: --panels / --springback)" if SKIP else ""))
+    # ---- G6 sheet-forming springback (a casting study switched to it: the part becomes the strip)
+    st6 = sm.StructStudy(name="Springback", type="manufacturing", material=dict(al, yield_mpa=0.0))
+    st6.mfg = {"process": "casting"}
+    geo6 = {"kind": "box", "path": "", "dims": {"x": 30, "y": 20, "z": 10}, "scale_to_mm": 1.0}
+    ws6 = open_ws(st6, geo6, "springback")
+    p6 = mg.ProcessPanel(ws6)
+    ws6.show_panel(p6)
+    app.processEvents()
+    offered = p6.proc.findData("springback") >= 0
+    p6.proc.setCurrentIndex(p6.proc.findData("springback"))
+    app.processEvents()
+    shown = p6.g_sb.isVisibleTo(p6) and not p6.g_cast.isVisibleTo(p6) and not p6.g_probes.isVisibleTo(p6)
+    for k, v in (("L", 40.0), ("b", 10.0), ("t", 1.0), ("angle", 90.0), ("sy", 0.0), ("H", 0.0), ("nt", 4), ("inc", 20),
+                 ("rel", 5)):
+        p6.sb[k].setValue(v)
+    no_yield = refused(p6)                                     # the material has no yield stress, none given
+    st6.material = dict(al)                                    # Aluminum 6061-T6: yield 276 MPa
+    p6.sb["angle"].setValue(0.0)
+    no_angle = refused(p6)
+    p6.sb["angle"].setValue(90.0)
+    p6.sb["L"].setValue(3.0)
+    short = refused(p6)
+    p6.sb["L"].setValue(3.5)
+    p6.sb["angle"].setValue(150.0)                             # radius 1.34 mm < 2.5 thicknesses
+    p6.sb["L"].setValue(5.0)
+    tight = refused(p6)
+    p6.sb["L"].setValue(40.0)
+    p6.sb["angle"].setValue(90.0)
+    p6.apply()
+    ws6.close_panel()
+    wait_tess(ws6)
+    t0_ = time.time()
+    while (ws6.tess is None or abs(float(ws6.tess.nodes[:, 0].max() - ws6.tess.nodes[:, 0].min()) - 40.0) > 1e-6) and \
+            time.time() - t0_ < 120:
+        app.processEvents()
+        time.sleep(0.05)
+    strip = ws6.tess is not None and np.allclose(ws6.tess.nodes.max(0) - ws6.tess.nodes.min(0), [40, 10, 1], atol=1e-6)
+    ws6._tree()
+    it6 = ws6.tree.topLevelItem(0)
+    tree6 = [it6.child(i).text(0) for i in range(it6.childCount())]
+    sp6 = sw.SolverPanel(ws6)
+    ws6.show_panel(sp6)
+    app.processEvents()
+    rows6 = sorted(sp6.checks)
+    sp6.apply()
+    ws6.close_panel()
+    issues6, sol6 = ws6.preflight()
+    p6b = mg.ProcessPanel(ws6)                                 # opened again: the values come back
+    ws6.show_panel(p6b)
+    back = (p6b.proc.currentData() == "springback" and abs(p6b.sb["L"].value() - 40.0) < 1e-9 and
+            int(p6b.sb["nt"].value()) == 4)
+    ws6.close_panel()
+    report("G6 panel", offered and shown and no_yield and no_angle and short and tight and strip and back and
+           not issues6 and rows6 == ["CalculiX", "FEniCSx"] and sorted(sol6) == ["CalculiX", "FEniCSx"] and
+           any(t.startswith("Springback:") for t in tree6),
+           f"offered {offered}, group shown {shown}, refused: no yield {no_yield}, no angle {no_angle}, short {short}, "
+           f"too tight {tight}; part is the strip {strip}; reopened {back}; issues {issues6}; solver rows {rows6}; "
+           f"solvers {sol6}; tree {tree6}")
+    if run_wait(ws6, "G6", limit=5400):
+        status, names_, rows, worst = ws6.verdict
+        keys = [k for k, _v, _s in rows]
+        rp = ws6.results_panel
+        n_drawn = every_field(rp)
+        fields = [rp.field.itemData(i) for i in range(rp.field.count())]
+        want = ["bend angle after release (°)", "springback angle (°)", "R_i / R_f",
+                "bending moment under load (N·mm per mm width)", "residual stress, outer face (MPa)",
+                "residual stress, inner face (MPa)", "bend radius under load, mid-thickness (mm)"]
+        ex6 = (ws6.results[0].mfg or {}).get("exact") or {}
+        good = (status == "verified" and all(k in keys for k in want) and
+                all(f in fields for f in ("sb_res", "sb_load", "sb_vm", "sb_pe", "sb_u", "sb_ul")) and
+                "temp" not in fields and len(rp.mfg_plots) == 2 and "Exact" in rp.mfg_lab.text() and
+                not rp.scale.isVisibleTo(rp) and bool(ex6) and
+                sorted(n.split(" ")[0] for n in names_) == ["CalculiX", "FEniCSx"])
+        vals = {k: v for k, v, _s in rows}
+        report("G6 run", good, f"verdict {status} ({worst * 100:.3f} %), outputs {keys}, angle after release "
+               f"{vals.get('bend angle after release (°)')} (exact {ex6.get('theta_f', float('nan')):.5g}), fields drawn "
+               f"{n_drawn}, graphs {len(rp.mfg_plots)}; {rp.mfg_lab.text()[:400]}")
+        w.grab().save(os.path.join(OUT, "g6_results.png"))
+    else:
+        report("G6 run", "--panels" in sys.argv, "no results" + (" (--panels: not run)" if "--panels" in sys.argv
                                                                    else ""))
     # ---- G5 abuse of the Process panel: every number at its minimum / maximum, every text box nonsense, every
     # process; only a ValueError (the panel's own message) may come back; then the pre-run check must not raise
     from PySide6.QtWidgets import QDoubleSpinBox, QLineEdit as _QLE, QCheckBox as _QCB
     crashes, n_ab = [], 0
-    for wsx in (ws, ws3, ws4):
-        for proc in ("casting", "welding", "am"):
+    for wsx in (ws, ws3, ws4, ws6):
+        for proc in ("casting", "welding", "am", "springback"):
             for mode in ("min", "max", "nonsense"):
                 pa = mg.ProcessPanel(wsx)
                 wsx.show_panel(pa)

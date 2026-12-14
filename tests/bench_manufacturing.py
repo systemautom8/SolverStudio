@@ -23,8 +23,20 @@ Additive
   A2 / A4 element birth in the thermo-plastic stage: a bar built at once / a bar born against an older one (shared
      nodes), exact uniaxial answers;  A3 a wall built in 4 layers with residual stress, the two chains compared
   C5 published: Krajewski et al. 2014 Al plate in green sand (measured 186 s)
+Sheet-forming springback (FEniCSx finite-strain J2 + CalculiX *PLASTIC NLGEOM, modules/manufacturing/springback*.py)
+  S0 the exact reference itself (springback_exact.py, no finite elements): converged in the thickness mesh and the
+     load steps; the elastic limit (M = E' t^3 kappa / 12); the classical closed form (Gardiner's R_i / R_f = 1 - 3x +
+     4x^3 with the plane-strain moduli) against it - the closed form's own simplifications, printed and bounded
+  S1 elastic - perfectly plastic strip of a wide sheet (E 70 GPa, nu 0.3, yield 150 MPa, t 1 mm) bent to 90 degrees
+     at R = 25 mm in pure bending, released: each solver against the exact answer for EVERY scored output, and the two
+     solvers against each other
+  S2 the same strip with linear hardening (H = 1500 MPa)
+  Scored outputs and tolerances (fixed before the first run): bending moment under load 1 %; bend radius under load
+  (mid-thickness) 0.5 %; bend angle after release 0.5 %; springback angle 2 %; R_i / R_f 0.5 %; residual stress at the
+  outer and inner faces within 3 % of the plane-strain yield stress S = 2 sigma_y / sqrt 3. The same bands between the
+  two solvers.
 
-    python tests/bench_manufacturing.py [C1 C2 ...] [scikit-fem|FEniCSx]
+    python tests/bench_manufacturing.py [C1 C2 ... S0 S1 S2] [scikit-fem|FEniCSx|CalculiX]
 """
 import math
 import os
@@ -684,15 +696,137 @@ def c5(solvers):
     agree("C5", tt, 0.03, "the solidification time")
 
 
-CASES = {"C1": c1, "C2": c2, "C3": c3, "C4": c4, "C5": c5, "W1": w1, "W2": w2, "A1": a1, "M1": m1, "A2": a2, "A4": a4, "W3": w3, "W4": w4, "A3": a3}
+# ------------------------------------------------------------------------------------------------ sheet springback
+SB_TOL = {"M": 0.010, "R_i": 0.005, "theta_f": 0.005, "springback": 0.02, "ratio": 0.005}   # relative
+SB_TOL_RES = 0.03                                                                         # x S (absolute)
+SB_NAMES = {"M": "bending moment under load (N mm/mm)", "R_i": "bend radius under load (mm)",
+            "theta_f": "bend angle after release (deg)", "springback": "springback angle (deg)", "ratio": "R_i / R_f",
+            "res_outer": "residual stress, outer face (MPa)", "res_inner": "residual stress, inner face (MPa)"}
+SB_CASE = dict(t=1.0, E=70000.0, nu=0.3, sy=150.0, angle=90.0, R=25.0, b=10.0, nt=6)
+
+
+def s0(_solvers):
+    """The exact reference: convergence, elastic limit, the classical closed form against it."""
+    from solverstudio.modules.manufacturing import springback_exact as se
+    c = SB_CASE
+    for H in (0.0, 1500.0):
+        k = 1.0 / c["R"]
+        a = se.exact(c["t"], c["E"], c["nu"], c["sy"], H, k, n=400, steps=100)
+        b = se.exact(c["t"], c["E"], c["nu"], c["sy"], H, k, n=800, steps=200)
+        dev = max(abs(a[q] / b[q] - 1) for q in ("M", "R_i", "angle_ratio", "ratio"))
+        dres = max(abs(a[q] - b[q]) for q in ("res_outer", "res_inner")) / (2 * c["sy"] / math.sqrt(3))
+        report("S0", dev < 1e-4 and dres < 1e-4, f"H {H:g}: exact answer converged - n 400 / steps 100 against n 800 / "
+               f"steps 200: largest relative change {dev:.1e}, residual stress {dres:.1e} S [band 1e-4]; the moment "
+               f"left after the release {b['M_f']:.1e} N mm/mm")
+        cf = se.closed_form(c["t"], c["E"], c["nu"], c["sy"], H, k)
+        e_m, e_r = a["M"] / cf["M"] - 1, a["ratio"] / cf["ratio"] - 1
+        mean_res = 0.5 * (a["res_inner"] - a["res_outer"])
+        e_res = mean_res / (-cf["res_outer"]) - 1
+        anti = 0.5 * (a["res_inner"] + a["res_outer"])
+        report("S0", abs(e_m) < 0.005 and abs(e_r) < 0.003 and abs(e_res) < 0.01,
+               f"H {H:g}: classical closed form (small strain, E' = E/(1-nu^2), S = 2 sy/sqrt3) vs exact: moment "
+               f"{cf['M']:.5f} vs {a['M']:.5f} ({e_m * 100:+.3f} %), R_i/R_f {cf['ratio']:.6f} vs {a['ratio']:.6f} "
+               f"({e_r * 100:+.3f} %), surface residual (mean of the faces) {-cf['res_outer']:.3f} vs {mean_res:.3f} MPa "
+               f"({e_res * 100:+.3f} %); the faces differ by +-{anti:.3f} MPa (the curved strip: +-t/(3R) of the "
+               f"unloading stress = {0.5 * c['t'] / (3 * c['R']) * 12 * a['M'] / c['t'] ** 2:.3f}) [bands 0.5 / 0.3 / 1 %]")
+        if H == 0:
+            g = se.gardiner(c["t"], c["E"], c["nu"], c["sy"], c["R"])
+            report("S0", abs(g / cf["ratio"] - 1) < 1e-12, f"Gardiner's 4x^3 - 3x + 1 = {g:.9f} equals the closed form's "
+                   f"ratio {cf['ratio']:.9f}")
+    # elastic limit: bent below first yield (plane-strain fibre: sigma_1 = sy / sqrt(1 - nu + nu^2) when sigma_2 =
+    # nu sigma_1) the moment is E' t^3 kappa / 12 and the strip springs back fully
+    Ep = c["E"] / (1 - c["nu"] ** 2)
+    k_el = 0.5 * 2 * c["sy"] / math.sqrt(1 - c["nu"] + c["nu"] ** 2) / (Ep * c["t"])
+    a = se.exact(c["t"], c["E"], c["nu"], c["sy"], 0.0, k_el, n=200, steps=20)
+    m_el = Ep * c["t"] ** 3 * k_el / 12
+    report("S0", abs(a["M"] / m_el - 1) < 1e-3 and a["angle_ratio"] < 1e-6,
+           f"elastic bend (kappa {k_el:.3e} /mm, half the first-yield curvature): moment {a['M']:.6f} vs E' t^3 kappa / 12 "
+           f"{m_el:.6f} ({(a['M'] / m_el - 1) * 100:+.4f} %), angle left after release {a['angle_ratio']:.1e} of the "
+           "bend [bands 0.1 %, 1e-6]")
+
+
+def sb_study(H):
+    c = SB_CASE
+    mat = materials.Material("bench Al (springback)", 2700, c["E"] / 1000, c["nu"], c["sy"], c["sy"], 0.1).to_dict()
+    st = model.StructStudy(name="springback", type="manufacturing", material=mat)
+    L = c["R"] * math.radians(c["angle"])
+    st.mfg = {"process": "springback", "sb_L": L, "sb_b": c["b"], "sb_t": c["t"], "sb_angle": c["angle"], "sb_sy": 0.0,
+              "sb_H": H, "sb_nt": c["nt"], "sb_inc": 40, "sb_rel": 10}
+    return st
+
+
+def sb_case(tag, H, solvers):
+    from solverstudio.modules.manufacturing import springback as sbm
+    st = sb_study(H)
+    p = sbm.params(st)
+    S = 2 * p["sy"] / math.sqrt(3)
+    ex = sbm.exact_reference(p)
+    cf = ex["closed"]
+    print(f"  {tag} exact: moment {ex['M']:.5f} N mm/mm, R_i {ex['R_i']:.5f} mm, angle after release "
+          f"{ex['theta_f']:.5f} deg, springback {ex['springback']:.5f} deg, R_i/R_f {ex['ratio']:.6f}, residual stress "
+          f"outer {ex['res_outer']:.3f} / inner {ex['res_inner']:.3f} MPa (classical closed form: moment {cf['M']:.5f}, "
+          f"angle after release {ex['closed_theta_f']:.5f}, residual -/+ {-cf['res_outer']:.3f})", flush=True)
+    names = [n for n in solvers if n in sbm.SOLVERS] or sbm.available()
+    vals = {}
+    for n in names:
+        if n not in sbm.available():
+            report(tag, False, f"{n}: not installed")
+            continue
+        try:
+            r = sbm.run(n, st, os.path.join(OUT, tag, n))
+        except Exception as e:  # noqa: BLE001
+            report(tag, False, f"{n} failed: {e}")
+            continue
+        m = r.mfg
+        vals[n] = m
+        print(f"  {tag} {n}: {r.seconds:.1f} s; {r.notes[0] if r.notes else ''}", flush=True)
+        for q in ("M", "R_i", "theta_f", "springback", "ratio"):
+            e = m[q] / ex[q] - 1
+            report(tag, abs(e) < SB_TOL[q], f"{n}: {SB_NAMES[q]} {m[q]:.6g} vs exact {ex[q]:.6g} ({e * 100:+.3f} %) "
+                   f"[band {SB_TOL[q] * 100:g} %]")
+        for q in ("res_outer", "res_inner"):
+            d = (m[q] - ex[q]) / S
+            report(tag, abs(d) < SB_TOL_RES, f"{n}: {SB_NAMES[q]} {m[q]:.4f} vs exact {ex[q]:.4f} ({d * 100:+.2f} % of S "
+                   f"{S:.2f}) [band {SB_TOL_RES * 100:g} % of S]")
+        print(f"  {tag} {n}: against the classical closed form (information): moment {(m['M'] / cf['M'] - 1) * 100:+.3f} %, "
+              f"angle after release {(m['theta_f'] / ex['closed_theta_f'] - 1) * 100:+.3f} %", flush=True)
+    if len(vals) == 2:
+        a, b = (vals[n] for n in vals)
+        for q in ("M", "R_i", "theta_f", "springback", "ratio"):
+            sp = abs(a[q] - b[q]) / max(abs(a[q]), abs(b[q]))
+            report(tag, sp < SB_TOL[q], f"solvers agree on the {SB_NAMES[q]} within {sp * 100:.3f} % (band "
+                   f"{SB_TOL[q] * 100:g} %): " + ", ".join(f"{k} {v[q]:.6g}" for k, v in vals.items()))
+        for q in ("res_outer", "res_inner"):
+            d = abs(a[q] - b[q]) / S
+            report(tag, d < SB_TOL_RES, f"solvers agree on the {SB_NAMES[q]} within {d * 100:.2f} % of S (band "
+                   f"{SB_TOL_RES * 100:g} %): " + ", ".join(f"{k} {v[q]:.4f}" for k, v in vals.items()))
+    elif len(names) == 2:
+        report(tag, False, "only one solver gave a result: not cross-checked")
+
+
+def s1(solvers):
+    """Elastic - perfectly plastic strip: pure bending to 90 degrees, released."""
+    sb_case("S1", 0.0, solvers)
+
+
+def s2(solvers):
+    """The same strip with linear hardening."""
+    sb_case("S2", 1500.0, solvers)
+
+
+CASES = {"C1": c1, "C2": c2, "C3": c3, "C4": c4, "C5": c5, "W1": w1, "W2": w2, "A1": a1, "M1": m1, "A2": a2, "A4": a4, "W3": w3, "W4": w4, "A3": a3,
+         "S0": s0, "S1": s1, "S2": s2}
 
 
 def main(args):
+    from solverstudio.modules.manufacturing import springback as _sbm
     which = [a for a in args if a in CASES] or list(CASES)
-    solvers = [a for a in args if a in process.SOLVERS] or [n for n in process.available()]
-    print(f"solvers: {solvers}", flush=True)
+    named = [a for a in args if a in process.SOLVERS + _sbm.SOLVERS]
+    solvers = [a for a in named if a in process.SOLVERS] or [n for n in process.available()]
+    sb_solvers = [a for a in named if a in _sbm.SOLVERS] or _sbm.available()     # springback: FEniCSx + CalculiX
+    print(f"solvers: {solvers} (heat), {sb_solvers} (springback)", flush=True)
     for c in which:
-        CASES[c](solvers)
+        CASES[c](sb_solvers if c.startswith("S") else solvers)
     bad = [k for k, v in RESULTS.items() if not all(v)]
     print("ALL PASS" if not bad else f"SOME FAIL: {bad}")
     return 0 if not bad else 1

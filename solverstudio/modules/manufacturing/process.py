@@ -12,7 +12,10 @@ Processes (study.mfg["process"]):
   am        - additive manufacturing (part scale): the part is built in layers along the build direction, each layer's
               elements join the model at their time at the deposition temperature on the build plate; thermal history
               and (mech.py) residual stress, distortion, the part cut from the plate.
-The thermal stage of every process is solved by scikit-fem (heat_skfem.py) and by FEniCSx (heat_fenicsx.py): two
+  springback - sheet forming: a strip of a wide sheet bent in pure bending to a bend angle, then released; bending
+              moment, bend angle after release, springback angle, R_i / R_f, residual stress (springback.py) - solved
+              by FEniCSx (finite-strain J2 of the Nonlinear study) and CalculiX (*PLASTIC, NLGEOM), its own strip mesh.
+The thermal stage of every other process is solved by scikit-fem (heat_skfem.py) and by FEniCSx (heat_fenicsx.py): two
 independent implementations of the same equations (each assembles its own matrices from the mesh).
 Units: mm, s, degC, W (as the Thermal study).
 """
@@ -28,7 +31,8 @@ import numpy as np
 SOLVERS = ("scikit-fem", "FEniCSx")
 PROCESSES = {"casting": "Casting solidification (mould, pour temperature, interface heat transfer)",
              "welding": "Welding (moving heat source along a path; residual stress and distortion)",
-             "am": "Additive manufacturing (layer-by-layer build on a plate; residual stress, distortion)"}
+             "am": "Additive manufacturing (layer-by-layer build on a plate; residual stress, distortion)",
+             "springback": "Sheet forming springback (a strip bent in pure bending, then released)"}
 DEFAULTS = {
     "process": "casting",
     # casting
@@ -54,6 +58,8 @@ DEFAULTS = {
     "mech": False,
     "mech_steps": 60,             # load steps = temperature frames handed from the thermal stage
 }
+from .springback import DEFAULTS as _SB_DEFAULTS  # noqa: E402 - sheet-forming springback: strip, bend, hardening
+DEFAULTS.update(_SB_DEFAULTS)
 # mould materials offered by the Process panel (sources: docs/research_manufacturing.md)
 MOULDS = {
     "Silica sand mould": dict(name="Silica sand mould", density=1600.0, E=0.1, nu=0.3, yield_mpa=0, uts_mpa=0,
@@ -67,7 +73,22 @@ def settings(st) -> dict:
     return c
 
 
-def available():
+def is_springback(st) -> bool:
+    return settings(st)["process"] == "springback"
+
+
+def solvers_for(st=None):
+    """The solver pair of the study's process: FEniCSx + CalculiX for springback, scikit-fem + FEniCSx otherwise."""
+    if st is not None and is_springback(st):
+        from .springback import SOLVERS as _S
+        return _S
+    return SOLVERS
+
+
+def available(st=None):
+    if st is not None and is_springback(st):
+        from . import springback
+        return springback.available()
     from ..structural.solvers import available as _av
     have = set(_av("thermal"))
     return [n for n in SOLVERS if n in have]
@@ -106,6 +127,8 @@ def effective(study, geometry):
     interfaces split (two sides, q = h (T_a - T_b)); every other interface is bonded (one conformal mesh)."""
     from ...core.mesher import SPLIT_OFFSET
     c = settings(study)
+    if c["process"] == "springback":                 # its own strip mesh (springback.py): nothing to change
+        return copy.deepcopy(study), geometry
     geo = dict(geometry, fragment=True) if study.connections else geometry
     st = copy.deepcopy(study)
     st.tcr = []
@@ -151,6 +174,9 @@ def issues(st, mesh=None) -> list:
     c = settings(st)
     if c["process"] not in PROCESSES:
         return [f"Unknown manufacturing process '{c['process']}' (Process)."]
+    if c["process"] == "springback":                 # no time, no thermal loads, no fixtures: the process sets them
+        from . import springback
+        return springback.issues(st)
     if st.t_end <= 0 or int(st.n_steps) < 1:
         out.append("Set the process time and the number of time steps (Process).")
     if not any(l.kind in ("temperature", "convection") for l in st.loads) and c["process"] != "casting":
@@ -407,6 +433,9 @@ def run(name, study, mesh, workdir, log=None):
     t0 = time.time()
     c = settings(study)
     os.makedirs(workdir, exist_ok=True)
+    if c["process"] == "springback":                 # its own strip mesh; results on the whole strip (display mesh)
+        from . import springback
+        return springback.run(name, study, workdir, log=log)
     jp = prepare_heat(study, mesh, workdir)
     h = run_heat(name, jp, workdir, log)
     r = StructResult(solver=str(h["solver"]), nodes=mesh.nodes)
@@ -509,6 +538,9 @@ def key_outputs(study, r) -> dict:
     if not m:
         return out
     proc = m.get("process")
+    if proc == "springback":
+        from . import springback
+        return springback.key_outputs(m)
     for i, xyz in enumerate(m.get("probe_xyz", [])):
         if i < np.shape(m["probe_T"])[1]:
             lab = f"P{i + 1} ({', '.join(f'{v:g}' for v in xyz)})"
@@ -545,6 +577,9 @@ def summary(st) -> str:
     elif p == "welding":
         s = (f"Welding: {c['power']:g} W at {c['speed']:g} mm/s, Goldak a {c['a']:g} b {c['b']:g} cf {c['cf']:g} "
              f"cr {c['cr']:g} mm, {len(c['path'])}-point path")
+    elif p == "springback":
+        return (f"Springback: strip {c['sb_L']:g} x {c['sb_b']:g} x {c['sb_t']:g} mm bent to {c['sb_angle']:g}° in pure "
+                f"bending, then released; " + (f"hardening {c['sb_H']:g} MPa" if c["sb_H"] > 0 else "perfectly plastic"))
     else:
         s = f"Additive: layers {c['layer']:g} mm every {c['layer_time']:g} s, deposited at {c['t_dep']:g} °C"
     return s + f"; {st.t_end:g} s in {int(st.n_steps)} steps"

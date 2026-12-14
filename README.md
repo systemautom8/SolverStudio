@@ -2019,7 +2019,8 @@ said DISAGREE on the peak temperature (4695 / 3915 degC) - which led to the auto
   reactivated element's strain, thermal part included; the 73 % A3 difference came from adding the element at the
   START of its step (heated and stressed before it existed) and from the different displacement of not-yet-built nodes
   (A4, A3 above).
-* Sheet-forming springback (process 4 of the brief) is not built (see the plan status row).
+* Sheet-forming springback (process 4 of the brief): built 2026-12-14, see "Added 2026-12-14: sheet-forming springback"
+  below.
 
 ### Runs owed (the shared heavy-run lock was held by the main campaign all of the 2026-12-14 follow-up)
 * `python tests/bench_manufacturing.py W3` - full-chain verdict with the Galerkin source and the 0.7 mm path mesh.

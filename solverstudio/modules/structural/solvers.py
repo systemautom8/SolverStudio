@@ -185,9 +185,10 @@ def available_for(study):
         from . import composite_damage
         return composite_damage.available() if not composite_damage.issues(study) else []
     if study.type == "manufacturing":
-        # casting / welding / additive manufacturing: its own pair (modules/manufacturing: scikit-fem + FEniCSx)
+        # casting / welding / additive manufacturing: its own pair (modules/manufacturing: scikit-fem + FEniCSx);
+        # sheet-forming springback: FEniCSx + CalculiX (modules/manufacturing/springback.py)
         from ..manufacturing import process as _mfg
-        return _mfg.available() if not _mfg.issues(study) else []
+        return _mfg.available(study) if not _mfg.issues(study) else []
     from . import multiphysics
     if multiphysics.is_twoway(study):
         # two-way coupled electric + heat + structure: its own pair of solvers (structural/multiphysics.py); the
@@ -400,7 +401,11 @@ TOL["manufacturing"] = 0.03
 # residual stress and distortion: 5 % - the two thermo-plastic solvers agree to 0.001 % on the same temperature history
 # (bench_manufacturing W3); the band covers the thermal stage's own discretisation difference near the weld pool, which
 # the path-dependent plastic zone carries into the residual state
-KEY_TOL["manufacturing"] = {"(MPa)": 0.05, "(mm)": 0.05, "(°C)": 0.03, "(s)": 0.03}
+KEY_TOL["manufacturing"] = {"(MPa)": 0.05, "(mm)": 0.05, "(°C)": 0.03, "(s)": 0.03,
+                            # sheet-forming springback (FEniCSx vs CalculiX, the same strip mesh): the angles 2 % (the
+                            # springback angle is a difference of two close angles), R_i / R_f 1 %; moment 3 % (TOL);
+                            # residual stresses 5 % as above (bench S1 / S2 score them against the exact answer)
+                            "(°)": 0.02, "R_i / R_f": 0.01}
 
 
 def key_tol(study_type, key):

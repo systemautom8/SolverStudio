@@ -333,8 +333,8 @@ class SolverPanel(Panel):
             listed = [(n, ("composite_damage",)) for n in _cd.SOLVERS]
         if st.type == "manufacturing":                 # its own pair (modules/manufacturing/process.py)
             from ..modules.manufacturing import process as _mp
-            avail = _mp.available()
-            listed = [(n, ("manufacturing",)) for n in _mp.SOLVERS]
+            avail = _mp.available(st)                  # (springback: FEniCSx + CalculiX)
+            listed = [(n, ("manufacturing",)) for n in _mp.solvers_for(st)]
         for name, types in listed:
             if st.type not in types:
                 continue
@@ -3773,7 +3773,9 @@ class StructuralWorkspace(QMainWindow):
                                      "or OpenFOAM in WSL).")
             except ValueError as e:
                 issues.append(str(e))
-        if st.mesh_size and st.mesh_size > 0:
+        springback = st.type == "manufacturing" and (st.mfg or {}).get("process") == "springback"
+        if st.mesh_size and st.mesh_size > 0 and self.tess is not None and not springback:
+            # (springback meshes its strip itself; the geometry may be reloading after the Process panel made it)
             n_est = mesher.estimate_tets(self.tess, st.mesh_size)
             if n_est > mesher.MAX_TETS:
                 issues.append(f"Mesh: an element size of {st.mesh_size:g} mm means about {n_est:,.0f} elements - more "
@@ -3900,7 +3902,15 @@ class StructuralWorkspace(QMainWindow):
                                               getattr(st, "mesh_min", 0.0), getattr(st, "mesh_circle", 12), 0.4)
             full_crack = bool(st.type == "static" and st.crack and st.crack.get("model") == "full")
             cf = None
-            if st.element == "hex":
+            springback = st.type == "manufacturing" and (st.mfg or {}).get("process") == "springback"
+            if springback:
+                # sheet-forming springback: its own structured strip mesh (modules/manufacturing/springback.py); the
+                # solvers solve half of it, the results are shown on the whole strip
+                from ..modules.manufacturing import springback as _sb
+                m = _sb.view_mesh(st, os.path.join(self.workdir, "mesh"))
+                log("Strip mesh (structured quadratic tetrahedra; the solvers use half of it, symmetric about the "
+                    "middle):")
+            elif st.element == "hex":
                 from ..core import hexmesh
                 log(f"Meshing (element size {size:.3g} mm, 27-node hexahedra)...")
                 m = hexmesh.run_hexmesher(geo_run, size, 0.4, os.path.join(self.workdir, "mesh"))
@@ -4455,6 +4465,14 @@ class StructResultsPanel(QWidget):
             for i, fq in enumerate(v0.get("va_f", [])):
                 self.field.addItem(f"|p| at {fq:g} Hz [Pa]", ("va_p", i))
                 self.field.addItem(f"Displacement at {fq:g} Hz (in phase with the load) [mm]", ("va_u", i))
+        elif st.type == "manufacturing" and ws.results and (ws.results[0].mfg or {}).get("process") == "springback":
+            # sheet-forming springback: the strip at its true shape (no exaggeration)
+            self.field.addItem("Residual stress along the strip after release [MPa] (released shape)", "sb_res")
+            self.field.addItem("Stress along the strip under load [MPa] (bent shape)", "sb_load")
+            self.field.addItem("Residual von Mises stress [MPa] (released shape)", "sb_vm")
+            self.field.addItem("Equivalent plastic strain (released shape)", "sb_pe")
+            self.field.addItem("Displacement after release [mm] (released shape)", "sb_u")
+            self.field.addItem("Displacement under load [mm] (bent shape)", "sb_ul")
         else:
             self.field.addItem("Temperature [°C]", "temp")
             if ws.results and ws.results[0].liquid_frames is not None:
@@ -4585,8 +4603,9 @@ class StructResultsPanel(QWidget):
                 lab_k.setWordWrap(True)
                 f.addRow(lab_k)
                 f.addRow(self.kplot)
-        if st.type in ("thermal", "electric", "acoustic", "acoustic_harm", "em_cavity"):
-            self.scale.setVisible(False)
+        if st.type in ("thermal", "electric", "acoustic", "acoustic_harm", "em_cavity") or (
+                st.type == "manufacturing" and (st.mfg or {}).get("process") == "springback"):
+            self.scale.setVisible(False)                  # (springback: drawn at its true shape)
             f.labelForField(self.scale).setVisible(False)
         lay.addWidget(g)
         self.actual_lab = QLabel("")
@@ -4673,6 +4692,9 @@ class StructResultsPanel(QWidget):
         bc.setMinimumHeight(32)
         bc.clicked.connect(lambda: self.convergence_check())
         lay.addWidget(bc)
+        # springback meshes its strip itself (Process > elements through the thickness): a check on finer meshes of
+        # the part would solve the same strip three times
+        bc.setVisible(not (st.type == "manufacturing" and (st.mfg or {}).get("process") == "springback"))
         close = QPushButton(icon("ok"), "Close results")
         close.clicked.connect(ws.close_results)
         lay.addWidget(close)
@@ -5155,6 +5177,23 @@ class StructResultsPanel(QWidget):
             else:
                 vals = np.asarray(mm_.get("Tpeak", np.zeros(len(P))), float)
                 label, unit = "Peak temperature", "°C"
+        elif key in ("sb_res", "sb_load", "sb_vm", "sb_pe", "sb_u", "sb_ul"):
+            # springback: the strip at its true shape - released, or bent under load
+            mm_ = r.mfg or {}
+            loaded = key in ("sb_load", "sb_ul")
+            ud = np.asarray(mm_.get("u_load") if loaded else r.disp, float)
+            grid.point_data["Displacement"] = ud
+            if key in ("sb_res", "sb_load"):
+                vals = np.asarray(mm_.get("stt_load" if loaded else "stt_end", np.zeros(len(P))), float)
+                label, unit = ("Stress along the strip under load" if loaded else
+                               "Residual stress along the strip after release"), "MPa"
+            elif key == "sb_vm":
+                vals, label, unit = np.asarray(r.vm, float), "Residual von Mises stress", "MPa"
+            elif key == "sb_pe":
+                vals, label, unit = np.asarray(r.peeq, float), "Equivalent plastic strain", "-"
+            else:
+                vals, label, unit = np.linalg.norm(ud, axis=1), ("Displacement under load" if loaded else
+                                                                 "Displacement after release"), "mm"
         elif key in ("mfg_vm", "mfg_u", "mfg_pe"):
             ud = np.asarray(r.disp if r.disp is not None else np.zeros((len(P), 3)), float)
             umax = float(np.abs(ud).max()) or 1.0

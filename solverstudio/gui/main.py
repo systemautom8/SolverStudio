@@ -33,8 +33,8 @@ CATALOG = [
     ("Structural", "electronics", "Electronics cooling (boards, components, heat sinks)", "settings", None),
     ("Impact / Explicit", "impact", "Drop Test / Impact / Crush", "drop", None),
     ("Fluid Flow", "flow", "Flow Simulation (internal / external)", "velocity", None),
-    ("Manufacturing", "manufacturing", "Manufacturing: casting solidification, welding, additive (layer by layer)",
-     "graph", None),
+    ("Manufacturing", "manufacturing", "Manufacturing: casting solidification, welding, additive (layer by layer), "
+     "sheet-forming springback", "graph", None),
     ("Nonlinear", "nonlinear", "Nonlinear (plasticity, large deflection)", "contact", None),
     ("Nonlinear", "contact", "Contact between parts", "contact", None),
     ("Nonlinear", "fatigue", "Fatigue (S-N)", "graph", None),
