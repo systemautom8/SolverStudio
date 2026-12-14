@@ -3592,8 +3592,11 @@ class StructuralWorkspace(QMainWindow):
         self.tess = t
         if t is not None and len(getattr(t, "interfaces", [])):
             sm.sync_connections(self.study, t.interfaces)
+        restored = self._load_results_cache()            # opened again, nothing changed: the last results (C2)
         self._tree()                                     # the bodies (Parts) are known now
         self.redraw(reset=True)
+        if restored and not getattr(self, "_quiet", False):
+            self.show_results()
 
     def redraw(self, reset=False):
         if self.tess is None or self.results_panel is not None:
@@ -4095,8 +4098,78 @@ class StructuralWorkspace(QMainWindow):
         if self._dlg is not None:
             self._dlg.accept()
             self._dlg = None
+        self._save_results_cache()
         self._tree()
         self.show_results()
+
+    # ------------------------------------------------------------------ results cache (close-out C2)
+    _RESULTS_CACHE = "results_cache.pkl"
+
+    def _results_key(self):
+        """A content hash of everything a result depends on: the study's settings, the geometry (its files' bytes),
+        the solvers switched off, the solver code and the Windows solver pack. '' = not cacheable."""
+        import dataclasses
+        import hashlib
+        import json as _json
+        try:
+            h = hashlib.sha256()
+            h.update(_json.dumps(dataclasses.asdict(self.study), sort_keys=True, default=str).encode())
+            h.update(mesher.mesh_key({"geometry": self.geometry}).encode())
+            h.update(_json.dumps(sorted(self.disabled)).encode())
+            base = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "modules")
+            for root_, _d, files in sorted(os.walk(base)):
+                for f_ in sorted(files):
+                    if f_.endswith(".py"):
+                        st_ = os.stat(os.path.join(root_, f_))
+                        h.update(f"{f_}:{st_.st_size}:{int(st_.st_mtime)}".encode())
+            from ..core import native
+            h.update(_json.dumps(native.manifest(), sort_keys=True, default=str).encode())
+            return h.hexdigest()
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _save_results_cache(self):
+        """After a run: its results kept beside the run, so the restored study shows them at once."""
+        import pickle
+        key = self._results_key()
+        if not key or not self.results or self.mesh is None:
+            return
+        try:
+            rec = {"key": key, "mesh_path": getattr(self.mesh, "path", None), "results": self.results,
+                   "adapt": getattr(self, "adapt_info", None), "fsi": getattr(self, "fsi_info", None),
+                   "st_run": getattr(self, "_st_run", None)}
+            tmp = os.path.join(self.workdir, self._RESULTS_CACHE + ".part")
+            with open(tmp, "wb") as fh:
+                pickle.dump(rec, fh, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(tmp, os.path.join(self.workdir, self._RESULTS_CACHE))
+        except Exception:  # noqa: BLE001 - a cache only
+            pass
+
+    def _load_results_cache(self):
+        """A study opened again (restored after a restart) whose set-up, geometry, solvers and code are unchanged:
+        its last results are shown at once instead of solving again. True when they were restored."""
+        import pickle
+        p = os.path.join(self.workdir, self._RESULTS_CACHE)
+        if self.results or not os.path.exists(p):
+            return False
+        try:
+            with open(p, "rb") as fh:
+                rec = pickle.load(fh)
+            if rec.get("key") != self._results_key() or not rec.get("mesh_path") or not os.path.exists(rec["mesh_path"]):
+                return False
+            from ..core.mesher import MeshData
+            self.mesh = MeshData(rec["mesh_path"])
+            self.results = rec["results"]
+            self.adapt_info, self.fsi_info = rec.get("adapt"), rec.get("fsi")
+            if rec.get("st_run") is not None:
+                self._st_run = rec["st_run"]
+            self.verdict = solvers.verdict(getattr(self, "_st_run", None) or self.study, self.results)
+            self.run_status = "done"
+            self.statusBar().showMessage(f"{self.study.name}: results of the last run shown (nothing has changed since)",
+                                         15000)
+            return True
+        except Exception:  # noqa: BLE001 - an unreadable cache: solve again
+            return False
 
     # ------------------------------------------------------------------ results
     def show_results(self):
