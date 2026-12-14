@@ -65,7 +65,26 @@ def main():
              and any(t == f"Engines: {pair}" for t in tree))
     print(f"engines {pair}: run {names}; tree {[t for t in tree if t.startswith('Engines')]}; banner names the pair: "
           f"{pair in rp.ban.text()}  {'PASS' if named else 'FAIL'}")
-    good = status == "verified" and named
+    # the tree's right-click menus (user 2026-12-13: the tree could not be used by right-click)
+    ws.close_results()
+    app.processEvents()
+    root = ws.tree.topLevelItem(0)
+    items = [root] + [root.child(i) for i in range(root.childCount())]
+    menus = {it.text(0)[:24]: [a.text() for a in ws.tree_menu_for(it).actions()] for it in items}
+    every = all(menus.values())
+    out_item = [it for it in items if it.data(0, Qt.UserRole) == 'outlets'][0]
+    [a for a in ws.tree_menu_for(out_item).actions() if a.text() == 'Edit Definition...'][0].trigger()
+    app.processEvents()
+    opened = type(ws.panel).__name__ == 'OutletPanel'
+    ws.panel.done.emit(False)
+    app.processEvents()
+    ws.study.outlets = [1]
+    ws.clear_outlets()
+    cleared = ws.study.outlets == [] and not ws.results
+    tmenu = every and opened and cleared
+    print(f"tree menus: {menus}; Edit opens the panel {opened}; Delete All Outlets clears {cleared}  "
+          f"{'PASS' if tmenu else 'FAIL'}")
+    good = status == "verified" and named and tmenu
     print("GUI DEM SMOKE", "OK" if good else "NOT VERIFIED" if status != "verified" else "ENGINES NOT NAMED")
     return 0 if good else 1
 

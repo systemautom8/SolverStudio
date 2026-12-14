@@ -109,6 +109,7 @@ CASES = [
     ("GUI: every New Study entry opens", "tests/gui_smoke_new_study.py", [], ROOT, 3600),
     ("GUI: coupled study chooser and thermal -> stress run", "tests/gui_smoke_coupled.py", [], ROOT, 3600),
     ("GUI: Export Video and Export Report", "tests/gui_smoke_export.py", [], ROOT, 3600),
+    ("GUI: results slider in place, Play Animation in the window, section", "tests/gui_smoke_results_motion.py", [], ROOT, 1800),
     ("GUI: Connections (bonded / contact) between parts", "tests/gui_smoke_connections.py", [], ROOT, 3600),
     ("GUI: piezoelectric actuator and pyroelectric sensor", "tests/gui_smoke_piezo.py", [], ROOT, 3600),
     ("GUI: hexahedral elements (Mesh panel, plots, exports)", "tests/gui_smoke_hex.py", [], ROOT, 3600),

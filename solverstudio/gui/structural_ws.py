@@ -8,11 +8,11 @@ import threading
 from dataclasses import asdict
 
 import numpy as np
-from PySide6.QtCore import Qt, Signal, QObject, QSize
+from PySide6.QtCore import Qt, Signal, QObject, QSize, QTimer
 from PySide6.QtGui import QAction, QFont
 from PySide6.QtWidgets import QApplication  # noqa: E402,F811
 from PySide6.QtWidgets import (
-    QMainWindow, QToolBar, QToolButton, QMenu, QTreeWidget, QTreeWidgetItem, QSplitter, QStackedWidget,
+    QMainWindow, QGridLayout, QToolBar, QToolButton, QMenu, QTreeWidget, QTreeWidgetItem, QSplitter, QStackedWidget,
     QMessageBox, QDialog, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QDialogButtonBox, QFormLayout,
     QLineEdit, QPushButton, QFileDialog, QGroupBox, QCheckBox, QWidget, QTableWidget, QTableWidgetItem,
     QHeaderView, QSlider, QProgressBar, QPlainTextEdit, QAbstractItemView, QDoubleSpinBox,
@@ -4162,8 +4162,21 @@ class StructResultsPanel(QWidget):
         self.section.toggled.connect(self._section_toggled)
         ws.viewer.sig.section_changed.connect(self._section_follow)
         self._anim = None                       # animation factor while a video is recorded (None = final state)
+        # ---- the animation in the window (the same frames as Export Video), no file needed (user 2026-12-13)
+        self.play_btn = QPushButton(icon("run"), "  Play Animation")
+        self.play_btn.setCheckable(True)
+        self.play_btn.setMinimumHeight(36)
+        self.play_btn.setToolTip("Play the result as an animation here in the window (the load ramping up, a mode "
+                                 "swinging, a result over time); press again to stop")
+        self.play_btn.toggled.connect(self._play_toggled)
+        lay.addWidget(self.play_btn)
+        self._play_timer = QTimer(self)
+        self._play_timer.setInterval(62)                 # 16 frames a second, as the exported video
+        self._play_timer.timeout.connect(self._play_step)
+        self._frames = None
+        self._frame_i = 0
         ex = QGroupBox("Export")
-        el = QHBoxLayout(ex)
+        el = QGridLayout(ex)
         bv = QPushButton(icon("run"), "  Export Video...")
         bv.setToolTip("Save an animation of this plot as an .mp4 video (or .gif)")
         bv.setMinimumHeight(36)
@@ -4181,10 +4194,10 @@ class StructResultsPanel(QWidget):
                       "browsers and slides")
         bg.setMinimumHeight(36)
         bg.clicked.connect(lambda: self.export_gltf())
-        el.addWidget(bv)
-        el.addWidget(br)
-        el.addWidget(bx)
-        el.addWidget(bg)
+        el.addWidget(bv, 0, 0)          # two by two: four in one row were cut to "Export Vide" (2026-12-13)
+        el.addWidget(br, 0, 1)
+        el.addWidget(bx, 1, 0)
+        el.addWidget(bg, 1, 1)
         lay.addWidget(ex)
         bc = QPushButton(icon("mesh"), "  Mesh Convergence Check...")
         bc.setToolTip("Solve again on two finer meshes and estimate how much the results still depend on the mesh")
@@ -4194,8 +4207,17 @@ class StructResultsPanel(QWidget):
         close = QPushButton(icon("ok"), "Close results")
         close.clicked.connect(ws.close_results)
         lay.addWidget(close)
-        for s in (self.solver.currentIndexChanged, self.field.currentIndexChanged, self.scale.valueChanged):
+        for s in (self.solver.currentIndexChanged, self.field.currentIndexChanged):
+            s.connect(lambda *_a: self.play_btn.setChecked(False))      # (an animation of another plot: stopped)
             s.connect(self.redraw)
+        # the deformation slider: while it is dragged the drawn shape is moved in place (the full redraw took
+        # ~240 ms a step on 11 k nodes - a jerky slider, 2026-12-13); a full redraw follows on release / a pause
+        self._scale_timer = QTimer(self)
+        self._scale_timer.setSingleShot(True)
+        self._scale_timer.setInterval(60)
+        self._scale_timer.timeout.connect(self.redraw)
+        self.scale.valueChanged.connect(self._scale_changed)
+        self.scale.sliderReleased.connect(self.redraw)
         self.redraw(reset=True)
 
     def _view_mode(self):
@@ -4507,7 +4529,15 @@ class StructResultsPanel(QWidget):
         elif key in ("vm", "disp"):
             u = r.disp
             mat = ws.study.material
-            if key == "vm":
+            ck = (self.solver.currentIndex(), id(r), repr(ws.study.material),
+                  repr(getattr(ws.study, "body_materials", None)), repr(getattr(ws.study, "ortho", None)))
+            cache = self.__dict__.setdefault("_vm_cache", {})
+            if key == "vm" and ck in cache:
+                # the stress of this solver's displacement does not change with the slider or the animation: once
+                # per solver (it was recomputed on every redraw - 0.2 s of a 0.24 s slider step, 2026-12-13)
+                vals = cache[ck]
+                label, unit = "von Mises", "MPa"
+            elif key == "vm":
                 Ct = None
                 # the material as solved: a composite left over on a study type without it was not used
                 # (solvers.without_stale_ortho; found 2026-12-13 the stress here applied it anyway)
@@ -4530,6 +4560,7 @@ class StructResultsPanel(QWidget):
                 else:
                     _, vals = stress.nodal_stress(P, m.tets, u, mat["E"] * 1000.0, mat["nu"], Ct)
                 label, unit = "von Mises", "MPa"
+                cache[ck] = np.asarray(vals)
             else:
                 vals = np.linalg.norm(u, axis=1)
                 label, unit = "Displacement", "mm"
@@ -4653,12 +4684,161 @@ class StructResultsPanel(QWidget):
             d_shown = None
         else:
             d_shown = r.disp
+        if getattr(self, "_capture", False):
+            # a frame for the in-app animation (Play): the surface exactly as show_result builds it (quadratic
+            # faces are subdivided, so its points are not mesh nodes), nothing drawn
+            g = grid.copy()
+            g.point_data["_vals"] = np.asarray(vals, float)
+            fs = g.extract_surface()
+            self._captured = (np.asarray(fs.points, float).copy(), np.asarray(fs.point_data["_vals"], float).copy())
+            return
+        # the drawn displacement rides along as point data (interpolated onto subdivided faces): the slider then
+        # moves the drawn surface in place (_move_in_place)
+        grid.point_data["_d"] = np.asarray(Pd - P, float)
         self._plot = dict(P=P, Pd=Pd, vals=vals, label=label, unit=unit, solver=r.solver,
-                          disp=d_shown if (d_shown is not None and np.shape(d_shown) == np.shape(P)) else None)
+                          disp=d_shown if (d_shown is not None and np.shape(d_shown) == np.shape(P)) else None,
+                          # the drawn displacement is linear in the slider (not for large deflection: true scale)
+                          scale=self.scale.value() if (self._anim is None and not getattr(ws.study, "nlgeom", False))
+                          else None)
         self._tree_cache = None
         ws.viewer.show_result(grid, vals, "point", label, unit, (lo, hi if hi > lo else lo + 1e-12),
                               deform_scale=1.0, reset=reset)
         self._overlays()
+
+    def _scale_changed(self, value):
+        """Deformation slider moved: in place while dragged (no section - its cut shape is rebuilt), else redrawn
+        after a short pause (keyboard, clicks)."""
+        if self.scale.isSliderDown() and self._move_in_place(value):
+            return
+        self._scale_timer.start()
+
+    def _move_in_place(self, value):
+        pl = self._plot
+        v = self.ws.viewer
+        if (pl is None or not pl.get("scale") or v.section is not None or self._anim is not None
+                or (getattr(self, "view", None) is not None and self.view.currentData() == "actual")):
+            return False
+        try:
+            surf = v.actors["result"].GetMapper().GetInput()
+            import pyvista as pv
+            surf = pv.wrap(surf)
+            d = np.asarray(surf.point_data["_d"])
+        except Exception:  # noqa: BLE001 - no result actor / no displacement: the full redraw
+            return False
+        sb = pl.get("_surf_base")
+        if sb is None or sb[0] != id(surf) or len(sb[1]) != len(d):
+            sb = pl["_surf_base"] = (id(surf), np.asarray(surf.points, float) - d)      # the surface undeformed
+        f = float(value) / float(pl["scale"])
+        surf.points = sb[1] + d * f
+        surf.Modified()
+        v.render()
+        return True
+
+    # ------------------------------------------------------------------ animation in the window (Play)
+    def _play_toggled(self, on):
+        if on:
+            self._play_start()
+        else:
+            self._play_stop()
+
+    def _timed(self):
+        return getattr(self, "has_time", False) and self.field.currentData() in ("temp", "dyn_u", "dyn_vm", "creep_u",
+                                                                                 "liquid")
+
+    def _play_start(self):
+        from . import export
+        timed = self._timed()
+        fac = (list(range(self.time.maximum() + 1)) if timed else export._frames_factors(self.ws.study.type, 48))
+        v = self.ws.viewer
+        frames = None
+        actual = getattr(self, "view", None) is not None and self.view.currentData() == "actual"
+        if v.section is None and not actual:
+            # each frame's shape and values are computed once, one per tick in the first loop (the window never
+            # waits for all of them), then replayed by moving the drawn surface
+            try:
+                surf = v.actors["result"].GetMapper().GetInput()
+                import pyvista as pv
+                surf = pv.wrap(surf)
+                frames = ("lazy", surf, surf.n_points, fac, timed, [None] * len(fac))
+            except Exception:  # noqa: BLE001 - no in-place frames: each frame is redrawn (as the video export)
+                frames = None
+        self._frames = frames if frames is not None else ("redraw", fac, timed)
+        self._frame_i = 0
+        self.play_btn.setText("  Stop Animation")
+        self._play_timer.start()
+
+    def _play_step(self):
+        fr = self._frames
+        if fr is None:
+            return
+        v = self.ws.viewer
+        try:
+            if fr[0] == "redraw":
+                _tag, fac, timed = fr
+                f = fac[self._frame_i % len(fac)]
+                if timed:
+                    self.time.setValue(f)             # (its own signal redraws)
+                else:
+                    self._anim = f
+                    self.redraw()
+            else:
+                _tag, surf, npts, fac, timed, cache = fr
+                k = self._frame_i % len(fac)
+                if cache[k] is None:
+                    cache[k] = self._frame_data(fac[k], timed, npts)
+                pts, vals = cache[k]
+                surf.points = pts
+                arr = surf.point_data["_vals"]          # written into the array the colours are mapped from
+                arr[:] = vals
+                surf.GetPointData().GetArray("_vals").Modified()
+                surf.Modified()
+                v.render()
+        except Exception:  # noqa: BLE001
+            if fr[0] == "lazy":                       # this plot cannot be moved in place: redraw each frame
+                self._frames = ("redraw", fr[3], fr[4])
+                return
+            self.play_btn.setChecked(False)           # the plot changed under the animation: stop
+            return
+        self._frame_i += 1
+
+    def _frame_data(self, f, timed, npts):
+        """One animation frame's drawn points and values (the same computation as the plot, nothing drawn)."""
+        t_was = self.time.value() if timed else None
+        self._capture = True
+        try:
+            if timed:
+                self.time.blockSignals(True)
+                self.time.setValue(f)
+                self.time.blockSignals(False)
+            else:
+                self._anim = f
+            self._captured = None
+            self.redraw()
+            if self._captured is None:
+                raise RuntimeError("no frame")
+            pts, vals = self._captured
+            if len(pts) != npts or len(vals) != npts:
+                raise RuntimeError("the frame's surface differs from the drawn one")
+            return pts, vals
+        finally:
+            self._capture = False
+            self._anim = None
+            if timed:
+                self.time.blockSignals(True)
+                self.time.setValue(t_was)
+                self.time.blockSignals(False)
+
+    def _play_stop(self):
+        self._play_timer.stop()
+        was = self._frames
+        self._frames = None
+        self._anim = None
+        try:
+            self.play_btn.setText("  Play Animation")
+        except RuntimeError:                       # the panel is being closed
+            return
+        if was is not None:
+            self.redraw()                          # back to the final state as plotted
 
     # ------------------------------------------------------------------ result tools
     def _section_toggled(self, on):

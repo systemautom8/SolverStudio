@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
     QMainWindow, QToolBar, QTreeWidget, QTreeWidgetItem, QSplitter, QStackedWidget, QMessageBox, QDialog,
     QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QDialogButtonBox, QFormLayout, QLineEdit, QPushButton,
     QFileDialog, QWidget, QTableWidget, QTableWidgetItem, QSlider, QProgressBar, QPlainTextEdit,
-    QAbstractItemView, QSpinBox, QToolButton, QStyle,
+    QAbstractItemView, QSpinBox, QToolButton, QStyle, QMenu,
 )
 
 from impactstudio.gui.icons import icon
@@ -211,6 +211,10 @@ class DemWorkspace(QMainWindow):
         self.tree.setHeaderHidden(True)
         self.tree.setIconSize(QSize(20, 20))
         self.tree.itemDoubleClicked.connect(self._edit_item)
+        # right-click on an item: what can be done with it (user 2026-12-13: "the feature tree cannot be
+        # manipulated via right clicks" - the other workspaces had menus, this one did not)
+        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._tree_menu)
         self.left = QStackedWidget()
         self.left.addWidget(self.tree)
         sp = QSplitter()
@@ -244,6 +248,7 @@ class DemWorkspace(QMainWindow):
         st = self.study
         root = QTreeWidgetItem(t, [f"{st.name} (Granular - DEM)"])
         root.setIcon(0, icon("body"))
+        root.setData(0, Qt.UserRole, "study")
         f = QFont()
         f.setBold(True)
         root.setFont(0, f)
@@ -256,6 +261,7 @@ class DemWorkspace(QMainWindow):
         it.setData(0, Qt.UserRole, "outlets")
         it = QTreeWidgetItem(root, [f"Engines: {run_dem.engines_text()}"])
         it.setIcon(0, icon("settings"))
+        it.setData(0, Qt.UserRole, "engines")
         lab = {"verified": " - VERIFIED", "disagree": " - UNVERIFIED (engines disagree)",
                "single": " - single engine"}.get(self.verdict[0], "") if self.verdict else \
             {"running": " (running...)", "stopped": " - stopped", "failed": " - run failed"}.get(self.run_status,
@@ -264,6 +270,47 @@ class DemWorkspace(QMainWindow):
         it.setIcon(0, icon("results"))
         it.setData(0, Qt.UserRole, "results")
         t.expandAll()
+
+    def tree_menu_for(self, item):
+        """The right-click menu of a tree item (None: no actions)."""
+        k = item.data(0, Qt.UserRole) if item is not None else None
+        m = QMenu(self)
+        if k == "study":
+            m.addAction(icon("run"), "Run", self.run)
+            m.addAction(icon("body"), "Edit Particles...", lambda: self.show_panel(ParticlesPanel(self)))
+            m.addAction(icon("velocity"), "Edit Outlets...", lambda: self.show_panel(OutletPanel(self)))
+            if self.results:
+                m.addAction(icon("results"), "Show Results", self.show_results)
+        elif k == "particles":
+            m.addAction(icon("body"), "Edit Definition...", lambda: self.show_panel(ParticlesPanel(self)))
+        elif k == "outlets":
+            m.addAction(icon("velocity"), "Edit Definition...", lambda: self.show_panel(OutletPanel(self)))
+            if self.study.outlets:
+                m.addAction(icon("cancel"), "Delete All Outlets", self.clear_outlets)
+        elif k == "engines":
+            m.addAction(icon("run"), "Run on Both Engines", self.run)
+        elif k == "results":
+            if self.results:
+                m.addAction(icon("results"), "Show Results", self.show_results)
+            m.addAction(icon("run"), "Run" if not self.results else "Run Again", self.run)
+        else:
+            return None
+        return m
+
+    def _tree_menu(self, pos):
+        m = self.tree_menu_for(self.tree.itemAt(pos))
+        if m is not None:
+            m.exec(self.tree.viewport().mapToGlobal(pos))
+
+    def clear_outlets(self):
+        if self.is_running():
+            return
+        self.study.outlets = []
+        self.close_results()
+        self.results, self.verdict = [], None             # (a changed set-up: the old results no longer apply)
+        self.run_status = None
+        self._tree()
+        self.redraw()
 
     def _edit_item(self, item, _c=0):
         k = item.data(0, Qt.UserRole)
