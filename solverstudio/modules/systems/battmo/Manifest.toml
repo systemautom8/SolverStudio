@@ -2,7 +2,7 @@
 
 julia_version = "1.13.5"
 manifest_format = "2.1"
-project_hash = "ed4f60622e30a7c3af20025281b20d65a7f75393"
+project_hash = "8a654ff5b7d08c73daa0cf686c73f98c5606040c"
 
 [[deps.ADTypes]]
 deps = ["PrecompileTools"]
@@ -1112,7 +1112,7 @@ version = "1.11.0"
 
 [[deps.SolverStudioBattMo]]
 deps = ["BattMo", "JSON", "PrecompileTools"]
-path = "SolverStudioBattMo"
+path = "depot/dev/SolverStudioBattMo"
 uuid = "86a7d184-b1f4-4a4d-b8b5-f74a9bf8a88d"
 version = "0.1.0"
 

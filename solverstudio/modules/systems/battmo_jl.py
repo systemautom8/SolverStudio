@@ -86,16 +86,27 @@ def julia_env(home, offline=True, precompile_tasks=None) -> dict:
 
 
 def copy_project(home):
-    """The Julia project of this program version into the pack's battmo folder (the depot there is kept)."""
+    """The Julia project of this program version into the pack's battmo folder (the depot there is kept). The driver
+    package goes into the depot (depot\\dev\\SolverStudioBattMo, Pkg's usual place for developed packages): Julia
+    records a source inside a depot relative to it ("@depot"), so the precompiled driver stays valid when the pack
+    folder is renamed or copied (the GUI builds into <pack>.new and renames it)."""
     os.makedirs(home, exist_ok=True)
     for f in ("Project.toml", "Manifest.toml", "battmo_run.jl"):
         src = os.path.join(PROJECT, f)
         if os.path.isfile(src):
             shutil.copyfile(src, os.path.join(home, f))
-    pkg = os.path.join(home, "SolverStudioBattMo")
-    shutil.rmtree(pkg, ignore_errors=True)
-    shutil.copytree(os.path.join(PROJECT, "SolverStudioBattMo"), pkg,
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    pkg = os.path.join(home, "depot", "dev", "SolverStudioBattMo")
+    src = os.path.join(PROJECT, "SolverStudioBattMo")
+    same = os.path.isdir(pkg) and all(
+        os.path.isfile(os.path.join(pkg, r, f)) and open(os.path.join(src, r, f), "rb").read()
+        == open(os.path.join(pkg, r, f), "rb").read()
+        for r, _d, fs in ((os.path.relpath(a, src), b, c) for a, b, c in os.walk(src)) for f in fs)
+    if not same:                 # (unchanged files are left alone: nothing to recompile)
+        shutil.rmtree(pkg, ignore_errors=True)
+        shutil.copytree(src, pkg, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    old = os.path.join(home, "SolverStudioBattMo")              # (the first layout, before 2026-12-14 evening)
+    if os.path.isdir(old):
+        shutil.rmtree(old, ignore_errors=True)
 
 
 # ------------------------------------------------------------------ the same cell as PyBaMM's
@@ -237,11 +248,14 @@ def end_of_discharge(t, V, Q, v_cut, dt=None):
     import numpy as np
     t, V, Q = (np.asarray(a, float) for a in (t, V, Q))
     below = np.nonzero(V <= v_cut)[0]
-    if len(below) and below[0] > 0:
+    if len(t) < 2 or (len(below) and below[0] == 0):
+        # (the phrase is what domains.batt_battmo turns into the study's plain "already at the cut-off" reason)
+        raise RuntimeError("no valid states: the cell reached the cut-off voltage in its first step")
+    if len(below):
         i = int(below[0])
         f = (V[i - 1] - v_cut) / (V[i - 1] - V[i]) if V[i - 1] != V[i] else 1.0
         return t[i - 1] + f * (t[i] - t[i - 1]), Q[i - 1] + f * (Q[i] - Q[i - 1]), "interpolated"
-    if len(t) < 2 or V[-2] <= V[-1]:
+    if V[-2] <= V[-1]:
         raise RuntimeError(f"BattMo stopped at {V[-1]:.4f} V before reaching the cut-off {v_cut:g} V")
     step = t[-1] - t[-2]
     dtt = min((V[-1] - v_cut) * step / (V[-2] - V[-1]), dt or step)

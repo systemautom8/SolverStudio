@@ -3,7 +3,9 @@
 R1 pinned steel shaft L 1 m, d 20 mm: f_n = (n pi)^2/(2 pi L^2) sqrt(EI/rho A) -> 39.6433, 158.573 Hz (0.1 %)
 P1 pendulum L 1 m at 10, 60, 150 deg: exact period 4 sqrt(L/g) K(sin^2(th/2)) (0.05 %)
 C1 CH4/air phi 1, 300 K, 1 atm: Tad 2225.5 K (GRI 3.0, 0.1 %), S_L 0.38 m/s (literature 0.36-0.38, 10 %)
-B1 LG M50 at C/20 to 2.5 V: delivered capacity within 3 % of the 5.0 Ah nominal (+ DFN vs SPMe agree 3 %)
+B1 LG M50 at C/20 to 2.5 V: delivered capacity within 3 % of the 5.0 Ah nominal (+ PyBaMM DFN vs BattMo.jl agree:
+   capacity 1 %, voltage curve 10 mV - VERIFIED; without BattMo in the solver pack: PyBaMM alone, not cross-checked;
+   SPMe is reference only; the full B7 benchmark is tests/bench_battery_battmo.py)
 X1 min-mass cantilever: closed form b = bmin, h = max(stress, deflection) -> area 447.214 mm^2 (0.1 %)
 M1-M3 coil in air (FEniCSx + scikit-fem on any PC, GetDP too with WSL): exact on-axis field of a thick solenoid
    (1 %); iron core: solvers agree
@@ -22,15 +24,17 @@ from solverstudio.modules.systems import domains as D  # noqa: E402
 ok = True
 
 
-def check(tag, key, p, refs):
+def check(tag, key, p, refs, allowed=("verified", "same_package")):
     global ok
     st, res, rows = D.run(key, p)
     for r in res:
         if "error" in r:
             print(f"{tag} {r['name']} ERROR {r['error'][:200]}")
-    good_all = st in ("verified", "same_package")
+    good_all = st in allowed
     for lab, vals, sp, tol, ex in rows:
-        k = [kk for kk, v in D.DOMAINS[key]["outputs"].items() if lab.startswith(v[0])][0]
+        # (a domain's own comparison row - the battery's voltage curves - has no output key: printed, judged by the
+        # verdict)
+        k = next((kk for kk, v in D.DOMAINS[key]["outputs"].items() if lab.startswith(v[0])), None)
         if k in refs:
             ref, rt = refs[k]
             for v, r in zip(vals, res):
@@ -54,7 +58,12 @@ for th in (10, 60, 150):
 check("C1", "combustion", D.defaults("combustion"), {"Tad": (2225.5, 1e-3), "SL": (0.38, 0.1)})
 p = D.defaults("battery")
 p["C_rate"] = 0.05
-check("B1", "battery", p, {"capacity_Ah": (5.0, 0.03)})
+from solverstudio.modules.systems import battmo_jl  # noqa: E402
+if battmo_jl.available():
+    check("B1", "battery", p, {"capacity_Ah": (5.0, 0.03)}, allowed=("verified",))
+else:
+    print("B1 note: BattMo is not installed - PyBaMM's DFN alone, the study says 'not cross-checked'")
+    check("B1", "battery", p, {"capacity_Ah": (5.0, 0.03)}, allowed=("single",))
 p = D.defaults("optimise")
 ex = D.opt_exact(p)
 check("X1", "optimise", p, {"area": (ex["area"], 1e-3), "h": (ex["h"], 1e-3)})

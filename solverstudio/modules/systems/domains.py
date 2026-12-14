@@ -210,7 +210,7 @@ def batt_battmo(p):
     try:
         return battmo_jl.solve(p)
     except RuntimeError as e:
-        if "no valid states" in str(e) or "before reaching the cut-off" in str(e):
+        if "no valid states" in str(e):         # BattMo: the cell could not take a single step above the cut-off
             raise ValueError(batt_cutoff_message(p)) from None
         raise
 

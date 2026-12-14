@@ -2,7 +2,9 @@
 W1 the Help menu has the item
 W2 the builder runs as a child process of the run (core/packbuild --dry-run), its lines reach the log window, it ends
    'done', and no pack folder is written
-W3 packaging/build_windows_pack.py (the old command) still runs the same builder"""
+W3 packaging/build_windows_pack.py (the old command) still runs the same builder
+W4 (2026-12-14, B7) the full build lists Julia + BattMo.jl as a step; adding BattMo alone to an installed pack
+   (only="battmo") runs packbuild --only battmo in place, as a dry run: one step, no 7-Zip needed, nothing written"""
 import os
 import subprocess
 import sys
@@ -52,6 +54,21 @@ def main():
                        capture_output=True, text=True, timeout=120)
     check("W3 the old command still runs the builder", p.returncode == 0 and "dry run" in p.stdout,
           p.stdout.strip().splitlines()[-1] if p.stdout.strip() else p.stderr[-200:])
+    # W4: BattMo in the full build, and added alone to an installed pack (in place)
+    full_lists = "BattMo.jl" in log and "Julia" in log
+    out4 = {}
+    dlg4 = w.windows_pack(dest=dest, dry_run=True, done=lambda s, m: out4.update(status=s, msg=m), only="battmo")
+    t0 = time.time()
+    while "status" not in out4 and time.time() - t0 < 120:
+        app.processEvents()
+        time.sleep(0.05)
+    for _ in range(10):
+        app.processEvents()
+    log4 = dlg4.findChildren(__import__("PySide6.QtWidgets", fromlist=["QPlainTextEdit"]).QPlainTextEdit)[0].toPlainText()
+    check("W4 BattMo: a step of the full build; added alone in place (--only battmo): one step, no 7-Zip, nothing "
+          "written", full_lists and out4.get("status") == "done" and "step 1/1: Julia" in log4 and "BattMo" in log4
+          and "7-Zip" not in log4 and not os.path.exists(dest) and not os.path.exists(dest + ".new"),
+          f"full build lists BattMo: {full_lists}; status {out4.get('status')}; {log4.strip().splitlines()[1:2]}")
     print("ALL PASS" if ok else "SOME FAIL")
     return 0 if ok else 1
 

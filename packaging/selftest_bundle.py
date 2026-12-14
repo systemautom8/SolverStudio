@@ -155,6 +155,10 @@ if pack:
         check("pipe flow on OpenFOAM for Windows (pack), against Hagen-Poiseuille",
               good and bool(inst) and inst.get("native") and fjob.ranks == 1
               and os.path.normcase(inst["bin"]).startswith(os.path.normcase(pack)), text)
+    if native.has("battmo"):
+        # battery: PyBaMM (inside the package) + BattMo.jl (the pack's Julia), C/20 to 2.5 V: the 5.0 Ah nominal (B7)
+        dom("battery on PyBaMM (package) + BattMo.jl (pack), C/20, against the 5.0 Ah nominal", "battery",
+            dict(D.defaults("battery"), C_rate=0.05), {"capacity_Ah": (5.0, 0.03)})
     trows = solver_table.rows()
     check("solver table: nothing runs in WSL", not any(w == solver_table.WSL for _n, _u, w in trows),
           ", ".join(n for n, _u, w in trows if w.startswith(solver_table.PACK)))

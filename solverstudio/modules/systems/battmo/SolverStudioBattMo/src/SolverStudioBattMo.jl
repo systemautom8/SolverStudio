@@ -216,6 +216,12 @@ function selftest()
     return r
 end
 
+"""Non-finite numbers as null (JSON has no NaN / Inf)."""
+sanitize(x::AbstractFloat) = isfinite(x) ? x : nothing
+sanitize(x::AbstractDict) = Dict{String, Any}(String(k) => sanitize(v) for (k, v) in x)
+sanitize(x::AbstractVector) = [sanitize(v) for v in x]
+sanitize(x) = x
+
 function main(args)
     if length(args) >= 1 && args[1] == "--selftest"
         selftest()
@@ -225,7 +231,7 @@ function main(args)
     job = JSON.parsefile(args[1])
     out = run_job(job)
     open(args[2], "w") do io
-        JSON.print(io, out)
+        JSON.print(io, sanitize(out))
     end
     return 0
 end

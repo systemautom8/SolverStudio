@@ -241,11 +241,12 @@ def c_by_module(key, modname, fn, *a, **kw):
 
 
 # ----------------------------------------------------------------------------------------------- system domains
-def domain(key, p, refs, need_names=(), allowed=("verified",)):
-    """D.run on the domain; every solver's value within its tolerance of the reference; the verdict as allowed."""
+def domain(key, p, refs, need_names=(), allowed=("verified",), absent=()):
+    """D.run on the domain; every solver's value within its tolerance of the reference; the verdict as allowed.
+    absent: solvers that are not installed on this PC - their "not installed" row is expected, not an error."""
     st, res, rows = D.run(key, p)
     names = [r["name"] for r in res if "error" not in r and "_advisory" not in r]
-    errs = [r["name"] + ": " + r["error"][:200] for r in res if "error" in r]
+    errs = [r["name"] + ": " + r["error"][:200] for r in res if "error" in r and r["name"] not in absent]
     bad = []
     for k, (ref, tol) in refs.items():
         for r in res:
@@ -300,8 +301,13 @@ def c_combustion():
 
 
 def c_battery():
+    # PyBaMM (built in) + BattMo.jl (the Windows solver pack's Julia): VERIFIED without WSL; without BattMo in the
+    # pack the study is PyBaMM's alone - not cross-checked (2026-12-14, B7)
+    from solverstudio.modules.systems import battmo_jl
     p = dict(D.defaults("battery"), C_rate=0.05)
-    return domain("battery", p, {"capacity_Ah": (5.0, 0.03)}, allowed=("same_package",))
+    if battmo_jl.available():
+        return domain("battery", p, {"capacity_Ah": (5.0, 0.03)}, need_names=("PyBaMM DFN", "BattMo"))
+    return domain("battery", p, {"capacity_Ah": (5.0, 0.03)}, allowed=("single",), absent=("BattMo",))
 
 
 def c_optimise():

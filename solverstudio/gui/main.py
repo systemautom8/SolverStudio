@@ -1176,11 +1176,14 @@ class MainWindow(QMainWindow):
         job.start()
         dlg.show()
 
-    def windows_pack(self, dest=None, dry_run=None, done=None):
+    def windows_pack(self, dest=None, dry_run=None, done=None, only=None):
         """Help > Install the Windows solver pack: every solver that has a Windows build, downloaded from each
         project's official source into %LOCALAPPDATA%\\SolverStudio\\native (no administrator, nothing installed
         system-wide; core/packbuild.py). A log window with Stop (run control: Stop and the watchdog reach the builder
-        and everything it starts). dest / dry_run / done are for the tests (no questions when done is given)."""
+        and everything it starts). An installed pack without BattMo (built before 2026-12-14) is offered just that
+        step, added in place (only="battmo": packbuild --only battmo - the rest of the pack is not touched, its
+        manifest lists BattMo only once BattMo's self-test passed). dest / dry_run / done / only are for the tests (no
+        questions when done is given)."""
         from ..core import native, packbuild, runctl
         from .runguard import RunGuard, stop_button
         quiet = done is not None
@@ -1192,15 +1195,25 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(self, APP, "The Windows solver pack is being installed already.")
             return
         if not quiet:
-            if native.root() and not dry_run:
+            if native.root() and not dry_run and only is None and not native.has("battmo"):
+                ans = QMessageBox.question(
+                    self, APP, f"The Windows solver pack installed in\n{native.root()}\nhas no BattMo (the battery "
+                               "study's second solver).\n\nAdd Julia and BattMo.jl to it now (about 2.5 GB of disk, "
+                               "10-40 minutes; the rest of the pack is not touched)?\n\nNo: build the whole pack again.",
+                    QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel)
+                if ans == QMessageBox.Cancel:
+                    return
+                if ans == QMessageBox.Yes:
+                    only, dest = "battmo", native.root()
+            if only is None and native.root() and not dry_run:
                 if QMessageBox.question(self, APP, f"A Windows solver pack is installed already:\n{native.root()}\n\n"
                                                    "Build it again (it is replaced when the new one is complete)?"
                                         ) != QMessageBox.Yes:
                     return
-            if not packbuild.find_7zip():
+            if only is None and not packbuild.find_7zip():
                 QMessageBox.warning(self, APP, packbuild.NO_7ZIP + ".")
                 return
-            if QMessageBox.question(
+            if only is None and QMessageBox.question(
                     self, APP, "Install the Windows solver pack?\n\nIt downloads CalculiX, FEniCSx, OpenFOAM, LAMMPS, "
                                "openEMS, NEC-2, Geant4, Julia with BattMo.jl and their data from each project's "
                                "official source (about 8 GB of disk, 40-120 minutes depending on the connection) "
@@ -1224,13 +1237,14 @@ class MainWindow(QMainWindow):
         g = self._wpack_guard = RunGuard(self, "Windows solver pack", "pack")
         g.line.connect(log_view.appendPlainText)
         root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # (solverstudio's parent)
-        tmp = dest + ".new" if not dry_run else dest
+        # a whole pack is built beside the old one and replaces it when complete; one step is added in place
+        tmp = dest + ".new" if not dry_run and only is None else dest
 
         def work(log):
             import subprocess
             with runctl.stage("solver pack"):
                 p = runctl.popen([sys.executable, "-u", "-m", "solverstudio.core.packbuild", tmp]
-                                 + (["--dry-run"] if dry_run else []),
+                                 + (["--dry-run"] if dry_run else []) + (["--only", only] if only else []),
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
                                  cwd=root)
                 tail = []
@@ -1242,7 +1256,7 @@ class MainWindow(QMainWindow):
                 rc = p.wait()
             if rc != 0:
                 raise RuntimeError("\n".join(tail) or f"the builder stopped (exit code {rc})")
-            if not dry_run:
+            if not dry_run and only is None:
                 import shutil
                 old = dest + ".old"
                 if os.path.isdir(old):
@@ -1263,6 +1277,8 @@ class MainWindow(QMainWindow):
                 done(status, msg)
             elif status == "done":
                 QMessageBox.information(self, APP, ("Dry run finished - nothing was downloaded." if dry_run else
+                                                    "BattMo was added to the Windows solver pack: battery studies are "
+                                                    "now cross-checked by PyBaMM and BattMo." if only else
                                                     "The Windows solver pack is installed. Restart SolverStudio: "
                                                     "every study type then runs its full set of solvers."))
             elif status == "stopped":

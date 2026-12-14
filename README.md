@@ -1042,6 +1042,7 @@ wsl.exe did not exist (the clean-PC test on a PC that has WSL); `SOLVERSTUDIO_NO
 | Granular (DEM) | LAMMPS 30Sep2026 (official Windows build, STL walls by `fix surface/global`) + Kratos DEMApplication 10.4.4 (pack) | LIGGGHTS + Yade (used when the pack is missing) |
 | Radiation: gamma rays (beam, layers, point source) | Geant4 11.4 (pack) + SolverStudio MC (own photon Monte Carlo on the pack's ENDF/B-VIII.0 data) | OpenMC when the pack is missing |
 | Radiation: neutrons | Geant4 alone + the exact uncollided answer: **not cross-checked without WSL** (said so in the study) | OpenMC (Linux only) |
+| Batteries (since 2026-12-14, B7) | PyBaMM DFN (built in) + BattMo.jl 0.2.10 (pack: the official portable Julia 1.13.5 + BattMo from the Julia General registry); SPMe shown for reference | - |
 
 ### Numbers with WSL hidden
 * `tests/bench_no_wsl.py` (new, in Run All): one exact case per study type, WSL hidden, every verdict VERIFIED - see
