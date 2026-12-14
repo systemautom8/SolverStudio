@@ -10,6 +10,12 @@ surface), through the real main window:
   P4 Run (in the background - the window keeps responding) gives the verdict expected for the default values, a
      results table, every 3-D plot draws (animated ones at several frames), every graph draws, CSV and report export
   P5 closing the tab works
+Battery (B7, 2026-12-14), after P4:
+  P6 the value table has a column per solver - PyBaMM DFN, BattMo, PyBaMM SPMe (reference only) - with values in each,
+     the voltage-curve row (largest difference from PyBaMM DFN, within 10 mV), the banner VERIFIED and naming SPMe as
+     reference only, the voltage-difference graph draws both curves' difference with the tolerance band
+  P7 with BattMo hidden (SOLVERSTUDIO_NO_NATIVE=1: as on a PC without the solver pack) the study still runs: verdict
+     NOT CROSS-CHECKED (single), the banner says BattMo is not installed, the ready text said so before the run
     python tests/gui_smoke_param.py [key ...]        (default: all; ALL=0 skips the WSL-heavy ones)
 """
 import os
@@ -29,7 +35,8 @@ os.makedirs(OUT, exist_ok=True)
 CASES = {
     "rotor": ("shaft", "d_mm", 30.0, ("verified",), 300, ("disk", "disk_kg", 5.0), {}),
     "combustion": ("mixture", "phi", 0.9, ("verified",), 600, None, {}),      # Cantera + NASA CEA since 2026-12-10
-    "battery": ("discharge", "C_rate", 0.5, ("same_package",), 900, None, {}),
+    # PyBaMM DFN + BattMo.jl since 2026-12-14 (B7); without BattMo in the solver pack: PyBaMM alone, not cross-checked
+    "battery": ("discharge", "C_rate", 0.5, ("verified",), 900, None, {}),
     "multibody": ("release", "theta0_deg", 30.0, ("verified",), 600, None, {}),
     "optimise": ("space", "hmax", 100.0, ("verified",), 600, ("space", "bmin", 80.0), {}),
     "optics": ("system", "epd", 8.0, ("verified",), 300, None, {}),
@@ -93,8 +100,13 @@ def main(keys):
     w.resize(1500, 950)
     w.show()
     pump(0.5)
+    from solverstudio.modules.systems import battmo_jl
+    battmo = battmo_jl.available()
     for key in keys:
         grp, vk, newv, verdicts, tmax, bad, before_run = CASES[key]
+        if key == "battery" and not battmo:
+            print("[battery] BattMo is not installed: PyBaMM alone, the verdict must be 'not cross-checked'")
+            verdicts = ("single",)
         msgs.clear()
         n0 = w.tabs.count()
         ws = w._new_param(key)
@@ -232,7 +244,11 @@ def main(keys):
                           rows >= 1 and not bad and not gbad and os.path.getsize(csvp) > 50 and
                           os.path.getsize(rep) > 500,
                           f"{rows} rows, {rp.view.count()} 3-D plots, {rp.graph.count()} graphs; empty: {bad} {gbad}")
+                    if key == "battery" and battmo:
+                        battery_results(ws, rp, check, pump, w)
                     ws.close_results()
+            if key == "battery":
+                battery_without_battmo(ws, check, pump, w, tmax)
         # ---- P5 close
         w.close_tab(w.tabs.indexOf(ws))
         pump(0.5)
@@ -242,6 +258,71 @@ def main(keys):
     check("no crashes", not crashes, str(crashes)[:600])
     print("ALL PASS" if ok else "SOME FAIL")
     os._exit(0 if ok else 1)
+
+
+def battery_results(ws, rp, check, pump, w):
+    """P6: the battery's results with BattMo - a column per solver, the voltage-curve row, the banner, the graph."""
+    heads = [rp.tbl.horizontalHeaderItem(j).text() for j in range(rp.tbl.columnCount())]
+    labels = [rp.tbl.item(i, 0).text() for i in range(rp.tbl.rowCount())]
+    cap = labels.index(next(l for l in labels if l.startswith("Delivered capacity")))
+    cols = {h: j for j, h in enumerate(heads)}
+    need = ("PyBaMM DFN", "BattMo")
+    vals = {h: rp.tbl.item(cap, cols[h]).text() if h in cols and rp.tbl.item(cap, cols[h]) else "" for h in need}
+    spme = next((h for h in heads if h.startswith("PyBaMM SPMe")), "")
+    curve = next((i for i, l in enumerate(labels) if l.startswith("Largest voltage difference")), None)
+    dcol = heads.index("Diff. / tol.")
+    ctext = rp.tbl.item(curve, dcol).text() if curve is not None and rp.tbl.item(curve, dcol) else ""
+    check("[battery] P6a value table: a column per solver (PyBaMM DFN, BattMo, SPMe for reference) with values, "
+          "the voltage-curve row against its 10 mV tolerance",
+          all(vals[h] not in ("", "-") for h in need) and "reference" in spme and curve is not None
+          and ctext.endswith("/ 10"), f"columns {heads}; capacity {vals}; curve row '{ctext}'")
+    ban = rp.ban.text()
+    check("[battery] P6b banner VERIFIED, SPMe named reference only", "VERIFIED" in ban and "reference" in ban,
+          ban[:300])
+    gi = next((i for i in range(rp.graph.count()) if rp.graph.itemText(i).startswith("Voltage difference")), None)
+    good = False
+    txt = "no voltage-difference graph"
+    if gi is not None:
+        rp.graph.setCurrentIndex(gi)
+        pump(0.3)
+        ax = rp.fig.axes[0] if rp.fig.axes else None
+        lines = [ln for ln in (ax.lines if ax else []) if ln.get_label().endswith("PyBaMM DFN")]
+        good = ax is not None and len(lines) >= 1 and len(ax.patches) + len(ax.collections) >= 1
+        txt = f"{len(lines)} difference curves, title '{ax.get_title() if ax else ''}'"
+        w.grab().save(os.path.join(OUT, "battery_4_difference.png"))
+    check("[battery] P6c graph: the voltage difference between the solvers, with the tolerance band", good, txt)
+
+
+def battery_without_battmo(ws, check, pump, w, tmax):
+    """P7: BattMo hidden (as on a PC without the solver pack) - the study runs on PyBaMM alone, not cross-checked, and
+    says why."""
+    from solverstudio.core import native
+    from solverstudio.modules.systems import battmo_jl
+    old = os.environ.get("SOLVERSTUDIO_NO_NATIVE")
+    os.environ["SOLVERSTUDIO_NO_NATIVE"] = "1"
+    native.refresh()
+    try:
+        ready = ws.spec.ready_text()
+        check("[battery] P7a without BattMo the ready text says so before the run",
+              not battmo_jl.available() and "not installed" in ready and "not cross-checked" in ready, ready[-160:])
+        t0 = time.time()
+        ws.run()
+        while ws._job is not None and time.time() - t0 < tmax:
+            pump(0.25)
+        st = ws.out.get("status") if ws.out else ("error: " + str(ws.outcome))
+        rp = ws.results_panel
+        ban = rp.ban.text() if rp is not None else ""
+        check("[battery] P7b without BattMo: the study runs on PyBaMM, NOT CROSS-CHECKED, the banner says BattMo is "
+              "not installed", st == "single" and "NOT CROSS-CHECKED" in ban and "BattMo" in ban and "not installed"
+              in ban, f"{st}, {time.time() - t0:.0f} s: {ban[:260]}")
+        w.grab().save(os.path.join(OUT, "battery_5_without_battmo.png"))
+        ws.close_results()
+    finally:
+        if old is None:
+            os.environ.pop("SOLVERSTUDIO_NO_NATIVE", None)
+        else:
+            os.environ["SOLVERSTUDIO_NO_NATIVE"] = old
+        native.refresh()
 
 
 def _items(tree):

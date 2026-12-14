@@ -237,6 +237,10 @@ CASES = [
      "tests/bench_dem_wall_friction.py", [], ROOT, 1800),
     ("Combustion: adiabatic flame temperature on NASA CEA vs Cantera (4 fuels x 5 equivalence ratios, pressure, "
      "preheat); study VERIFIED", "tests/bench_combustion_cea.py", [], ROOT, 600),
+    ("Batteries (B7): BattMo.jl (Julia, Windows solver pack) vs PyBaMM DFN on Chen 2020's LG M50 cell - the same "
+     "parameter set (P0), 0.5C and 1C capacity and voltage curve, study VERIFIED; each against the measured "
+     "discharges of three cells (Zenodo 4032561) (SKIPPED: without BattMo in the pack)",
+     "tests/bench_battery_battmo.py", [], ROOT, 1800),
     ("Rotor with bearings and speed: whirl frequencies (forward / backward) and critical speeds on own FE and ROSS "
      "vs the exact massless-shaft solution (Jeffcott, overhung disk, rigid and flexible bearings)",
      "tests/bench_rotor_bearings.py", [], ROOT, 1800),

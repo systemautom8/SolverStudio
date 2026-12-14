@@ -143,35 +143,143 @@ def comb_exact(p):
 
 
 # ======================================================================= batteries
-def _pybamm(p, model_name):
+# The grid of both DFN solvers (BattMo.jl gets the same, battmo_jl.case_for): 20 cells in each electrode and in the
+# separator (Chen et al. 2020's own discretisation), and in each particle 40 cells up to 1C, 80 above - Chen 2020's 10
+# cells per particle err by 21-31 mV in the first minute of a 1C discharge (the two codes take the surface
+# concentration from the cell next to the surface in different first-order ways; measured 2026-12-14:
+# docs/research_battmo_b7.md section 9): 40 cells bring that to 3-4 mV at 1C, 2C needs 80
+BATT_PARTICLE_CELLS = ((1.0, 40), (float("inf"), 80))       # (C-rate up to, cells per particle)
+BATT_POINTS = 600            # output points over a full discharge (the voltage curves are compared point by point)
+
+
+def batt_grid(c_rate):
+    n = next(n for c, n in BATT_PARTICLE_CELLS if float(c_rate) <= c + 1e-12)
+    return {"x_n": 20, "x_s": 20, "x_p": 20, "r_n": n, "r_p": n}
+
+
+def batt_cutoff_message(p):
+    return (f"At {float(p.get('SOC0', 100.0)):g} % initial charge the cell is already at or below the cut-off "
+            f"voltage of {p['V_cut']:g} V under a {p['C_rate']:g}C load - raise the initial charge or lower the "
+            "cut-off voltage.")
+
+
+def batt_energy(t_h, V, I):
+    """Energy delivered [Wh]: trapezoidal integral of voltage x current over the solver's own output times."""
+    t_h, V, I = (np.asarray(a, float) for a in (t_h, V, I))
+    return float(np.sum(0.5 * (V[1:] * I[1:] + V[:-1] * I[:-1]) * np.diff(t_h)))
+
+
+def _pybamm(p, model_name, pv=None, initial=None):
+    """PyBaMM's discharge: a constant current (C-rate x the nominal capacity) that ends at the cut-off voltage (the
+    model's voltage event), output at ~BATT_POINTS times plus every 0.25 s in the first minute - the voltage falls
+    steeply in the first seconds, and the comparison with BattMo interpolates between output points (found
+    2026-12-14: one point every 6 s added ~4.5 mV of interpolation error at 1C; docs/research_battmo_b7.md).
+    initial: None = the study's initial state of charge (PyBaMM's window from the 2.5-4.2 V open-circuit limits),
+    "set" = the parameter set's own initial concentrations (Chen 2020's 100 % SOC)."""
     import pybamm
     model = {"DFN": pybamm.lithium_ion.DFN, "SPMe": pybamm.lithium_ion.SPMe, "SPM": pybamm.lithium_ion.SPM}[model_name]()
-    pv = pybamm.ParameterValues("Chen2020")
-    exp = pybamm.Experiment([f"Discharge at {p['C_rate']}C until {p['V_cut']} V"])
-    sim = pybamm.Simulation(model, parameter_values=pv, experiment=exp)
+    pv = (pv or pybamm.ParameterValues("Chen2020")).copy()
+    q_nom = float(pv["Nominal cell capacity [A.h]"])
+    soc = float(p.get("SOC0", 100.0)) / 100.0
+    current = float(p["C_rate"]) * q_nom
+    pv.update({"Current function [A]": current, "Lower voltage cut-off [V]": float(p["V_cut"])})
+    t_end = max(soc, 0.05) * 1.25 * q_nom * 3600.0 / current           # beyond any discharge from this charge
+    t_eval = np.unique(np.r_[np.arange(0.0, min(60.0, t_end), 0.25), np.linspace(0.0, t_end, BATT_POINTS + 1)])
+    sim = pybamm.Simulation(model, parameter_values=pv, var_pts=batt_grid(p["C_rate"]))
     # the initial state of charge sets the starting electrode concentrations (PyBaMM, from the cell's OCV data)
-    sol = sim.solve(initial_soc=float(p.get("SOC0", 100.0)) / 100.0)
+    try:
+        sol = sim.solve(t_eval) if initial == "set" else sim.solve(t_eval, initial_soc=soc)
+    except pybamm.SolverError as e:
+        if "initial conditions" in str(e) or "non-positive" in str(e):
+            # the voltage event already holds at the start: the cell is at or below the cut-off under the load
+            raise ValueError(batt_cutoff_message(p)) from None
+        raise
     if sol is None or type(sol).__name__ == "EmptySolution" or not hasattr(sol, "__getitem__"):
         # PyBaMM skips a discharge that cannot start: the cell is already at or below the cut-off (found 2026-12-13:
         # this ended in "TypeError: 'EmptySolution' object is not subscriptable")
-        raise ValueError(f"At {float(p.get('SOC0', 100.0)):g} % initial charge the cell is already at or below the "
-                         f"cut-off voltage of {p['V_cut']:g} V under a {p['C_rate']:g}C load - raise the initial charge "
-                         "or lower the cut-off voltage.")
-    t = sol["Time [h]"].entries
-    V = sol["Voltage [V]"].entries
-    Q = sol["Discharge capacity [A.h]"].entries
-    return {"name": f"PyBaMM {model_name}", "capacity_Ah": float(Q[-1]), "time_h": float(t[-1]),
+        raise ValueError(batt_cutoff_message(p))
+    if "Minimum voltage" not in str(getattr(sol, "termination", "")):
+        raise RuntimeError(f"PyBaMM stopped before the cut-off voltage ({getattr(sol, 'termination', '?')})")
+    t = np.asarray(sol["Time [h]"].entries)
+    V = np.asarray(sol["Voltage [V]"].entries)
+    Q = np.asarray(sol["Discharge capacity [A.h]"].entries)
+    I = np.asarray(sol["Current [A]"].entries)
+    e = batt_energy(t, V, I)
+    return {"name": f"PyBaMM {model_name}", "capacity_Ah": float(Q[-1]), "time_h": float(t[-1]), "energy_Wh": e,
+            "V_avg": e / float(Q[-1]) if Q[-1] > 0 else float("nan"),
             "_plot": (Q, V, "Voltage [V] vs discharged capacity [Ah]"),
-            "_series": {"t_h": np.asarray(t), "V": np.asarray(V), "Q_Ah": np.asarray(Q),
-                        "nominal_Ah": float(pv["Nominal cell capacity [A.h]"])}}
+            "_series": {"t_h": t, "V": V, "Q_Ah": Q, "nominal_Ah": q_nom}}
 
 
 def batt_dfn(p):
-    return _pybamm(p, "DFN")
+    # in a child process: PyBaMM's solver holds the interpreter lock for seconds (pybamm_run.py)
+    from . import pybamm_run
+    return pybamm_run.run(p, "DFN")
 
 
 def batt_spme(p):
-    return _pybamm(p, "SPMe")
+    from . import pybamm_run
+    return pybamm_run.run(p, "SPMe")
+
+
+# a reduced model of the same package (single particle with electrolyte): shown next to the two DFN solvers, never
+# counted in the verdict - at high rates it parts from the full model by more than the tolerance by design
+batt_spme.advisory = ("a reduced model of the same package (single particle with electrolyte), shown for "
+                      "reference - the verdict compares the two full (DFN) solvers")
+
+
+def batt_battmo(p):
+    """BattMo.jl (SINTEF), the second, independent DFN solver - Julia from the Windows solver pack, the same cell
+    and initial state as PyBaMM's (battmo_jl.py)."""
+    from . import battmo_jl
+    try:
+        return battmo_jl.solve(p)
+    except RuntimeError as e:
+        if "no valid states" in str(e):         # BattMo: the cell could not take a single step above the cut-off
+            raise ValueError(batt_cutoff_message(p)) from None
+        raise
+
+
+batt_battmo.label = "BattMo"
+
+BATT_CURVE_FRACTION = 0.95   # the voltage curves are compared up to 95 % of the shorter discharge (the end is scored
+BATT_CURVE_TOL_MV = 10.0     # by the capacity); tolerance fixed before the first run - docs/research_battmo_b7.md
+
+
+def batt_curve_diff(a, b, frac=BATT_CURVE_FRACTION):
+    """Largest |V_a - V_b| [mV] at the same discharged capacity, from the first capacity both curves have to frac of
+    the shorter discharge (each curve linear between its own output points)."""
+    Qa, Va, Qb, Vb = (np.asarray(x, float) for x in (a["Q_Ah"], a["V"], b["Q_Ah"], b["V"]))
+    q0 = max(Qa[0], Qb[0])
+    q1 = frac * min(Qa[-1], Qb[-1])
+    if q1 <= q0:
+        return float("nan")
+    q = np.linspace(q0, q1, 4000)
+    return float(1000.0 * np.max(np.abs(np.interp(q, Qa, Va) - np.interp(q, Qb, Vb))))
+
+
+def batt_compare(p, res):
+    """The voltage curves of the solvers against PyBaMM's DFN, as one more scored row of the verdict (a reference-only
+    solver's difference is shown, not counted)."""
+    ref = next((r for r in res if r.get("_fn") == "batt_dfn" and "error" not in r and "_series" in r), None)
+    if ref is None:
+        return []
+    vals, counted = [], []
+    for r in res:
+        if "error" in r or "_series" not in r:
+            vals.append(None)
+        elif r is ref:
+            vals.append(0.0)
+        else:
+            d = batt_curve_diff(ref["_series"], r["_series"])
+            vals.append(d)
+            if "_advisory" not in r and np.isfinite(d):
+                counted.append(d)
+    if not counted:
+        return []
+    pct = round(100 * BATT_CURVE_FRACTION)
+    return [(f"Largest voltage difference from PyBaMM DFN (0-{pct} % of the discharge) [mV]", vals, max(counted),
+             BATT_CURVE_TOL_MV)]
 
 
 def batt_exact(p):
@@ -1195,11 +1303,18 @@ DOMAINS = {
                     "SL": ("Laminar flame speed (Cantera only - not cross-checked)", "m/s", None)},
     },
     "battery": {
-        "title": "Battery discharge (PyBaMM, LG M50 / Chen 2020 parameters)",
+        "title": "Battery discharge (PyBaMM + BattMo, LG M50 / Chen 2020 parameters)",
         "params": [("SOC0", "Initial state of charge", 100.0, "%"), ("C_rate", "Discharge rate", 1.0, "C"),
                    ("V_cut", "Cut-off voltage", 2.5, "V")],
-        "solvers": [batt_dfn, batt_spme], "exact": batt_exact, "same_package": True,
-        "outputs": {"capacity_Ah": ("Delivered capacity", "Ah", 0.03), "time_h": ("Discharge time", "h", 0.03)},
+        # PyBaMM's DFN and BattMo.jl's P2D (the same Doyle-Fuller-Newman model, two independent codes, the same cell);
+        # SPMe is shown for reference (batt_spme.advisory). Tolerances: docs/research_battmo_b7.md ("Tolerances")
+        "solvers": [batt_dfn, batt_battmo, batt_spme], "exact": batt_exact,
+        "package": {"batt_dfn": "PyBaMM", "batt_spme": "PyBaMM", "batt_battmo": "BattMo"},
+        "outputs": {"capacity_Ah": ("Delivered capacity", "Ah", 0.01), "time_h": ("Discharge time", "h", 0.01),
+                    "energy_Wh": ("Delivered energy", "Wh", 0.01),
+                    "V_avg": ("Average voltage (energy / capacity)", "V", 0.003)},
+        # the whole voltage curve too: largest difference in mV against a 10 mV tolerance (an absolute row)
+        "compare": batt_compare,
     },
     "multibody": {
         "title": "Mechanism (pendulum, large amplitude)",
@@ -1313,7 +1428,10 @@ def run(key, p, skip=()):
         try:
             r = f(p)
         except Exception as e:  # noqa: BLE001
-            r = {"name": f.__name__, "error": f"{type(e).__name__}: {e}"}
+            # (a solver may carry a display label: the banner then reads "BattMo: ..." instead of the function name;
+            # an exception marked plain - e.g. "not installed" - is shown as its message alone)
+            msg = str(e) if getattr(e, "plain", False) else f"{type(e).__name__}: {e}"
+            r = {"name": getattr(f, "label", f.__name__), "error": msg}
         if r is None:                       # this solver does not model this case (e.g. a Yagi in Meep's r-z plane)
             continue
         adv = getattr(f, "advisory", None)
@@ -1351,6 +1469,13 @@ def run(key, p, skip=()):
             # with each other and both be wrong (found 2026-12-13: that was only looked at with one solver)
             vs_exact.append(max(abs(x - ex) / (max(abs(x), abs(ex)) or 1) for x in v) / tol)
         rows.append((f"{lab} [{unit}]" if unit else lab, vals, sp, tol, ex))
+    if dom.get("compare") is not None:
+        # a domain's own comparison of whole curves (battery: the voltage curves), as rows with an absolute
+        # difference and tolerance, one value per result; counted in the verdict like the outputs
+        for lab, vals, sp, tol in dom["compare"](p, res):
+            if sp is not None and tol:
+                worst = max(worst, sp / tol)
+            rows.append((lab, vals, sp, tol, None))
     if not ok:
         # no solver gave a result (all failed, or none models this case): a failed run, not "one solver"
         # (found 2026-12-13: the banner said "only one solver gave a result")

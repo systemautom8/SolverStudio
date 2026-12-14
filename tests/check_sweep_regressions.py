@@ -344,9 +344,10 @@ def s15():
     from solverstudio.modules.systems import domains as D
     p = dict(D.defaults("battery"), SOC0=2.0, V_cut=3.6)
     st, res, _rows = D.run("battery", p)
-    errs = [r.get("error", "") for r in res]
+    # every solver that ran gives the plain reason (BattMo too, 2026-12-14); a BattMo that is not installed says so
+    errs = [r.get("error", "") for r in res if "not installed" not in r.get("error", "")]
     check("S15 a cell that starts below its cut-off: a plain reason from every solver, the run 'error'",
-          st == "error" and errs and all("cut-off voltage" in e for e in errs), f"{st}: {errs[0][:90] if errs else ''}")
+          st == "error" and errs and all("cut-off voltage" in e for e in errs), f"{st}: {errs}"[:400])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,14 @@
+[deps]
+BattMo = "6f0c0536-3c2c-4762-a987-c605a8a6f898"
+JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
+Jutul = "2b460a1a-8a2b-45b2-b125-b5c536396eb9"
+SolverStudioBattMo = "86a7d184-b1f4-4a4d-b8b5-f74a9bf8a88d"
+
+[sources]
+SolverStudioBattMo = {path = "depot/dev/SolverStudioBattMo"}
+
+[compat]
+BattMo = "=0.2.10"
+JSON = "1"
+Jutul = "=0.5.9"
+julia = "1.10"

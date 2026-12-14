@@ -71,7 +71,7 @@ Third-party software and its licences: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTI
 | Mechanisms (multibody) | Exudyn 1.14, SciPy ODE | pendulum 10/60/150 deg: period = elliptic-integral exact (<6e-5 %) | **2 solvers** |
 | Design optimisation | SciPy SLSQP, pymoo GA + COBYLA | min-mass cantilever 447.214 mm^2 = closed form | **2 solvers** |
 | Combustion | Cantera 3.2 (gibbs + vcs equilibrium solvers; free flame) + NASA CEA 3.3.4 (independent equilibrium code, since 2026-12-10) | CH4/air Tad 2225.52 K (GRI 2225.5), S_L 0.381 m/s (lit. 0.36-0.38); `tests/bench_combustion_cea.py`: CEA vs Cantera within 0.07 % for CH4, H2, C3H8, C2H6 at phi 0.6-1.5, 10 atm, 600 K preheat | **2 solvers** for the flame temperature; flame speed Cantera only (labelled) |
-| Batteries | PyBaMM 26.11 (DFN + SPMe) | LG M50 C/20 5.09 Ah (nominal 5.0) | same package, two models (amber) |
+| Batteries | PyBaMM 26.11 DFN + BattMo.jl 0.2.10 (Julia, Windows solver pack, since 2026-12-14); PyBaMM SPMe for reference | `tests/bench_battery_battmo.py`: LG M50 (Chen 2020) 0.5C / 1C capacity 5.06906 / 5.06926 and 4.99175 / 4.99165 Ah, voltage curves within 1.6 / 6.8 mV; against Chen 2020's measured discharges RMSE 38.9-42.9 mV, capacity +0.12 / +0.36 % | **2 solvers** (without BattMo in the pack: PyBaMM alone, amber; above ~2C BattMo stops early) |
 | Free surface / dam break (SPH, 2-D) | DualSPHysics 5.4 (CPU build), PySPH 1.0b2 (WCSPH) | S1 1 x 2 m column: surge fronts agree 1.4 %, wall arrival 0.6687 vs 0.6694 s (0.11 %); S2 vs Martin & Moyce (1952) Table 2: worst 4.2 % / 3.6 % in time (both slightly behind the experiment) | **2 engines** |
 | Magnetic circuit (reluctance) | scikit-fem, CalculiX, FEniCSx (conduction analogue) | M1 iron bar 397 887 A/Wb exact | **3 solvers** (no leakage into air: shown in the panel) |
 | Contact between parts | CalculiX (penalty, surface to surface) + Kratos ContactStructuralMechanics (mortar, augmented Lagrangian) | C1 stacked blocks with different Poisson ratios, frictionless: settlement 1.0000e-3 mm (Kratos) / 1.0015e-3 (CalculiX) vs exact 1.000e-3, lateral 1.5000e-4 exact, upper block slides freely; C2 Hertz hemisphere R 10 on block, 1000 N: solvers agree 0.27 % (approach) / 0.51 % (contact radius); vs Hertz -9.7 % / +4.6 % (finite bodies, linear tets) | **2 solvers**; linear tetrahedra; each part needs fixtures |
@@ -1020,7 +1020,9 @@ made with micromamba - Python 3.13, FEniCSx (DOLFINx 0.11.0), CalculiX 2.24, GCC
 forms with it), SciPy - plus Windows wheels from PyPI (PyNEC 2.4.1 = NEC-2, geant4_pybind 0.1.3 = Geant4 11.4, Kratos
 10.4.4 with DEMApplication, pySPlisHSPlasH 3.0.0), the official openEMS 0.37.0 package, the Geant4 data sets, ESI
 OpenFOAM v2412 for Windows (the official MinGW build, unpacked with 7-Zip - its installer is not run; 661 MB), the
-official LAMMPS Windows build and the ENDF/B-VIII.0 subset; a `manifest.json` says what is inside. The program
+official LAMMPS Windows build and the ENDF/B-VIII.0 subset, and (since 2026-12-14) the official portable Julia 1.13.5
+with BattMo.jl 0.2.10 for the battery study (2.3 GB; `--only battmo` adds just this to an installed pack - see "Added
+2026-12-14: batteries"); a `manifest.json` says what is inside. The program
 (`solverstudio/core/native.py`) looks for it in `SolverStudio-WindowsPack` next to `SolverStudio-AllInOne.exe`, in
 `%LOCALAPPDATA%\SolverStudio\native`, or where `SOLVERSTUDIO_NATIVE_PACK` points. It is used in place - copy the
 folder, nothing is installed. **Help > Solvers and verification status** lists every solver and where it runs on this
@@ -1042,6 +1044,7 @@ wsl.exe did not exist (the clean-PC test on a PC that has WSL); `SOLVERSTUDIO_NO
 | Granular (DEM) | LAMMPS 30Sep2026 (official Windows build, STL walls by `fix surface/global`) + Kratos DEMApplication 10.4.4 (pack) | LIGGGHTS + Yade (used when the pack is missing) |
 | Radiation: gamma rays (beam, layers, point source) | Geant4 11.4 (pack) + SolverStudio MC (own photon Monte Carlo on the pack's ENDF/B-VIII.0 data) | OpenMC when the pack is missing |
 | Radiation: neutrons | Geant4 alone + the exact uncollided answer: **not cross-checked without WSL** (said so in the study) | OpenMC (Linux only) |
+| Batteries (since 2026-12-14, B7) | PyBaMM DFN (built in) + BattMo.jl 0.2.10 (pack: the official portable Julia 1.13.5 + BattMo from the Julia General registry); SPMe shown for reference | - |
 
 ### Numbers with WSL hidden
 * `tests/bench_no_wsl.py` (new, in Run All): one exact case per study type, WSL hidden, every verdict VERIFIED - see
@@ -2244,3 +2247,95 @@ turbulent one, one process on Windows). These are the heavy runs owed below.
     python tests/bench_gas_plate.py turbulent
     python tests/bench_su2.py pipe ; python tests/bench_fsi.py ; python tests/gui_smoke_fsi.py ;
     python tests/gui_smoke_run_all_other.py        (SU2's incompressible internal meshes changed: rim refinement)
+
+## Added 2026-12-14: batteries - BattMo.jl, an independent second solver (close-out B7)
+
+The battery study (Systems > Batteries) had two models of one package (PyBaMM's DFN and SPMe: amber "consistent").
+It now has two independent codes solving the same Doyle-Fuller-Newman (P2D) model of the same cell:
+* **PyBaMM DFN** (built in, PyBaMM 26.11) and
+* **BattMo.jl 0.2.10** (SINTEF; Julia, MIT licence) from the Windows solver pack - the official portable Julia 1.13.5
+  and BattMo from the Julia General registry, every package pinned by `solverstudio/modules/systems/battmo/Manifest.toml`.
+  It runs as a child process (`battmo_run.jl job.json out.json`, like the pack's other solvers: Stop and the watchdog
+  reach it); the program never loads Julia. A small driver package (SolverStudioBattMo, `depot\dev` of the pack) is
+  precompiled with exactly the study's code path, so a run does not wait for Julia's compiler.
+* PyBaMM's **SPMe** stays as a reference-only curve (a reduced model of the same package; never in the verdict).
+
+**The same cell**: BattMo's own `chen_2020` set is overwritten with PyBaMM's Chen2020 values. Real differences were
+found and fixed (docs/research_battmo_b7.md section 4, parameter by parameter): BattMo reduces the solid conductivity
+by (volume fraction)^1.5, PyBaMM's set does not (effective negative 215 vs 139.6 S/m, positive 0.18 vs 0.098 S/m);
+BattMo's file gives the positive electrode the negative's surface area (383,959 instead of 3 x 0.665 / 5.22 um =
+382,184 1/m) and a volume fraction of 0.66505 (0.665); its exchange-current constants are rounded (up to -0.012 %);
+its stoichiometry window is Chen 2020's table (0.0279-0.9014 / 0.9084-0.27), while PyBaMM's initial state of charge
+uses its own window from the 2.5-4.2 V open-circuit limits (0.0263-0.9106 / 0.8540-0.2638) - BattMo gets PyBaMM's;
+BattMo's C-rate refers to its own computed capacity (the job gives amperes, C-rate x 5.0 A, and the driver checks the
+current BattMo applies); BattMo ramps the current up over 10 s (switched off: a step, as in PyBaMM). Grid in both:
+20 cells per electrode and in the separator, **40 per particle up to 1C and 80 above** - Chen 2020's own 10 per particle
+were the first set-up and failed the voltage-curve check by the grid's own error (below). BattMo 0.2.10 also needs
+Jutul 0.5.9 exactly (it calls `Jutul.Polyester`, which Jutul dropped in 0.5.10; BattMo's registered compat allows
+0.5.12, with which it does not even load) - pinned in the Julia project. PyBaMM runs in a child process, as ROSS does
+(its compiled solver held Python's lock for 2.4 s and froze the window).
+
+**Results panel**: verdict banner; value table per solver - delivered capacity and discharge time (1 %), energy (1 %),
+average voltage (0.3 %) and a row for the whole voltage curve: the largest difference from PyBaMM's DFN at the same
+discharged capacity over 0-95 % of the discharge (10 mV; the last 5 % - the knee - is scored by the capacity); graphs of
+voltage vs capacity and vs time (the full models solid, SPMe dashed) and of the voltage difference with its tolerance
+band. Without BattMo in the pack the study still runs, on PyBaMM alone: **not cross-checked** (amber), and says why
+(the ready text before the run, the banner after it). Help > Install the Windows solver pack offers an installed pack
+that has no BattMo just that step, added in place (the same as `python -m solverstudio.core.packbuild <pack> --only
+battmo`; `--battmo-from <pack>` copies a built one).
+
+### Benchmark `tests/bench_battery_battmo.py` (in run_all; tolerances fixed before the first run, commit 5306824)
+Sources and derivations: docs/research_battmo_b7.md. ALL PASS (2026-12-14):
+| Check | PyBaMM DFN | BattMo 0.2.10 | Difference | Tolerance |
+|---|---|---|---|---|
+| P0 the same cell | - | - | 32 of 32 values BattMo uses equal PyBaMM's (1e-9); both open-circuit potentials, electrolyte conductivity and diffusivity equal at 160 points (1e-12) | - |
+| B1 0.5C from 100 % to 2.5 V: capacity | 5.06906 Ah | 5.06926 Ah | +0.004 % | 1 % |
+| B1 voltage curve, largest difference 0-95 % | - | - | 1.63 mV (RMS 0.41 mV) | 10 mV |
+| B2 1C: capacity | 4.99175 Ah | 4.99165 Ah | -0.002 % | 1 % |
+| B2 voltage curve | - | - | 6.78 mV at the first point (RMS 0.81 mV) | 10 mV |
+| B1 / B2 energy, average voltage | 18.2662 / 17.5033 Wh | 18.2646 / 17.4989 Wh | -0.009 / -0.025 %; -0.012 / -0.023 % | 1 % / 0.3 % |
+| D1 C/2 vs Chen 2020's measurements (mean of 3 cells, Zenodo 4032561): RMSE / peak / capacity | 42.9 mV / 64.6 mV / +0.36 % | 42.5 mV / 64.2 mV / +0.36 % | measured 4.9253 Ah | 46 mV / 302 mV / 2 % |
+| D2 1C vs the measurements | 39.6 mV / 65.9 mV / +0.12 % | 38.9 mV / 65.2 mV / +0.12 % | measured 4.9319 Ah | 50 mV / 271 mV / 2 % |
+Both B cases run through the study itself: VERIFIED. The measurement tolerances are the published model's own
+agreement (Chen 2020 Table VIII: RMSE 46 / 41 mV with relaxation, peak 302 / 271 mV). **First run** (Chen 2020's 10
+cells per particle): capacities agreed (-0.023 / -0.058 %) but the voltage curve failed, 24.9 / 48.1 mV in the first
+seconds - the codes take the particle surface concentration from the cell next to the surface in two first-order ways
+(BattMo a half-cell flux, PyBaMM an extrapolation) that err on opposite sides; refining the particle grid 10 / 20 / 40
+cells gave 47.7 / 22.1 / 6.8 mV at 1C with each code converging to PyBaMM's 80-cell curve (BattMo's time step made no
+difference: 6.12, 2 and 1 s). So the grid was refined; the tolerances were not changed. Also through the study: C/20
+VERIFIED (5.14353 / 5.14376 Ah, 1.10 mV), 1C from 50 % VERIFIED (5.58 mV), 2C VERIFIED (4.78409 / 4.78311 Ah, 4.1 mV).
+
+### GUI smoke
+* `tests/gui_smoke_param.py battery` - ALL PASS: P1-P5 (model, panels, section, run in the background - VERIFIED in
+  57 s on the busy PC, longest UI pause 0.43 s - every 3-D plot and graph, CSV, report), P6 the value table has a
+  column per solver (PyBaMM DFN, BattMo, PyBaMM SPMe (reference only)), the curve row "6.8 / 10", the banner names SPMe
+  as reference only, the difference graph draws with its band; P7 with BattMo hidden: NOT CROSS-CHECKED, the banner
+  says "BattMo is not installed - Help > Install the Windows solver pack adds Julia and BattMo.jl".
+* `tests/gui_smoke_windows_pack.py` W1-W4 - ALL PASS (W4: BattMo is a step of the full build; added alone in place:
+  one step, no 7-Zip, nothing written in the dry run).
+* The real program (`python -m solverstudio`, the .bat's command) opened the battery study, every panel (Cell,
+  Discharge, Solvers), ran it VERIFIED, Help > Solvers shows "BattMo.jl (Julia) - Windows (solver pack), 0.2.10", Help >
+  Install the Windows solver pack on a pack without BattMo asks to add just BattMo; no error report; a plain launch
+  stays up.
+
+### Install size and run time (measured on this PC)
+Julia 1.13.5 (official portable archive, 294.6 MB download, SHA-256 from Julia's versions.json) 1,096 MB unpacked;
+`battmo\` 1,237 MB (packages 106 MB, artifacts 655 MB - Jutul's KernelAbstractions brings a CPU OpenCL stack -
+compiled images 464 MB); 2.3 GB in the solver pack, nothing in the all-in-one exe (which carries only the 73 kB Julia
+project). Building it: ~25 min of precompiling on this busy PC with one task (BattMo's own workload peaks at ~3 GB).
+A battery study run takes 25-35 s (BattMo ~15 s of it, mostly loading Julia). The pack can be renamed or copied:
+BattMo then runs from the new place without recompiling (checked: 370 -> 370 compiled files).
+
+### Limits (B7)
+* Isothermal at 298.15 K in both solvers (Chen 2020's model is isothermal too): the measured cell warms by 7-8 K at C/2
+  and 16-19 K at 1C, which neither model follows - the comparison with the measurements is held to the published
+  model's own agreement, not tighter.
+* Constant-current discharges only (the study's protocol): no charge, rest, CCCV or drive cycles; no ageing / SEI.
+* One parameter set (Chen 2020 LG M50). The PyBaMM -> BattMo mapping needs a constant particle diffusivity, porosity +
+  active volume fraction = 1 and thermodynamic factor 1 (checked; anything else is refused with the reason).
+* BattMo needs the Windows solver pack (Julia + BattMo, see the sizes above); without it the study is PyBaMM's alone.
+* Above ~2C the cell's electrolyte runs empty within minutes and BattMo's Newton solver stops before the cut-off (3C:
+  at 2.61 V after 1.84 of 2.33 Ah; 5C: no first step from rest; more time-step cuts did not help): the study then
+  shows BattMo's reason and PyBaMM's result alone, not cross-checked.
+* The cut-off time of BattMo is taken from its last two states (its output stops one step before the cut-off; ~600
+  steps per discharge, so at most 0.17 % of the discharge is extended).

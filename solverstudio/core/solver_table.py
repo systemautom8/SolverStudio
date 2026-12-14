@@ -145,6 +145,10 @@ def rows():
     add("Light tracer (own)", "Illumination", BUILTIN)
     add("Cantera + NASA CEA", "Combustion", BUILTIN if _mod("cantera") and _mod("cea") else MISSING)
     add("PyBaMM", "Batteries", BUILTIN if _mod("pybamm") else MISSING)
+    bm = _where("battmo")
+    if bm == MISSING:
+        bm += " - needs the Windows solver pack (Julia + BattMo.jl)"
+    add("BattMo.jl (Julia)", "Batteries: second solver (Doyle-Fuller-Newman / P2D)", bm)
     add("ROSS + beam FE (own)", "Rotor dynamics", BUILTIN if _mod("ross") else MISSING)
     add("Exudyn + SciPy", "Mechanisms", BUILTIN if _mod("exudyn") else MISSING)
     add("Optiland + ray-optics", "Optics (lenses)", BUILTIN if _mod("optiland") else MISSING)
