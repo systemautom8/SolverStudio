@@ -1407,3 +1407,23 @@ benchmark against an exact answer or a regression check. The ones that changed r
   project folders and apostrophes in paths handled.
 
 Materials are named as materials: the "SOLIDWORKS" prefix is gone from the material tree (folders by class).
+
+### Second round of the sweep (same day)
+Reviews of the parametric studies layer, the Flow / Impact windows, the meshers and the structural panels:
+* FlowStudio cleared its results only on a new run - after a set-up change they relabelled patches (now cleared);
+  its convergence "force X" curve plotted moment.dat; a late geometry load could become the next study's.
+* ImpactStudio ran the old mesh after a failed or stopped remesh; probing at a deformation scale other than 1 read
+  another element; "normal to the face" loads flipped on concave faces; the CFC 1000 filter blew up on runs longer
+  than ~240 ms (time history now >= 20 kHz, the filter refuses undersampled data); renaming a study left its results
+  behind; the drop target and centroid check used excluded bodies; the material dialog's text now matches what the
+  deck writes (rate / temperature terms, brittle failure).
+* Hex meshing of a six-faced body that is not a mappable block (a trapezoid prism) crashed - it now falls back to
+  subdivided bricks (check_sweep_regressions S13).
+* Parametric studies: the radiation fluence graph crashed at energies outside the NIST table; a run where no solver
+  succeeded now says "failed" (not "one solver"); Run applies the values of an open panel; the report carries the
+  banner's caveats (failed / reference-only solvers, notes) and the lens prescription; one solver matching exact
+  answers says so; Run All never waits for good on a refused study; ranges and checks for coil probes, optics
+  (finite values, glass dispersion 300-2500 nm), rotor E, photon energy; the battery view starts at the initial
+  charge; half-value ticks are capped at 10.
+* Panels that stored part of their values before refusing them (Connections, Acoustics, External, Drop, Nonlinear,
+  Fatigue) now check first.
