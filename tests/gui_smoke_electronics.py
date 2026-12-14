@@ -18,6 +18,8 @@ window, refusals, and runs to their verdict.
      temperature view per solver) and graph drawn; CSV and report written
   G9 run the changed study (3 components, every layer meshed, forced air): VERIFIED
   G10 Reset every value: the default model again
+  G11 Cooling 'conjugate' (the air solved by OpenFOAM and Elmer): its note; refused with a plain message while a
+      package uses the two-resistor model (the conjugate runs themselves: bench_electronics_thermal E7, E8)
 """
 import os
 import sys
@@ -224,10 +226,10 @@ def main():
           and "forced, 1.5 m/s" in tt, f"natural {nat}, forced {forced}, fixed {fixed}, held edges {held}; tree '{tt}'")
     # ---------------------------------------------------------------- G6 Mesh panel
     pan = open_group(ws, "mesh")
-    pan.w["mesh_h"].setValue(2.5)
+    pan.w["mesh_h"].setValue(4.0)
     pan._ok()
     pump(0.3)
-    check("G6 Mesh panel: OK keeps", ws.panel is None and abs(ws.p["mesh_h"] - 2.5) < 1e-12, tree_text(ws, "mesh"))
+    check("G6 Mesh panel: OK keeps", ws.panel is None and abs(ws.p["mesh_h"] - 4.0) < 1e-12, tree_text(ws, "mesh"))
     # ---------------------------------------------------------------- G7 refusals
     refused = []
     pan = open_group(ws, "comps")
@@ -282,6 +284,20 @@ def main():
     pump(0.4)
     check("G10 Reset every value: the defaults again", len(ws.p["comps"]) == 2 and ws.p["board_model"] == "orthotropic"
           and ws.p["cooling"] == "natural" and ws.p["fins"] == 7, tree_text(ws, "comps"))
+    # ---------------------------------------------------------------- G11 conjugate refused for 2R packages
+    pan = open_group(ws2, "cooling")
+    choose(pan, "cooling", "conjugate")
+    note = pan._note.text() if pan._note is not None else ""
+    nw = sum(1 for m in msgs if m[0] == "warning")
+    pan._ok()
+    pump(0.3)
+    refused = ws2.panel is not None and ws2.p["cooling"] == "natural" and \
+        sum(1 for m in msgs if m[0] == "warning") == nw + 1 and "two-resistor" in msgs[-1][1]
+    if ws2.panel is not None:
+        ws2.panel.done.emit(False)
+    pump(0.2)
+    check("G11 Cooling: conjugate (the air solved) explained, refused while a package is a two-resistor model",
+          refused and "OpenFOAM" in note, f"refused {refused}; message {msgs[-1:]}")
     check("no unhandled exception", not crashes, f"{crashes}")
     print("\nALL PASS" if ok else "\nSOME FAILED")
     w._quiet_close = True

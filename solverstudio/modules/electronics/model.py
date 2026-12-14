@@ -161,7 +161,8 @@ def check(p):
         out.append("No component gives off heat (every power is 0).")
     if float(p["mesh_h"]) <= 0 or float(p["mesh_hz"]) <= 0:
         out.append("The cell sizes must be above 0.")
-    return out
+    from .cht import check_study
+    return out + check_study(p)
 
 
 def _gravity(p):
@@ -389,6 +390,9 @@ def outputs(p, prob, r):
 
 def output_list(p):
     """{key: (label, unit, tolerance)} of the scored outputs for these values."""
+    if p.get("cooling") == "conjugate":
+        from .cht import output_list as cht_outputs
+        return cht_outputs(p)
     out = {}
     for i, c in enumerate(p["comps"]):
         n = str(c["name"])

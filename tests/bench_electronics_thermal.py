@@ -18,6 +18,12 @@ the same grid, each its own assembly and solve). Sources: docs/research_electron
      heat sink, natural convection + radiation) on the three solvers: verdict VERIFIED, energy balance, the
      two-resistor network identity at every solver's answer; and a variant (layers meshed, vertical board, forced
      air, edges held)
+  E7 conjugate natural convection: de Vahl Davis' differentially heated square cavity, Ra 1e3 - 1e6, Pr 0.71, mean
+     Nusselt number 1.118 / 2.243 / 4.519 / 8.800 (research section 10) on OpenFOAM chtMultiRegionSimpleFoam
+     (Boussinesq equation of state) and Elmer (FlowSolve + HeatSolver, Boussinesq), 2 % band
+  E8 a 40 x 30 mm board with a 1 W package in a closed box of air (walls at 25 degC), the air solved: OpenFOAM and
+     Elmer agree on the package, case, board and highest temperature rises (5 %); OpenFOAM's heat into the air = 1 W
+     (E7, E8 are heavy - run them alone: python tests/bench_electronics_thermal.py E7 E8)
 
     python tests/bench_electronics_thermal.py [E1 E2 ...]
 """
@@ -304,11 +310,59 @@ def e6():
                     check(f"E6 {tag[:14]} {c['name']} two-resistor identity {r['name'][:9]}", lhs, c["P"], 1e-5, "W")
 
 
-CASES = {"E1": e1, "E2": e2, "E3": e3, "E4": e4, "E5": e5, "E6": e6}
+# ============================================================================== E7, E8 (conjugate: the air solved)
+DVD = {1e3: 1.118, 1e4: 2.243, 1e5: 4.519, 1e6: 8.800}     # de Vahl Davis 1983, mean Nusselt number (research 10)
+
+
+def e7():
+    print("E7 de Vahl Davis square cavity (Pr 0.71): mean Nusselt number on OpenFOAM and Elmer", flush=True)
+    from solverstudio.modules.electronics import cht
+    n = int(os.environ.get("E7_CELLS", "64"))
+    for Ra, ref in DVD.items():
+        vals = []
+        for nm, fn in (("OpenFOAM", cht.cavity_foam), ("Elmer", cht.cavity_elmer)):
+            try:
+                r = fn(Ra, os.path.join(OUT, "E7"), n=n, log=lambda *_: None)
+            except Exception as e:  # noqa: BLE001
+                print(f"  {nm} Ra {Ra:.0e}: ERROR {e}")
+                FAIL.append(f"E7 {nm} Ra {Ra:.0e}")
+                continue
+            vals.append(r["Nu"])
+            check(f"E7 Ra {Ra:.0e} {nm} Nu ({r['iterations']} iterations, {r['cells']} cells, cold wall "
+                  f"{r['Nu_cold']:.4f})", r["Nu"], ref, 0.02)
+        if len(vals) == 2:
+            check(f"E7 Ra {Ra:.0e} OpenFOAM vs Elmer", vals[0], vals[1], 0.02)
+
+
+def e8():
+    print("E8 a board in a closed box of air (natural convection solved): OpenFOAM vs Elmer", flush=True)
+    from solverstudio.modules.electronics import cht
+    p = M.defaults()
+    p.update(board_L=40.0, board_W=30.0, cooling="conjugate", mesh_h=2.0, mesh_hz=1.0, sink_on="none")
+    p["comps"] = [dict(M.DEFAULT_COMPS[1], name="U1", x=20.0, y=15.0, L=10.0, W=10.0, H=1.5, P=1.0)]
+    print(f"  {cht.study_grid(p).summary()}")
+    res = {}
+    for nm in ("openfoam", "elmer"):
+        try:
+            res[nm] = cht.run_study(p, nm, os.path.join(OUT, "E8"))
+        except Exception as e:  # noqa: BLE001
+            print(f"  {nm}: ERROR {e}")
+            FAIL.append(f"E8 {nm}")
+    for k in ("c0_Tj", "c0_Tc", "c0_Tb", "Tmax"):
+        if len(res) == 2:
+            a, b = res["openfoam"][k], res["elmer"][k]
+            # compared as rises over the air (the relative spread of a degC value would depend on the scale)
+            check(f"E8 {k} rise over the air, OpenFOAM {a:.4f} vs Elmer {b:.4f} degC", a - p["Ta"], b - p["Ta"], 0.05, "K")
+    if "openfoam" in res:
+        q = sum(v for k, v in res["openfoam"].items() if k.startswith("Q_"))
+        check("E8 OpenFOAM heat into the air = power", q, 1.0, 0.01, "W")
+
+
+CASES = {"E1": e1, "E2": e2, "E3": e3, "E4": e4, "E5": e5, "E6": e6, "E7": e7, "E8": e8}
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    pick = [a for a in sys.argv[1:] if a in CASES] or list(CASES)
+    pick = [a for a in sys.argv[1:] if a in CASES] or [k for k in CASES if k not in ("E7", "E8")]
     t0 = time.time()
     print("solvers:", ", ".join(S.NAMES[s] for s in solvers()), flush=True)
     for k in pick:

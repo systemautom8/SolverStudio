@@ -513,7 +513,7 @@ class ElectronicsSpec(PD.SystemsSpec):
             w = 0.8 / max(len(rr), 1)
             x = np.arange(len(present))
             for j, r in enumerate(rr):
-                ax.bar(x + j * w - 0.4 + w / 2, [r.get(k) or 0.0 for k, _ in present], w, color=cols[j % len(cols)],
+                ax.bar(x + j * w - 0.4 + w / 2, [np.nan if r.get(k) is None else r.get(k) for k, _ in present], w, color=cols[j % len(cols)],
                        label=r["name"])
             ax.set_xticks(x)
             ax.set_xticklabels([lab for _, lab in present])

@@ -239,6 +239,13 @@ CASES = [
      "measurement of the WSL engines (SKIPPED: when WSL is hidden or missing)",
      "tests/perf_dem_threads.py", ["count=2000", "cores=1,4", "engines=LIGGGHTS,Yade"], ROOT, 3600),    ("Thermal contact resistance between parts: 1-D series resistances exact (equal and different metals, ~bonded, "
      "~insulating) on scikit-fem and CalculiX (*GAP CONDUCTANCE)", "tests/bench_thermal_contact.py", [], ROOT, 1800),
+    ("Electronic thermals: layered board series / parallel, straight fin tanh(mL)/mL, spreading resistance (flux-channel "
+     "series), two-resistor package network, correlation loop, the study's verdict - scikit-fem, CalculiX, Elmer "
+     "(E1-E6)", "tests/bench_electronics_thermal.py", ["E1", "E2", "E3", "E4", "E5", "E6"], ROOT, 3600),
+    ("Electronic thermals, conjugate air: de Vahl Davis square cavity Ra 1e3-1e6 on OpenFOAM chtMultiRegionSimpleFoam "
+     "and Elmer, and a board in air (E7-E8)", "tests/bench_electronics_thermal.py", ["E7", "E8"], ROOT, 7200),
+    ("GUI: Electronics cooling (board, components, heat sink, cooling, mesh panels; refusals; runs VERIFIED)",
+     "tests/gui_smoke_electronics.py", [], ROOT, 3600),
     ("Illumination with polarisation: s and p followed through glass (Stokes / Mueller) on the own tracer and the "
      "Mitsuba light loop vs the exact per-polarisation slab transmission (0, 45, 60 deg) and crossed analysers",
      "tests/bench_illum_polarization.py", [], ROOT, 3600),
