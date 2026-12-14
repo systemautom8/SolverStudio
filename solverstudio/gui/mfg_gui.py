@@ -154,10 +154,11 @@ class ProcessPanel(Panel):
             if k in tips:
                 self.sb[k].setToolTip(tips[k])
         mat = st.material or {}
-        # two short lines, not word-wrapped: a wrapped label in this form row was cut to its first line (seen in the
-        # real program 2026-12-14)
-        self.sb_mat = QLabel(f"<span style='color:#555'>Material: {mat.get('name', '?')}<br>E {mat.get('E', 0):g} GPa, "
-                             f"Poisson's ratio {mat.get('nu', 0):g}, yield {mat.get('yield_mpa', 0) or 0:g} MPa</span>")
+        # two short lines of plain text, no wrapping (the group's last row; see the layout note at the end)
+        self.sb_mat = QLabel(f"Material: {mat.get('name', '?')}\nE {mat.get('E', 0):g} GPa, Poisson's ratio "
+                             f"{mat.get('nu', 0):g}, yield {mat.get('yield_mpa', 0) or 0:g} MPa")
+        self.sb_mat.setTextFormat(Qt.PlainText)
+        self.sb_mat.setStyleSheet("color:#555")
         sbf.addRow(self.sb_mat)
         r = self.group("Residual stress and distortion")
         self.g_mech = r.parentWidget()
@@ -175,6 +176,11 @@ class ProcessPanel(Panel):
         self.help = QLabel()
         self.help.setWordWrap(True)
         self.body.addWidget(self.help)
+        # top-aligned by a stretch, not by the layout's own alignment: an aligned layout is given its size hint, which
+        # does not count the wrapped help text's height at the panel's actual width - the groups above it were then
+        # squeezed below their own size (the springback group's last row was cut - real program, 2026-12-14)
+        self.body.setAlignment(Qt.AlignmentFlag(0))
+        self.body.addStretch(1)
         self.proc.currentIndexChanged.connect(self._show)
         self._show()
 
