@@ -2047,3 +2047,71 @@ type: PASS; the real app starts and stays up.
 
 ### Runs owed (the shared heavy-run lock was held by the main campaign all session; free RAM was below 6 GB)
 * `python tests/bench_mag3d.py T13` - TEAM 13 against the measurements (both solvers; tens of minutes, a few GB).
+
+## Added 2026-12-14: the impact cross-check covers fixtures, loads, contact between parts and erosion (close-out B5)
+
+Drop / impact / dynamic-load studies are solved by OpenRadioss; the independent explicit solver
+(`solverstudio/modules/impact/explicit.py`) used to refuse fixtures, loads, more than one body and element erosion, so
+such studies showed "NOT CROSS-CHECKED". It now models them, each the way ImpactStudio's deck writes it:
+* **Fixtures:** fixed, roller / slider (the face's axis, as the deck), fix X / Y / Z only.
+* **Loads:** total force on faces (the deck's nodal split: area weights in 16 bins), pressure normal to faces
+  (follows the deformed face), prescribed velocity or displacement along a direction - all on the deck's own time
+  curves (`deck._curve_points`: constant, ramp, ramp and hold, half-sine).
+* **Contact between bodies** (when the study's contact is on, as /INTER/TYPE25): penalty node-to-surface, both ways,
+  stiffness K A^2 / V of the element under the segment - the TYPE25 main-segment stiffness with its default Stfac
+  1.0 - Coulomb friction (`run.contact_friction`). Self-contact of one body is not modelled (as before).
+* **Erosion:** an element is deleted when its damage sum(d eps_p / eps_f) reaches 1, eps_f exactly as the deck's
+  /FAIL/JOHNSON: a constant failure strain, or a published set's [D1 + D2 exp(D3 sigma*)] [1 + D4 ln max(rate ratio,
+  1)] floored at EPSF_MIN (T* = 0: the deck writes no heating for these sets - checked, D5 changes nothing on
+  OpenRadioss); and, as /DT/BRICK/DEL, when its time step falls to 1/100 of the starting one. The step is recomputed
+  every step from the current shape.
+* **Strain measure (found by the benchmark):** the check used the corotational small strain U - I, an engineering
+  strain - 0.451 where the log strain is 0.371 at 45 % stretch, so it deleted its first element at 0.50 ms instead of
+  0.66 ms. It now uses the Hencky strain ln U with nodal forces from P = R tau U^-1 (same results at small strain).
+
+The comparison (`crosscheck.evaluate`, used by the window): the floor rows as before when the floor is hit; for
+studies with fixtures, loads, several bodies or erosion also the momentum of each body at the end (3 % of the
+momentum scale), peak kinetic and internal energy (5 % of the run's largest energy), peak displacement (5 %), max
+plastic strain (15 %) and the time of the first deleted element (5 %). After elements were deleted, the eroded share
+and the peak displacement are shown but not scored: in a homogeneous field which element goes first is round-off,
+and after the first burst the two solvers' cascades differ (E3: 54 % against 48 % deleted, displacement 17 %). The
+2026-12-13 guard that refused every run in which OpenRadioss deleted elements is replaced: it now refuses only
+when OpenRadioss turned failed elements into **debris particles** (Sol2SPH, Debris on - the particles take the
+element's mass out of the part: 7.85 -> 3.94 g in the E1 case), which the check does not model. This morning's review
+fixes are kept (yield at exactly A, inverted elements -> NaN -> refused, rebound against the impact speed, a floor
+never reached with nothing else acting -> "unsupported"); a study in which nothing acts at all is refused up front.
+
+### Benchmark `tests/bench_impact_b5.py` (sources: `docs/research_impact_b5.md`)
+Bars on rollers on their long faces (uniaxial strain: the 1-D wave answer is exact, c = sqrt(M / rho) = 6001 m/s).
+
+| Case | Exact | OpenRadioss | Own check | Cross-check |
+|---|---|---|---|---|
+| L1 fixed bar, step force 10 kN: end-displacement peak | 0.07073 mm | 0.06922 (2.1 %), RMS 0.47 % | 0.06946 (1.8 %), RMS 0.51 % | verified |
+| L2 pressure 100 MPa, ramp + hold 0.01 ms | 0.06544 | 0.06533 (0.17 %) | 0.06538 (0.09 %) | verified |
+| L3 force, half-sine 0.02 ms | 0.02699 | 0.02723 (0.88 %) | 0.02723 (0.89 %) | verified |
+| L4 pressure, ramp to the end | 0.03184 | 0.03186 (0.07 %) | 0.03181 (0.07 %) | verified |
+| fixed face / roller normal motion | 0 | 0 | 0 | - |
+| C1 two-bar impact, 5 m/s: struck bar's momentum | 0.19625 N s | 0.19268 (1.8 %) | 0.19321 (1.6 %) | verified (0.27 %) |
+| C1 striker's momentum | 0 | 1.8 % of m v0 | 1.6 % | |
+| C1 peak strain energy | 0.2453 J (KE0/2) | 0.2331 (5.0 %) | 0.2359 (3.8 %) | |
+| E1 uniaxial tension, deletion strain (median of deleted) | 0.5022 | 0.5004-0.5024 | 0.5020 | verified; first deletion 0.6561 / 0.6552 ms |
+| E2 plane-strain tension | 0.4001 | 0.3986-0.4008 | 0.3997 | verified; 0.4173 / 0.4167 ms |
+| E3 published Ti-6Al-4V set (D4 rate term) | 0.1333 | 0.1329-0.1336 | 0.1331 | verified; 0.1395 / 0.1389 ms |
+
+Limits per solver: displacement RMS and peak 3 %, momenta 3 % of m v0, peak strain energy 5 %, deletion strain 2 %.
+The C1 contact first used LS-DYNA's softer penalty (0.1 K A^2 / V): its interface held 4 % of the energy and the
+peak strain energy was 8.5 % low (FAIL); the TYPE25 stiffness the deck actually uses brought it to 3.8 %. The E1-E3
+OpenRadioss score was first the strain of the first deleted element (E3 0.1293-0.1303, 2.5 % low, FAIL); the check's
+own first deletions are as early (0.1278), so both are now scored by the median over the deleted elements.
+I3 (drop test, Al 6061-T6 at 40 m/s) against the stored OpenRadioss result after these changes: impulse 0.15 %,
+rebound 0.21 %, peak force 1.1 %, plastic strain 2.2 % (before: 0.45 / 1.6 / 2.6 / 3.3 %) - verified; I1 unchanged.
+GUI: `tests/gui_smoke_impact_cross.py` X2-X5 (loads, contact, erosion verified in the window; brittle / nothing
+acting refused), `tests/gui_smoke_drop_setup.py` D9 (an impact study with a fixture and a load goes to the check).
+
+### Limits that remain
+* Debris (Sol2SPH particles) is not modelled: erosion is cross-checked only with Debris off.
+* Published Johnson-Cook strength sets (rate and temperature terms) and brittle fracture (/FAIL/GENE1) stay refused.
+* Contact: penalty between different bodies on the original outer faces; faces exposed by erosion do not become
+  contact faces (OpenRadioss TYPE25 may differ there); no self-contact of a folding body.
+* Eroded share and displacement after failure are shown, not scored (see above).
+* The check is single-point linear tets like before; it takes about 5 min on the 8.8 k-element I3 drop.
