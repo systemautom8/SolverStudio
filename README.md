@@ -1524,3 +1524,101 @@ stayed up; every GUI module imports.
 * Elmer's property tables span -273 .. 4000 °C (held constant outside); runs are judged on their own temperatures.
 * No radiation or temperature-dependent convection in the coupled study, so the ANSYS VM223 microactuator (radiation
   + 8 h(T) tables) was not reproduced (research note 3).
+## Added 2026-12-13: electronic thermals (close-out C8)
+
+New Study > Structural > **Electronics cooling (boards, components, heat sinks)** - a parametric study in the same window
+as the other parametric types (toolbar, tree, one panel at a time, results with the verdict banner and the value
+table per solver, 3-D views, graphs, CSV, report). Code: `solverstudio/modules/electronics/`, window part
+`solverstudio/gui/electronics_spec.py`. Sources of every formula and constant: `docs/research_electronics_thermal.md`.
+
+### What it models
+* **Board** (Board panel): length, width and a layer stack table (copper layers with thickness and copper coverage,
+  dielectric layers). Either one orthotropic body with the stack's effective conductivity - in-plane the
+  thickness-weighted mean (layers side by side), through-plane thickness / sum(t/k) (layers in series), Culham,
+  Teertstra, Yovanovich eq. (1), (2) - or every layer meshed with its own cells. A copper layer of coverage f counts
+  as f k_Cu + (1 - f) k_dielectric in both directions: **a modelling assumption of this app** (no readable source
+  gave it verbatim; research section 1). Defaults: copper 391 W/(m K) (the app's material library, Aurubis C11000),
+  FR-4 0.4 W/(m K) (Culham's coupon).
+* **Thermal vias** under a component: n plated barrels (drill, plating) as an equivalent through-plane conductivity
+  of the board under its footprint, phi k_Cu + (1 - phi) k_board with phi the copper annulus area share (holes
+  empty) - the parallel model of the barrel and the laminate (research section 2; the area-share form is written
+  here, the sources give it per via).
+* **Components** (Components panel: pick, add, remove): footprint, height, power, emissivity, and the thermal model -
+  a *block* (a solid of its own conductivity, default 0.9 W/(m K) mold compound, TI SPRA953D, with its power spread
+  through it; junction = its hottest point) or the **two-resistor compact model** (JEDEC idea, research section 5):
+  a junction node joined through Rjc to a case node on the package top and through Rjb to the board under its
+  footprint, sides adiabatic. The case node loses heat to the air (film coefficient of the top face) or, under a heat
+  sink, through the interface pad to the sink base. The board's footprint faces are tied to the junction by a
+  distributed conductance 1 / (Rjb A), so Q = (Tj - mean board temperature) / Rjb exactly.
+* **Heat sink** (Heat Sink panel): on any component, base + straight plate fins along x, conductivity (default 201
+  W/(m K), 6063-T5 from the NIST fit at 295 K), emissivity; thermal interface pad of given thickness and
+  conductivity (default 100 um, 5.2 W/(m K), Infineon TIM2.0) - a layer of cells on a block package, the link
+  conductance k / t on a two-resistor package.
+* **Cooling** (Cooling panel): natural convection (each cooled face its own film coefficient from its mean
+  temperature: vertical faces Churchill-Chu, faces looking up / down the horizontal-plate correlations with L =
+  area / perimeter, air properties at the film temperature from the Engineering ToolBox table, beta = 1/T_film),
+  forced convection along x (flat plate average, laminar 0.664 Re^0.5 Pr^(1/3), mixed above Re 5e5), a given h, and
+  radiation to the surroundings (eps sigma (Ts^2 + Ta^2)(Ts + Ta) per face). The film coefficients are recomputed
+  from the solution until nothing changes (Picard loop, typically 4-8 passes). Board horizontal or vertical; board
+  edges optionally held at a temperature (clamped to a chassis). **Conjugate**: the air itself is solved with the
+  parts (natural convection in a closed box of air whose walls are at the ambient temperature) by OpenFOAM
+  chtMultiRegionSimpleFoam (Boussinesq equation of state, one region per material, coupled temperature condition)
+  and Elmer (FlowSolve with Boussinesq + HeatSolver on one mesh).
+* **Mesh**: all parts are boxes, so a rectilinear grid of bricks whose lines pass through every part's faces fits the
+  model exactly; the same grid goes to every solver (cells grow away from the parts in the conjugate air box).
+
+### Solvers (two or three independent ones on every output)
+scikit-fem (trilinear hexahedra, own assembly, direct solve), CalculiX (DC3D8 heat-transfer bricks, *CONDUCTIVITY
+TYPE=ORTHO, *FILM, *DFLUX), Elmer (808 bricks, HeatSolver with tensor conductivity). Each runs the whole problem in
+its own process (Stop and the hang watchdog reach it): the film-coefficient loop and the two-resistor network around a
+linear solve with several load cases (the field is linear in the network node temperatures, which enter only as the
+ambient of the link faces: one solve with every node at 0 plus one per node at 1 give the field for any node
+temperatures; the nodes' heat balances are then solved exactly). Outputs, per component: junction, case and board
+temperature; the highest temperature; the heat to the air from the board, the components and the heat sink (and into
+held edges). Conjugate: OpenFOAM and Elmer, temperatures scored (hottest cell, top cell layer, board top cell layer);
+the heat split to the air from OpenFOAM's wallHeatFlux only, shown as information.
+
+### Benchmarks (`tests/bench_electronics_thermal.py`, in run_all)
+Each case on scikit-fem, CalculiX and Elmer (the three agree to about 1e-7 - the same grid, independent assembly and
+solve - so each is held to the exact answer itself). Numbers of the run of 2026-12-13 (before the default FR-4 / air
+table were switched to the sourced values; the cases compare each solver with its own exact answer, so that change
+moves the exact values with them):
+* E1 layered board, 7 layers (4 copper 35 um at 30/90/90/30 % coverage): heat through and along the board, both ends
+  held, layers meshed one by one and as one orthotropic body - every solver equal to the series / parallel answer to
+  < 1e-5.
+* E2 straight aluminium fin 40 x 20 x 2 mm, h = 50: tip temperature +0.0017 %, heat rate and efficiency -0.010 %
+  from 1-D fin theory (adiabatic tip: eta = tanh(mL)/mL = 0.875245; convective tip 0.870399) - the difference is the
+  3-D Biot effect the 1-D theory leaves out.
+* E3 10 x 10 mm source on a 50 x 50 x 3 mm aluminium plate, h = 500 below: mean source rise -0.08 % (centred) /
+  -0.07 % (off-centre) of the exact flux-channel series, spreading resistance R_s -0.27 % / -0.21 %, centre -0.015 %;
+  the Song-Lee-Au closed form printed for information (its stated accuracy is +-10 %).
+* E4 two-resistor package, case to air and with pad + heat sink (1-D): junction, case and board temperature equal to
+  the network solved exactly to 1e-6 (CalculiX 2e-6: it prints 7 digits).
+* E5 the film-coefficient loop (natural horizontal / vertical, forced 2 m/s, with radiation): an isothermal heated
+  block within 0.004 % of the scalar heat balance solved directly; energy balance 1e-6.
+* E6 the study itself (default board; variant with every layer meshed, a vertical board, forced air, edges held):
+  VERIFIED, solvers 1e-7 apart, energy balance and the two-resistor identity P = (Tj - Tc)/Rjc + (Tj - Tb)/Rjb at
+  every solver's answer.
+* E7 (conjugate) de Vahl Davis square cavity, Ra 1e3 - 1e6, mean Nusselt number 1.118 / 2.243 / 4.519 / 8.800, 2 %
+  band, OpenFOAM and Elmer. Checked by hand at Ra 1e4 on a 40 x 40 grid: OpenFOAM 2.2456, Elmer 2.2433. **The full
+  sweep and E8 (a board in a box of air, OpenFOAM vs Elmer) were not run yet**: both are heavy and the shared
+  heavy-run lock was held for 3+ hours by the main test campaign with < 2 GB free. Run them alone:
+  `python tests/bench_electronics_thermal.py E7 E8` (separate run_all row).
+`tests/gui_smoke_electronics.py` G1-G11 ALL PASS: every panel opened, changed and applied (layer table, component
+editor, heat sink, cooling with only the applicable values shown, mesh), refusals (component off the board, heat sink
+hitting another component, conjugate with a two-resistor package), default and changed studies run VERIFIED on three
+solvers with every view, graph, CSV and report (49 s / 55 s, longest pause of the window 0.27 s), reset.
+`tests/gui_abuse_param.py electronics`: 21 interactions, 0 crashes.
+
+### Limits
+* Parts are boxes (board, packages, pad, heat sink with straight plate fins along x); no STEP assembly import for this
+  study yet. Components stand on the board's top face only.
+* Correlations treat each face as an isolated plate: faces that see each other (fin channels, a package under a sink)
+  get the same film coefficient and radiate to the surroundings as if nothing were in the way (radiation without view
+  factors) - this over-predicts the cooling of dense fins; the conjugate option is the check for that (air only, no
+  radiation there).
+* Two-resistor model: case node isothermal, sides adiabatic (JEDEC). Not available with conjugate cooling (the flow
+  solvers have no network nodes); block packages only there.
+* Conjugate: laminar natural convection in a closed box with walls at the ambient temperature; no forced air, no
+  radiation, orthotropic board only; OpenFOAM's heat split shown for information (Elmer gives no split).
+* The copper-coverage rule f k_Cu + (1 - f) k_dielectric is a modelling assumption (no readable source gave it).

@@ -2951,3 +2951,12 @@ SPECS = {"rotor": RotorSpec, "combustion": CombustionSpec, "battery": BatterySpe
 
 def spec(key):
     return SPECS[key]()
+
+
+def _electronics():
+    """Electronics cooling (close-out C8): its spec lives in electronics_spec.py (imported when first used)."""
+    from .electronics_spec import ElectronicsSpec
+    return ElectronicsSpec()
+
+
+SPECS["electronics"] = _electronics
