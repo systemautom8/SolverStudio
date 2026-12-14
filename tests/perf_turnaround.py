@@ -63,12 +63,12 @@ def main(types):
             t0 = time.time()
             ws.run()
             while ws.results_panel is None and time.time() - t0 < 3600:
-                if ws.outcome is not None and ws.outcome[0] in ("failed", "stopped"):
+                if getattr(ws, "run_status", None) in ("failed", "stopped"):
                     break
                 pump(0.05)
             dt = time.time() - t0
             if ws.verdict is None:
-                print(f"{stype} {mode}: no result {ws.outcome}")
+                print(f"{stype} {mode}: no result ({getattr(ws, 'run_status', None)})")
                 ok = False
                 break
             status, names, rows, _w = ws.verdict
