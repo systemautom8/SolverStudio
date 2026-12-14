@@ -330,10 +330,13 @@ CASES = [
     ("VTK only in the window's thread: off_thread runs worker VTK work in a child process; 30 s of rendering with "
      "two VTK worker threads, no deadlock", "tests/check_vtk_threads.py", [], ROOT, 600),
     ("Composite damage (C6): CLT worked examples, Hashin / Puck first- and last-ply loads exact for uniform stress, WWFE-I "
-     "AS4 [0/+-45/90]s tests, continuum damage closed forms (peak, G/Lc, crack band), open-hole tension IM7-8552, "
-     "3-D strip cross-check (scikit-fem + FEniCSx)", "tests/bench_composite_damage.py", [], ROOT, 5400),
+     "AS4 [0/+-45/90]s tests, continuum damage closed forms (peak, G/Lc, crack band; linear and exponential "
+     "softening), limit loads, residual thermal stress (exact CLT), 3-D strip cross-check (scikit-fem + FEniCSx); the "
+     "open-hole size-effect runs D6 / D6S are heavy and asked for by name", "tests/bench_composite_damage.py", [], ROOT,
+     5400),
     ("GUI: composite damage (Composite + Damage panels, coupon = CLT, displacement control, continuum damage past the "
-     "peak, dome layup options)", "tests/gui_smoke_composite_damage.py", [], ROOT, 3600),
+     "peak, dome layup options, exponential softening + residual thermal stress = CLT)",
+     "tests/gui_smoke_composite_damage.py", [], ROOT, 3600),
     ("Laminates on ellipsoidal / torispherical domes (B16): equilibrium, three-solver agreement, membrane values "
      "(light case; the thin case, membrane theory scored: bench_laminate_dome.py thin)", "tests/bench_laminate_dome.py",
      [], ROOT, 3600),
