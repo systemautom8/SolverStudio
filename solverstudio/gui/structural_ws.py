@@ -529,10 +529,10 @@ class AcousticPanel(Panel):
 
     def apply(self):
         st = self.main.study
+        if self.harm and self.f1.value() < self.f0.value():          # checked before storing
+            raise ValueError("The end frequency must not be below the start frequency.")
         st.sound_speed, st.fluid_density = self.c.value(), self.rho.value()
         if self.harm:
-            if self.f1.value() < self.f0.value():
-                raise ValueError("The end frequency must not be below the start frequency.")
             st.f_start, st.f_end, st.n_freq = self.f0.value(), self.f1.value(), int(self.n.value())
             st.probe = [w.value() for w in self.pr]
         else:
@@ -1504,18 +1504,18 @@ class ConnectionsPanel(Panel):
 
     def apply(self):
         st = self.main.study
+        # everything is checked before anything is stored (2026-12-13: a refused Apply had already changed the study)
         for i, (c, cb) in enumerate(zip(st.connections, self.combos)):
-            if cb.currentData() == "resistance":
-                r = self.rspins[i].value()
-                if not r > 0:
-                    raise ValueError("A contact resistance must be above zero (use Bonded for none).")
-                c["resistance"] = float(r)
-        for c, cb in zip(st.connections, self.combos):
-            c["type"] = cb.currentData()
-        st.friction = self.mu.value()
-        if st.type not in ("static", "contact") and any(c["type"] == "contact" for c in st.connections):
+            if cb.currentData() == "resistance" and not self.rspins[i].value() > 0:
+                raise ValueError("A contact resistance must be above zero (use Bonded for none).")
+        if st.type not in ("static", "contact") and any(cb.currentData() == "contact" for cb in self.combos):
             raise ValueError("Contact connections are solved in Static studies only. In this study type set each "
                              "connection to Bonded or Free.")
+        for i, (c, cb) in enumerate(zip(st.connections, self.combos)):
+            if cb.currentData() == "resistance":
+                c["resistance"] = float(self.rspins[i].value())
+            c["type"] = cb.currentData()
+        st.friction = self.mu.value()
 
 
 class PiezoPanel(Panel):
