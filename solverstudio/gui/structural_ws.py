@@ -34,6 +34,7 @@ TYPE_ICON = {"static": "load", "frequency": "graph", "buckling": "pressure", "th
              "shock": "graph", "vibroacoustic": "velocity", "fullwave": "settings", "composite_damage": "material"}
 
 TYPE_ICON["manufacturing"] = "graph"           # manufacturing (C5)
+TYPE_ICON["mag3d"] = "magnet"                   # 3-D magnetostatics (B10)
 
 
 def _load_types(st):

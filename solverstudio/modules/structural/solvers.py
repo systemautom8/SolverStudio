@@ -174,6 +174,10 @@ def available_for(study):
         # full-wave electromagnetics: its own pair (modules/fullwave: FEniCSx N1curl + Elmer VectorHelmholtz)
         from ..fullwave import fullwave
         return fullwave.available()
+    if study.type == "mag3d":
+        # 3-D magnetostatics: its own pair (modules/mag3d: FEniCSx N1curl + Elmer WhitneyAV)
+        from ..mag3d import mag3d as _m3
+        return _m3.available()
     if study.type == "composite_damage":
         # progressive ply damage of a laminate: its own pair of solvers (structural/composite_damage.py)
         from . import composite_damage
@@ -213,6 +217,9 @@ def _run(name, study, mesh, workdir, log=None):
     if study.type == "fullwave":
         from ..fullwave import fullwave
         return fullwave.run(name, study, mesh, workdir, log=log)
+    if study.type == "mag3d":
+        from ..mag3d import mag3d as _m3
+        return _m3.run(name, study, mesh, workdir, log=log)
     if study.type == "composite_damage":
         from . import composite_damage
         return composite_damage.run(name, study, mesh, workdir, log)
@@ -406,6 +413,8 @@ def tol_text(study_type):
     """The tolerance as shown in the verdict banner and the report, e.g. '3 % (1 % on frequencies)'."""
     if study_type == "fullwave":
         return "1 % on frequencies, 0.02 on |S|, 5 % on Q and RCS, 0.3 dB on gain"
+    if study_type == "mag3d":
+        return "2 % on energy, 3 % on |B|, 5 % on forces"
     txt = f"{TOL.get(study_type, 0.02) * 100:g} %"
     extra = [f"{t * 100:g} % on frequencies" if end == "(Hz)" else
              f"{t * 100:g} % on the effective mass captured" if end == "(%)" else f"{t * 100:g} % on '{end}'"
@@ -421,6 +430,9 @@ def verdict(study, results):
     if study.type == "fullwave":            # each output its own tolerance (|S| absolute, gain in dB)
         from ..fullwave import fullwave
         return fullwave.verdict(study, results)
+    if study.type == "mag3d":               # energy 2 %, |B| 3 %, forces 5 % (of the body's force scale)
+        from ..mag3d import mag3d as _m3
+        return _m3.verdict(study, results)
     outs = {r.solver: key_outputs(study, r) for r in results}
     def natural(k):     # "mode 10" after "mode 9", "600 Hz" before "1100 Hz"
         return [float(t) if re.fullmatch(r"[0-9.]+", t) else t for t in re.findall(r"[0-9.]+|[^0-9.]+", k)]

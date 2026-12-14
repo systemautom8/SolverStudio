@@ -308,6 +308,13 @@ CASES = [
     ("Laminates on ellipsoidal / torispherical domes (B16): equilibrium, three-solver agreement, membrane values "
      "(light case; the thin case, membrane theory scored: bench_laminate_dome.py thin)", "tests/bench_laminate_dome.py",
      [], ROOT, 3600),
+    ("3-D magnetostatics on CAD with air (B10): soft / nonlinear / magnet spheres exact, thick solenoid exact, force "
+     "between two magnets exact, TEAM 22 stored energy - FEniCSx N1curl + Elmer WhitneyAV", "tests/bench_mag3d.py", [],
+     ROOT, 3600),
+    ("3-D magnetostatics B10, heavy: TEAM 13 (nonlinear steel, 1000 AT) mean flux densities vs the published "
+     "measurements", "tests/bench_mag3d.py", ["T13"], ROOT, 14400),
+    ("GUI: 3-D magnetostatics (Materials with every body kind, Applied Field, Probes / Forces, Mesh, Solvers; runs "
+     "VERIFIED, fields, restore)", "tests/gui_smoke_mag3d.py", [], ROOT, 3600),
 ]
 BAD = re.compile(r"\bFAIL\b|NOT VERIFIED|Traceback|SOME FAIL|RUN FAILED|TIMEOUT")
 KEEP = re.compile(r"PASS|FAIL|VERIFIED|verdict|agree|exact|theory|Cd |dp/dz|status|OK\b|summary|ERROR|Error")

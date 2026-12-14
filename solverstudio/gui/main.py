@@ -50,6 +50,8 @@ CATALOG = [
     ("Electromagnetics", "em_cavity", "RF cavity resonances", "settings", None),
     ("Electromagnetics", "fullwave", "Full-wave EM on any CAD shape (S-parameters, resonances with Q, far field, RCS)",
      "settings", None),
+    ("Electromagnetics", "mag3d", "Magnetostatics on any CAD shape (3-D, with air: magnets, coils, iron; B, force, "
+     "energy)", "magnet", None),
     ("Electromagnetics", "piezo", "Piezoelectric / pyroelectric", "settings", None),
     ("Electromagnetics", "antenna", "Antennas (dipole impedance)", "settings", None),
     ("Electromagnetics", "rf_wall", "Radio through a wall (Wi-Fi / phone signal loss)", "settings", None),
@@ -352,6 +354,8 @@ class MainWindow(QMainWindow):
                 self._new_structural(k)
             elif k == "manufacturing":              # casting / welding / additive (C5)
                 self._new_structural(k)
+            elif k == "mag3d":                      # 3-D magnetostatics on CAD (B10)
+                self._new_structural(k)
             elif k == "composite":
                 self._new_structural("static")
             elif k == "prestress_frequency":
@@ -492,6 +496,8 @@ class MainWindow(QMainWindow):
         wd = self._unique_workdir(d.study.name)
         if d.study.type == "fullwave":           # full-wave electromagnetics: its own panels and results (C7)
             from .fullwave_ws import FullwaveWorkspace as StructuralWorkspace  # noqa: F811
+        if d.study.type == "mag3d":              # 3-D magnetostatics: its own panels and results (B10)
+            from .mag3d_ws import Mag3dWorkspace as StructuralWorkspace  # noqa: F811
         ws = StructuralWorkspace(d.study, d.geometry, wd)
         ws.setWindowFlags(Qt.Widget)
         self._add(ws, d.study.name, "load")
@@ -625,7 +631,7 @@ class MainWindow(QMainWindow):
         from .param_ws import ParamWorkspace
         if isinstance(w_, ParamWorkspace):
             return "param"
-        if cls in ("StructuralWorkspace", "FullwaveWorkspace"):
+        if cls in ("StructuralWorkspace", "FullwaveWorkspace", "Mag3dWorkspace"):
             return "struct"
         if cls == "DemWorkspace":
             return "dem"
