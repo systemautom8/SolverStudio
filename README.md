@@ -1907,6 +1907,9 @@ IM7-8552 thermal preset (ΔT −155 °C, α1 −5.5, α2 25.8 ×10⁻⁶/°C): V
 (the strain-controlled CLT limit 1186.82), the results text names the cure, η stored and shown in the summary, a
 temperature change without expansion coefficients refused, softening / crack band / η off for ply discount.
 No warnings, no crashes: ALL PASS (32 checks, 2026-12-14; the test now writes UTF-8 - the summaries print ΔT).
+`tests/gui_abuse_all.py composite_damage` with the new controls (2026-12-14): 231 steps, 0 crashes, 0 pauses over
+2 s, the run's processes gone when its tab is closed - ALL PASS. The real app (`python -m solverstudio`, the command
+of SolverStudio.bat) opens the Damage panel from its toolbar and stores the new settings.
 `tests/gui_abuse_all.py composite_damage` (the abuse box as a [0/90]s coupon): 231 steps, 0 crashes, 0 pauses over
 2 s (it found a zero modulus in the Composite panel dividing by zero - now refused with a plain message).
 `tests/gui_smoke_laminate.py`, `tests/bench_laminate_sphere.py` and `tests/sanity_sources.py` still ALL PASS; the
