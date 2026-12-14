@@ -333,7 +333,7 @@ class RotorSpec(SystemsSpec):
 
     def __init__(self):
         super().__init__({"L_m": dict(lo=0.01, hi=100, dec=4, step=0.1), "d_mm": dict(lo=0.1, hi=5000, dec=2),
-                          "E_GPa": dict(lo=0.001, hi=2000, dec=2), "rho": dict(lo=1, hi=50000, dec=1, step=100),
+                          "E_GPa": dict(lo=0.001, hi=2000, dec=3), "rho": dict(lo=1, hi=50000, dec=1, step=100),
                           "disk_kg": dict(lo=0, hi=1e6, dec=3), "disk_d_mm": dict(lo=1, hi=1e5, dec=2),
                           "overhang_mm": dict(lo=0, hi=1e5, dec=1, step=10),
                           "bearing_kN_mm": dict(lo=0, hi=1e7, dec=3, step=1),
@@ -632,7 +632,8 @@ class BatterySpec(SystemsSpec):
             ks = np.linspace(0, len(t) - 1, n).round().astype(int)
 
             def shapes(k, Q=Q, ks=ks, qn=qn):
-                return self.geometry(p, soc=min(max(1.0 - Q[ks[k]] / qn, 0.0), 1.0))
+                # from the initial state of charge, not from full (found 2026-12-13: SOC0 50 % showed 100 % at t = 0)
+                return self.geometry(p, soc=min(max(float(p.get("SOC0", 100.0)) / 100.0 - Q[ks[k]] / qn, 0.0), 1.0))
 
             def text(k, t=t, V=V, Q=Q, ks=ks, qn=qn):
                 i = ks[k]
@@ -1086,7 +1087,10 @@ class AntennaSpec(SystemsSpec):
             return [Graph("Gain around the antenna (horizontal plane)", gplot,
                           lambda: [(r["name"], (r["_pattern"][0], r["_pattern"][1]), ("phi [deg]", "gain [dBi]"))
                                    for r in pr]),
-                    Graph("Input impedance R + jX vs frequency", zplot),
+                    Graph("Input impedance R + jX vs frequency", zplot,
+                          lambda: sum(([(f"R {r['name']}", (r["_curves"]["f_MHz"], r["_curves"]["R"]), ("f [MHz]", "R [ohm]"))]
+                                       + ([(f"X {r['name']}", (r["_curves"]["f_MHz"], r["_curves"]["X"]), ("f [MHz]", "X [ohm]"))]
+                                          if r["_curves"].get("X") is not None else []) for r in rr), [])),
                     self.bar_graph(out, "G_fwd", "Forward gain [dBi]")]
 
         def plot(ax, _k):
@@ -1142,7 +1146,7 @@ class RadiationSpec(SystemsSpec):
     HALF = 1000.0                # the slab's half-width in the solvers: 100 cm
 
     def __init__(self):
-        super().__init__({"energy_MeV": dict(lo=0.01, hi=20, dec=4, step=0.1),
+        super().__init__({"energy_MeV": dict(lo=0.015, hi=20, dec=4, step=0.1),
                           "thickness_cm": dict(lo=0.001, hi=500, dec=3),
                           "particles": dict(lo=1000, hi=1e9, integer=True),
                           "n_particles": dict(lo=1000, hi=1e9, integer=True),
@@ -1362,16 +1366,27 @@ class RadiationSpec(SystemsSpec):
             tau += mu * np.clip(s - xs[i], 0.0, xs[i + 1] - xs[i])
         return tau
 
+    MAX_TICKS = 10
+
     def _halvings_mm(self, p, mus):
-        """Depths (mm) where the unscattered beam is halved, quartered, ... inside the slab."""
+        """[(k, depth mm)] where the unscattered beam is down to 1/2^k inside the slab - at most MAX_TICKS of them,
+        spread over the slab (found 2026-12-13: 500 cm of lead drew 1321 ticks with 398-digit labels)."""
         xs = self._layer_x(p)
         if len(mus) == 1:                                   # one layer: every half-value layer, ln 2 / mu
             hvl = math.log(2.0) / mus[0] * 10.0
-            return [k * hvl for k in range(1, int(xs[-1] * 10.0 / hvl) + 1)]
-        s = np.linspace(0.0, xs[-1], 20001)
-        tau = self._tau(p, mus, s)
-        n = int(tau[-1] / math.log(2.0))
-        return [float(np.interp(k * math.log(2.0), tau, s)) * 10.0 for k in range(1, n + 1)]
+            n = int(xs[-1] * 10.0 / hvl)
+            depth = lambda k: k * hvl                       # noqa: E731
+        else:
+            s = np.linspace(0.0, xs[-1], 20001)
+            tau = self._tau(p, mus, s)
+            n = int(tau[-1] / math.log(2.0))
+            depth = lambda k: float(np.interp(k * math.log(2.0), tau, s)) * 10.0      # noqa: E731
+        ks = range(1, n + 1) if n <= self.MAX_TICKS else sorted({int(round(x)) for x in np.linspace(1, n, self.MAX_TICKS)})
+        return [(k, depth(k)) for k in ks]
+
+    @staticmethod
+    def _halving_label(k):
+        return f"1/{2 ** k}" if k <= 12 else f"2^-{k}"
 
     # ------------------------------------------------------------------ drawing
     C_CM_NS = 29.9792458                 # speed of light, cm per ns
@@ -1469,9 +1484,9 @@ class RadiationSpec(SystemsSpec):
         beam = f"{D.rad_energy(p):g} MeV beam" if not self._neutron(p) else f"{D.rad_energy(p):g} MeV neutron beam"
         pts = [(t / 2, 0.0, 0.9 * R), (float(x[0]) + 4.0, 0.0, 0.0), (t + 0.5 * (float(x[-1]) - t), 0.0, -0.6 * R)]
         txt = [name, beam, through]
-        for k, xk in enumerate(ticks or [], 1):
+        for k, xk in ticks or []:
             pts.append((xk, 0.0, -0.22 * R))
-            txt.append(f"1/{2 ** k}")
+            txt.append(self._halving_label(k))
         return pts, txt
 
     def _tracks(self, r):
@@ -1542,7 +1557,7 @@ class RadiationSpec(SystemsSpec):
         sh = [field("fluence", g, "phi", (lo, hi), f"{W} fluence\nper source {self._word(p)} [1/cm²]", cmap="inferno",
                     cap=None, log=True)] + self._slab_outline(p, r)
         R = float(z[-1])
-        for k, xk in enumerate(ticks or [], 1):           # halving ruler: a tick where each half is gone
+        for k, xk in ticks or []:                          # halving ruler: a tick where each half is gone
             sh.append(line_shape(f"hvl_{k}", [(xk, -0.6, -0.15 * R), (xk, -0.6, 0.15 * R)], color="#9fe7ff",
                                  width=2.0, in_bounds=False))
         return sh
@@ -1603,7 +1618,12 @@ class RadiationSpec(SystemsSpec):
                        f"{agree[1]} cells (random noise alone gives 0.67 σ).")
             else:
                 chk = "Single solver: not cross-checked."
-            if mus and len(mus) == 1:
+            if ticks and ticks[-1][0] > len(ticks):
+                ruler = (f" Blue ticks: where the {w}s that have not interacted are down to the fraction written "
+                         f"(the half-value layer is {math.log(2) / mus[0]:.3g} cm, from {src})." if len(mus) == 1 else
+                         f" Blue ticks: where the {w}s that have not interacted are down to the fraction written "
+                         f"(attenuation from {src}).")
+            elif mus and len(mus) == 1:
                 ruler = (f" Blue ticks: every {math.log(2) / mus[0]:.3g} cm (the half-value layer, from {src}) halves "
                          f"the {w}s that have not interacted yet (1/2, 1/4, ...).")
             else:
@@ -1696,14 +1716,16 @@ class RadiationSpec(SystemsSpec):
         zc = len(m["mean"]) // 2
         return 0.5 * (x[1:] + x[:-1]), np.asarray(m["mean"][zc], float), np.asarray(m["sd"][zc], float)
 
-    def _axis_exact(self, p, r, mu_mm=None):
+    def _axis_exact(self, p, r, mu_mm=None, mus=None):
         """Exact fluence of the particles that never interact, cell by cell along the beam axis (1/cm^2): the beam
         (from the source at x = -1 cm) averaged over each cell, / the cell's cross-section. mu_mm: one layer's
         attenuation (1/mm); None - every layer's (self._atten)."""
         m = r["_map"]
         x = np.asarray(m["x"], float)
         dz = float(m["z"][1] - m["z"][0])
-        mus = [mu_mm * 10.0] if mu_mm is not None else self._atten(p)[0]
+        # mus: every layer's attenuation (1/cm) as the caller has it - from the solvers' own uncollided result at an
+        # energy the NIST table lacks (found 2026-12-13: looked up again without it -> None -> the graph crashed)
+        mus = [mu_mm * 10.0] if mu_mm is not None else (mus if mus is not None else self._atten(p)[0])
         out = []
         for xa, xb in zip(x[:-1], x[1:]):
             s = np.linspace(xa, xb, 401)
@@ -1767,7 +1789,7 @@ class RadiationSpec(SystemsSpec):
                     ax.fill_between(xc, np.maximum(m - 2 * s, 1e-30), m + 2 * s, color=ln.get_color(), alpha=0.2)
                 if mus is not None:
                     xc = self._axis(p, rs[0])[0]
-                    ax.semilogy(xc, self._axis_exact(p, rs[0]), "k--", lw=1,
+                    ax.semilogy(xc, self._axis_exact(p, rs[0], mus=mus), "k--", lw=1,
                                 label=f"exact: {w}s that never interact ({src})")
                 lx = self._layer_x(p)
                 for i, (mname, _t) in enumerate(D.rad_layers(p)):
@@ -1784,7 +1806,7 @@ class RadiationSpec(SystemsSpec):
                     ser.append((f"{r['name']} 1 sigma", (xc, s), ("x [cm]", "sigma [1/cm2]")))
                 if mus is not None:
                     xc = self._axis(p, rs[0])[0]
-                    ser.append(("exact uncollided", (xc, self._axis_exact(p, rs[0])), ("x [cm]", "fluence [1/cm2]")))
+                    ser.append(("exact uncollided", (xc, self._axis_exact(p, rs[0], mus=mus)), ("x [cm]", "fluence [1/cm2]")))
                 return ser
             grs.append(Graph("Fluence along the beam (both codes, ±2σ)", plot_axis, series_axis))
         grs.append(self._bar(p, out, "total", f"{w.capitalize()}s leaving the back face (per {w})"))
@@ -1890,6 +1912,9 @@ class MagneticsSpec(SystemsSpec):
             out.append("The coil's outer radius must be larger than its inner radius.")
         if p["core_r_mm"] > 0 and p["core_h_mm"] > 0 and p["core_r_mm"] >= p["r1_mm"]:
             out.append("The core must fit inside the coil (core radius below the coil's inner radius).")
+        rout = 12.0 * max(p["r2_mm"], p["h_mm"] / 2, p["core_h_mm"] / 2)        # the computed air region (as _mag_dir)
+        if abs(p["z_probe_mm"]) >= 0.9 * rout:
+            out.append(f"The probe must be within {0.9 * rout:.4g} mm of the coil's centre (the computed air region).")
         return out
 
     def geometry(self, p):
@@ -2050,7 +2075,7 @@ class OpticsSpec(Spec):
         st = core.OpticsStudy()
         self.meta = {"epd": Meta("Entrance pupil diameter", st.epd, "mm", 0.001, 1e5, 3),
                      "wavelength_nm": Meta("Wavelength", st.wavelength_nm, "nm", 200, 20000, 2, 10),
-                     "field_deg": Meta("Field angle (the ray fan is on axis)", st.field_deg, "°", -89, 89, 3)}
+                     "field_deg": Meta("Field angle (both tracers trace this field point)", st.field_deg, "°", -89, 89, 3)}
         self._surf0, self._stop0 = [dict(x) for x in st.surfaces], st.stop
         self.groups = [
             Group("lens", "Lens", "lens", [], self._lens_summary, widget=LensTable,
@@ -2077,6 +2102,12 @@ class OpticsSpec(Spec):
             out.append("A lens needs at least two surfaces.")
         if not (0 <= p["stop"] < len(surf)):
             out.append("The stop must be one of the surfaces.")
+        import math as _m
+        glass = False
+        for i, s_ in enumerate(surf):
+            # "inf" / "nan" parse as numbers but give the tracers NaN geometry (found 2026-12-13)
+            if not _m.isfinite(float(s_["radius"] or 0.0)) or not _m.isfinite(float(s_["thickness"])):
+                out.append(f"Surface {i + 1}: radius and thickness must be finite numbers (radius 0 = flat).")
         for i, s_ in enumerate(surf[:-1]):
             if s_["thickness"] <= 0:
                 out.append(f"Surface {i + 1}: the thickness to the next surface must be positive.")
@@ -2084,7 +2115,23 @@ class OpticsSpec(Spec):
             n = self.core._num(m)
             if n is not None and n < 1.0:
                 out.append(f"Surface {i + 1}: a refractive index must be at least 1.")
+            glass |= n is None and m.lower() != "air"
+        if glass and not (300.0 <= p["wavelength_nm"] <= 2500.0):
+            # catalogue glasses: the Schott dispersion data hold about 0.3 - 2.5 um; outside it both tracers would
+            # extrapolate the same formula and agree on a wrong index (found 2026-12-13)
+            out.append("Catalogue glasses have dispersion data from 300 to 2500 nm: choose a wavelength in that range "
+                       "(or enter refractive indices as numbers).")
         return out
+
+    def report_extra(self, p):
+        """The lens prescription for the report: [(label, value)]."""
+        rows = []
+        for i, s_ in enumerate(p["surfaces"]):
+            r = float(s_["radius"] or 0.0)
+            rows.append((f"Surface {i + 1}" + (" (stop)" if i == p["stop"] else ""),
+                         f"radius {'flat' if r == 0 else f'{r:g} mm'}, thickness {float(s_['thickness']):g} mm, "
+                         f"then {s_['material']}"))
+        return rows
 
     def solver_list(self):
         return [("Optiland", "Optiland ray tracer (real rays)"), ("ray-optics", "ray-optics ray tracer (independent)")]
@@ -2759,7 +2806,11 @@ class RfWallSpec(SystemsSpec):
         grs = []
         if rs:
             grs.append(Graph("Loss over the band: both codes and the exact solution", band, band_series))
-        grs.append(Graph("Loss vs frequency (exact, ITU-R P.2040 wall properties)", sweep))
+        def sweep_series():
+            fs = np.linspace(*D.RF_MATERIALS[p["material"]][4:6], 400)
+            ts = [D.rf_slab(f * 1e9, *D.rf_props(p["material"], f * 1e9), d)[0] for f in fs]
+            return [("exact", (fs, -10 * np.log10(np.maximum(ts, 1e-30))), ("f [GHz]", "loss [dB]"))]
+        grs.append(Graph("Loss vs frequency (exact, ITU-R P.2040 wall properties)", sweep, sweep_series))
         grs.append(self.bar_graph(out, "loss", "Loss through the wall [dB]"))
         return grs
 

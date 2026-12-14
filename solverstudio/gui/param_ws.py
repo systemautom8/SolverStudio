@@ -55,6 +55,15 @@ class _Bridge(QObject):
 
 
 # ======================================================================= property panels
+def _cell(v):
+    """A result value as shown: - when missing or undefined, "never" for an infinite time (e.g. no corrosion)."""
+    if v is None or v != v:
+        return "-"
+    if v in (float("inf"), float("-inf")):
+        return "never" if v > 0 else "-"
+    return f"{v:.6g}"
+
+
 class ParamPanel(Panel):
     """The properties of one feature-tree item, with a live preview of the model while they are edited."""
 
@@ -231,7 +240,7 @@ class ResultsPanel(Panel):
             it0.setToolTip(lab)
             self.tbl.setItem(i, 0, it0)
             for j, v in enumerate(vals):
-                it = QTableWidgetItem("-" if v is None else f"{v:.6g}")
+                it = QTableWidgetItem(_cell(v))
                 it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 self.tbl.setItem(i, j + 1, it)
             self.tbl.setItem(i, len(names) + 1, QTableWidgetItem(
@@ -470,17 +479,28 @@ class ResultsPanel(Panel):
             return True, spec.meta[k].label
         par = "".join(f"<tr><td>{html.escape(lab)}</td><td>{html.escape(spec.meta[k].show(ws.out_p[k]))}</td></tr>"
                       for k in spec.meta if k in ws.out_p for on, lab in [applies(k)] if on)
+        if hasattr(spec, "report_extra"):            # inputs that are not simple values (e.g. the lens table)
+            par += "".join(f"<tr><td>{html.escape(a)}</td><td>{html.escape(b)}</td></tr>"
+                           for a, b in spec.report_extra(ws.out_p))
         rows = "".join("<tr><td>" + html.escape(lab) + "</td>" + "".join(
-            f"<td align=right>{'-' if v is None else f'{v:.6g}'}</td>" for v in vals) +
+            f"<td align=right>{_cell(v)}</td>" for v in vals) +
             f"<td>{'' if sp is None else f'{sp:.2g} / {tol:g}' if tol else ''}</td>"
             f"<td align=right>{'-' if ex is None else f'{ex:.6g}'}</td></tr>" for lab, vals, sp, tol, ex in out.get("rows", []))
         st = out.get("status", "error")
+        # the same caveats as the results banner: solver errors, reference-only solvers, notes (found 2026-12-13:
+        # the report printed the headline alone)
+        errs = [f"{r['name']}: {r['error']}" for r in out.get("res", []) if "error" in r]
+        errs += [f"{r['name']}: {r['_advisory']}" for r in out.get("res", []) if "_advisory" in r and "error" not in r]
+        errs += list(out.get("notes", []))
+        if out.get("detail"):
+            errs.append(str(out["detail"]))
+        cav = "".join(f"<br>{html.escape(str(e_))}" for e_ in errs)
         doc = (f"<html><head><meta charset='utf-8'><title>{html.escape(ws.study.name)}</title><style>"
                "body{font-family:Segoe UI,Arial;margin:24px;color:#1d232b}table{border-collapse:collapse}"
                "td,th{border:1px solid #cfd6de;padding:4px 8px}th{background:#eef1f5}</style></head><body>"
                f"<h1>{html.escape(ws.study.name)}</h1><p>{html.escape(spec.title)}</p>"
                f"<p style='color:white;background:{STATUS_COLOUR.get(st, '#546e7a')};padding:8px'>"
-               f"<b>{html.escape(out.get('headline') or STATUS_TEXT.get(st, st))}</b></p>"
+               f"<b>{html.escape(out.get('headline') or STATUS_TEXT.get(st, st))}</b>{cav}</p>"
                f"<h2>Model</h2><table>{par}</table>"
                f"<h2>Results</h2><table><tr><th>Result</th>" +
                "".join(f"<th>{html.escape(n)}</th>" for n in out.get("names", [])) +
@@ -743,10 +763,26 @@ class ParamWorkspace(QMainWindow):
                     self.run()
                 QTimer.singleShot(200, self, again)
             return
+        if self.panel is not None and not isinstance(self.panel, ResultsPanel):
+            # values typed into an open panel are what the user means to run: apply them first (found 2026-12-13:
+            # Run closed the panel and ran the previous values)
+            try:
+                if self.panel.apply() is not False:
+                    self.close_panel()
+                    self._changed()
+            except ValueError as e:
+                if not self._quiet:
+                    QMessageBox.warning(self, "Check input", str(e))
+                    return
+                self.close_panel()                  # Run All: the stored values run, the panel's are dropped
         iss = self.issues()
         if iss:
             if not self._quiet:
                 QMessageBox.warning(self, "SolverStudio", "Fix these before running:\n\n- " + "\n- ".join(iss))
+            else:
+                # Run All waits for this study's end: say why it did not run (found 2026-12-13: an issue that
+                # appeared on the delayed retry returned silently and Run All waited for good)
+                self.bridge.done.emit({"status": "error", "error": "Not run: " + "; ".join(iss), "_p": dict(self.p)})
             return
         self.close_panel()
         self.close_results()
@@ -803,6 +839,11 @@ class ParamWorkspace(QMainWindow):
             crash.run_failed(self, self.study.name, out.get("error", "unknown error"), quiet=self._quiet)
             return
         self.out, self.out_p = out, p
+        if out.get("status") == "verified" and not out.get("headline"):
+            ok_ = [r for r in out.get("res", []) if "error" not in r and "_advisory" not in r]
+            if len(ok_) == 1:
+                # one solver checked against exact answers - not "independent solvers agree" (found 2026-12-13)
+                out["headline"] = "VERIFIED: the solver matches the exact answer for every result."
         self.outcome = (out.get("status", "error"), out.get("detail", ""))
         self._tree()
         self.statusBar().showMessage((out.get("headline") or STATUS_TEXT.get(out.get("status"), "")) +

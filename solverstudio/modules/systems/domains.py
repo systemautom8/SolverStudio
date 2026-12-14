@@ -1340,7 +1340,11 @@ def run(key, p, skip=()):
             # with each other and both be wrong (found 2026-12-13: that was only looked at with one solver)
             vs_exact.append(max(abs(x - ex) / (max(abs(x), abs(ex)) or 1) for x in v) / tol)
         rows.append((f"{lab} [{unit}]" if unit else lab, vals, sp, tol, ex))
-    if len(ok) < 2:
+    if not ok:
+        # no solver gave a result (all failed, or none models this case): a failed run, not "one solver"
+        # (found 2026-12-13: the banner said "only one solver gave a result")
+        status = "error"
+    elif len(ok) < 2:
         # the project's rule: two independent solvers, or one solver and an exact answer for EVERY scored output
         if len(ok) == 1 and vs_exact and not unchecked:
             status = "verified" if max(vs_exact) <= 1 else "disagree"

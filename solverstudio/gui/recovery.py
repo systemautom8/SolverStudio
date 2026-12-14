@@ -169,8 +169,10 @@ def restore(window, rec):
         p = dict(ws.p)
         p.update({k: v for k, v in rec.get("p", {}).items() if k in p})
         try:
-            ws.spec.validate(p)                       # a value set this version cannot read: keep the defaults
-            ws.p = p
+            # a value set this version cannot use keeps the defaults: validate() lists the problems, it does not
+            # raise (found 2026-12-13: invalid restored values were kept)
+            if not ws.spec.validate(p):
+                ws.p = p
         except Exception:  # noqa: BLE001
             pass
         ws.disabled = set(rec.get("disabled", []))

@@ -444,7 +444,7 @@ def compare(results, st: SphStudy):
         if np.any(sel):
             sp = float(np.max(np.abs(A[sel] - B[sel]) / np.maximum(A[sel], B[sel])))
             worst = max(worst, sp / TOL["front"])
-            rows.append(("Surge front, largest difference before the wall (m)", float(A[sel][-1]), float(B[sel][-1]),
+            rows.append(("Surge front at the last time both are before the wall (m)", float(A[sel][-1]), float(B[sel][-1]),
                          sp, TOL["front"]))
         wa, wb = wall_time(ta, absol[na], st), wall_time(tb, absol[nb], st)   # true positions at the wall
         if np.isfinite(wa) and np.isfinite(wb):
