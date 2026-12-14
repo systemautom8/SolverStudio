@@ -295,11 +295,13 @@ mixture
     # cone (two meshes): Kurganov fails at Courant 0.3, 0.2 and 0.1 (either limiter); Tadmor fails at 0.3 on one of
     # the meshes (step 184) and runs at 0.2 and 0.1 -> Tadmor at MAX_CO_EXTERNAL = 0.15.
     co = MAX_CO_EXTERNAL if ext else MAX_CO
-    if turb:
-        # Turbulent (wall-resolved, layers down to y+ ~ 1, layer_spec): rhoCentralFoam treats part of the viscous
-        # terms explicitly and its local time step only respects the convective limit - in 1 um wall cells at Mach 2
-        # the viscous diffusion number is ~8 and it diverged on step 2 (2026-12-09). The pressure-based rhoPimpleFoam
-        # (transonic, local time stepping, implicit viscous terms) is used instead, for turbulent gas only.
+    if visc and PIMPLE_VISCOUS:
+        # 2026-12-09 the turbulent runs were moved to rhoPimpleFoam after rhoCentralFoam diverged on step 2 of a
+        # snappyHexMesh layer mesh. Found 2026-12-14 on the structured plate grid (flowstudio/plate2d.py): ESI's
+        # pressure-based solvers have NO viscous work in their energy equation (rhoCentralFoam has div(sigma . U)),
+        # so the adiabatic Mach 2 wall came out at 416 K against 480 K; ESI's viscousDissipation source adds
+        # tau:grad(U) only, which with their kinetic-energy terms over-heats (630 K, then diverged). So every
+        # viscous gas run is on rhoCentralFoam again; rhoPimpleFoam stays as a development switch only.
         return _write_pimple_case(study, pl, groups, case_dir, e, ext, p0, L_flow, visc)
     C._write(os.path.join(e, "system", "fvSchemes"), "dictionary", "fvSchemes", """
 fluxScheme      FLUX;
@@ -412,6 +414,7 @@ def _gas_functions(pl, groups, ext, p0, visc):
 
 
 PIMPLE_CO = 0.5            # local Courant number of the pressure-based turbulent runs (implicit: no viscous limit)
+PIMPLE_VISCOUS = False     # True: laminar viscous gas also on rhoPimpleFoam (development switch of the benchmarks)
 
 
 def _write_pimple_case(study, pl, groups, case_dir, e, ext, p0, L_flow, visc):
@@ -437,6 +440,16 @@ laplacianSchemes { default Gauss linear limited corrected 0.5; }
 interpolationSchemes { default linear; }
 snGradSchemes   { default limited corrected 0.5; }
 wallDist        { method meshWave; }""")
+    # rhoPimpleFoam's energy equation has no viscous heating (rhoCentralFoam's has, div(sigma . U)): without it the
+    # adiabatic wall of the Mach 2 plate came out at 416 K against 480 K (2026-12-14, structured grid) - the boundary
+    # layer's friction heat simply vanished. ESI's viscousDissipation source puts it back.
+    C._write(os.path.join(e, "system", "fvOptions"), "dictionary", "fvOptions", """
+viscousHeating
+{
+    type            viscousDissipation;
+    enabled         true;
+    fields          (e);
+}""")
     C._write(os.path.join(e, "system", "fvSolution"), "dictionary", "fvSolution", f"""
 solvers
 {{

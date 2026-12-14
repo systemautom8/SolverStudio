@@ -505,6 +505,10 @@ echo "##DONE"
         # foamToVTK does) stops with an access violation, so the polyhedra are split afterwards (split_polyhedra).
         steps = [("features", ["surfaceFeatureExtract"]), ("background", ["blockMesh"]),
                  ("snappy", ["snappyHexMesh", "-overwrite"]), ("check", ["checkMesh", "-latestTime"])]
+        if os.path.isdir(os.path.join(self.workdir, "case", "esi_case", "constant", "polyMesh")):
+            # the case brings its own mesh (flowstudio/plate2d.py: the structured, wall-resolved flat-plate grid of
+            # the benchmarks): no meshing, only the check
+            steps = steps[3:]
         if self.mesh_only:
             return steps + [("convert", vtk + ["-constant"])]
         if not self.gas:
