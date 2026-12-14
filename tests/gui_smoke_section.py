@@ -313,6 +313,10 @@ def main():
         w.workdir = lambda: wd
         w._load_results()
         w.show_results()
+        # the frames are read in a worker first ("Reading the results..."), then the panel opens
+        t_ = time.time()
+        while w.results_panel is None and time.time() - t_ < 120:
+            pump(0.2)
         pump(1.0)
         v = w.viewer
         w.a_section.trigger()
