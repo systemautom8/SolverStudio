@@ -739,3 +739,27 @@ Quotes (via the fetch tool):
 | 11 | FR-4 in-plane conductivity; silicon 148 W/m K; TIM area resistance (K·cm²/W); 6063-T5 single room-temperature datasheet value | asm.matweb.com (connection refused); NIST fit used for 6063-T5; Ioffe gives 1.3 W/cm °C for Si |
 | 12 | JESD51-7 copper thicknesses and plane coverage; an experimental heated-plate data set with numbers | Only TI's summary of the board size and type; the standard is paywalled; Argonne/INL Cardinal V&V pages (HTTP 403); NIST NBSIR 84-2830 is scanned images (not transcribed) |
 | 13 | Verbatim v2412 tutorial files (fluid thermophysicalProperties with heRhoThermo + Boussinesq/incompressiblePerfectGas, a literal regionProperties file) | develop.openfoam.com (moved to sign-in page); gitlab.com raw paths (404); GitHub CLI not authenticated; keywords sourced from the v2412 API class and source pages instead |
+
+---
+
+## C8 implementation: what the app takes from each section (2026-12-13)
+* Section 1 eqs. (1), (2): `closed.stack` (in-plane thickness-weighted mean, through-plane series). The copper
+  coverage rule f k_Cu + (1 - f) k_dielectric is the app's own modelling assumption (not found verbatim; marked so in
+  the code and README). Default FR-4 0.4 W/(m K) both directions (Culham's coupon, Table 1); copper 391 W/(m K) from
+  the app's material library (Aurubis C11000, solverstudio/core/materials.py).
+* Section 2: `closed.via_fraction`, `closed.via_kz` - the barrel and laminate in parallel; the area-share form is
+  written by the app from the per-via model (the hole is left empty).
+* Section 3: `closed.fin` (adiabatic and convective tip, efficiency; Lc = L + t/2 shown for information) -
+  tests/bench_electronics_thermal.py E2.
+* Section 4(a): `closed.spreading_exact` - the flux-channel series derived independently (cos expansions, the same
+  phi in the denominator as Muzychka 2003) and checked against the 3-D solvers (E3); 4(b) `closed.spreading_lee`
+  (psi_ave, psi_max, delta_c, phi_c as transcribed; +-10 % stated accuracy) shown for information only.
+* Section 5: the two-resistor network in `model.build` (junction -> Rjc -> case node, junction -> Rjb -> board
+  footprint, sides adiabatic) - E4 against the network solved exactly.
+* Sections 6, 7: `closed.h_natural`, `closed.h_forced` (871 = 0.037 Re_c^0.8 - 0.664 Re_c^0.5 at Re_c = 5e5,
+  computed from the quoted A); section 8 table rows 250 - 400 K in `closed.AIR` (k converted from 10^-5 kW/(m K));
+  section 9 sigma in `closed.SIGMA`.
+* Section 10: E7 targets 1.118 / 2.243 / 4.519 / 8.800 (hot wall = left wall x = 0, as Han & Xie take Nu).
+* Section 11: defaults 6063-T5 201 W/(m K) (NIST fit at 295 K, evaluated by the app), mold compound 0.9 W/(m K)
+  (TI SPRA953D model input), pad 5.2 W/(m K) (Infineon TIM2.0).
+* Sections 13, 14: the OpenFOAM and Elmer keywords of modules/electronics/cht.py.
