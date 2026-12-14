@@ -43,6 +43,11 @@ def _sif(prob, mesh, i_f, exc, eigen, groups, roles, name, quad=True, k_at=None,
     a body current density (the source of the resonance fit)."""
     from .fullwave import eps_complex, surface_B
     k0 = float(k_at) if k_at is not None else (float(prob["k0"][i_f]) if not eigen else 1.0)
+    pw = next((t["pw"] for t in (exc or {}).get("terms", []) if t["kind"] == "plane"), None)
+    inc = core.plane_inc_expr(pw, k0) if pw is not None else None     # (re[3], im[3]) of Einc
+    bodyJ = {}                                    # Elmer body number -> (re[3], im[3]) MATC current density
+    if J:
+        bodyJ = {bi + 1: (list(J), ["0"] * 3) for bi in range(len(mesh.bodies))}
     L = ['Header', '  Mesh DB "." "mesh"', f'  Results Directory "{name}"', 'End', '',
          'Simulation', '  Max Output Level = 5', '  Coordinate System = Cartesian 3D',
          '  Simulation Type = Steady State', '  Steady State Max Iterations = 1', 'End', '',
@@ -56,19 +61,29 @@ def _sif(prob, mesh, i_f, exc, eigen, groups, roles, name, quad=True, k_at=None,
             e = [reg["eps_r"], 0.0]
         else:
             e = reg["eps"][i_f]
-        L += [f'Body {bi + 1}', '  Equation = 1', f'  Material = {bi + 1}'] + (['  Body Force = 1'] if J else []) + \
-             ['End', '',
+        if inc is not None and abs(complex(*e) - 1.0) > 1e-14:
+            # scattered-field formulation: a dielectric carries iw J = k0^2 (eps - 1) Einc, J = -i k0 (eps - 1) Einc
+            cr, ci = e[0] - 1.0, e[1]
+            ph_c, ph_s = inc[2], inc[3]               # cos(phase), sin(phase) expressions; p = inc[4]
+            pv = inc[4]
+            bodyJ[bi + 1] = ([f"({_num(k0 * pv[c])})*(({_num(ci)})*{ph_c}+({_num(cr)})*{ph_s})" for c in range(3)],
+                             [f"({_num(k0 * pv[c])})*(({_num(ci)})*{ph_s}-({_num(cr)})*{ph_c})" for c in range(3)])
+        L += [f'Body {bi + 1}', '  Equation = 1', f'  Material = {bi + 1}'] + \
+             ([f'  Body Force = {bi + 1}'] if (bi + 1) in bodyJ else []) + ['End', '',
               f'Material {bi + 1}', f'  Relative Permittivity = Real {_num(e[0])}']
         if abs(e[1]) > 0:
             L += [f'  Relative Permittivity im = Real {_num(e[1])}']
         if abs(float(reg.get("mu", 1.0)) - 1.0) > 0:
             L += [f'  Relative Reluctivity = Real {_num(1.0 / float(reg["mu"]))}']
         L += ['End', '']
-    if J:
-        L += ['Body Force 1']
+    for bf, (jr, ji) in bodyJ.items():
+        L += [f'Body Force {bf}']
         for c in range(3):
             L += [f'  Current Density {c + 1} = Variable Coordinate 1, Coordinate 2, Coordinate 3',
-                  f'    Real MATC "{J[c]}"']
+                  f'    Real MATC "{jr[c]}"']
+            if ji[c] != "0":
+                L += [f'  Current Density Im {c + 1} = Variable Coordinate 1, Coordinate 2, Coordinate 3',
+                      f'    Real MATC "{ji[c]}"']
         L += ['End', '']
     L += ['Equation 1', '  Active Solvers(3) = 1 2 3'] + ([] if eigen else [f'  Angular Frequency = Real {_num(k0)}'])
     L += ['End', '',
@@ -105,7 +120,14 @@ def _sif(prob, mesh, i_f, exc, eigen, groups, roles, name, quad=True, k_at=None,
     L += ['End', '']
     for g, (kind, item) in enumerate(roles):
         L += [f'Boundary Condition {g + 1}', f'  Target Boundaries(1) = {g + 1}']
-        if kind == "pec" or (eigen and item.get("kind") == "metal"):
+        if kind == "pec" and inc is not None:
+            # scattered field on a perfect conductor: Es_t = -Einc_t (Elmer takes the tangential part of the vector)
+            for c in range(3):
+                L += [f'  E re {{e}} {c + 1} = Variable Coordinate 1, Coordinate 2, Coordinate 3',
+                      f'    Real MATC "-({inc[0][c]})"',
+                      f'  E im {{e}} {c + 1} = Variable Coordinate 1, Coordinate 2, Coordinate 3',
+                      f'    Real MATC "-({inc[1][c]})"']
+        elif kind == "pec" or (eigen and item.get("kind") == "metal"):
             L += ['  E re {e} = Real 0', '  E im {e} = Real 0']
         else:
             if k_at is not None and item.get("kind") == "metal":
@@ -117,15 +139,12 @@ def _sif(prob, mesh, i_f, exc, eigen, groups, roles, name, quad=True, k_at=None,
                   f'  Electric Robin Coefficient im = Real {_num(B[1])}']
             # this excitation's loads on these faces
             for term in (exc or {}).get("terms", []):
-                if sorted(term["faces"]) != sorted(item["faces"]):
+                if term["kind"] != "port" or sorted(term["faces"]) != sorted(item["faces"]):
                     continue
-                if term["kind"] == "port":
-                    a = complex(*term["amp"][i_f])
-                    ex = core.mode_expr(term["port"])
-                    re_ = [f"({_num(a.real)})*({e})" for e in ex]
-                    im_ = [f"({_num(a.imag)})*({e})" for e in ex]
-                else:
-                    re_, im_ = core.plane_load_expr(term["pw"], k0, term["center"])
+                a = complex(*term["amp"][i_f])
+                ex = core.mode_expr(term["port"])
+                re_ = [f"({_num(a.real)})*({e})" for e in ex]
+                im_ = [f"({_num(a.imag)})*({e})" for e in ex]
                 for c in range(3):
                     L += [f'  Magnetic Boundary Load {c + 1} = Variable Coordinate 1, Coordinate 2, Coordinate 3',
                           f'    Real MATC "{re_[c]}"',
@@ -207,11 +226,8 @@ def _source(mesh):
     return expr, at
 
 
-def _pole(prob, mesh, wd, exe, groups, roles, lam, m, log=None, rel=1e-4):
-    """Complex resonance k^2 of mode m from driven solves at k^2 = lam (1 + rel {-1.5, -0.5, 0.5, 1.5}): near it the
-    response R = integral J . E dV is a / (s - lam_c) + b0 + b1 s (the pole plus the other modes' slowly varying
-    rest, to first order). The window is narrow (1e-4: a 1e-3 window put Q of a TE102 mode 20 % high, 2026-12-13). Multiplied out,
-    R s = R lam_c + p2 s^2 + p1 s + p0 is linear in (lam_c, p2, p1, p0): four samples give lam_c."""
+def _response(prob, mesh, wd, exe, groups, roles, s_list, tag, log=None):
+    """R = integral J . E dV of Elmer's driven solves with the current source of _source, at k^2 = s_list."""
     expr, at = _source(mesh)
     P, T = mesh.nodes, mesh.tets
     X4 = P[T[:, :4]]
@@ -223,28 +239,59 @@ def _pole(prob, mesh, wd, exe, groups, roles, lam, m, log=None, rel=1e-4):
     for c in range(4, 10):
         np.add.at(wn, T[:, c], vol / 5.0)
     Jn = at(P)
-    S, R = [], []
-    for q, fac in enumerate(1 + rel * np.array([-1.5, -0.5, 0.5, 1.5])):
-        s = lam * fac
-        name = f"q{m}_{q}"
+    R = []
+    for q, s in enumerate(s_list):
+        name = f"q{tag}_{q}"
         with open(os.path.join(wd, name + ".sif"), "w") as fh:
             fh.write(_sif(prob, mesh, 0, None, None, groups, roles, name, k_at=np.sqrt(s), J=expr))
         for f in glob.glob(os.path.join(wd, name, "*.vtu")):
             os.remove(f)
         _run(exe, name + ".sif", wd, log)
         (e, _h), = _read(mesh, os.path.join(wd, name))[-1:]
-        S.append(s)
         R.append(complex(np.sum(wn * np.einsum("ij,ij->i", Jn, e))))
-    S, R = np.array(S), np.array(R)
-    A = np.stack([R, S * S, S, np.ones(len(S))], axis=1).astype(complex)
-    sc = np.abs(A).max(axis=0)
-    sol = np.linalg.solve(A / sc, R * S)
-    lam_c = sol[0] / sc[0]
-    if os.environ.get("FW_DEBUG"):
-        print("pole", m, rel, S, R, lam_c, flush=True)
-    if log:
-        log(f"  Elmer: mode {m + 1} resonance from driven solves: k^2 = {lam_c:.8g}")
-    return complex(lam_c)
+    return np.array(R)
+
+
+def _poles(prob, mesh, wd, exe, groups, roles, lams, log=None, rel=1e-4):
+    """Complex resonances k^2 of the lossless eigenvalues `lams` from Elmer's own driven solves (its eigen solver
+    takes no Robin terms). Modes closer than 1e-3 are fitted together (a sphere's three-fold mode, split a little by
+    the faceted wall, is ONE cluster: a single-pole fit put its Q 8 % off, 2026-12-13). For a cluster of n modes,
+    2n + 2 wavenumbers span it with a margin rel; near it the response R = integral J . E dV is a rational function
+    N(s) / D(s) (D monic of degree n: the poles; N of degree n + 1: residues and the other modes' slowly varying rest
+    to first order), and R D - N = 0 is linear in the 2n + 2 coefficients (in a scaled variable). The poles are the
+    roots of D. (A 1e-3 window with one pole put the Q of a TE102 mode 20 % high: the window stays narrow.)"""
+    lams = np.asarray(lams, float)
+    order = np.argsort(lams)
+    clusters, cur = [], [order[0]]
+    for i in order[1:]:
+        if lams[i] - lams[cur[-1]] < 1e-3 * lams[i]:
+            cur.append(i)
+        else:
+            clusters.append(cur)
+            cur = [i]
+    clusters.append(cur)
+    out = np.zeros(len(lams), complex)
+    for ci, cl in enumerate(clusters):
+        n = len(cl)
+        lo, hi = lams[cl].min(), lams[cl].max()
+        s0 = 0.5 * (lo + hi)
+        half = 0.5 * (hi - lo) + rel * s0 * 1.5
+        s_list = s0 + half * np.linspace(-1.0, 1.0, 2 * n + 2)
+        R = _response(prob, mesh, wd, exe, groups, roles, s_list, f"{ci}", log)
+        x = (s_list - s0) / half
+        # unknowns: d_0..d_{n-1} (D = x^n + sum d_k x^k), p_0..p_{n+1} (N = sum p_j x^j)
+        A = np.concatenate([np.stack([R * x ** k for k in range(n)], axis=1),
+                            -np.stack([x ** j for j in range(n + 2)], axis=1).astype(complex)], axis=1)
+        sol = np.linalg.solve(A, -R * x ** n)
+        roots = np.roots(np.concatenate([[1.0], sol[:n][::-1]]))
+        poles = np.sort_complex(s0 + half * roots)
+        for i, pole in zip(sorted(cl, key=lambda i: lams[i]), sorted(poles, key=lambda z: z.real)):
+            out[i] = pole
+        if os.environ.get("FW_DEBUG"):
+            print("cluster", ci, lams[cl], "->", poles, flush=True)
+        if log:
+            log(f"  Elmer: resonance(s) {', '.join(f'{p_.real:.8g}' for p_ in poles)} (k^2) from driven solves")
+    return out
 
 
 def solve(prob, mesh, wd, log=None):
@@ -285,8 +332,7 @@ def solve(prob, mesh, wd, log=None):
         if lossy:
             # Elmer's eigen solver takes no Robin (wall impedance) terms: the loss of each mode is found from driven
             # solves next to it instead - a current source, three wavenumbers, and the complex pole of the response
-            out["eig_k2"] = np.array([_pole(prob, mesh, wd, exe, groups, roles, lam_m, m, log)
-                                      for m, lam_m in enumerate(out["eig_k2"].real)])
+            out["eig_k2"] = _poles(prob, mesh, wd, exe, groups, roles, out["eig_k2"].real, log)
             out["eig_at_own_k"] = True          # the wall impedance was taken at each mode's own frequency
         if log:
             log(f"Elmer eigenmodes: k0 = {np.sqrt(out['eig_k2'].real)} 1/mm")
@@ -305,6 +351,9 @@ def solve(prob, mesh, wd, log=None):
                     os.remove(f)
                 _run(exe, sif, wd, log)
                 (e, h), = _read(mesh, os.path.join(wd, name))[-1:]
+                if ex["kind"] == "plane":                 # total field = scattered + incident
+                    ei, hi = core.plane_wave(ex["pw"], mesh.nodes, k0s[i])
+                    e, h = e + ei, h + hi
                 E[i, j], H[i, j] = e, h
                 if log:
                     log(f"  Elmer: {prob['freqs'][i] / 1e9:.5g} GHz, {ex['name']}: solved")

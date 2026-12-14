@@ -11,8 +11,9 @@ from __future__ import annotations
 import numpy as np
 from scipy import special as sp
 
-C0 = 299792458.0                    # m/s
-ETA0 = 376.730313412
+C0 = 299792458.0                    # m/s (exact)
+MU0 = 1.25663706127e-6              # N/A^2 (CODATA 2022)
+ETA0 = MU0 * C0
 
 
 # --------------------------------------------------------------------------------------------- Mie
@@ -124,7 +125,7 @@ def rect_te101_q(a, b, d, sigma, eps_r=1.0):
     eq. 6.46): Q_c = (k a d)^3 b eta / (2 pi^2 Rs) / (2 a^3 b + 2 b d^3 + a^3 d + a d^3), Rs = sqrt(omega mu0 / 2 sigma)."""
     f = C0 / (2 * np.sqrt(eps_r)) * np.sqrt((1 / a) ** 2 + (1 / d) ** 2)
     k = 2 * np.pi * f * np.sqrt(eps_r) / C0
-    rs = np.sqrt(2 * np.pi * f * 4e-7 * np.pi / (2 * sigma))
+    rs = np.sqrt(2 * np.pi * f * MU0 / (2 * sigma))
     eta = ETA0 / np.sqrt(eps_r)
     return (k * a * d) ** 3 * b * eta / (2 * np.pi ** 2 * rs) / (2 * a ** 3 * b + 2 * b * d ** 3 + a ** 3 * d + a * d ** 3)
 

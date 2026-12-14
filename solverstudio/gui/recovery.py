@@ -132,6 +132,8 @@ def restore(window, rec):
     if kind == "struct":
         from .structural_ws import StructuralWorkspace
         st = _struct_study(rec["study"])
+        if st.type == "fullwave":
+            from .fullwave_ws import FullwaveWorkspace as StructuralWorkspace  # noqa: F811
         ws = StructuralWorkspace(st, rec["geometry"], wd or window._unique_workdir(st.name))
         ws.disabled = set(rec.get("disabled", []))
         ws.setWindowFlags(Qt.Widget)

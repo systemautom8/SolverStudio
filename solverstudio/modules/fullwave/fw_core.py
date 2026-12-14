@@ -15,10 +15,10 @@ from __future__ import annotations
 
 import numpy as np
 
-C0_MM = 299792458.0e3              # speed of light, mm/s
-ETA0 = 376.730313412               # free-space wave impedance, ohm (mu0 c; CODATA 2018 value of mu0 = 1.25663706212e-6)
-EPS0 = 8.8541878128e-12            # F/m
-MU0 = 1.25663706212e-6             # H/m
+C0_MM = 299792458.0e3              # speed of light, mm/s (exact)
+MU0 = 1.25663706127e-6             # vacuum permeability, N/A^2 (CODATA 2022, NIST; docs/research_fullwave.md)
+ETA0 = MU0 * 299792458.0           # free-space wave impedance mu0 c, ohm
+EPS0 = 1.0 / (MU0 * 299792458.0 ** 2)   # F/m
 
 
 def _r(x):
@@ -106,42 +106,16 @@ def plane_wave(pw, X, k0, eps_r=1.0):
     return E, H
 
 
-def plane_load_expr(pw, k0, center):
-    """Robin load L of the total-field formulation on a spherical absorbing boundary (centre `center`). The
-    first-order absorbing condition n x curl E + B E_t = L with B = i k (an outgoing exp(+ikr) wave has
-    n x curl E = -i k E_t) is applied to the scattered field E - Einc:
-        L = n x curl Einc + i k Einc_t = i k [n x (khat x p) - n x (n x p)] exp(i k khat.r)
-    Returned as (re[3], im[3]) MATC expressions of tx(0..2); n = (x - c) / |x - c|."""
-    kh, p = _unit(pw["dir"]), np.asarray(pw["pol"], float)
+def plane_inc_expr(pw, k0):
+    """The incident plane wave E = p exp(i k khat.r) as MATC expressions of tx(0..2) (Elmer's scattered-field
+    conditions): (re[3], im[3], cos(phase), sin(phase), p)."""
+    kh = _unit(pw["dir"])
+    p = np.asarray(pw["pol"], float)
     p = _unit(p - kh * (p @ kh)) * float(pw.get("E0", 1.0))
-    c = np.asarray(center, float)
-    d = [f"(tx({i})-({_r(c[i])}))" for i in range(3)]
-    rr = "sqrt(" + "+".join(f"{x}^2" for x in d) + ")"
-    n = [f"({d[i]}/{rr})" for i in range(3)]
-    q = np.cross(kh, p)                                     # khat x p
-    # n x q and n x (n x p) = n (n.p) - p
-    nxq = [f"({n[1]}*({_r(q[2])})-{n[2]}*({_r(q[1])}))", f"({n[2]}*({_r(q[0])})-{n[0]}*({_r(q[2])}))",
-           f"({n[0]}*({_r(q[1])})-{n[1]}*({_r(q[0])}))"]
-    ndp = "(" + "+".join(f"{n[i]}*({_r(p[i])})" for i in range(3)) + ")"
-    nnp = [f"({n[i]}*{ndp}-({_r(p[i])}))" for i in range(3)]
     ph = "(" + "+".join(f"({_r(k0 * kh[i])})*tx({i})" for i in range(3)) + ")"
-    # g = i k (nxq - nnp) exp(i ph): re = -k (nxq - nnp) sin(ph), im = k (nxq - nnp) cos(ph)
-    re = [f"(-({_r(k0)})*({nxq[i]}-{nnp[i]})*sin({ph}))" for i in range(3)]
-    im = [f"(({_r(k0)})*({nxq[i]}-{nnp[i]})*cos({ph}))" for i in range(3)]
-    return re, im
-
-
-def plane_load(pw, X, k0, center):
-    """The same load as plane_load_expr, evaluated at points X (N, 3) -> complex (N, 3)."""
-    kh, p = _unit(pw["dir"]), np.asarray(pw["pol"], float)
-    p = _unit(p - kh * (p @ kh)) * float(pw.get("E0", 1.0))
-    d = np.asarray(X, float) - np.asarray(center, float)
-    n = d / np.linalg.norm(d, axis=1)[:, None]
-    q = np.cross(kh, p)
-    nxq = np.cross(n, q)
-    nnp = n * (n @ p)[:, None] - p[None, :]
-    ph = np.exp(1j * k0 * (np.asarray(X, float) @ kh))
-    return 1j * k0 * (nxq - nnp) * ph[:, None]
+    cs, sn = f"cos({ph})", f"sin({ph})"
+    return ([f"({_r(p[i])})*{cs}" for i in range(3)], [f"({_r(p[i])})*{sn}" for i in range(3)], cs, sn,
+            [float(x) for x in p])
 
 
 # ---------------------------------------------------------------------------------------------------- integrals

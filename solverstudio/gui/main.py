@@ -43,6 +43,8 @@ CATALOG = [
     ("Electromagnetics", "magnetics", "Magnetics: coil / solenoid, iron core", "settings", None),
     ("Electromagnetics", "electric", "Electric current / electrostatics", "settings", None),
     ("Electromagnetics", "em_cavity", "RF cavity resonances", "settings", None),
+    ("Electromagnetics", "fullwave", "Full-wave EM on any CAD shape (S-parameters, resonances with Q, far field, RCS)",
+     "settings", None),
     ("Electromagnetics", "piezo", "Piezoelectric / pyroelectric", "settings", None),
     ("Electromagnetics", "antenna", "Antennas (dipole impedance)", "settings", None),
     ("Electromagnetics", "rf_wall", "Radio through a wall (Wi-Fi / phone signal loss)", "settings", None),
@@ -338,7 +340,7 @@ class MainWindow(QMainWindow):
         k = d.choice
         try:
             if k in ("static", "frequency", "buckling", "thermal", "nonlinear", "fatigue", "acoustic", "em_cavity",
-                     "electric", "acoustic_harm", "contact", "thermal_stress", "piezo", "dynamic", "creep", "harmonic", "shock"):
+                     "fullwave", "electric", "acoustic_harm", "contact", "thermal_stress", "piezo", "dynamic", "creep", "harmonic", "shock"):
                 self._new_structural(k)
             elif k == "composite":
                 self._new_structural("static")
@@ -465,6 +467,8 @@ class MainWindow(QMainWindow):
         if k == "shock" and not d.study.rs_table:   # a start spectrum to edit: rises to 10 g at 100 Hz, flat to 2 kHz
             d.study.rs_table = [[10.0, 1.0], [100.0, 10.0], [2000.0, 10.0]]
         wd = self._unique_workdir(d.study.name)
+        if d.study.type == "fullwave":           # full-wave electromagnetics: its own panels and results (C7)
+            from .fullwave_ws import FullwaveWorkspace as StructuralWorkspace  # noqa: F811
         ws = StructuralWorkspace(d.study, d.geometry, wd)
         ws.setWindowFlags(Qt.Widget)
         self._add(ws, d.study.name, "load")
@@ -598,7 +602,7 @@ class MainWindow(QMainWindow):
         from .param_ws import ParamWorkspace
         if isinstance(w_, ParamWorkspace):
             return "param"
-        if cls == "StructuralWorkspace":
+        if cls in ("StructuralWorkspace", "FullwaveWorkspace"):
             return "struct"
         if cls == "DemWorkspace":
             return "dem"

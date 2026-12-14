@@ -33,9 +33,9 @@ from . import fw_core as core
 from .fwmesh import AIR_TAG, OUTER_TAG, HUYGENS_TAG
 
 SOLVERS = ("FEniCSx", "Elmer")
-DEFAULTS = {"mode": "interior", "bodies": {}, "walls": "pec", "wall_sigma": 5.8e7, "faces": {}, "ports": [],
+DEFAULTS = {"mode": "interior", "bodies": {}, "boundaries": [], "walls": "pec", "wall_sigma": 5.8e7, "faces": {}, "ports": [],
             "plane_wave": {}, "f_start": 8e9, "f_end": 12e9, "n_freq": 5, "eigen": False, "n_modes": 3,
-            "epw": 8.0, "air_margin": 0.6, "order": 2, "view_freq": None}
+            "epw": 8.0, "circle": 32, "air_margin": 0.6, "order": 2, "view_freq": None}
 BODY_KINDS = {"vacuum": "Air / vacuum", "dielectric": "Dielectric (eps_r, loss tangent)",
               "pec": "Perfect conductor", "metal": "Metal (conductivity: surface impedance)"}
 FACE_KINDS = {"pec": "Perfect conductor", "metal": "Metal (surface impedance)", "abc": "Absorbing (open, first order)"}
@@ -50,6 +50,9 @@ def settings(st) -> dict:
     fw.update(copy.deepcopy(getattr(st, "fw", None) or {}))
     fw["bodies"] = {str(k): dict(v) for k, v in (fw.get("bodies") or {}).items()}
     fw["faces"] = {str(k): dict(v) for k, v in (fw.get("faces") or {}).items()}
+    for b in fw.get("boundaries") or []:          # the Boundaries the user set (later ones win)
+        for f in b.get("faces", []):
+            fw["faces"][str(int(f))] = {k: v for k, v in b.items() if k in ("kind", "sigma")}
     fw["n_freq"] = max(1, int(fw["n_freq"]))
     fw["f_start"], fw["f_end"] = float(fw["f_start"]), float(fw["f_end"])
     if fw["f_start"] <= 0 or fw["f_end"] < fw["f_start"]:
@@ -92,6 +95,9 @@ def issues(st, tess=None) -> list:
         out.append("Resonances need a closed cavity: remove the ports and absorbing faces (or switch Resonances off).")
     if fw["plane_wave"] and fw["mode"] != "open":
         out.append("An incident plane wave needs an open study (bodies in air).")
+    if fw["plane_wave"] and any(v.get("kind") == "metal" for v in fw["bodies"].values()):
+        out.append("Scattering of a plane wave is solved for perfect conductors and dielectrics: set the metal bodies "
+                   "to 'Perfect conductor' (their loss is negligible for the radar cross-section).")
     if fw["mode"] == "open" and tess is not None:
         kinds = [body_kind(fw, b) for b in tess.bodies]
         if all(k == "vacuum" for k in kinds) and not fw["ports"]:
@@ -319,9 +325,9 @@ def build_problem(st, mesh):
         pw = {"dir": list(map(float, fw["plane_wave"].get("dir", [0, 0, -1]))),
               "pol": list(map(float, fw["plane_wave"].get("pol", [1, 0, 0]))),
               "E0": float(fw["plane_wave"].get("E0", 1.0))}
-        exc.append({"name": "Plane wave", "kind": "plane", "pw": pw,
-                    "terms": [{"kind": "plane", "faces": [OUTER_TAG], "pw": pw,
-                               "center": np.asarray(mesh.center, float).tolist()}]})
+        # scattered-field formulation (fx_fullwave.py / run_elmer_fw.py): the conductors hold -Einc, dielectrics
+        # carry the source k0^2 (eps - 1) Einc, the absorbing sphere is homogeneous
+        exc.append({"name": "Plane wave", "kind": "plane", "pw": pw, "terms": [{"kind": "plane", "pw": pw}]})
     prob = {"freqs": fq.tolist(), "k0": k0.tolist(), "regions": regions, "pec": pec, "robin": robin, "exc": exc,
             "ports": ports, "order": int(fw["order"]), "mode": fw["mode"], "open": open_,
             "center": np.asarray(getattr(mesh, "center", mesh.nodes.mean(0)), float).tolist(),
@@ -376,7 +382,10 @@ def mesh_study(st, geometry, tess, workdir, log=None):
     fwm = dict(fw)
     if fw["mode"] == "open":
         fwm["center"] = None
-    m = fwmesh.run(geometry, fwm, lam, os.path.join(workdir, "mesh"), epw=float(fw["epw"]), fine_faces=fine, log=log)
+    # curved faces: at least `circle` elements per full circle - the geometry is linear (flat facets) in both solvers;
+    # 16 put a cylinder's TM010 1.1 % and a sphere's TM mode 1.7 % high (bench C2 / C3, 2026-12-13)
+    m = fwmesh.run(geometry, fwm, lam, os.path.join(workdir, "mesh"), epw=float(fw["epw"]), circle=int(fw["circle"]),
+                   fine_faces=fine, log=log)
     return m
 
 
@@ -440,6 +449,34 @@ def _run_fenicsx(prob, mesh, wd, log=None):
 
 
 # ------------------------------------------------------------------------------------------------- post-processing
+def tri6(mesh, faces):
+    """(K, 6) face triangles with their mid-edge nodes (corners a b c, then ab, bc, ca): the nodal fields are
+    quadratic, and are integrated as such (a linear reading of the corners alone put the far field of a sphere
+    20 % off at 10 elements per wavelength, 2026-12-13)."""
+    T = mesh.face_tris(list(faces))
+    if mesh.tets.shape[1] != 10 or not len(T):
+        return T
+    lut = getattr(mesh, "_edge_mid", None)
+    if lut is None:
+        from ...core.mesher import TET10_EDGES
+        tt = mesh.tets
+        a = np.concatenate([tt[:, i] for i, _j in TET10_EDGES])
+        b = np.concatenate([tt[:, j] for _i, j in TET10_EDGES])
+        mid = np.concatenate([tt[:, 4 + k] for k in range(6)])
+        key = np.minimum(a, b).astype(np.int64) * (len(mesh.nodes) + 1) + np.maximum(a, b)
+        key, idx = np.unique(key, return_index=True)
+        lut = (key, mid[idx])
+        mesh._edge_mid = lut
+    n1 = len(mesh.nodes) + 1
+
+    def mid(x, y):
+        k = np.minimum(x, y).astype(np.int64) * n1 + np.maximum(x, y)
+        return lut[1][np.searchsorted(lut[0], k)]
+    return np.stack([T[:, 0], T[:, 1], T[:, 2], mid(T[:, 0], T[:, 1]), mid(T[:, 1], T[:, 2]), mid(T[:, 2], T[:, 0])],
+                    axis=1)
+
+
+
 def evaluate(prob, mesh, sol):
     """Everything shown and compared, from a solver's nodal fields (the same code for every solver):
     S-parameters (engineering exp(+j omega t) convention: the conjugate), eigen frequencies and Q, far field / gain /
@@ -453,7 +490,7 @@ def evaluate(prob, mesh, sol):
         k0 = np.asarray(prob["k0"], float)
         npt = len(ports)
         S = np.zeros((nf, npt, npt), complex)
-        tris_p = [mesh.face_tris(p["faces"]) for p in ports]
+        tris_p = [tri6(mesh, p["faces"]) for p in ports]
         for i in range(nf):
             z = [core.z_mode(p, k0[i]) for p in ports]
             for j, ex in enumerate(prob["exc"]):
@@ -467,9 +504,9 @@ def evaluate(prob, mesh, sol):
             out["S"] = np.conj(S)                       # exp(+j omega t) convention for display
         # far field on the Huygens sphere (open studies)
         if prob.get("open"):
-            T = mesh.face_tris([HUYGENS_TAG])
+            T = tri6(mesh, [HUYGENS_TAG])
             c = np.asarray(prob["center"], float)
-            _A, nrm = core.tri_geom(P, T)
+            _A, nrm = core.tri_geom(P, T[:, :3])
             sgn = np.sign(np.einsum("ij,ij->i", nrm, P[T].mean(1) - c))
             nrm = nrm * sgn[:, None]                    # outward from the centre
             th, ph, R = core.sphere_dirs(37, 72)

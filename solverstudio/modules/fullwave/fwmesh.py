@@ -57,6 +57,7 @@ def _child(job_path, out_path):
         names.append(nm)
     cad_faces = sorted({int(f) for v in vols for _d, f in gmsh.model.getBoundary([(3, v)], oriented=False)})
     ref = {f: (float(occ.getMass(2, f)), np.array(occ.getCenterOfMass(2, f))) for f in cad_faces}
+    body_bbs = [np.array(gmsh.model.getBoundingBox(3, v)) for v in vols]
     kinds = {int(k): v for k, v in (fw.get("bodies") or {}).items()}
     lam = float(job["lambda0"])                # free-space wavelength at the highest frequency, mm
     epw = float(job.get("epw", 8.0))
@@ -137,6 +138,29 @@ def _child(job_path, out_path):
         gmsh.model.mesh.field.setNumber(fc, "VIn", 0.5 * min(hs))
         gmsh.model.mesh.field.setNumbers(fc, "SurfacesList", [f])
         fids.append(fc)
+    if open_:
+        # the scattered field varies on the scale of the object, not only of the wavelength: next to it the air
+        # elements stay at the object's own scale (a fifth of its overall size D, the largest side of the bodies'
+        # bounding box) and grow to the wavelength rule over two air elements (without it a ka = 1 sphere had
+        # elements larger than its radius around it and its radar cross-section was 15-40 % off; 2026-12-13)
+        have = {int(t) for _d, t in gmsh.model.getEntities(2)}
+        body_faces = [f for f in cad_faces if f in have]
+        lo = np.min([b[:3] for b in body_bbs], axis=0)
+        hi = np.max([b[3:] for b in body_bbs], axis=0)
+        dmin = float(np.max(hi - lo))                # D (named dmin below for the distances)
+        h_air = lam / epw
+        h_near = min(h_air, max(dmin / 5.0, lam / (epw * 16.0)))
+        if h_near < h_air:
+            fd = gmsh.model.mesh.field.add("Distance")
+            gmsh.model.mesh.field.setNumbers(fd, "SurfacesList", body_faces)
+            gmsh.model.mesh.field.setNumber(fd, "Sampling", 40)
+            ft = gmsh.model.mesh.field.add("Threshold")
+            gmsh.model.mesh.field.setNumber(ft, "InField", fd)
+            gmsh.model.mesh.field.setNumber(ft, "SizeMin", h_near)
+            gmsh.model.mesh.field.setNumber(ft, "SizeMax", h_air)
+            gmsh.model.mesh.field.setNumber(ft, "DistMin", 0.5 * dmin)
+            gmsh.model.mesh.field.setNumber(ft, "DistMax", 0.5 * dmin + 2 * h_air)
+            fids.append(ft)
     fm = gmsh.model.mesh.field.add("Min")
     gmsh.model.mesh.field.setNumbers(fm, "FieldsList", fids)
     gmsh.model.mesh.field.setAsBackgroundMesh(fm)
@@ -144,7 +168,10 @@ def _child(job_path, out_path):
     gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
     gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", int(job.get("circle", 16)))
     gmsh.option.setNumber("Mesh.MeshSizeMax", max(h for _t, h in region.values()))
-    gmsh.option.setNumber("Mesh.MeshSizeMin", float(job.get("h_min", 0.0)) or 0.0)
+    # a floor: thin wires and small fillets would otherwise get curvature-sized elements far below the wavelength rule
+    # (32 per circle on a 1 mm wire = 0.2 mm everywhere along it); lambda / (16 epw) keeps >= 24 per circle on a 1.5 mm
+    # coaxial conductor at 6 GHz (bench W3)
+    gmsh.option.setNumber("Mesh.MeshSizeMin", float(job.get("h_min", 0.0)) or lam / (epw * 16.0))
     gmsh.option.setNumber("Mesh.Algorithm", 6)
     gmsh.option.setNumber("Mesh.Algorithm3D", 10)
     gmsh.option.setNumber("Mesh.Optimize", 1)
