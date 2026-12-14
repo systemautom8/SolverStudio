@@ -1,0 +1,467 @@
+# Research: manufacturing simulation (C5)
+
+Collected 2026-12-14. Every formula or number below is quoted from the page at the URL given. Some
+PDF quotes were taken from the text layer, and a few glyphs came out garbled. Where that happened,
+the equation is also written out in clean notation and marked "(transcribed)". Notes marked
+"(my check)" are my own algebra. They are not quotes and not sources.
+
+---
+
+## A. Casting
+
+### A1. Neumann solution of the Stefan problem
+
+**What it is.** The similarity solution for a phase front in a semi-infinite body with a fixed wall
+temperature. The front moves as s = 2 lambda sqrt(alpha t), and lambda is the root of a
+transcendental equation.
+
+**One-phase (Wikipedia, wikitext source of the article)**
+
+Quote:
+> The Neumann solution, obtained by using self-similar variables, indicates that the position of the boundary is given by `s(t) = 2 \lambda \sqrt{\alpha t}` where `\alpha` is diffusivity, and `\lambda` satisfies the transcendental equation `\beta \lambda = \frac{1}{\sqrt{\pi}}\frac{\mathrm{e}^{-\lambda^2}}{\text{erf}(\lambda)}.` The temperature in the liquid is then given by `T=1-\frac{\text{erf}\left(\frac{x}{2\sqrt{t}}\right)}{\text{erf}(\lambda)}.`
+
+> where `\beta` is the Stefan number, the ratio of latent to ''specific'' sensible heat [...] however it may also be defined as the inverse of this.
+
+URL: https://en.wikipedia.org/wiki/Stefan_problem (read via https://en.wikipedia.org/w/index.php?title=Stefan_problem&action=raw)
+
+The same result with Ste = sensible/latent (RWTH Aachen lecture notes):
+
+Quote:
+> `X_m(t) = 2 \sqrt{\alpha} \lambda \sqrt{t}` ... `\lambda \sqrt{\pi} = \frac{Ste}{\text{erf}(\lambda) e^{\lambda^2}}` ... `Ste = \frac{c_p (T_m - T_l)}{L}` ... "the dimensionless Stefan Number, which is the ratio between sensible heat and latent heat."
+
+URL: https://mbd.pages.rwth-aachen.de/courses/cmm/content/script/chapters/phase_change.html
+
+**Two-phase: liquid initially above T_m, solidified against a cold wall (different solid and liquid properties)**
+
+Quote (Mostafavi, Yurkiv, Yarin, Mashayek, arXiv 2608.15941, eqs. 27-29, citing Alexiades):
+> The solidification-front position for the two-phase Stefan problem is obtained from the self-similar Neumann solution [32], s(t) = 2λ√(α_s t), (27) where s(t) is the solidification-front location, α_s = k_s/(ρ_s c_p,s) is the thermal diffusivity of the solid phase, and λ is obtained from [32]
+> Ste_s / (exp(λ²) erf(λ)) − Ste_l √(α_l/α_s) / (exp(λ² α_s/α_l) erfc(λ √(α_s/α_l))) = λ√π. (28)
+> Here, Ste_s = c_p,s(T_m − T_w)/L and Ste_l = c_p,l(T_∞ − T_m)/L are the Stefan numbers of the solid and liquid phases, respectively. The analytical temperature field is then given by [32–34]
+> T(x,t) = T_w + (T_m − T_w) erf(x/(2√(α_s t)))/erf(λ), 0 ≤ x ≤ s(t); T_∞ + (T_m − T_∞) erfc(x/(2√(α_l t)))/erfc(λ√(α_s/α_l)), x > s(t). (29)
+
+(transcribed: in the PDF text layer the subscripts s, l, m, w and ∞ came out as the glyphs 6, ", #, - and =. Ref [32] is V. Alexiades, *Mathematical modeling of melting and freezing processes*, 2018.)
+
+URL: https://arxiv.org/pdf/2608.15941
+
+(my check) Equation (28) follows from the Stefan condition ρ L ds/dt = k_s T_x(s−) − k_l T_x(s+) if ρ_s = ρ_l: the liquid term becomes k_l/(ρ L √(α_s α_l)) = c_l √(α_l/α_s)/L. With Ste_l = 0 it reduces to the one-phase equation above.
+
+Second source, same-property two-phase form (Özcan, Kollmannsberger, Jomo, Rank, arXiv 1809.07663, eqs. 22-24):
+> The position of the liquid-solid interface is given as X(t) = 2 λ √(α t), (22) where α is the diffusivity of the material and t is the time. The constant λ is computed by solving the following nonlinear equation
+> e^{−λ²}/erf(λ) + e^{−λ²}(T_m − T_i)/(erfc(λ)(T_m − T_w)) = λ L √π / (c (T_m − T_w)), (23)
+> where L is the latent heat and c is the heat capacity.
+
+(transcribed from the PDF text layer.) The same paper says that Weiner and Boley [37] built an analytical thermal-stress solution on this temperature field.
+
+URL: https://arxiv.org/pdf/1809.07663
+
+| Item | Expression | Units |
+|---|---|---|
+| Front position | s = 2 λ √(α_s t) | m |
+| Ste_s | c_p,s (T_m − T_w)/L | – |
+| Ste_l | c_p,l (T_∞ − T_m)/L | – |
+| One-phase limit | λ√π = Ste / (e^{λ²} erf λ) | – |
+
+### A2. Metal poured at T_m into a semi-infinite sand mould; Chvorinov's rule
+
+**Mould-controlled limit (Flemings form), from Tavakoli, arXiv 1005.2706, eq. 6-9**
+
+Quote:
+> According to [4], the following relation can be obtained by a unidirectional analysis of metal solidification in a low conductivity mold: M_c = V_c/A_c = (2/√π) ((θ_M − θ_∞)/(ρ_c L)) √(k_m ρ_m c_m) √t_s, (6) where M_c is the geometrical modulus of the casting, V_c the casting volume and A_c the casting surface area trough which heat is lost, and θ_M the melting point. Chvorinov's rule is usually expressed as M_c = C √t_s (7) with a constant C > 0.
+
+> According to Flemings [4], the generalized counterpart of Equation 6 for cylindrical and spherical geometries has the following form M_c = V_c/A_c = ((θ_M − θ_∞)/(ρ_c L)) ((2/√π) √(k_m ρ_m c_m) √t_s + n k_m t_s/(2r)), (8) where n = 0, 1 and 2 for plate, cylinder and sphere, respectively, and r is the radius of the casting.
+
+> α_m = k_m/ρ_m c_m is the mold thermal diffusivity.
+
+(transcribed from the PDF text layer. [4] is Flemings, *Solidification Processing*.)
+
+URL: https://arxiv.org/pdf/1005.2706
+
+(my check) Squaring eq. 6 gives t_s = (π/4) [ρ_c L/(θ_M − θ_∞)]² (V/A)² / (k ρ c)_mould, which is B = (π/4)[ρ_m L/(T_m − T_0)]²/(kρc)_mould with n = 2.
+
+**Chvorinov's rule and mould constant with superheat (Wikipedia, wikitext source)**
+
+Quote:
+> `t = B \left( \frac{V}{A} \right)^n` Where t is the solidification time, V is the volume of the casting, A is the surface area of the casting that contacts the mold, n is a constant, and B is the mold constant.
+
+> The S.I. unit for the mold constant B is seconds per metre squared (s/m²). According to Askeland, the constant n is usually 2, however Degarmo claims it is between 1.5 and 2.
+
+> `B = \left[ \frac{\rho_\mathrm{m} L}{\left(T _\mathrm{m} - T_0\right)} \right ]^2 \left[ \frac{\pi}{4k\rho c} \right] \left[ 1 + \left(\frac{c_\mathrm{m}\Delta T_\mathrm{s}}{L} \right)^2 \right],` ... ΔT_s = T_pour − T_m = superheat ... k = thermal conductivity of the mold ... ρ = density of the mold ... c = specific heat of the mold ... ρ_m ... density of the metal
+
+URL: https://en.wikipedia.org/wiki/Chvorinov%27s_rule (read via `...&action=raw`)
+
+Caution: Wikipedia's superheat factor is written [1 + (c_m ΔT_s/L)²]. The superheat-as-extra-enthalpy version (H = L + c ΔT) gives (1 + c_m ΔT_s/L)² instead. The AGH formula below uses the (L + c ΔT) form. I did not find a source that settles which form Wikipedia meant.
+
+**Superheat version used with a measured benchmark (Krajewski et al. 2014, eq. 1-2; see A5)**
+
+Quote:
+> The measured time of solidification was confronted with the one calculated from the analytical formula (1), [24,25]: √τ_SOL = √π M_C / (2 F_C b_M (T_CRYST − T_Amb)) (L_C + C^liq_C ΔT_OH) (1) M_C and F_C – mass and cooling surface of casting; b_M – coefficient of heat accumulation of mould material is given by the mould thermal conductivity λ_M, heat capacity C_M and density ρ_M: b_M = √(λ_M C_M ρ_M) (2)
+
+(transcribed: the PDF text layer drops the bracket structure. M_C is a mass, so ρ is folded into M_C/F_C.)
+
+URL: https://journals.pan.pl//Content/89162/PDF/10172%20Volume%2059%20Issue%204-24%20paper.pdf.pdf
+
+**Exact similarity solution for mould + solid shell (finite metal conductivity, perfect contact):**
+not found in a readable open source. I found only the mould-controlled limit above. The BUET lecture
+(Lec B02) refused the connection, and the MIT 3.044 Lec09 PDF returned 404.
+
+### A3. Interface-resistance (h) controlled solidification
+
+Quote (H.K.D.H. Bhadeshia, Cambridge Part IB lecture notes, chill mould):
+> For this case, the speed v of the solidification front can be obtained by balancing heat evolution against heat extraction: q = hΔT = vΔH_F i.e., v = hΔT/ΔH_F where q is the heat flux and ΔH_F is latent heat released on solidification.
+
+> Chill casting uses a massive metal mould with a large thermal capacity or a water cooled metal mould so that Bi ≪ 1.
+
+> For small Bi the thermal resistance of the interface dominates that of the casting, which therefore remains at approximately a constant temperature. This is called Newtonian cooling.
+
+URL: https://www.phase-trans.msm.cam.ac.uk/abstracts/L3-5.pdf
+
+(my check) Integrating v over a slab of thickness V/A, with ΔH_F per unit volume = ρL, gives t = ρ L (V/A)/(h (T_m − T_0)). The quote does not contain this integrated form.
+
+MIT 2.008 casting slides (text only, equations garbled): "Sand casting ts ~ (V/A)2 ... Die casting ts ~ (V/A)1". URL: https://web.mit.edu/2.008/www/lectures/2.008_13Casting_05S_print.pdf
+
+### A4. Sand-mould properties and interfacial heat transfer coefficients
+
+**Silica sand (green/virgin and reused, AlSi9Cu1Mg sand casting, MDPI *Machines* 2024, 12(6), 414; values identified by inverse fit to thermocouples)**
+
+Quote:
+> "The first optimisation phase determined the density as 1570 kg/m3 for virgin sand and 1560 kg/m3 for reused sand" ... "the standard value of 1520 kg/m3 from the Magmasoft database"
+
+Table 2 (as given, T in °C, value):
+
+| Property | Virgin sand | Reused sand | Units |
+|---|---|---|---|
+| Thermal conductivity | 20: 0.6 / 500: 0.5 / 800: 0.5 | 20: 0.4 / 500: 0.85 / 800: 0.85 | W/(m·K) |
+| Specific heat | 20: 750 / 580: 1250 / 800: 1250 | 20: 840 / 580: 945 / 800: 945 | J/(kg·K) |
+| Density | 1570 | 1560 | kg/m³ |
+| HTC alloy–sand | 20: 830 / 479: 830 / 578: 1160 / 800: 1160 | 20: 770 / 479: 770 / 578: 1280 / 800: 1280 | W/(m²·K) |
+
+Also quoted: "The HTC was also set constant at 800 W/m2K between the two sand moulds" and "3500 W/m2K between the steel frames."
+
+URL: https://www.mdpi.com/2075-1702/12/6/414
+
+**Green sand, measured (Krajewski et al. 2014, see A5)**
+> the coefficient of thermal conductivity takes value from the range 1.6-0.7 W/(mK) during the first period of the mould heating by the solidifying casting. [...] Then its value stabilizes and linearly decreases to about 0.55 W/(mK).
+
+Measured sand-mould density: 1 372 kg/m³ (Table 1). URL: as in A5.
+
+**HTC ranges (Cambridge lecture notes)**
+> Values of the heat transfer coefficient vary widely: 10 → 10² for large air gap; 10³ → 10⁴ for normal castings with gravity contact; 10⁵ → 10⁶ for excellent contact as in pressure casting.
+
+URL: https://www.phase-trans.msm.cam.ac.uk/abstracts/L3-5.pdf (units are W m⁻² K⁻¹. The text does not print them, but h is defined through q = hΔT.)
+
+**Permanent mould (H11 die steel, Al-7Si-0.3Mg; Hamasaiid et al., Metall. Mater. Trans. A 38 (2007) 1303, HAL open copy)**
+> The maximum value is over 2.8 kWm–2 K–1 and then it decreases to 1 kWm–2 K–1 during the first fall. Twenty seconds later a second peak is observed to reach about 1.8 kWm–2 K–1. After the second peak, the final fall occurs toward zero, probably due to the formation of an air gap
+
+> for the cycles performed with the white coating, q decreases from 1.15 MWm–2 to about 0.65 MWm–2 and the HTC decreases from about 4 kWm–2 K–1 to 2.4 kWm–2 K–1, while the coating thickness changes from 5 µm to 120 µm.
+
+URL: https://hal.archives-ouvertes.fr/hal-00401082/file/Effect_of_mold_coating_materials_and_thickness_on_heat.pdf
+
+| Interface | h | Units |
+|---|---|---|
+| Al alloy / silica sand (fit) | 770–1280 | W/m²K |
+| Normal gravity casting (range) | 10³–10⁴ | W/m²K |
+| Al-7Si-0.3Mg / coated H11 die, peak | 2.4–4 k (coating 120→5 µm) | W/m²K |
+| same, after first fall | ~1 k, falling toward 0 with air gap | W/m²K |
+| Pressure casting | 10⁵–10⁶ | W/m²K |
+
+### A5. Published casting solidification benchmark (open access)
+
+**Krajewski, Piwowarski, Żak, Krajewski, "Experiment and numerical modelling the time of plate-shape casting solidification vs. thermal conductivity of mould material", Archives of Metallurgy and Materials 59 (2014) 1405-1408, DOI 10.2478/amm-2014-0238**
+
+Quote:
+> In this experiment pure Al plate was cast into wet green-sand mould. During the experiment temperature field of the mould as well as cooling curve of the solidifying casting were registered.
+
+> The time of solidification from the experiment is 186 s while by Nova Flow & Solid it is 260 s for the sand thermal conductivity λM = 0.5 W/(mK) and 230 s for the sand thermal conductivity λM = 0.6 W/(mK).
+
+URL: https://journals.pan.pl//Content/89162/PDF/10172%20Volume%2059%20Issue%204-24%20paper.pdf.pdf
+
+Table 1 (as printed):
+
+| Property | Value | Units |
+|---|---|---|
+| Plate casting dimensions | 160 × 160 × 15,8 | mm |
+| Liquid density ρ_LC | 2 400 | kg/m³ |
+| Solid density ρ_SC | 2 660 | kg/m³ |
+| Heat capacity, crystallization range | 960 – 1 170 | J/(kg·K) |
+| Heat capacity, liquid | 1 086 | J/(kg·K) |
+| Latent heat L_C | 398 000 | J/kg |
+| Melt overheating ΔT_OH | 40 | K |
+| Measured crystallization temperature | 656,27 | °C |
+| Liquid thermal conductivity | 100 | W/(m·K) |
+| Solid thermal conductivity | 125 – 165 | W/(m·K) |
+| Sand mould density (measured) | 1 372 | kg/m³ |
+| Initial mould temperature | 32 | °C |
+| **Measured solidification time** | **186** | s |
+
+Table 2, simulated τ_sol (Nova Flow & Solid) against the mean mould λ_M (experiment 186.0 s):
+
+| λ_M (W/m·K) | 0.5 | 0.6 | 0.7 | 0.8 | 0.9 |
+|---|---|---|---|---|---|
+| τ_sol (s) | 260.2 | 228.9 | 202.3 | 180.3 | 162.7 |
+| Error (%) | 39.9 | 23.1 | 8.8 | -3.1 | -12.5 |
+
+Note: the abstract gives the purity as 99,95 % and the Table 1 heading as 99.5 %. The sand cp is not tabulated, and the mould diffusivity comes from an erf fit (their eq. 5). The cooling curves are figures only.
+
+---
+
+## B. Welding
+
+### B1. Rosenthal solutions
+
+**Thick plate: moving point source on a semi-infinite body (Fereidouni and Van Hoa 2025, J. Thermoplastic Composite Materials 39(1) 140–171, PMC open copy, eq. 1, isotropic case)**
+
+Quote:
+> T = T_∞ + Q′/(2π k r) e^{−(U/(2γ))(r + x)}
+> "where T∞ is the temperature at an infinite distance from the source," "Q′ is the heat power transferred to the semi-infinite solid," "k is thermal conductivity, γ is thermal diffusivity," "U is magnitude of the source velocity," "r is the absolute distance from the source," "and x is the distance from the source projected along the velocity vector"
+
+URL: https://pmc.ncbi.nlm.nih.gov/articles/PMC12707577/ (reconstructed from the page's math markup by the fetch tool)
+
+**Thin plate: moving line source (Wikipedia "Moving heat source model for thin plates", wikitext)**
+
+Quote:
+> `P=\lim_{r \to 0}-{\partial\theta \over \partial r}2\pi r\lambda h` ... h : plate thickness.
+> `\varphi=K_0\Bigl({Vr\over 2\kappa}\Bigl)` ... Substituting φ into the equation Rosenthal assumed for the solution of the original differential equation:
+> `\theta=\theta_0+\Biggl(\frac{P}{2\pi\lambda h}\Biggr)e^{\Bigl(-\frac{Vw}{2\kappa}\Bigr)}K_0\Biggl(\frac{Vr}{2\kappa}\Biggr)`
+> ... `w=x-Vt` ... `r=(w^2+y^2)^{1\over2}`
+
+URL: https://en.wikipedia.org/wiki/Moving_heat_source_model_for_thin_plates (read via `...&action=raw`)
+
+The same page also says:
+> The assumption of a point, line, or plane heat source leads to inaccuracy in the vicinity of the fusion zone (where temperature is within about 20% of the melting temperature)
+
+### B2. Goldak double ellipsoid and Gaussian surface flux
+
+**Goldak double ellipsoid (Chiocca, Frendo, Bertini, Metals 2019, 9, 1142, eqs. 3-7)**
+
+Quote:
+> The double-ellipsoid heat source proposed by Goldak is based on the following set of equations: Q_s = ηUI, (3)
+> q_f(x,y,z) = (6√3 f_f Q_s)/(a b C_f π√π) e^{−(3x²/C_f² + 3y²/a² + 3z²/b²)}, (4)
+> q_r(x,y,z) = (6√3 f_r Q_s)/(a b C_r π√π) e^{−(3x²/C_r² + 3y²/a² + 3z²/b²)}, (5)
+> f_f + f_r = 2, (6)  f_f = 2/(1 + C_r/C_f), f_r = 2/(1 + C_f/C_r), (7)
+> where Q_s (W) is the heat distribution of the welding heat source, U (V) is the welding voltage and I (A) is the current of the welding process, while η is the efficiency of the process. In Equations (4) and (5), q_f and q_r (W m−3) are, respectively, the front and rear ellipsoidal heat distribution amount at point (x,y,z), while a, b, C_f and C_r are geometrical parameters of the ellipse.
+
+(transcribed from the PDF text layer. Here x is the travel direction, C_f/C_r are the front/rear lengths, and a, b are the half-width and depth.)
+
+URL: https://arpi.unipi.it/retrieve/e0d6c92e-54a2-fcf8-e053-d805fe0aa794/metals-09-01142-v2%20SALDATURE%20DISTR%20TERMICA.pdf
+
+Their GMAW parameters (Table 1): 211 A, 25 V, 75 s welding time, 2.7 mm s⁻¹. Plate: S355JR, 190 mm square, 25 mm thick.
+
+**Single ellipsoid (Goldak) as used for NeT TG1 (arXiv 1809.07663, eq. 29)**
+> q(x,y,z) = 6√3 Q/(π√π r_x r_y r_z) e^{−3((x−x_c)/r_x)²} e^{−3((y−y_c)/r_y)²} e^{−3((z−z_c)/r_z)²}, (29)
+
+(transcribed) URL: https://arxiv.org/pdf/1809.07663
+
+**Gaussian surface source (Eagar–Tsai type, Wikipedia thin-plate page)**
+> Following Rosenthal, researchers were able to approximate weld pool shape by assuming a Gaussian heat source defined by the equation: `Q(x,y)= {q\over 2\pi\sigma^2}e^{-{(x^2+y^2)\over2\sigma^2}}`
+
+URL: https://en.wikipedia.org/wiki/Moving_heat_source_model_for_thin_plates
+
+**Analytical transient solution for a moving Gaussian or ellipsoidal volume source (Eagar–Tsai 1983 / Nguyen et al. 1999):**
+not found in a readable open source. arXiv 2404.08834 (Asghari Ilani and Banad) gives an analytical solution
+for a single semi-ellipsoid only. I did not extract its equation.
+
+### B3. NeT TG1 single bead on a 316L plate
+
+**Geometry and heat input (from arXiv 1809.07663, which uses the NeT protocol)**
+
+Quote:
+> This benchmark problem is produced by the European Network on Neutron Techniques Standardization for Structural Integrity (NeT) [...] the plate has dimensions 180 mm × 120 mm × 17 mm in length, width and thickness, respectively. Additionally, the bead that is laid down on the top surface of the plate has a width of 5 mm, thickness of 0.8 mm and a length of 60 mm. According to the benchmark protocol, the plate and the bead material is AISI Type 316L stainless steel.
+
+> The heat input from the welding torch, which travels with the speed of 2.27 mm/s, is defined by NeT as 633 J/mm. [...] rx, ry and rz are assumed to be 1.9 mm, 3.2 mm and 2.8 mm, respectively. Moreover, in equation (29) Q is the power of the heat source, which is computed from the heat input and the welding speed as 1437 Watt.
+
+> The convection coefficient and the emissivity are taken as 10 W/m2K and 0.75, respectively [...] the ambient temperature is also assumed to be constant at 20 °C.
+
+> the density and Poisson's ratio are assumed to be constant values of 7966 kg m−3 and 0.294, respectively and latent heat is taken as 260 kJ/kg. [...] Over the melting temperature of 1400 °C these values are assumed to be constant.
+
+URL: https://arxiv.org/pdf/1809.07663
+
+| Item | Value | Units |
+|---|---|---|
+| Plate L × W × t | 180 × 120 × 17 | mm |
+| Bead length / width / height | 60 / 5 / 0.8 | mm |
+| Travel speed | 2.27 | mm/s |
+| Net heat input (NeT) | 633 | J/mm |
+| Net power | 1437 | W |
+| Ellipsoid semi-axes (Shan et al.) | 1.9 / 3.2 / 2.8 | mm |
+
+**Review of the round robin (JRC91654 abstract; the full paper is Smith et al., IJPVP 120–121 (2014) 93–140)**
+> "This paper reviews the European network NeT round-robin activities on measuring and simulating the residual stresses" ... "From 2002 to 2010, fourteen independent sets of residual stress measurements were made using five different techniques" ... "over forty finite element simulations were performed" ... "mixed isotropic-kinematic hardening being the most accurate for the AISI 316L plate material"
+
+URL: https://publications.jrc.ec.europa.eu/repository/handle/JRC91654
+
+**MEASURED numbers (peak longitudinal and transverse residual stress, distortion, thermocouple peaks) and arc efficiency:**
+not found in a readable open source. Elsevier IJPVP is paywalled. oro.open.ac.uk/15035 (Bouchard 2009) and
+core.ac.uk/download/96781502.pdf both returned 403. arXiv 1809.07663 compares against measurements only in
+plots (Figs. 21–22).
+
+---
+
+## C. Additive manufacturing
+
+### C1. NIST AM-Bench 2018, AMB2018-01 bridge structures (L-PBF, IN625 and 15-5PH)
+
+**Geometry and build (Heigel, Lane, Levine, Phan, Whiting, J. Res. NIST 125, 125005 (2020))**
+
+Quote:
+> Figure 4 presents a schematic of the part that is 75 mm long, 12 mm tall, and 5 mm wide, with 7 mm tall 'legs' that form into 45° overhangs below a solid structure.
+
+> The bottom half of the structure consists of 12 legs of varying size and a larger base. The top half of the structure consists of a single bridge section that connects the legs to the base
+
+> The substrates used were 100 mm squares, 12.7 mm thick [...] The build was repeated twice in each material to produce eight total parts of each material.
+
+> the contour scan of the large legs (L1, L4, L7, L10), which were 5 mm squares
+
+Table 2: "Total number of layers 624", "Step change in build plate height between each layer 0.020 mm", "Contour scan speed 900 mm/s", "Contour laser power 100 W", "Infill scan speed 800 mm/s", "Infill laser power 195 W", "Distance between adjacent scan vectors 0.100 mm", "Spot size was based on vendor-supplied values 0.10 mm", "Inert gas Nitrogen"
+
+URL: https://nvlpubs.nist.gov/nistpubs/jres/125/jres.125.005.pdf
+
+**Measured deflection after leg separation (NIST challenge page CHAL-AMB2018-01-PD)**
+
+Quote:
+> Before any measurements are made, the tops of the 11 ridges are ground to provide smooth surfaces
+> The 12 legs are then separated from the baseplate via electrical discharge machining (EDM).
+> Part deflection is calculated by the difference between these two sets of measurements.
+> The points on the plot are the averages of the deflection calculated from the 3 measurement points across each ridge.
+> The IN625 part experiences a greater amount of deflection (1.276 mm at ridge 1) compared to the 15-5 part (1.168 mm at ridge 1).
+
+URL: https://www.nist.gov/ambench/chal-amb2018-01-pd
+
+| Part | Sample ID | Deflection at ridge 1 | Units |
+|---|---|---|---|
+| IN625 bridge | AMB2018-01-625-CBM-B1-P3 | 1.276 | mm |
+| 15-5PH bridge | AMB2018-01-15.5-CBM-B3-P3 | 1.168 | mm |
+| Overall part | 75 L × 12 H × 5 W, legs 7 tall | – | mm |
+
+The ridge 2..11 values appear only in the page figure. Phan et al. 2019 (IMMI) was not read.
+
+---
+
+## D. Sheet forming
+
+### D1. Pure bending of an elastic–perfectly plastic strip, and springback
+
+**Closed form (Uzun and Korsunsky, Archive of Applied Mechanics (2026) 96:86, open access; rectangular section of half-height h, width 2b, elastic-core half-height h_e)**
+
+Quote:
+> M = (2Ebκh_e/3)(3h² − h_e²) (12b)
+> M = (4Ebκ_r/3) h³ − (2Ebκ/3)(2h³ − 3h²h_e + h_e³) = 0 (14b)
+> κ_r = κ (2h³ − 3h²h_e + h_e³)/(2h³) (15)
+> δε(y) = (κ − κ_r) y = ... = (3h² − h_e²) ε_y y/(2h³) (16)
+> "Equation 15 presents the final closed-form expression for the residual curvature as a function of the applied curvature, the beam half-height, h, and the elastic-core height, h_e"
+
+(transcribed from the PDF text layer.) Elsewhere in the paper: "It is tied to the applied curvature through the yield condition at the boundary", i.e. h_e = ε_y/κ.
+
+URL: https://ora.ox.ac.uk/objects/uuid:2aea8322-4e14-4cc3-a9dc-357a8c20c70c/files/rdr26z0716
+
+(my check) Set h = t/2, h_e = σ_y R_i/E' (plane strain E' = E/(1−ν²)) and x = σ_y R_i/(E' t), so h_e/h = 2x.
+Eq. 15 then becomes κ_r/κ = R_i/R_f = 1 − 3x + 4x³. This is the Gardiner form. The paper is for a beam
+(E). Using E' for plane strain is the usual substitution and is not stated in this paper. The unloading
+step in eq. 14 is the elastic Δκ = M/(EI) with I = (2b)(2h)³/12.
+
+**Gardiner (1957) formula, quoted from an open source:** not found or not readable. MIT OCW 2.008
+homework PDFs returned 404/HTML, the NYCU 1990 paper returned 404, and Machinery's Handbook (flippingbook)
+was not used. Citation as listed in search results: F.J. Gardiner, "The Springback of Metals", Trans. ASME
+79 (1957).
+
+Linear hardening M(κ): not found in a readable open source.
+
+### D2. NUMISHEET'93 U-channel (2-D draw bending)
+
+Quote (Kella and Mallick, J. Manuf. Mater. Process. 2022, 6, 152, open access):
+> The blank size has the aerial dimensions of 320 mm × 35 mm. A blank length of 320 mm is used instead of 350 mm to match the blank length used in the springback experiments described later. [...] The blank is drawn to a depth of 70 mm
+
+> The angular changes in the sidewall and the flange are measured by the wall angle θ1 and the flange angle θ2, respectively. The description of θ1 and θ2 along with the standard procedure given in Numisheet'93 is followed [...] the curvature of the wall of the formed U-channel, referred to as the sidewall curl, is measured by its radius ρ. The radius of curvature is measured by the radius of a curve fitted through three points A, B and C
+
+> Numisheet'93 has 0.2 mm clearance.
+
+URL: https://pdfs.semanticscholar.org/ab73/472842dfb8e6807c0d193df7046a97c8c0b9.pdf
+
+Quote (Wagoner, "Sheet Springback", chapter 42, Fig. 42.1 caption):
+> U-channel springback benchmark of NUMISHEET '93 (Makinouchi et al. 1993). Each point on the plot represents a simulation result while the error bars represent the approximate scatter of the experimental results.
+
+URL: http://li.mit.edu/Stuff/RHW/Upload/50.pdf (the experimental averages appear only in the plot)
+
+| Item | Value | Units | Source |
+|---|---|---|---|
+| Blank (original) | 350 × 35 | mm | Kella (says 350 replaced by 320) |
+| Draw depth | 70 | mm | Kella (their model) |
+| Punch–die clearance | 0.2 | mm | Kella |
+| Measured θ1, θ2, ρ means (mild steel, HSS, Al) | not found | – | – |
+
+The full tool geometry (punch width, radii) appears only in Kella Fig. 2a, which is an image. Kella used
+5 mm and later 8 mm radii in their own tests.
+**Experimental θ1/θ2/ρ means and the official material data: not found / not readable.** The Abaqus
+example pages returned 410 and 403, and the NUMISHEET'93 proceedings are not online.
+
+---
+
+## E. Material data
+
+**Pure aluminium (Wikipedia Template:Infobox aluminium, wikitext)**
+
+Quote: `|density= 2.699 g/cm3 ... (at 20 °C)`, `|density gpcm3mp=2.375`, `|melting point K=933.47`, `|melting point C=660.32`, `|heat fusion=10.71`, `|heat capacity=24.20`, `|thermal conductivity=237`, `thermal expansion comment={{val|22.87|e=−6}}/K (at 20 °C)`, `|Young's modulus=70`
+
+URL: https://en.wikipedia.org/wiki/Template:Infobox_aluminium (read via `...&action=raw`)
+
+| Property | Value | Units |
+|---|---|---|
+| Density (20 °C) | 2699 | kg/m³ |
+| Density (liquid, at m.p.) | 2375 | kg/m³ |
+| Melting point | 933.47 (660.32 °C) | K |
+| Heat of fusion | 10.71 kJ/mol → 397 kJ/kg (my conversion, M = 26.98 g/mol) | |
+| Heat capacity | 24.20 J/(mol·K) → 897 J/(kg·K) (my conversion) | |
+| Thermal conductivity | 237 | W/(m·K) |
+| CTE (20 °C) | 22.87e-6 | 1/K |
+| Young's modulus | 70 | GPa |
+
+The A5 table also has a measured value for 99.95 % Al: L_C = 398 000 J/kg, which agrees.
+
+**A356 (Al-7Si-0.3Mg)**
+
+Quote (Roy and Maijer, arXiv 1507.06938, Table 1, from Hétu et al. 1998):
+> Cp (J kg-1 °C−1) A356 898.7 + 0.4270T ; kc (W m-1 °C−1) 7146 + 4.150T ; α (°C−1) 2.260 × 10−7 + (2.39 × 10−8) T ... A constant density, ρ, of 2670 kg m−3 was assumed as the density of A356
+
+URL: https://arxiv.org/pdf/1507.06938
+
+Caution: "7146 + 4.150T" W/m°C is physically impossible for an Al alloy, so the text layer or the
+original is probably mis-scaled. Do not use the k expression. The density of 2670 kg/m³ and the cp
+expression are usable.
+**A356 solidus, liquidus and latent heat:** not found in a readable open source. MakeItFrom returned 403,
+TotalMateria requires registration, the NIST materialsdata PDF returned 404, and the Scribd datasheets
+were not used.
+
+**316L stainless steel (NeT TG1 property set, arXiv 1809.07663, Table 1 and Table 2, sourced from Shan et al. and NeT)**
+
+Quote (20 °C row of Table 1): "Temperature [°C] Specific heat [kJ/kg/°C] Conductivity [W/m/°C] Thermal expansion [×10⁶ mm/mm/°C] Young's modulus [GPa] 20 0.492 14.12 14.56 195.6"; 1400 °C row: "1400 0.659 33.78 20.21 2.0"
+Quote (Table 2, 23 °C row, true stress [MPa] at true plastic strain 0%, 0.2%, 1%, 2%, 5%, 10%, 20%, 30%, 40%): "23 210 238 292 325 393 494 648 775 880"
+Constants: "density and Poisson's ratio are assumed to be constant values of 7966 kg m−3 and 0.294 [...] latent heat is taken as 260 kJ/kg", "melting temperature of 1400 °C"
+
+URL: https://arxiv.org/pdf/1809.07663
+
+| Property (316L, ~20 °C) | Value | Units |
+|---|---|---|
+| Density | 7966 | kg/m³ |
+| Specific heat | 492 | J/(kg·K) |
+| Thermal conductivity | 14.12 | W/(m·K) |
+| CTE (mean, as tabulated) | 14.56e-6 | 1/K |
+| Young's modulus | 195.6 | GPa |
+| Poisson's ratio | 0.294 | – |
+| True stress at 0 % / 0.2 % plastic strain (23 °C) | 210 / 238 | MPa |
+| Latent heat | 260 | kJ/kg |
+| Melting temperature (model) | 1400 | °C |
+
+The full Table 1 (20–1400 °C) is in the source. The rows of Table 2 above 23 °C parse ambiguously in the
+text layer, so they are not transcribed here.
+
+---
+
+## Not found / not readable
+
+- **A2 exact similarity solution for mould + solid shell (finite metal k, perfect contact).** I found only the mould-controlled limit (Flemings eq. via arXiv 1005.2706) and the AGH superheat form. BUET Lec B02 refused the connection, MIT OCW 3.044 Lec09 returned 404, and the MIT 2.008 slides have garbled equations.
+- **Wikipedia's superheat factor in B**, written [1 + (cΔT/L)²]. No open source confirms or refutes it against (1 + cΔT/L)².
+- **B2 analytical transient solutions (Eagar–Tsai 1983, Nguyen et al. 1999 double ellipsoid).** These are paywalled. I did not find an open copy of the equations.
+- **B3 NeT TG1 measured values** (peak σ_L, σ_T, distortion, thermocouple peaks, arc efficiency). IJPVP is paywalled. oro.open.ac.uk and core.ac.uk returned 403. The JRC record has the abstract only. ANSTO/MDPI (TG6) and KIT (TG-related turning) do not give TG1 numbers.
+- **C1 Phan et al. 2019 IMMI.** Not read. The ridge-1 deflections come from the NIST page. The values for ridges 2–11 are in a figure only.
+- **D1 Gardiner 1957 formula verbatim**, and linear-hardening M(κ). The MIT OCW 2.008 PDFs returned 404/HTML and the NYCU paper returned 404. Uzun and Korsunsky eq. 15 reduces to the same expression (my algebra, see D1).
+- **D2 NUMISHEET'93 experimental θ1/θ2/ρ means and the official material data.** The Abaqus example docs returned 410/403, Scribd was not used, and the proceedings are not online.
+- **E: A356 solidus, liquidus and latent heat** from a readable open source (MakeItFrom 403, NIST materialsdata 404). The A356 conductivity expression in arXiv 1507.06938 is evidently mis-scaled.

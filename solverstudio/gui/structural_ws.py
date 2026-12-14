@@ -33,8 +33,12 @@ TYPE_ICON = {"static": "load", "frequency": "graph", "buckling": "pressure", "th
              "thermal_stress": "load", "piezo": "settings", "dynamic": "graph", "creep": "graph", "harmonic": "graph",
              "shock": "graph", "vibroacoustic": "velocity", "fullwave": "settings"}
 
+TYPE_ICON["manufacturing"] = "graph"           # manufacturing (C5)
+
 
 def _load_types(st):
+    if st.type == "manufacturing":                 # manufacturing (C5): the thermal loads of the process
+        return dict(sm.THERMAL)
     if st.type == "thermal_stress":                 # coupled: mechanical, thermal and electrical loads in one menu
         return dict(sm.LOADS, **sm.THERMAL, voltage="Voltage (V) - Joule heating",
                     current="Current into the face (A) - Joule heating")
@@ -81,6 +85,8 @@ def coupling_text(ws) -> str:
 
 
 def _load_title(st):
+    if st.type == "manufacturing":
+        return "Thermal Loads"
     return {"thermal": "Thermal Loads", "electric": "Electrical Loads",
             "acoustic_harm": "Sound Sources", "thermal_stress": "Loads (mechanical, thermal, electrical)",
             "piezo": "Loads and Electrodes", "vibroacoustic": "Loads and Sound Sources"}.get(
@@ -2968,6 +2974,10 @@ class StructuralWorkspace(QMainWindow):
             act("Apply Material", "material", self.edit_material)
             act("Fluid", "velocity", lambda: self.show_panel(VibroPanel(self)))
             act("Plate", "material", lambda: self.show_panel(PlatePanel(self)))
+        elif self.study.type == "manufacturing":
+            from .mfg_gui import ProcessPanel
+            act("Apply Material", "material", self.edit_material)
+            act("Process", "graph", lambda: self.show_panel(ProcessPanel(self)))
         else:
             act("Apply Material", "material", self.edit_material)
         if self.study.type not in ("thermal", "acoustic", "acoustic_harm", "em_cavity", "electric"):
@@ -3067,6 +3077,11 @@ class StructuralWorkspace(QMainWindow):
             it = QTreeWidgetItem(root, [shock_summary(st)])
             it.setIcon(0, icon("graph"))
             it.setData(0, Qt.UserRole, ("shock", None))
+        if st.type == "manufacturing":
+            from . import mfg_gui
+            it = QTreeWidgetItem(root, [mfg_gui.summary(st)])
+            it.setIcon(0, icon("graph"))
+            it.setData(0, Qt.UserRole, ("mfg", None))
         if st.type == "vibroacoustic":
             from . import vibro_gui
             from ..modules.structural import vibroacoustic as _va
@@ -3238,6 +3253,9 @@ class StructuralWorkspace(QMainWindow):
         elif k == "vibro":
             from .vibro_gui import VibroPanel
             self.show_panel(VibroPanel(self))
+        elif k == "mfg":
+            from .mfg_gui import ProcessPanel
+            self.show_panel(ProcessPanel(self))
         elif k in ("plate", "plates"):
             from .vibro_gui import PlatePanel
             self.show_panel(PlatePanel(self, i))
@@ -3639,8 +3657,11 @@ class StructuralWorkspace(QMainWindow):
         if st.type == "vibroacoustic":
             from ..modules.structural import vibroacoustic as _va
             issues += _va.issues(st, self.tess)
-        if st.type not in ("thermal", "acoustic", "acoustic_harm", "em_cavity", "electric", "vibroacoustic") and \
-                not st.fixtures:
+        if st.type == "manufacturing":
+            from ..modules.manufacturing import process as _mfg
+            issues += _mfg.issues(st, self.tess)
+        if st.type not in ("thermal", "acoustic", "acoustic_harm", "em_cavity", "electric", "vibroacoustic",
+                           "manufacturing") and not st.fixtures:
             issues.append("Add at least one fixture.")
         if st.type == "contact":
             if not st.contact_pairs:
@@ -4298,6 +4319,10 @@ class StructResultsPanel(QWidget):
             self.field.addItem("Temperature [°C]", "temp")
             if ws.results and ws.results[0].liquid_frames is not None:
                 self.field.addItem("Liquid fraction (melting, latent heat included)", "liquid")
+            if st.type == "manufacturing" and ws.results and ws.results[0].mfg:
+                if ws.results[0].mfg.get("process") == "casting":
+                    self.field.addItem("Solidification time [s] (0 = mould / never molten)", "mfg_ts")
+                self.field.addItem("Peak temperature [°C]", "mfg_tp")
         f.addRow("Result", self.field)
         self.scale = QSlider(Qt.Horizontal)
         self.scale.setRange(0, 100)
@@ -4369,6 +4394,17 @@ class StructResultsPanel(QWidget):
             f.addRow(self.rs_table)
             self.solver.currentIndexChanged.connect(self._fill_modes)
             self._fill_modes()
+        self.mfg_lab, self.mfg_plots = None, []
+        if st.type == "manufacturing" and ws.results:
+            from . import mfg_gui
+            self.mfg_lab = QLabel(mfg_gui.text(ws))
+            self.mfg_lab.setWordWrap(True)
+            f.addRow(self.mfg_lab)
+            for title, unit, cv, logy, xl in mfg_gui.curves(ws):
+                pl_ = ResponsePlot(cv, marks=[], unit=unit, logy=logy, ylabel=unit, xlabel=xl)
+                f.addRow(QLabel(title + ":"))
+                f.addRow(pl_)
+                self.mfg_plots.append(pl_)
         self.va_lab, self.va_plots = None, []
         if st.type == "vibroacoustic" and ws.results:
             from . import vibro_gui
@@ -4947,6 +4983,14 @@ class StructResultsPanel(QWidget):
                 label, unit = (("von Mises after the creep", "MPa") if key == "creep_vm"
                                else ("Equivalent creep strain", "-"))
                 grid.point_data["Displacement"] = fr[-1] * (self.scale.value() / 100 * 0.08 * bb / umax)
+        elif key in ("mfg_ts", "mfg_tp"):
+            mm_ = r.mfg or {}
+            if key == "mfg_ts":
+                vals = np.nan_to_num(np.asarray(mm_.get("t_solid", np.zeros(len(P))), float), nan=0.0)
+                label, unit = "Solidification time (last to freeze = largest)", "s"
+            else:
+                vals = np.asarray(mm_.get("Tpeak", np.zeros(len(P))), float)
+                label, unit = "Peak temperature", "°C"
         elif key == "volt":
             vals = r.volt
             label, unit = "Electric potential", "V"

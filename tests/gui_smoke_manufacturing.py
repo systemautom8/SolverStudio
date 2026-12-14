@@ -1,0 +1,247 @@
+"""GUI smoke: manufacturing study (close-out C5) through the real structural workspace.
+
+G1 the study type is offered (New Study list, New Structural Study dialog); the toolbar has Process and Thermal Loads;
+   the Solvers panel lists scikit-fem and FEniCSx.
+G2 casting: an aluminium plate casting on a sand mould block (two bodies), Process panel: casting body ticked, pour /
+   mould temperature, mould material 'Silica sand mould' applied to the mould body, interface coefficient (the
+   interface is split), a probe; bad input refused (pour below mould, no casting body); convection under the mould;
+   run -> VERIFIED; the solidification-time and peak-temperature fields drawn for both solvers, the cooling curve,
+   the results text names the last point to freeze; tree line.
+G3 welding: a 316-type steel plate, a Goldak source along a straight path (Process panel), probes; bad path refused;
+   run -> VERIFIED with peak temperature and fusion zone width / depth in the table; thermal cycle graphs.
+G4 additive: a wall built in layers on a build plate (two bodies), Process panel; run -> VERIFIED.
+"""
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
+
+from solverstudio.gui import main as gm, structural_ws as sw, mfg_gui as mg  # noqa: E402
+from solverstudio.modules.structural import model as sm  # noqa: E402
+from solverstudio.core import materials  # noqa: E402
+
+OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_out", "gui_manufacturing")
+os.makedirs(OUT, exist_ok=True)
+
+
+def main():
+    QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
+    app = QApplication(sys.argv)
+    msgs = []
+    for fn in ("information", "warning", "critical"):
+        setattr(QMessageBox, fn, staticmethod(lambda *a, _fn=fn, **k: (msgs.append((_fn, str(a[2] if len(a) > 2 else a)[:400])),
+                                                                          QMessageBox.Ok)[1]))
+    w = gm.MainWindow()
+    w.resize(1500, 900)
+    w.show()
+    ok = True
+
+    def report(tag, good, txt):
+        nonlocal ok
+        ok &= bool(good)
+        print(f"{tag}: {txt}  {'PASS' if good else 'FAIL'}", flush=True)
+
+    def wait_tess(ws):
+        t0 = time.time()
+        while ws.tess is None and time.time() - t0 < 300:
+            app.processEvents()
+            time.sleep(0.05)
+        return ws.tess is not None
+
+    def run_wait(ws, tag):
+        n0 = len(msgs)
+        ws.run()
+        t1 = time.time()
+        while (ws.is_running() or ws.results_panel is None) and time.time() - t1 < 1500:
+            app.processEvents()
+            time.sleep(0.05)
+            if not ws.is_running() and ws.run_status in ("failed", "stopped"):
+                break
+        print(f"  {tag}: {time.time() - t1:.1f} s, status {ws.run_status}, messages {msgs[n0:]}", flush=True)
+        return ws.results_panel is not None
+
+    def every_field(rp):
+        n = 0
+        for s in range(rp.solver.count()):
+            rp.solver.setCurrentIndex(s)
+            for i in range(rp.field.count()):
+                rp.field.setCurrentIndex(i)
+                app.processEvents()
+                n += 1
+        return n
+
+    def refused(panel):
+        try:
+            panel.apply()
+            return False
+        except ValueError:
+            return True
+
+    def open_ws(st, geo, tag):
+        ws = sw.StructuralWorkspace(st, geo, os.path.join(OUT, tag))
+        ws._quiet = True
+        w._add(ws, st.name, "load")
+        wait_tess(ws)
+        return ws
+
+    # ---- G1
+    listed = any(k == "manufacturing" for _g, k, *_r in gm.CATALOG)
+    d = sw.NewStructDialog(w, "manufacturing")
+    in_dialog = d.type.findData("manufacturing") >= 0 and d.type.currentData() == "manufacturing"
+    d.deleteLater()
+    al = materials.get("Aluminum 6061-T6").to_dict()
+    st = sm.StructStudy(name="Casting", type="manufacturing", material=al, conductivity=167.0, cp=896.0)
+    st.mfg = {"process": "casting"}
+    st.t_end, st.n_steps = 90.0, 90
+    geo = {"kind": "parts", "path": "", "scale_to_mm": 1.0, "fragment": True, "dims": {"parts": [
+        {"kind": "box", "p0": [-20, -20, -12], "size": [40, 40, 12], "name": "Mould"},
+        {"kind": "box", "p0": [-12, -12, 0], "size": [24, 24, 6], "name": "Casting"}]}}
+    ws = open_ws(st, geo, "casting")
+    acts = [a.text() for tb in ws.findChildren(sw.QToolBar) for a in tb.actions()]
+    sp = sw.SolverPanel(ws)
+    ws.show_panel(sp)
+    app.processEvents()
+    solver_rows = sorted(sp.checks)
+    sp.apply()
+    ws.close_panel()
+    loads_btn = any(getattr(b, "text", lambda: "")() == "Thermal Loads" for b in ws.findChildren(sw.QToolButton))
+    report("G1 offered", listed and in_dialog and "Process" in acts and loads_btn and
+           solver_rows == ["FEniCSx", "scikit-fem"],
+           f"New Study list {listed}, dialog {in_dialog}, toolbar {acts}, Thermal Loads {loads_btn}, solvers "
+           f"{solver_rows}")
+
+    # ---- G2 casting
+    names = dict(zip(ws.tess.bodies, ws.tess.body_names))
+    cast_b = [b for b, n in names.items() if n == "Casting"]
+    p = mg.ProcessPanel(ws)
+    ws.show_panel(p)
+    app.processEvents()
+    p.proc.setCurrentIndex(p.proc.findData("casting"))
+    for i in range(p.cast.count()):
+        p.cast.item(i).setCheckState(Qt.Unchecked)
+    no_body = refused(p)
+    for i in range(p.cast.count()):
+        p.cast.item(i).setCheckState(Qt.Checked if p.cast.item(i).data(Qt.UserRole) in cast_b else Qt.Unchecked)
+    p.t_pour.setValue(10.0)
+    low_pour = refused(p)
+    p.t_pour.setValue(700.0)
+    p.t_mould.setValue(20.0)
+    p.mould.setCurrentIndex(p.mould.findData("Silica sand mould"))
+    p.ihtc.setValue(1000.0)
+    p.probes.setText("0, 0, 3")
+    p.t_end.setValue(90.0)
+    p.n_steps.setValue(90)
+    p.apply()
+    ws.close_panel()
+    mould_b = [b for b in names if b not in cast_b]
+    bottom = ws.tess.find_face([0, 0, -12])
+    st.loads.append(sm.Load("convection", [bottom], 20.0, value2=20.0, name="Convection"))
+    st.mesh_size = 4.0
+    ws._tree()
+    issues, sol = ws.preflight()
+    it = ws.tree.topLevelItem(0)
+    tree_txt = [it.child(i).text(0) for i in range(it.childCount())]
+    report("G2 panel", no_body and low_pour and st.mfg.get("cast_bodies") == cast_b and
+           st.body_materials.get(str(mould_b[0]), {}).get("name") == "Silica sand mould" and not issues and
+           sorted(sol) == ["FEniCSx", "scikit-fem"] and any(t.startswith("Casting:") for t in tree_txt),
+           f"no casting body refused {no_body}, pour below mould refused {low_pour}, mfg {st.mfg}, issues {issues}, "
+           f"solvers {sol}, tree {tree_txt}")
+    if run_wait(ws, "G2"):
+        status, names_, rows, worst = ws.verdict
+        keys = [k for k, _v, _s in rows]
+        rp = ws.results_panel
+        n_drawn = every_field(rp)
+        fields = [rp.field.itemData(i) for i in range(rp.field.count())]
+        good = (status == "verified" and "total solidification time (s)" in keys and "mfg_ts" in fields and
+                "mfg_tp" in fields and len(rp.mfg_plots) == 1 and "last to freeze" in rp.mfg_lab.text())
+        report("G2 run", good, f"verdict {status} ({worst * 100:.3f} %), outputs {keys}, fields drawn {n_drawn}, "
+                               f"graphs {len(rp.mfg_plots)}; {rp.mfg_lab.text()[:300]}")
+        w.grab().save(os.path.join(OUT, "g2_results.png"))
+    else:
+        report("G2 run", False, "no results")
+
+    # ---- G3 welding
+    ss = materials.get("AISI 316 Stainless, annealed").to_dict()
+    st3 = sm.StructStudy(name="Weld", type="manufacturing", material=ss, conductivity=float(ss.get("k_wmk") or 16.3),
+                         cp=float(ss.get("cp") or 500.0))
+    st3.mfg = {"process": "welding"}
+    geo3 = {"kind": "box", "path": "", "dims": {"x": 40, "y": 24, "z": 5}, "scale_to_mm": 1.0}
+    ws3 = open_ws(st3, geo3, "weld")
+    p3 = mg.ProcessPanel(ws3)
+    ws3.show_panel(p3)
+    p3.proc.setCurrentIndex(p3.proc.findData("welding"))
+    p3.path.setText("-15, 0, 5")
+    bad_path = refused(p3)
+    p3.path.setText("-15, 0, 5; 15, 0, 5")
+    p3.ddir.setText("0, 0, -1")
+    p3.power.setValue(1200.0)
+    p3.speed.setValue(5.0)
+    for k, v in (("a", 2.5), ("b", 2.5), ("cf", 2.5), ("cr", 5.0)):
+        p3.sz[k].setValue(v)
+    p3.ff.setValue(0.67)
+    p3.probes.setText("0, 4, 5; 0, 8, 5")
+    p3.t_end.setValue(8.0)
+    p3.n_steps.setValue(80)
+    p3.t_init.setValue(20.0)
+    p3.apply()
+    ws3.close_panel()
+    st3.loads.append(sm.Load("convection", [ws3.tess.find_face([0, 0, 0])], 10.0, value2=20.0, name="Convection"))
+    st3.mesh_size = 2.0
+    issues3, sol3 = ws3.preflight()
+    report("G3 panel", bad_path and st3.mfg.get("process") == "welding" and len(st3.mfg["path"]) == 2 and
+           not issues3, f"one-point path refused {bad_path}, issues {issues3}, solvers {sol3}")
+    if run_wait(ws3, "G3"):
+        status, names_, rows, worst = ws3.verdict
+        keys = [k for k, _v, _s in rows]
+        rp = ws3.results_panel
+        n_drawn = every_field(rp)
+        good = status == "verified" and "peak temperature (°C)" in keys and len(rp.mfg_plots) == 2
+        report("G3 run", good, f"verdict {status} ({worst * 100:.3f} %), outputs {keys}, fields drawn {n_drawn}; "
+                               f"{rp.mfg_lab.text()[:300]}")
+        w.grab().save(os.path.join(OUT, "g3_results.png"))
+    else:
+        report("G3 run", False, "no results")
+
+    # ---- G4 additive
+    st4 = sm.StructStudy(name="Build", type="manufacturing", material=ss, conductivity=float(ss.get("k_wmk") or 16.3),
+                         cp=float(ss.get("cp") or 500.0))
+    st4.mfg = {"process": "am"}
+    geo4 = {"kind": "parts", "path": "", "scale_to_mm": 1.0, "fragment": True, "dims": {"parts": [
+        {"kind": "box", "p0": [-15, -8, -6], "size": [30, 16, 6], "name": "Build plate"},
+        {"kind": "box", "p0": [-10, -2, 0], "size": [20, 4, 8], "name": "Wall"}]}}
+    ws4 = open_ws(st4, geo4, "am")
+    p4 = mg.ProcessPanel(ws4)
+    ws4.show_panel(p4)
+    p4.proc.setCurrentIndex(p4.proc.findData("am"))
+    p4.layer.setValue(2.0)
+    p4.layer_t.setValue(5.0)
+    p4.t_dep.setValue(1300.0)
+    p4.bdir.setText("0, 0, 1")
+    p4.probes.setText("0, 0, 1")
+    p4.t_end.setValue(30.0)
+    p4.n_steps.setValue(60)
+    p4.apply()
+    ws4.close_panel()
+    st4.loads.append(sm.Load("temperature", [ws4.tess.find_face([0, 0, -6])], 20.0, name="Plate bottom"))
+    st4.mesh_size = 2.0
+    issues4, sol4 = ws4.preflight()
+    report("G4 panel", st4.mfg.get("process") == "am" and st4.mfg.get("plate_bodies") and not issues4,
+           f"mfg {st4.mfg}, issues {issues4}, solvers {sol4}")
+    if run_wait(ws4, "G4"):
+        status, names_, rows, worst = ws4.verdict
+        rp = ws4.results_panel
+        n_drawn = every_field(rp)
+        report("G4 run", status == "verified", f"verdict {status} ({worst * 100:.3f} %), rows {len(rows)}, fields "
+                                                f"drawn {n_drawn}; {rp.mfg_lab.text()[:200]}")
+        w.grab().save(os.path.join(OUT, "g4_results.png"))
+    else:
+        report("G4 run", False, "no results")
+    print("ALL PASS" if ok else "SOME FAIL")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

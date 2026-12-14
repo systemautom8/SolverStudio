@@ -174,6 +174,10 @@ def available_for(study):
         # full-wave electromagnetics: its own pair (modules/fullwave: FEniCSx N1curl + Elmer VectorHelmholtz)
         from ..fullwave import fullwave
         return fullwave.available()
+    if study.type == "manufacturing":
+        # casting / welding / additive manufacturing: its own pair (modules/manufacturing: scikit-fem + FEniCSx)
+        from ..manufacturing import process as _mfg
+        return _mfg.available() if not _mfg.issues(study) else []
     from . import multiphysics
     if multiphysics.is_twoway(study):
         # two-way coupled electric + heat + structure: its own pair of solvers (structural/multiphysics.py); the
@@ -205,6 +209,9 @@ def _run(name, study, mesh, workdir, log=None):
     if study.type == "fullwave":
         from ..fullwave import fullwave
         return fullwave.run(name, study, mesh, workdir, log=log)
+    if study.type == "manufacturing":
+        from ..manufacturing import process as _mfg
+        return _mfg.run(name, study, mesh, workdir, log=log)
     mod = ADAPTERS[name][0]
     study = without_stale_ortho(study)
     if study.type == "fatigue":
@@ -367,6 +374,9 @@ TOL = {"dynamic": 0.02, "piezo": 0.01, "thermal_stress": 0.02, "contact": 0.03, 
 # Tighter limits for some outputs (name ending -> tolerance): the frequency of the peak is the natural frequency of the
 # dominant mode (shifted by zeta^2 at most), computed by each solver's own eigen solve - the Frequency study's 1 %.
 KEY_TOL = {"harmonic": {"(Hz)": 0.01}, "shock": {"(Hz)": 0.01, "(%)": 0.01}, "vibroacoustic": {"(Hz)": 0.01}}
+# manufacturing (C5): temperatures, solidification times, fusion zone size of two independent enthalpy solvers (and the
+# residual stress of two independent elastic-plastic solvers) - 3 % as the other derived transient results
+TOL["manufacturing"] = 0.03
 
 
 def key_tol(study_type, key):
