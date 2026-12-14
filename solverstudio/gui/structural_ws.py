@@ -31,7 +31,7 @@ TYPE_ICON = {"static": "load", "frequency": "graph", "buckling": "pressure", "th
              "nonlinear": "contact", "fatigue": "graph", "acoustic": "velocity", "em_cavity": "settings",
              "electric": "settings", "acoustic_harm": "velocity", "contact": "contact",
              "thermal_stress": "load", "piezo": "settings", "dynamic": "graph", "creep": "graph", "harmonic": "graph",
-             "shock": "graph"}
+             "shock": "graph", "vibroacoustic": "velocity"}
 
 
 def _load_types(st):
@@ -42,6 +42,9 @@ def _load_types(st):
         return {"force": "Force amplitude (total, N)", "pressure": "Pressure amplitude (MPa, into the face)"}
     if st.type == "piezo":
         return {"voltage": "Voltage on an electrode face (V)", "force": sm.LOADS["force"], "pressure": sm.LOADS["pressure"]}
+    if st.type == "vibroacoustic":                  # structure loads and sound sources, all as amplitudes
+        from .vibro_gui import LOADS as _VA_LOADS
+        return dict(_VA_LOADS)
     return {"thermal": sm.THERMAL, "electric": sm.ELECTRIC, "acoustic_harm": sm.ACOUSTIC_LOADS}.get(st.type, sm.LOADS)
 
 
@@ -80,7 +83,7 @@ def coupling_text(ws) -> str:
 def _load_title(st):
     return {"thermal": "Thermal Loads", "electric": "Electrical Loads",
             "acoustic_harm": "Sound Sources", "thermal_stress": "Loads (mechanical, thermal, electrical)",
-            "piezo": "Loads and Electrodes"}.get(
+            "piezo": "Loads and Electrodes", "vibroacoustic": "Loads and Sound Sources"}.get(
         st.type, "External Loads")
 
 
@@ -135,6 +138,15 @@ def _complete_material(m):
     return m
 
 
+def fixture_kinds(study_type):
+    """The fixture kinds a study type offers: acoustic studies the fluid's boundaries, vibro-acoustics both the
+    structure's supports and the fluid's boundaries, the others the structure's supports."""
+    if study_type == "vibroacoustic":
+        return tuple(sm.FIXTURES)
+    return {"acoustic": ("open",), "acoustic_harm": ("open", "absorbing")}.get(
+        study_type, tuple(k for k in sm.FIXTURES if k not in ("open", "absorbing", "radiation")))
+
+
 # ---------------------------------------------------------------------------- panels
 class FixturePanel(Panel):
     wants_faces = True
@@ -145,8 +157,7 @@ class FixturePanel(Panel):
         self.index = index
         f = self.group("Type")
         self.kind = QComboBox()
-        allowed = {"acoustic": ("open",), "acoustic_harm": ("open", "absorbing")}.get(
-            ws.study.type, tuple(k for k in sm.FIXTURES if k not in ("open", "absorbing")))
+        allowed = fixture_kinds(ws.study.type)
         for k, v in sm.FIXTURES.items():
             if k in allowed:
                 self.kind.addItem(icon("fixture"), v, k)
@@ -302,7 +313,12 @@ class SolverPanel(Panel):
         f = self.group(f"Solvers for {sm.STUDY_TYPES[st.type]}")
         self.checks = {}
         avail = solvers.available(st.type)
-        for name, (_, types, _) in solvers.ADAPTERS.items():
+        listed = [(n, t) for n, (_, t, _) in solvers.ADAPTERS.items()]
+        if st.type == "vibroacoustic":                 # its own pair (structural/vibroacoustic.py)
+            from ..modules.structural import vibroacoustic as _va
+            avail = _va.available()
+            listed = [(n, ("vibroacoustic",)) for n in _va.SOLVERS]
+        for name, types in listed:
             if st.type not in types:
                 continue
             c = QCheckBox(name + ("" if name in avail else "  (not installed)"))
@@ -2947,6 +2963,11 @@ class StructuralWorkspace(QMainWindow):
             act("Fluid", "velocity", lambda: self.show_panel(AcousticPanel(self)))
             act("Open Faces" if self.study.type == "acoustic" else "Open / Anechoic", "fixture",
                 lambda: self.show_panel(FixturePanel(self)))
+        elif self.study.type == "vibroacoustic":
+            from .vibro_gui import VibroPanel, PlatePanel
+            act("Apply Material", "material", self.edit_material)
+            act("Fluid", "velocity", lambda: self.show_panel(VibroPanel(self)))
+            act("Plate", "material", lambda: self.show_panel(PlatePanel(self)))
         else:
             act("Apply Material", "material", self.edit_material)
         if self.study.type not in ("thermal", "acoustic", "acoustic_harm", "em_cavity", "electric"):
@@ -3046,6 +3067,25 @@ class StructuralWorkspace(QMainWindow):
             it = QTreeWidgetItem(root, [shock_summary(st)])
             it.setIcon(0, icon("graph"))
             it.setData(0, Qt.UserRole, ("shock", None))
+        if st.type == "vibroacoustic":
+            from . import vibro_gui
+            from ..modules.structural import vibroacoustic as _va
+            it = QTreeWidgetItem(root, [vibro_gui.summary(st)])
+            it.setIcon(0, icon("velocity"))
+            it.setData(0, Qt.UserRole, ("vibro", None))
+            if self.tess is not None:
+                fl_ = _va.fluid_bodies(st, self.tess)
+                nm_ = dict(zip(self.tess.bodies, self.tess.body_names))
+                it.setToolTip(0, "Fluid bodies: " + (", ".join(nm_.get(b, str(b)) for b in fl_) or "none"))
+            pl = QTreeWidgetItem(root, ["Plates"])
+            pl.setIcon(0, icon("material"))
+            pl.setData(0, Qt.UserRole, ("plates", None))
+            for i_, p_ in enumerate(_va.settings(st)["plates"]):
+                c_ = QTreeWidgetItem(pl, [f"Plate {i_ + 1}: {float(p_.get('thickness', 0)):g} mm, "
+                                          f"{_va.EDGES.get(p_.get('edge', 'simply'), '?').split(' (')[0].lower()} "
+                                          f"({len(p_.get('faces', []))} faces)"])
+                c_.setIcon(0, icon("material"))
+                c_.setData(0, Qt.UserRole, ("plate", i_))
         if st.type == "creep":
             it = QTreeWidgetItem(root, [f"Creep: {st.creep_hours:g} h at {st.creep_T:g} °C, rate {st.creep_A:.3g} "
                                         f"q^{st.creep_n:g}" + (f" t^{st.creep_m:g}" if st.creep_m else "")])
@@ -3195,6 +3235,12 @@ class StructuralWorkspace(QMainWindow):
             self.show_panel(HarmonicPanel(self))
         elif k == "shock":
             self.show_panel(ShockPanel(self))
+        elif k == "vibro":
+            from .vibro_gui import VibroPanel
+            self.show_panel(VibroPanel(self))
+        elif k in ("plate", "plates"):
+            from .vibro_gui import PlatePanel
+            self.show_panel(PlatePanel(self, i))
         elif k == "contact":
             self.show_panel(ContactPanel(self, i))
         elif k == "crack":
@@ -3223,7 +3269,9 @@ class StructuralWorkspace(QMainWindow):
         d = item.data(0, Qt.UserRole) or (None, None)
         k, i = d
         faces = (self.study.fixtures[i].faces if k == "fixture" else
-                 self.study.loads[i].faces if k == "load" else [])
+                 self.study.loads[i].faces if k == "load" else
+                 ((self.study.vibro or {}).get("plates") or [{}] * (i + 1))[i].get("faces", [])
+                 if k == "plate" else [])
         self.viewer.set_selection(faces)
 
     def _tree_menu(self, pos):
@@ -3255,8 +3303,7 @@ class StructuralWorkspace(QMainWindow):
             if str(i) in st.body_materials:
                 m.addAction("Use the Study's Material", lambda: self.use_study_material(i))
         elif k == "fixtures":
-            allowed = {"acoustic": ("open",), "acoustic_harm": ("open", "absorbing")}.get(
-                st.type, tuple(x for x in sm.FIXTURES if x not in ("open", "absorbing")))
+            allowed = fixture_kinds(st.type)
             for kk in allowed:
                 m.addAction(icon("fixture"), sm.FIXTURES[kk], lambda _=False, kk=kk: self.add_fixture(kk))
         elif k == "fixture":
@@ -3271,6 +3318,11 @@ class StructuralWorkspace(QMainWindow):
         elif k == "contact":
             m.addAction(icon("contact"), "Edit Definition...", edit)
             m.addAction(icon("cancel"), "Delete", lambda: self._delete("contact", i))
+        elif k == "plates":
+            m.addAction(icon("material"), "Add Plate...", edit)
+        elif k == "plate":
+            m.addAction(icon("material"), "Edit Definition...", edit)
+            m.addAction(icon("cancel"), "Delete", lambda: self._delete("plate", i))
         elif k == "crack":
             m.addAction(icon("contact"), "Edit Definition...", edit)
             m.addAction(icon("cancel"), "Delete", lambda: self._delete("crack", None))
@@ -3301,6 +3353,10 @@ class StructuralWorkspace(QMainWindow):
             st.contact_pairs.pop(i)
         elif kind == "crack":
             st.crack = None
+        elif kind == "plate":
+            v_ = dict(st.vibro or {})
+            v_["plates"] = [p_ for j_, p_ in enumerate(v_.get("plates") or []) if j_ != i]
+            st.vibro = v_
         self.close_panel()
         self._changed()
 
@@ -3440,6 +3496,10 @@ class StructuralWorkspace(QMainWindow):
         st = self.study
         if st.type == "acoustic_harm" and st.f_end > 0 and st.sound_speed > 0:
             h = min(h, st.sound_speed / st.f_end * 1000.0 / 6.0)
+        if st.type == "vibroacoustic" and st.sound_speed > 0:
+            from ..modules.structural import vibroacoustic as _va
+            if len(_va.sweep(st)) and st.f_end > 0:
+                h = min(h, st.sound_speed / st.f_end * 1000.0 / 6.0)
         return h
 
     # ------------------------------------------------------------------ geometry
@@ -3469,7 +3529,16 @@ class StructuralWorkspace(QMainWindow):
         if self.tess is None or self.results_panel is not None:
             return
         t = self.tess
-        self.viewer.show_surface(t.nodes, t.tris, t.tri_face, reset=reset, face_body=getattr(t, "face_body", None))
+        tris_, tf_ = t.tris, t.tri_face
+        if self.study.type == "vibroacoustic":
+            # the outer face of a fluid sphere made around the model is not drawn: it would hide the model (its
+            # radiation condition is automatic, nothing to pick there)
+            from ..modules.structural import vibroacoustic as _va
+            hide = _va.enclose_faces(self.study, t)
+            if hide:
+                keep = ~np.isin(tf_, hide)
+                tris_, tf_ = tris_[keep], tf_[keep]
+        self.viewer.show_surface(t.nodes, tris_, tf_, reset=reset, face_body=getattr(t, "face_body", None))
         self.viewer.clear_glyphs()
         for fx in self.study.fixtures:
             self.viewer.add_fixture_glyph(t.nodes[t.face_nodes(fx.faces)])
@@ -3567,7 +3636,11 @@ class StructuralWorkspace(QMainWindow):
                 issues.append("The probe point is outside the part's bounding box (set it in Fluid).")
             if st.f_end < st.f_start:
                 issues.append("The end frequency is below the start frequency.")
-        if st.type not in ("thermal", "acoustic", "acoustic_harm", "em_cavity", "electric") and not st.fixtures:
+        if st.type == "vibroacoustic":
+            from ..modules.structural import vibroacoustic as _va
+            issues += _va.issues(st, self.tess)
+        if st.type not in ("thermal", "acoustic", "acoustic_harm", "em_cavity", "electric", "vibroacoustic") and \
+                not st.fixtures:
             issues.append("Add at least one fixture.")
         if st.type == "contact":
             if not st.contact_pairs:
@@ -4213,6 +4286,14 @@ class StructResultsPanel(QWidget):
             for i, fq in enumerate(r0.freqs or []):
                 spl = float(spl_db([r0.pprobe[i]], pref)[0]) if r0.pprobe is not None else float("nan")
                 self.field.addItem(f"|p| at {fq:g} Hz [Pa]  (probe {spl:.1f} dB re {pref * 1e6:g} µPa)", ("hp", i))
+        elif st.type == "vibroacoustic":
+            v0 = (ws.results[0].vibro or {}) if ws.results else {}
+            for i, fq in enumerate(v0.get("va_mf", [])):
+                self.field.addItem(f"Coupled mode {i + 1}: {fq:.5g} Hz - structure", ("va_mu", i))
+                self.field.addItem(f"Coupled mode {i + 1}: {fq:.5g} Hz - sound pressure", ("va_mp", i))
+            for i, fq in enumerate(v0.get("va_f", [])):
+                self.field.addItem(f"|p| at {fq:g} Hz [Pa]", ("va_p", i))
+                self.field.addItem(f"Displacement at {fq:g} Hz (in phase with the load) [mm]", ("va_u", i))
         else:
             self.field.addItem("Temperature [°C]", "temp")
             if ws.results and ws.results[0].liquid_frames is not None:
@@ -4288,6 +4369,18 @@ class StructResultsPanel(QWidget):
             f.addRow(self.rs_table)
             self.solver.currentIndexChanged.connect(self._fill_modes)
             self._fill_modes()
+        self.va_lab, self.va_plots = None, []
+        if st.type == "vibroacoustic" and ws.results:
+            from . import vibro_gui
+            self.va_lab = QLabel(vibro_gui.text(ws))
+            self.va_lab.setWordWrap(True)
+            f.addRow(self.va_lab)
+            marks = list((ws.results[0].vibro or {}).get("va_mf", []))
+            for title, unit, cv, logy, xl in vibro_gui.curves(ws):
+                pl_ = ResponsePlot(cv, marks=marks if xl == "Hz" else [], unit=unit, logy=logy, ylabel=unit, xlabel=xl)
+                f.addRow(QLabel(title + ":"))
+                f.addRow(pl_)
+                self.va_plots.append(pl_)
         self.kplot = None
         if st.type == "static" and st.crack and st.crack.get("model") != "full":
             cv = crack_front_curves(ws)
@@ -4754,6 +4847,37 @@ class StructResultsPanel(QWidget):
             umax = np.abs(u).max() or 1.0
             sc = 1.0 if (ws.study.type == "nonlinear" and ws.study.nlgeom) else self.scale.value() / 100 * 0.08 * bb / umax
             grid.point_data["Displacement"] = u * sc
+        elif isinstance(key, tuple) and key[0] in ("va_mu", "va_mp", "va_u", "va_p"):
+            # vibro-acoustics: coupled mode shapes (structure / pressure) and the sweep's fields (SI in the solvers)
+            vv = r.vibro or {}
+            i = key[1]
+            arr = {"va_mu": "va_mu", "va_mp": "va_mp", "va_u": "va_ufield", "va_p": "va_pfield"}[key[0]]
+            if arr not in vv or i >= len(vv[arr]):
+                vals = np.zeros(len(P))
+                label, unit = "not computed by this solver", ""
+            elif key[0] in ("va_mu", "va_u"):
+                # the structure only (a fluid around a radiating part would hide it); a plate-only model keeps the
+                # fluid volume, whose plate face carries the deflection
+                from ..modules.structural import vibroacoustic as _va
+                solid_ = ~np.isin(m.tet_body, _va.fluid_bodies(ws.study, m))
+                if solid_.any() and not getattr(m, "is_hex", False):
+                    ts_ = m.tets[solid_]
+                    grid = pv.UnstructuredGrid(np.hstack([np.full((len(ts_), 1), ts_.shape[1]), ts_]).ravel(),
+                                               np.full(len(ts_), 24 if m.quadratic else 10, np.uint8), P.copy())
+                md = np.asarray(vv[arr][i], float) * (1.0 if key[0] == "va_mu" else 1e3)
+                vals = np.linalg.norm(md, axis=1)
+                mx = float(np.abs(md).max()) or 1.0
+                grid.point_data["Displacement"] = md * (self.scale.value() / 100 * 0.08 * bb / mx)
+                if key[0] == "va_mu":
+                    label, unit = f"Coupled mode {i + 1}: {vv['va_mf'][i]:.5g} Hz - structure", "relative"
+                else:
+                    label, unit = f"Displacement at {vv['va_f'][i]:g} Hz", "mm"
+            elif key[0] == "va_mp":
+                vals = np.asarray(vv[arr][i], float)
+                label, unit = f"Coupled mode {i + 1}: {vv['va_mf'][i]:.5g} Hz - sound pressure", "relative"
+            else:
+                vals = np.asarray(vv[arr][i], float)
+                label, unit = f"Sound pressure amplitude at {vv['va_f'][i]:g} Hz", "Pa"
         elif isinstance(key, tuple) and key[1] >= len(r.freqs if r.freqs is not None else (r.factors if r.factors
                                                                                           is not None else [])):
             # the list of modes comes from the first solver: this one found fewer (found 2026-12-13: IndexError)

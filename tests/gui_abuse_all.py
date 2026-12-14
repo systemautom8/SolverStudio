@@ -50,7 +50,7 @@ STRUCT = {"static": "static", "frequency": "frequency", "dynamic": "dynamic", "h
           "buckling": "buckling", "thermal": "thermal", "nonlinear": "nonlinear", "fatigue": "fatigue",
           "creep": "creep", "composite": "static", "electric": "electric", "em_cavity": "em_cavity", "piezo": "piezo",
           "acoustic": "acoustic", "acoustic_harm": "acoustic_harm", "thermal_stress": "thermal_stress",
-          "prestress_frequency": "frequency"}
+          "prestress_frequency": "frequency", "vibroacoustic": "vibroacoustic"}
 EXTRA = ["thermal_stress", "prestress_frequency"]          # the coupled chains of the New Study dialog
 
 
@@ -592,6 +592,18 @@ def main():
             st.loads = [sm.Load("voltage", [bot], 0.0), sm.Load("voltage", [top], 10.0)]
         if typ == "acoustic":
             st.fixtures = [sm.Fixture("open", [top])]
+        if typ == "vibroacoustic":
+            st.sound_speed, st.fluid_density, st.n_modes = 343.0, 1.204, 2
+            if ws.geometry.get("enclose"):
+                # the abuse above made a fluid sphere around the box: the steel box radiates, pushed on its top face
+                st.vibro = {"enclose": True}
+                st.loads = [sm.Load("force", [top], 1.0, [0.0, 0.0, 1.0])]
+                st.f_start = st.f_end = 500.0
+                st.n_freq = 1
+                st.probe = [float(x) for x in t.face_centroid(top) + [0.0, 0.0, 5.0]]
+            else:                                   # the box as an air cavity closed by a steel plate on top (C9)
+                st.vibro = {"fluid_bodies": [int(b_) for b_ in t.bodies],
+                            "plates": [{"faces": [top], "thickness": 1.0, "edge": "simply", "refine": 1}]}
         if typ == "acoustic_harm":
             st.loads = [sm.Load("velocity", [bot], 0.001)]
             st.probe, st.f_start, st.f_end, st.n_freq = [0.0, 0.0, 20.0], 100.0, 2000.0, 4

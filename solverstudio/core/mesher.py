@@ -56,6 +56,10 @@ def _build(gmsh, geom: dict):
                 occ.addSphere(*q["c"], q["r"])
             elif q["kind"] == "cylinder":
                 occ.addCylinder(*q["p0"], *q["axis"], q["r"])
+            elif q["kind"] == "shell_sphere":          # hollow sphere: radius r_in to r_out (vibro-acoustics, C9)
+                s_ = occ.addSphere(*q["c"], q["r_out"])
+                h_ = occ.addSphere(*q["c"], q["r_in"])
+                occ.cut([(3, s_)], [(3, h_)])
             elif q["kind"] == "half_sphere":           # sphere cut flat at z = c_z (keeps the lower half)
                 s_ = occ.addSphere(*q["c"], q["r"])
                 b_ = occ.addBox(q["c"][0] - 2 * q["r"], q["c"][1] - 2 * q["r"], q["c"][2], 4 * q["r"], 4 * q["r"], 2 * q["r"])
@@ -601,6 +605,32 @@ def _reattach_to_tets(tris, tets, coords):
     return out
 
 
+ENCLOSE_NAME = "Fluid (around the model)"
+
+
+def _enclose(gmsh, vols, enc):
+    """Vibro-acoustics (C9): a sphere of fluid around the model, imprinted on it (one conformal mesh, the model's outer
+    faces become the wet interfaces). enc = {"radius": mm (0 = automatic: 1.5 x the half-diagonal of the model's
+    bounding box), "center": [x, y, z] (None = the bounding box centre)}. The fluid body is named ENCLOSE_NAME."""
+    occ = gmsh.model.occ
+    bb = np.array(gmsh.model.getBoundingBox(-1, -1), float)
+    c = np.asarray(enc.get("center") if enc.get("center") is not None else 0.5 * (bb[:3] + bb[3:]), float)
+    half = 0.5 * float(np.linalg.norm(bb[3:] - bb[:3]))
+    r = float(enc.get("radius") or 0.0) or 1.5 * half
+    far = float(np.max(np.linalg.norm(np.array([[bb[i], bb[j], bb[k]] for i in (0, 3) for j in (1, 4)
+                                                 for k in (2, 5)]) - c, axis=1)))
+    if r <= far * 1.001:
+        raise RuntimeError(f"The fluid sphere (radius {r:g} mm) must enclose the whole model (its farthest corner is "
+                           f"{far:.4g} mm from the centre).")
+    s = occ.addSphere(*c, r)
+    _out, omap = occ.fragment([(3, s)], [(3, v) for v in vols])
+    occ.synchronize()
+    inner = {t for m_ in omap[1:] for (_d, t) in m_}
+    fluid = [t for (_d, t) in omap[0] if t not in inner]
+    for t in fluid:
+        gmsh.model.setEntityName(3, t, ENCLOSE_NAME)
+
+
 def _child(job_path: str, out_path: str):
     import gmsh
     with open(job_path, encoding="utf-8") as fh:
@@ -614,6 +644,9 @@ def _child(job_path: str, out_path: str):
     vols = [t for (_, t) in gmsh.model.getEntities(3)]
     if not vols:
         raise RuntimeError("The geometry has no solid bodies (is the file a closed solid?)")
+    if job["geometry"].get("enclose") and job.get("mode", "mesh") in ("mesh", "mesh2", "tess"):
+        _enclose(gmsh, vols, job["geometry"]["enclose"])
+        vols = [t for (_, t) in gmsh.model.getEntities(3)]
     if job["geometry"].get("fragment") and len(vols) > 1:
         # assembly: imprint the bodies on each other. Touching faces become ONE shared face (an "interface"), the
         # mesh is conformal across it (= bonded), and SPLIT_OFFSET-tagged copies are made later for the

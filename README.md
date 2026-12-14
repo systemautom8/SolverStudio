@@ -1622,3 +1622,76 @@ solvers with every view, graph, CSV and report (49 s / 55 s, longest pause of th
 * Conjugate: laminar natural convection in a closed box with walls at the ambient temperature; no forced air, no
   radiation, orthotropic board only; OpenFOAM's heat split shown for information (Elmer gives no split).
 * The copper-coverage rule f k_Cu + (1 - f) k_dielectric is a modelling assumption (no readable source gave it).
+
+## Added 2026-12-13: vibro-acoustics - sound coupled to structure (close-out C9)
+
+New Study > Waves > **Vibro-acoustics: sound coupled to structure (cavities, plates, radiation)** - a study of the
+structural workspace (toolbar, tree, one panel at a time, results with the verdict banner and the value table per
+solver). Code: `solverstudio/modules/structural/vibroacoustic.py` (study, checks, job), `va_skfem.py` and
+`va_fenicsx.py` (the two solvers), `solverstudio/gui/vibro_gui.py` (panels, texts, graphs). Sources and derivations:
+`docs/research_vibroacoustics.md`.
+
+### What it models
+* **Fluid and structure in one conformal mesh**: bodies ticked as fluid (or named Fluid / Air / Water / Cavity) carry
+  the sound; the other bodies are elastic structure (each with its material); faces they share are coupled both ways.
+  **Plate**: a thin Kirchhoff bending plate on a flat outer face of the fluid (thickness, simply supported or clamped
+  edges, its own material, refinement 4^n of the face triangles).
+* **Interior**: a cavity bounded partly by flexible structure - coupled natural frequencies (closed cavity) and the
+  driven response. **Exterior**: Fluid > "Make a fluid sphere around the model" imprints a sphere of air / water around
+  the model; its outer face radiates (first-order spherical radiation condition, exact for an outgoing monopole) and is
+  hidden in the model view. Fluid faces otherwise: rigid, Open (p = 0), Anechoic (plane waves) or Open space.
+* **Loads**: force / pressure amplitudes on the structure (also on wet faces) or on a plate; sound sources = fluid
+  faces vibrating with a given normal velocity. Structural damping ratio (as the Harmonic study's).
+* **Outputs** (all compared between the solvers): coupled modes (Hz); per frequency the structure's displacement
+  amplitude at the response point, the sound pressure at the microphone (and its SPL re 20 / 1 uPa), the radiated
+  sound power (flux through the anechoic / open-space faces); the sound pressure on a directivity ring at the last
+  frequency (judged on the scale of the whole pattern, as K_II on K_I). Views: coupled mode shapes (structure /
+  pressure), |p| and the in-phase displacement at each frequency; graphs of |p|, SPL, displacement, power and the
+  directivity, every solver.
+* **Formulation** (stated): monolithic u-p, e^{iwt}: (K_s(1 + i eta) - w^2 M_s) u + C^T p = F,
+  (H + G - w^2 Q + i w B) p + w^2 C u = F_f, C = int q (u . n_s); coupled modes from the non-symmetric pencil by
+  shift-and-invert (the spurious zero-frequency uniform-pressure solution of a closed cavity skipped).
+* **Solvers**: scikit-fem (SolverStudio's own: solid and fluid sub-meshes, P2 on quadratic tetrahedra, coupling on the
+  solid's wet facets moved to the fluid through the shared nodes, Morley plates) and FEniCSx (DOLFINx 0.11 of the
+  Windows solver pack: one mesh with cell tags, the wet interface from the tags, interior-facet coupling, C0
+  interior-penalty P2 plates). SciPy SuperLU (scaled, symmetric mode) and ARPACK in both.
+
+### Benchmarks `tests/bench_vibroacoustics.py` (in run_all; each solver against the exact / published value)
+| Case | Output | scikit-fem | FEniCSx | Exact / published |
+|---|---|---|---|---|
+| V1 elastic bar (E 5 GPa, 1200 kg/m^3, 100 mm) + water column 200 mm, rigid end | coupled modes 1-4 (Hz) | 2954.317, 5429.98, 8037.03, 11056.4 | 2954.316, 5429.98, 8037.03, 11056.4 | 2954.316, 5429.97, 8036.98, 11056.03 (Z_s cot k_sL_s + Z_f cot k_fL_f = 0) |
+| V2 piston: 5 mm spring layer + 5 mm mass layer + 300 mm air column | modes 1-4 (Hz) | 197.283, 612.663, 1164.13, 1728.87 | 197.283, 612.671, 1164.10, 1728.87 | 197.283, 612.671, 1164.100, 1728.863 (layered exact); ideal piston s - m w^2 + rho c w cot kL = 0: 197.539, 612.808 |
+| V3 baffled piston a = 50 mm, air | R1 at ka 0.5 / 1 / 2 | 0.11989 / 0.42316 / 1.03208 | same to 6 digits | 0.11990 / 0.42328 / 1.03302 (Rayleigh, Aarts & Janssen 2003) |
+| | X1 at ka 0.5 / 1 / 2 | 0.39554 / 0.64405 / 0.52927 | same | 0.39691 / 0.64676 / 0.53486 (-0.35 / -0.42 / -1.05 %) |
+| | on-axis \|p\| at 150 mm (Pa) | 0.33440 / 0.67570 / 1.33066 | same | 0.33499 / 0.66943 / 1.33445 |
+| | power (W) | -0.007 / -0.027 / -0.091 % | same | 1/2 rho c pi a^2 R1 U^2 |
+| | directivity, 4 angles at 200 mm | worst 0.65 % of the pattern max | same | Rayleigh integral (quadrature) |
+| V4 pulsating sphere a = 100 mm, air, ka 0.5 / 1 / 2 | \|p\| at 200 mm, power, ring | worst 0.015 % | same | Rdzanek 2016 Eq. 8 free-field term |
+| V5 aluminium shell 80/100 mm, internal pressure, water, 2 / 5 / 10 kHz | shell \|u\|, \|p\| at 200 mm, power | worst 0.29 % (\|p\| at 10 kHz) | same | radial elastodynamics + outgoing wave (derived) |
+| V6 Liao et al. 2021: water cavity 0.29 x 0.35 x 0.14 m, 1.5 mm SS aluminium plate | coupled modes 1-8 (Hz) | 33.538 46.567 78.555 84.744 125.033 137.233 161.028 172.256 (max 0.05 %) | 33.557 46.600 78.638 84.837 125.217 137.445 161.323 172.571 (max 0.24 %) | 33.547 46.578 78.571 84.757 125.018 137.218 160.962 172.166 (their FEM 33.509 ... 171.570) |
+| V7 the V6 cavity in air, 1 Pa on the plate, 40 / 100 / 160 Hz | verdict | | | VERIFIED, largest difference 1.77 % (100 Hz, near a resonance) |
+`tests/bench_vibroacoustics.py` ALL PASS (V1-V7 each run alone, 4-61 s each). Every case's verdict VERIFIED.
+
+### GUI smoke `tests/gui_smoke_vibroacoustics.py` (in run_all) - ALL PASS
+G1 offered in New Study and the study dialog, toolbar Fluid / Plate, Solvers panel lists both; G2 plate cavity
+(Fluid panel: preset, body tick, modes, sweep, microphone; Plate panel: faces, thickness, edges, refinement; end <
+start, a plate without faces and a plate on a structure face refused) run VERIFIED, 28 fields drawn, 3 graphs; G3 a
+block in a fluid sphere made by the program (outer face hidden, radiating automatically), force on the block,
+directivity ring: run VERIFIED (0.12 %), radiated power and directivity in the table, 5 graphs.
+`tests/gui_abuse_all.py vibroacoustic`: 254 steps, 0 crashes, 0 pauses over 2 s (loading, ready, running, results,
+closed while running). `tests/gui_smoke_audit.py`, `tests/sanity_sources.py`, `tests/bench_acoustic_harm.py` still
+ALL PASS. The app (`python -m solverstudio`) starts with no error output.
+
+### Limits
+* Plates are flat (one plane per plate) and lie on a fluid face with nothing on their other side; curved shells are
+  modelled as solid bodies (thin shells then need a fine solid mesh). No point forces (a force is spread over faces).
+* Exterior radiation: first-order spherical condition on the outer sphere - exact for the monopole part, the rest
+  reflects by O(1/(kR)^2) (X1 of the piston within 1.05 % at kR = 10 with R = 250 mm). No PML, no boundary elements,
+  no far-field extrapolation (directivity on a ring inside the fluid).
+* Coupled modes only for closed cavities (no anechoic / open-space face: the problem is then non-self-adjoint and has
+  complex resonances); a sweep is always available.
+* Fluid is lossless, at rest, linear; structure linear elastic with one loss factor; no flow, no porous materials.
+* The two solvers use the same element order on the same mesh for fluid and solids, so without plates they agree to
+  ~1e-6: the agreement checks two independent assemblies, the exact answers check the discretisation.
+* Elmer (the plan's suggested second solver) was not used: FEniCSx gives the monolithic u-p with the same mesh and
+  plates on both sides; Elmer's coupled Helmholtz + elasticity was not set up (see the plan's C9 row).
