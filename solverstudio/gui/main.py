@@ -603,7 +603,9 @@ class MainWindow(QMainWindow):
     WORDS = {"verified": "VERIFIED", "disagree": "UNVERIFIED - solvers disagree",
              "single": "not cross-checked (one solver)", "unsupported": "not cross-checked (not supported)",
              "failed": "not cross-checked (second solver failed)", "error": "failed",
-             "noisy": "UNVERIFIED - too few rays to check", "stopped": "stopped"}
+             "noisy": "UNVERIFIED - too few rays to check", "stopped": "stopped",
+             "partial": "partly cross-checked (some results from one solver)",
+             "same_package": "consistent (two models of one package)", "standard": "the standard's model"}
 
     def _queue_issues_other(self, ws, kind):
         """Why a Flow / Impact / DEM / parametric / illumination study cannot run now ([] = ready). No pop-ups."""
