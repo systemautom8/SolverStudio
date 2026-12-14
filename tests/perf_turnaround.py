@@ -28,6 +28,19 @@ def main(types):
     from solverstudio.modules.structural import model as sm
     from solverstudio.core import materials
 
+    def _same(a, b, rtol=1e-9):
+        """Same verdict, solvers and outputs, and every value equal to round-off: a solver's threads add in another
+        order when several solvers share the cores (Kratos: 6e-12 relative, 2026-12-14), so not to the last digit."""
+        if a[0] != b[0] or a[1] != b[1] or len(a[2]) != len(b[2]):
+            return False
+        for (na, va), (nb, vb) in zip(a[2], b[2]):
+            if na != nb or len(va) != len(vb):
+                return False
+            for x, y in zip(va, vb):
+                if (x is None) != (y is None) or (x is not None and abs(x - y) > rtol * max(abs(x), abs(y), 1e-300)):
+                    return False
+        return True
+
     def pump(sec):
         t0 = time.time()
         while time.time() - t0 < sec:
@@ -72,13 +85,12 @@ def main(types):
                 ok = False
                 break
             status, names, rows, _w = ws.verdict
-            got[mode] = (dt, status, names, [(r[0], [round(float(v), 12) if v is not None else None for v in r[1]])
-                                             for r in rows])
+            got[mode] = (dt, status, names, [(r[0], [float(v) if v is not None else None for v in r[1]]) for r in rows])
             print(f"{stype:10s} {mode:13s} {dt:7.1f} s  {status}  {names}", flush=True)
             w.tabs.removeTab(w.tabs.indexOf(ws)) if hasattr(w, "tabs") else None
             pump(0.5)
         if len(got) == 2:
-            same = got["serial"][1:] == got["side by side"][1:]
+            same = _same(got["serial"][1:], got["side by side"][1:])
             sp = got["serial"][0] / max(got["side by side"][0], 1e-9)
             ok &= same
             table.append(dict(study=stype, serial_s=round(got["serial"][0], 1), side_by_side_s=round(got["side by side"][0], 1),

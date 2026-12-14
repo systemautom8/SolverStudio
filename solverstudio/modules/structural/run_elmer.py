@@ -26,6 +26,12 @@ TYPES = ("static", "frequency", "thermal")
 ITERATIVE_ABOVE = 60000          # unknowns above which static / thermal solves use the iterative solver (see _sif)
 
 
+def _n_eigen(st) -> int:
+    """Eigenvalues Elmer computes for a frequency study of n modes: n plus spares (see _sif)."""
+    n = max(int(st.n_modes), 1)
+    return n + max(4, n // 2)
+
+
 def find_elmer():
     """ElmerSolver.exe: the all-in-one package's copy first, then the usual install places."""
     roots = []
@@ -133,7 +139,10 @@ def _sif(st, mesh, groups, roles, n_bodies):
               '  Variable = -dofs 3 Displacement', '  Calculate Loads = True', '  Displace Mesh = False',
               f'  Calculate Stresses = {"False" if st.type == "frequency" else "True"}']
         if st.type == "frequency":
-            L += ['  Eigen Analysis = True', f'  Eigen System Values = {int(st.n_modes)}',
+            # a few more values than asked for: ARPACK asked for exactly n can miss the n-th mode and return the
+            # (n+1)-th (measured 2026-12-14, 20 x 10 x 100 mm cantilever: n = 6 gave 12876.8 Hz as mode 6, the other
+            # four solvers 12652.2; n = 10 found 12652.2 as the 6th) - the lowest n are kept (frequency_results)
+            L += ['  Eigen Analysis = True', f'  Eigen System Values = {_n_eigen(st)}',
                   '  Eigen System Select = Smallest Magnitude', '  Eigen System Convergence Tolerance = 1.0e-9',
                   '  Eigen System Max Iterations = 3000', '  Eigen System Shift = 0.0']
     n_unknowns = len(mesh.nodes) * (1 if thermal else 3)
@@ -346,22 +355,23 @@ def main(job_path):
             bnd.loads = [l_ for l_ in st.loads if l_.kind != "gravity"]
             res["reaction"] = np.where(held, ld, 0.0).sum(0) - _load_on_held(bnd, mesh, held, nf)
     elif st.type == "frequency":
-        lam = []
+        lam = {}
         for l in log.splitlines():
             m = re.match(r"\s*EigenSolve:\s+(\d+)\s*:\s*([-+0-9.Ee]+)", l)
             if m:
-                lam.append(float(m.group(2)))
-        lam = lam[:int(st.n_modes)]
+                lam[int(m.group(1))] = float(m.group(2))          # (the last solve's values if printed twice)
         if not lam:
             raise SystemExit("Elmer adapter: no eigenvalues in the log")
-        res["freqs"] = np.sqrt(np.maximum(lam, 0.0)) / (2 * np.pi)
+        keep = sorted(lam, key=lambda k: lam[k])[:int(st.n_modes)]  # the lowest n of the n + spare computed
+        vals = np.array([lam[k] for k in keep])
+        res["freqs"] = np.sqrt(np.maximum(vals, 0.0)) / (2 * np.pi)
         modes = []
-        for k in range(len(lam)):
-            m = field(f"displacement EigenMode{k + 1}")
+        for k in keep:
+            m = field(f"displacement EigenMode{k}")
             if m is None:
                 break
             modes.append(m / (np.abs(m).max() or 1))
-        if len(modes) == len(lam):
+        if len(modes) == len(keep):
             res["modes"] = np.array(modes)
     else:
         T = field("temperature")
