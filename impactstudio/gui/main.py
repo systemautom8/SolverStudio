@@ -637,9 +637,24 @@ class MainWindow(QMainWindow):
 
     def _rename(self):
         from PySide6.QtWidgets import QInputDialog
+        if self._busy():
+            return
         n, ok = QInputDialog.getText(self, "Rename study", "Name", text=self.study.name)
         if ok and n.strip():
+            old = self.workdir()
             self.study.name = n.strip()
+            new = self.workdir()
+            # the work folder is named after the study: take the mesh and results along (found 2026-12-13: they
+            # were left in the old folder - not found after reopening, the report written elsewhere)
+            if old != new and os.path.isdir(old) and not os.path.exists(new):
+                import shutil
+                try:
+                    shutil.move(old, new)
+                except OSError as e:
+                    self.log(f"The results stay in {old}: {e}")
+                else:
+                    if self.frames is not None:
+                        self._load_results(quiet=True)
             self._mark(results_stale=False)
 
     def _change_type(self):
@@ -679,7 +694,9 @@ class MainWindow(QMainWindow):
         self.viewer.set_selection([])
         if ok:
             stale_mesh = isinstance(p, panels.MeshPanel)
-            self._mark(mesh_stale=False if stale_mesh else False)
+            # (the new mesh arrives later from its worker: until then - or for good after a failed or stopped
+            # remesh - there is no mesh, never the old one under the new settings; found 2026-12-13)
+            self._mark(mesh_stale=stale_mesh)
         else:
             self.redraw()
 
@@ -1015,7 +1032,15 @@ class MainWindow(QMainWindow):
         if st.type == "drop":
             g = np.asarray(st.drop.gravity_dir, float)
             g /= np.linalg.norm(g) or 1
-            low = md.nodes[np.argmax(md.nodes @ g)]
+            P = md.nodes
+            try:                                       # the included bodies only, as the deck (2026-12-13)
+                from .. import deck
+                tags = deck.active_bodies(st, md)
+                faces = [int(f) for f, b in md.face_body if int(b) in tags]
+                P = md.nodes[np.unique(md.face_tris(faces).ravel())] if faces else md.nodes
+            except Exception:  # noqa: BLE001
+                pass
+            low = P[np.argmax(P @ g)]
             return low + g * (max(st.drop.gap_mm, 0.0) + 0.01), -g
         if st.floor.enabled:
             return np.asarray(st.floor.point, float), np.asarray(st.floor.normal, float)
@@ -1419,6 +1444,12 @@ class MainWindow(QMainWindow):
         lab, unit, src, *_ = results.PLOTS[k]
         i = rp.slider.value()
         g = self.frames.mesh(i)
+        s = float(getattr(self.viewer, "deform_scale", 1.0))
+        if s != 1.0 and "Displacement" in g.point_data:
+            # the click lies on the shape as drawn (deformation scaled): search that shape, not the true-scale one
+            # (found 2026-12-13: Automatic / x10 deformation probed another element)
+            g = g.copy()
+            g.points = np.asarray(g.points) + (s - 1.0) * np.asarray(g.point_data["Displacement"])
         if src == "cell":
             cid = g.find_closest_cell(xyz)
             ref = g.cell_data["ELEMENT_ID"][cid] if "ELEMENT_ID" in g.cell_data else None

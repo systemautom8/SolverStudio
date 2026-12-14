@@ -331,10 +331,23 @@ def goal_series(res: R.Results):
     labels = {f"bc{i}": b.name for i, b in enumerate(res.study.boundaries)}
     for d in sorted(glob.glob(os.path.join(res.workdir, "postProcessing", "*"))):
         name = os.path.basename(d)
-        rows = res._dat(name)
-        if not rows or name == "residuals":
-            continue
-        a = np.array([r[:2] if not name.startswith("forces") else [r[0], r[1] + r[4]] for r in rows if len(r) >= 2])
+        if name.startswith("forces"):
+            # the wall force X over the iterations: v2412 writes force.dat (Time, total(3), pressure(3), viscous(3)) and
+            # moment.dat side by side - read force.dat by name, its total; OpenFOAM 13's file has pressure(3) then
+            # viscous(3), summed (found 2026-12-13: the sorted last file, moment.dat, was plotted, with the pressure
+            # part counted twice)
+            esi = sorted(glob.glob(os.path.join(d, "*", "force.dat")))
+            if esi:
+                rows = [r for r in R._last_numbers(esi[-1]) if len(r) >= 10]
+                a = np.array([[r[0], r[1]] for r in rows])
+            else:
+                rows = res._dat(name)
+                a = np.array([[r[0], r[1] + r[4]] for r in rows if len(r) >= 7])
+        else:
+            rows = res._dat(name)
+            if not rows or name == "residuals":
+                continue
+            a = np.array([r[:2] for r in rows if len(r) >= 2])
         if len(a) < 2:
             continue
         final = a[-1, 1] if abs(a[-1, 1]) > 1e-30 else 1.0

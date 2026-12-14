@@ -29,6 +29,17 @@ BC_TYPES = {
     "outlet_supersonic": ("Supersonic outlet (gas)", "", "Compressible gas only. Nothing is imposed: correct "
                           "when the gas leaves faster than sound."),
 }
+
+
+def bc_info(kind, study=None):
+    """(label, unit, tip) of a boundary-condition type for this study: with compressible gas the outlet pressure is
+    absolute (found 2026-12-13: it was still labelled gauge, "0 = ambient")."""
+    lab, unit, tip = BC_TYPES[kind]
+    gas = getattr(getattr(study, "gas", None), "enabled", False)
+    if gas and kind == "outlet_pressure":
+        return lab, "Pa abs", "Absolute static pressure (compressible gas), e.g. 101325 Pa at sea level."
+    return lab, unit, tip
+
 GAS_ONLY = ("inlet_total", "outlet_supersonic")
 TURBULENCE = {"auto": "Automatic (from Reynolds number)", "laminar": "Laminar only",
               "turbulent": "Turbulent (model chosen below)"}

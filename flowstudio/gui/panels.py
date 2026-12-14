@@ -221,7 +221,7 @@ class BoundaryPanel(Panel):
 
     def _kind(self):
         k = self.kind.currentData()
-        lab, unit, tip = model.BC_TYPES[k]
+        lab, unit, tip = model.bc_info(k, self.main.study)
         self.tip.setText(f"<span style='color:#555'>{tip}</span>")
         self.vlab.setText(lab.split(" (")[0])
         self.value.setSuffix(" " + unit if unit else "")
@@ -299,20 +299,21 @@ class ExternalPanel(Panel):
 
     def apply(self):
         e = self.main.study.external
-        e.direction = list(self.dir.currentData())
-        e.lift_direction = list(self.lift.currentData())
-        if abs(sum(a * b for a, b in zip(e.direction, e.lift_direction))) > 0.5:
+        # checked before anything is stored (found 2026-12-13: a refused Apply had already changed the study)
+        d_, l_ = list(self.dir.currentData()), list(self.lift.currentData())
+        if abs(sum(a * b for a, b in zip(d_, l_))) > 0.5:
             raise ValueError("Lift direction must be perpendicular to the flow.")
-        e.speed, e.upstream, e.downstream, e.sides = (self.speed.value(), self.up.value(), self.down.value(),
-                                                      self.side.value())
-        e.ref_area_mm2 = self.area.value()
         if self.main.study.gas.enabled:
             from .. import gas as _gas
-            if e.speed < 1.1 * _gas.state(self.main.study)["a"]:
+            if self.speed.value() < 1.1 * _gas.state(self.main.study)["a"]:
                 raise ValueError("Compressible gas flow around a part is solved without friction, which only gives "
                                  "a meaningful drag above the speed of sound (wave drag): use Mach 1.1 or more. "
                                  "Below about Mach 0.3 switch Compressible gas off (Fluid) - the viscous "
                                  "incompressible solver is the right tool there.")
+        e.direction, e.lift_direction = d_, l_
+        e.speed, e.upstream, e.downstream, e.sides = (self.speed.value(), self.up.value(), self.down.value(),
+                                                      self.side.value())
+        e.ref_area_mm2 = self.area.value()
         return True
 
 

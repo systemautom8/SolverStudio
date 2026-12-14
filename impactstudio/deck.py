@@ -620,7 +620,9 @@ def write(study: Study, mesh: MeshData, workdir: str, job: str = "model"):
            "/ANIM/DT", _f(0) + _f(dt_anim),
            "/ANIM/VECT/DISP", "/ANIM/VECT/VEL", "/ANIM/VECT/ACC", "/ANIM/VECT/CONT",
            "/ANIM/ELEM/VONM", "/ANIM/ELEM/EPSP", "/ANIM/ELEM/ENER",
-           "/TFILE/4", _f(t_end / 1000.0),
+           # time-history interval: 1/1000 of the run, but at least 20 kHz - the CFC 1000 filter of the body
+           # acceleration needs >= 10 x 1000 Hz (found 2026-12-13: past ~240 ms the Butterworth filter blew up)
+           "/TFILE/4", _f(min(t_end / 1000.0, 0.05)),
            "/PRINT/-200", "/PARITH/ON"]
     if dt_min > 0:
         eng += ["/DT/NODA/CST/0", _f(0.9) + _f(0.9 * dt_min)]

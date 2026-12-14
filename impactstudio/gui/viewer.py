@@ -311,6 +311,7 @@ class Viewer(QtInteractor):
     def show_result(self, grid, values, src, label, unit, clim, deform_scale=1.0, show_edges=False,
                     undeformed=False, reset=False, cmap="jet"):
         grid = grid.copy()
+        self.deform_scale = float(deform_scale)       # (picking on the drawn shape maps back with it)
         if deform_scale != 1.0 and "Displacement" in grid.point_data:
             d = np.asarray(grid.point_data["Displacement"])
             grid.points = np.asarray(grid.points) + (deform_scale - 1.0) * d

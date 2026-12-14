@@ -483,9 +483,18 @@ class LoadPanel(Panel):
             mesh = self.main.mesh_for_picking()
             p = mesh.nodes
             n = np.zeros(3)
+            # the volume mesh's boundary triangles are oriented outward (from their tetrahedra): use them as they
+            # are. Only the preview tessellation needs the centre guess - wrong on concave faces such as a tube's
+            # bore (found 2026-12-13: a "normal" load there pointed toward the axis)
+            vol = getattr(self.main, "mesh", None)
+            if vol is not None and len(getattr(vol, "tets", [])):
+                mesh, p = vol, vol.nodes
             for fc in self.faces.faces:
                 tris = mesh.face_tris([fc])
                 nf = np.cross(p[tris[:, 1]] - p[tris[:, 0]], p[tris[:, 2]] - p[tris[:, 0]])
+                if mesh is vol:
+                    n += nf.sum(axis=0)
+                    continue
                 # orient each triangle away from its body's centre (the preview triangulation
                 # is not consistently oriented)
                 body = mesh.body_of_face(fc)
@@ -563,10 +572,18 @@ class DropPanel(Panel):
         if np.linalg.norm(g) < 1e-12:
             return None
         g = g / np.linalg.norm(g)
-        X = md.nodes[md.tets[:, :4]]
+        # the included bodies only, as deck.resolve_drop solves it (found 2026-12-13: every body was used)
+        from .. import deck
+        try:
+            sel = np.isin(md.tet_body, deck.active_bodies(self.main.study, md))
+        except Exception:  # noqa: BLE001 - no body included: nothing to measure
+            return None
+        T = md.tets[sel][:, :4]
+        X = md.nodes[T]
         vol = np.abs(np.einsum("ij,ij->i", X[:, 1] - X[:, 0], np.cross(X[:, 2] - X[:, 0], X[:, 3] - X[:, 0]))) / 6.0
         cen = (X.mean(axis=1) * vol[:, None]).sum(axis=0) / vol.sum()
-        lowest = md.nodes[np.argmax(md.nodes @ g)]
+        used = md.nodes[np.unique(T.ravel())]
+        lowest = used[np.argmax(used @ g)]
         return float((lowest - cen) @ g)
 
     def _upd(self):
@@ -592,16 +609,17 @@ class DropPanel(Panel):
 
     def apply(self):
         d = self.main.study.drop
+        # checked before anything is stored (found 2026-12-13: a refused Apply had already changed the study)
+        if np.linalg.norm(self.g.get()) < 1e-12:
+            raise ValueError("Gravity direction is zero.")
+        if not self.r_v.isChecked() and self.h_from.currentData() == "centroid":
+            dc = self._centroid_height()
+            if dc is not None and self.h.value() < dc:
+                raise ValueError(f"Drop height measured from the centroid must be at least the centroid's height above "
+                                 f"the lowest point ({dc:.4g} mm).")
         d.use_velocity = self.r_v.isChecked()
         d.height_mm, d.impact_velocity = self.h.value(), self.v.value()
         d.height_from = self.h_from.currentData()
-        if np.linalg.norm(self.g.get()) < 1e-12:
-            raise ValueError("Gravity direction is zero.")
-        if not d.use_velocity and d.height_from == "centroid":
-            dc = self._centroid_height()
-            if dc is not None and d.height_mm < dc:
-                raise ValueError(f"Drop height measured from the centroid must be at least the centroid's height above "
-                                 f"the lowest point ({dc:.4g} mm).")
         d.gravity_dir = self.g.get()
         d.friction = self.fric.value()
 
@@ -879,10 +897,11 @@ class MaterialDialog(QDialog):
             w.valueChanged.connect(self._edited)
         right.addWidget(g)
         right.addWidget(self.source_lab)
-        note = QLabel("<span style='color:#555'>Model: elastic-plastic Johnson-Cook "
-                      "(σy = A + B·εpⁿ), rate-independent. Elements whose plastic strain reaches the "
-                      "failure strain are deleted (erosion). Library values are nominal handbook data: "
-                      "use your supplier's certified values for design decisions.</span>")
+        note = QLabel("<span style='color:#555'>Model: elastic-plastic Johnson-Cook hardening "
+                      "(σy = A + B·εpⁿ); strain-rate and temperature terms only for the published Johnson-Cook "
+                      "sets (named above when used). With a failure strain, elements that fail are deleted "
+                      "(erosion). Library values are nominal handbook data: use your supplier's certified values "
+                      "for design decisions.</span>")
         note.setWordWrap(True)
         right.addWidget(note)
         bb = QDialogButtonBox(QDialogButtonBox.Apply | QDialogButtonBox.Close)
@@ -947,7 +966,10 @@ class MaterialDialog(QDialog):
     def _model_text(self):
         m = self.material()
         if m.yield_mpa <= 0:
-            self.model_lab.setText("<i>Linear elastic</i>")
+            from .. import jc as _jc                 # what the deck writes for it (deck._mat_cards)
+            bs = _jc.brittle_strength(m.name, m.to_dict())
+            self.model_lab.setText("<i>Linear elastic</i>" + (
+                f"<br><i>Brittle: breaks at {bs[0]:g} MPa principal stress (elements deleted)</i>" if bs else ""))
         else:
             from .. import deck as _deck
             full, fail = _deck.published_sets(m)

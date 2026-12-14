@@ -47,6 +47,10 @@ def cfc_filter(x, dt_s, cfc):
     x = np.asarray(x, float)
     if len(x) < 4:
         return x
+    if dt_s * cfc * 10.0 > 1.0:
+        # sampled below 10 x the channel class (SAE J211's rule): the recursive filter is not valid there and becomes
+        # unstable once wd dt / 2 passes pi / 2 - leave the series unfiltered (found 2026-12-13)
+        return x
     wd = 2 * np.pi * cfc * 2.0775
     wa = np.sin(wd * dt_s / 2) / np.cos(wd * dt_s / 2)
     den = 1 + np.sqrt(2) * wa + wa ** 2

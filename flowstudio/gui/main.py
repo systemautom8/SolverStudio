@@ -373,7 +373,7 @@ class MainWindow(QMainWindow):
         bcs = QTreeWidgetItem(root, ["Boundary Conditions"])
         bcs.setIcon(0, icon("inlet"))
         for i, b in enumerate(st.boundaries):
-            lab, unit, _ = model.BC_TYPES[b.kind]
+            lab, unit, _ = model.bc_info(b.kind, st)
             val = f" ({b.value:g} {unit})" if unit else ""
             it = QTreeWidgetItem(bcs, [f"{b.name}{val}"])
             it.setIcon(0, icon(BC_ICON[b.kind]))
@@ -472,19 +472,26 @@ class MainWindow(QMainWindow):
         self.viewer.clear_all()
         self.statusBar().showMessage("Loading geometry...")
         wd = os.path.join(self.workdir(), "geometry")
+        # a load of an earlier study that finishes late must not become this study's geometry (found 2026-12-13)
+        self._tess_gen = getattr(self, "_tess_gen", 0) + 1
+        gen = self._tess_gen
 
         def work():
             try:
                 t = pipeline.tessellate(st, wd)
-                self.bridge.tess.emit(t, "")
+                self.bridge.tess.emit((gen, t), "")
             except Exception as e:  # noqa: BLE001
-                self.bridge.tess.emit(None, str(e))
+                self.bridge.tess.emit((gen, None), str(e))
         self._after_tess = then
         threading.Thread(target=work, daemon=True).start()
 
-    def _tess_done(self, t, err):
+    def _tess_done(self, payload, err):
+        gen, t = payload
+        if gen != getattr(self, "_tess_gen", gen):
+            return                                    # an earlier study's geometry, late
         if t is None:
-            QMessageBox.warning(self, APP, f"Could not load the geometry:\n\n{_plain(err)}")
+            if getattr(self, "_queue_cb", None) is None:  # Run All: no pop-up (the run reports it)
+                QMessageBox.warning(self, APP, f"Could not load the geometry:\n\n{_plain(err)}")
             self.statusBar().showMessage("Geometry failed")
             return
         self.tess = t
@@ -950,7 +957,7 @@ class MainWindow(QMainWindow):
         goals = "".join(f"<tr><td>{html.escape(n)}</td><td style='text-align:right'>{v:.5g}</td><td>{u}</td></tr>"
                         for n, v, u in r.goal_table(self.plan))
         bcs = "".join(f"<tr><td>{html.escape(b.name)}</td><td>{model.BC_TYPES[b.kind][0]}</td>"
-                      f"<td>{b.value:g} {model.BC_TYPES[b.kind][1]}</td><td>{len(b.faces)}</td></tr>"
+                      f"<td>{b.value:g} {model.bc_info(b.kind, self.study)[1]}</td><td>{len(b.faces)}</td></tr>"
                       for b in st.boundaries)
         pl = self.plan or {}
         ext = ""
