@@ -51,6 +51,7 @@ HANG_LIMITS = {
     "liggghts": 60 * 60, "yade": 60 * 60, "dualsphysics": 60 * 60, "pysph": 60 * 60,
     "openmc": 90 * 60, "geant4": 90 * 60, "meep": 90 * 60, "openems": 90 * 60, "nec": 30 * 60,
     "mitsuba": 30 * 60,
+    "solver pack": 3 * 60 * 60,             # (downloads of up to 2 GB: little output, little processor time)
 }
 
 

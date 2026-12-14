@@ -19,17 +19,18 @@ SolverStudio.bat      or      .venv\Scripts\python -m solverstudio
    solvers.
 2. Windows SmartScreen may say *"Windows protected your PC"* (the file is not code-signed): click **More info ->
    Run anyway**.
-3. The first start unpacks the program to `%LOCALAPPDATA%\SolverStudio\pkg\` (about a minute; later starts are
+3. The first start unpacks the program to `%LOCALAPPDATA%\SolverStudio\pkg\` (a few minutes - 7 on a laptop with an SSD; later starts are
    instant). Then **File > New Study**.
 
 Needs: Windows 10 or 11 (64-bit), 8 GB RAM (16 GB or more for large meshes), about 5 GB free disk.
 
 Studies whose second solver is not in the single file (CalculiX, FEniCSx, OpenFOAM, LAMMPS, openEMS, Geant4, ...)
 show it as *not installed* and say so in their banner - nothing is ever shown VERIFIED without two solvers. The full
-set comes from the **Windows solver pack** (no administrator rights; each solver downloaded from its official
-source): in a source checkout (below) run `.venv\Scripts\python packaging\build_windows_pack.py <folder>` (7-Zip
-needed; several GB), then put that folder next to the .exe as `SolverStudio-WindowsPack`, or at
-`%LOCALAPPDATA%\SolverStudio\native`. **Help > Solvers and verification status** lists what each study has.
+set comes from the **Windows solver pack**: in the program, **Help > Install the Windows solver pack** (no
+administrator rights; each solver downloaded from its official source into `%LOCALAPPDATA%\SolverStudio\native`,
+about 5 GB; needs [7-Zip](https://www.7-zip.org/)). From a source checkout the same builder runs as
+`.venv\Scripts\python packaging\build_windows_pack.py <folder>`. **Help > Solvers and verification status** lists
+what each study has.
 
 ### From source
 ```

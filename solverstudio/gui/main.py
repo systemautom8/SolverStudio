@@ -11,7 +11,7 @@ from PySide6.QtGui import QFont, QAction
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QTabWidget, QWidget, QVBoxLayout, QLabel, QDialog, QGridLayout, QToolButton,
     QGroupBox, QHBoxLayout, QMessageBox, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
-    QPushButton, QProgressDialog,
+    QPushButton, QProgressDialog, QPlainTextEdit,
 )
 
 from .. import __version__
@@ -306,6 +306,8 @@ class MainWindow(QMainWindow):
         # through a lambda: 'triggered' hands its 'checked' flag (False) to a slot that takes an argument, which
         # solver_status would read as show=False - the menu item then built the dialog and never showed it
         h.addAction(QAction("Solvers and verification status", self, triggered=lambda: self.solver_status()))
+        h.addAction(QAction("Install the Windows solver pack (every solver, no WSL)...", self,
+                            triggered=lambda: self.windows_pack()))
         h.addAction(QAction("Install the solver pack (Linux solvers)...", self,
                             triggered=lambda: self.solver_pack(ask=True)))
         h.addAction(QAction("About", self, triggered=lambda: QMessageBox.about(
@@ -1173,6 +1175,109 @@ class MainWindow(QMainWindow):
         dlg.canceled.connect(job.requestInterruption)
         job.start()
         dlg.show()
+
+    def windows_pack(self, dest=None, dry_run=None, done=None):
+        """Help > Install the Windows solver pack: every solver that has a Windows build, downloaded from each
+        project's official source into %LOCALAPPDATA%\\SolverStudio\\native (no administrator, nothing installed
+        system-wide; core/packbuild.py). A log window with Stop (run control: Stop and the watchdog reach the builder
+        and everything it starts). dest / dry_run / done are for the tests (no questions when done is given)."""
+        from ..core import native, packbuild, runctl
+        from .runguard import RunGuard, stop_button
+        quiet = done is not None
+        dest = dest or os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "SolverStudio", "native")
+        if dry_run is None:
+            dry_run = os.environ.get("SOLVERSTUDIO_PACK_DRYRUN") == "1"
+        if getattr(self, "_wpack_guard", None) is not None:
+            if not quiet:
+                QMessageBox.information(self, APP, "The Windows solver pack is being installed already.")
+            return
+        if not quiet:
+            if native.root() and not dry_run:
+                if QMessageBox.question(self, APP, f"A Windows solver pack is installed already:\n{native.root()}\n\n"
+                                                   "Build it again (it is replaced when the new one is complete)?"
+                                        ) != QMessageBox.Yes:
+                    return
+            if not packbuild.find_7zip():
+                QMessageBox.warning(self, APP, packbuild.NO_7ZIP + ".")
+                return
+            if QMessageBox.question(
+                    self, APP, "Install the Windows solver pack?\n\nIt downloads CalculiX, FEniCSx, OpenFOAM, LAMMPS, "
+                               "openEMS, NEC-2, Geant4 and their data from each project's official source (about 5 GB "
+                               "of disk, 30-90 minutes depending on the connection) into\n" + dest + "\n\nNo "
+                               "administrator rights; nothing is installed system-wide. You can keep working "
+                               "meanwhile.") != QMessageBox.Yes:
+                return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Installing the Windows solver pack")
+        dlg.resize(760, 420)
+        v = QVBoxLayout(dlg)
+        v.addWidget(QLabel("Downloading and unpacking - the log shows each step. Stop ends it (a partly built pack "
+                           "is not used)."))
+        log_view = QPlainTextEdit()
+        log_view.setReadOnly(True)
+        v.addWidget(log_view, 1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        stop_button(row, lambda: getattr(self, "_wpack_guard", None))
+        v.addLayout(row)
+        g = self._wpack_guard = RunGuard(self, "Windows solver pack", "pack")
+        g.line.connect(log_view.appendPlainText)
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # (solverstudio's parent)
+        tmp = dest + ".new" if not dry_run else dest
+
+        def work(log):
+            import subprocess
+            with runctl.stage("solver pack"):
+                p = runctl.popen([sys.executable, "-u", "-m", "solverstudio.core.packbuild", tmp]
+                                 + (["--dry-run"] if dry_run else []),
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                                 cwd=root)
+                tail = []
+                for line in p.stdout:
+                    line = line.rstrip()
+                    if line:
+                        log(line)
+                        tail = (tail + [line])[-6:]
+                rc = p.wait()
+            if rc != 0:
+                raise RuntimeError("\n".join(tail) or f"the builder stopped (exit code {rc})")
+            if not dry_run:
+                import shutil
+                old = dest + ".old"
+                if os.path.isdir(old):
+                    shutil.rmtree(old, ignore_errors=True)
+                if os.path.isdir(dest):
+                    os.replace(dest, old)              # the new pack replaces the old one only when it is complete
+                os.replace(tmp, dest)
+                shutil.rmtree(old, ignore_errors=True)
+            return dest
+
+        def ended(payload, status, msg):
+            self._wpack_guard = None
+            try:
+                native.refresh()
+            except Exception:  # noqa: BLE001
+                pass
+            if quiet:
+                done(status, msg)
+            elif status == "done":
+                QMessageBox.information(self, APP, ("Dry run finished - nothing was downloaded." if dry_run else
+                                                    "The Windows solver pack is installed. Restart SolverStudio: "
+                                                    "every study type then runs its full set of solvers."))
+            elif status == "stopped":
+                self.statusBar().showMessage("Windows solver pack: stopped", 15000)
+            else:
+                QMessageBox.warning(self, APP, "The Windows solver pack was not installed.\n\n" + crash.plain(msg))
+            try:
+                dlg.accept()
+            except RuntimeError:
+                pass
+        g.ended.connect(ended)
+        g.start(work)
+        if not quiet:
+            dlg.show()
+        self._wpack_dlg = dlg
+        return dlg
 
     def solver_status(self, show=True):
         """Every solver and where it runs: built into the program, the Windows solver pack, WSL, or not installed
