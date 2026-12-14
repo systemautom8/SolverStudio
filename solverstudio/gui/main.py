@@ -251,7 +251,7 @@ class MainWindow(QMainWindow):
         a.setShortcut("Ctrl+N")
         a.triggered.connect(self.new_study)
         m.addAction(a)
-        m.addAction(QAction("Exit", self, triggered=self.close))
+        m.addAction(QAction("Exit", self, triggered=self.user_exit))
         s = self.menuBar().addMenu("&Study")
         a = QAction(icon("run"), "Run All Studies (one after another)", self)
         a.setShortcut("Ctrl+Shift+R")
@@ -884,6 +884,14 @@ class MainWindow(QMainWindow):
         if self.tabs.count() == 0:
             self._welcome()
 
+    def user_exit(self):
+        """File > Exit: the user's own close (asked about unsaved work, as the title bar's close button)."""
+        self._user_exit = True
+        try:
+            self.close()
+        finally:
+            self._user_exit = False
+
     def closeEvent(self, ev):
         if getattr(self, "_pack_thread", None) is not None:
             QMessageBox.information(self, APP, "The solver pack is being installed - wait until it has finished, "
@@ -895,7 +903,8 @@ class MainWindow(QMainWindow):
         # this session - they can be kept for the next start (the autosave stays and is offered back)
         keep = False
         plain = []
-        for i in range(self.tabs.count()):
+        asked = ev.spontaneous() or getattr(self, "_user_exit", False)   # the user's close (not a close() from code)
+        for i in range(self.tabs.count() if asked else 0):
             inner = getattr(self.tabs.widget(i), "inner", self.tabs.widget(i))
             if hasattr(inner, "_maybe_save"):
                 if not inner._maybe_save():
