@@ -1930,7 +1930,7 @@ The verdict compares every output of the two chains (3 %). Sources and derivatio
 | C3 | interface coefficient h 1000 W/m2K, 10 mm casting on a chill held at 20 degC | 19.829 s (+1.17 %, Biot 0.01); interface drop 975.2 K (-0.49 %) | 19.829 s; 975.2 K | superheat 1.742 s + rho L (V/A) / (h dT) = 19.599 s; drop Tm - T0 = 980 K |
 | C4 | Chvorinov: pure Al half-plate 6 mm in silica sand, pour 700 degC | 99.01 s (+0.75 %) | 99.01 s | B (V/A)^2 = 2.73 s/mm2 x 36 = 98.28 s (sanity band 10 %) |
 | C5 | published: Krajewski et al. 2014, pure Al plate 160 x 160 x 15.8 mm in green sand, 1/8 model in 40 mm of sand | diagnosis runs: 128.1 / 128.2 s at 12 / 9 mm elements (25 mm of sand), 124.2 s with 40 mm of sand; full bench run owed | full run owed | measured 186 s at the plate centre; their Nova Flow model 202.3 s at lambda 0.7; their formula (1) at the same data 126 s - see "C5 casting" below |
-| W1 | moving Goldak (Gaussian) source on a thick block, 5 points at 4 s | see W1 / W2 below | | exact transient (Gaussian heat kernel); its 0.05 mm limit = Rosenthal point source within 0.009 % |
+| W1 | moving Goldak (Gaussian) source on a thick block, 5 points at 4 s | within 1.18 % of the largest rise (Galerkin source, 2026-12-14; was 1.42 %) | re-run owed (was 1.05 %) | exact transient (Gaussian heat kernel); its 0.05 mm limit = Rosenthal point source within 0.009 % |
 | W2 | thin plate, source through the thickness | within 0.28 % (Galerkin source, 2026-12-14) | re-run owed (was 0.28 %) | exact; = Rosenthal line source within 0.008 % |
 | W3 | bead on a 316 plate, heat + residual stress through the study path | same temperatures: J2 vs CalculiX *PLASTIC within 0.001 % | full chains: re-run owed with the Galerkin source and the 0.7 mm path mesh (the 2026-12-14 04:02 run, before the fix: 'disagree' 8.5 %, peak 1833 / 1760 degC, fusion depth 1.27 / 1.16 mm) | cross-check (study verdict) |
 | W4 | mesh convergence at the moving source (W3 plate and source, 6 mm path), both solvers | peak 1706.5 / 1756.3 / 1756.3 degC, fusion depth 0.9955 / 1.0740 / 1.0567 mm, width 2.0894 / 2.0493 / 2.0507 mm at 1.0 / 0.7 / 0.5 mm elements | identical to 5 digits at every mesh | the two finest meshes within 1.6 % (converged band 2.5 %); with the old source loads the solvers differed by 5.6 / 3.2 / 1.7 % (peak) and 19 / 3 / 3.2 % (depth) |
@@ -1994,7 +1994,7 @@ said DISAGREE on the peak temperature (4695 / 3915 degC) - which led to the auto
 * `python tests/bench_manufacturing.py A3` - additive with residual stress (diagnosis run on a 3 mm mesh VERIFIED).
 * `python tests/bench_manufacturing.py C5` - the published plate (about 9,000 nodes, 200 steps).
 * `python tests/bench_manufacturing.py W1 W2 C1 C2 C3 C4 A1 M1 A2 A4` - the rest after the 2026-12-14 commits
-  (C2 C3 C4 scikit-fem, C2 C4 FEniCSx, W2 scikit-fem, M1 A2 A4 re-run and PASS).
+  (C2 C3 C4 scikit-fem, C2 C4 FEniCSx, W1 W2 W4 scikit-fem, M1 A2 A4 re-run and PASS; gui_smoke --panels ALL PASS).
 * `python tests/gui_smoke_manufacturing.py` - the full GUI runs (G2 - G4; G4 additive was 'disagree' 45 % before the
   element-birth fix, G3 welding 13.6 % before the source fix).
 
