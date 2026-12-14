@@ -67,8 +67,8 @@ def run(md, sets, p, workdir, log=None):
         log(txt[-1500:])
     if r.returncode != 0 or not os.path.exists(out):
         raise RuntimeError("FEniCSx (springback) failed:\n" + "\n".join(txt.strip().splitlines()[-15:]))
-    z = np.load(out)
-    res = {k: z[k] for k in z.files}
+    with np.load(out) as z:                     # (closed before the files are removed: Windows keeps them open)
+        res = {k: z[k] for k in z.files}
     for f in (npz, out):
         try:
             os.remove(f)
@@ -82,7 +82,6 @@ def run(md, sets, p, workdir, log=None):
 # ------------------------------------------------------------------------------- solver side (the pack's Python)
 def main(job_path):
     _setup()
-    import basix
     import basix.ufl
     import dolfinx
     import scipy.sparse as sps
@@ -99,7 +98,6 @@ def main(job_path):
     X = np.asarray(z["X"], float)
     tets = np.asarray(z["tets"], np.int64)
     side, mid, zsup, end = (np.asarray(z[k], np.int64) for k in ("side", "mid", "zsup", "end"))
-    master = int(z["master"][0])
     E, nu, sy, H = (float(job[k]) for k in ("E", "nu", "sy", "H"))
     the, L2, t, w = float(job["theta_e"]), float(job["L2"]), float(job["t"]), float(job["w"])
     n_inc, n_rel = int(job["inc"]), int(job["rel"])
@@ -133,8 +131,7 @@ def main(job_path):
         raise SystemExit("springback: a mesh node has no dof")
     nfull = 3 * nb
     bs, bz = blk_of_node[side], blk_of_node[zsup]
-    bm, be_ = blk_of_node[mid], blk_of_node[end]
-    bmaster = blk_of_node[master]
+    bm, be_ = blk_of_node[mid], blk_of_node[end]                 # (the middle plane's u_x: one unknown)
     end_side = np.isin(end, side)
     fixed = np.zeros(nfull, bool)
     fixed[3 * bs + 1] = True
@@ -142,8 +139,9 @@ def main(job_path):
     Zend = X[end, 2]
 
     def system(theta, mode):
-        """(T, g-function): u = T u_r + g. mode 'bend' (end plane at angle theta, middle plane tied to its master) or
-        'release' (end free, middle plane held)."""
+        """The constraint basis T (u = U_constrained + T u_reduced for every Newton update). mode 'bend': the end
+        nodes' in-plane components of the plane at angle theta, the middle plane's u_x as one unknown; 'release': the
+        end free, the middle plane held where it is."""
         special = fixed.copy()
         special[3 * bm] = True                                      # middle plane u_x (tied or held)
         if mode == "bend":

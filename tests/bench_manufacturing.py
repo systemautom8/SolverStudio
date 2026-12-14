@@ -733,6 +733,36 @@ def s0(_solvers):
             g = se.gardiner(c["t"], c["E"], c["nu"], c["sy"], c["R"])
             report("S0", abs(g / cf["ratio"] - 1) < 1e-12, f"Gardiner's 4x^3 - 3x + 1 = {g:.9f} equals the closed form's "
                    f"ratio {cf['ratio']:.9f}")
+    # the outputs' post-processing (springback.evaluate) on an exact uniform arc: loaded at R 25 mm, released at
+    # R / 0.8319, a given residual profile - bend radius, angle after release, R_i / R_f and the face stresses must come
+    # back (the only approximation: the mid line's length from its node-to-node chords, ~(h / R)^2 / 24)
+    from solverstudio.modules.manufacturing import springback as sbm
+    pp = dict(L=math.pi / 2 / 0.04, b=10.0, t=1.0, theta=math.pi / 2, theta_e=math.pi / 4, kappa0=0.04, nt=6)
+    md = sbm.strip_mesh(pp)
+    X = md["nodes"]
+
+    def arc(k0, R0):
+        phi = k0 * X[:, 0]
+        r = R0 - X[:, 2]
+        u = np.stack([r * np.sin(phi) - X[:, 0], np.zeros(len(X)), R0 - r * np.cos(phi) - X[:, 2]], 1)
+        return u, phi
+
+    def rotated(phi, prof):
+        sg = prof(X[:, 2])
+        S = np.zeros((len(X), 6))
+        S[:, 0], S[:, 2], S[:, 5] = np.cos(phi) ** 2 * sg, np.sin(phi) ** 2 * sg, np.sin(phi) * np.cos(phi) * sg
+        return S
+    kf = 0.04 * 0.8319
+    ul, phl = arc(0.04, 25.0)
+    uf, phf = arc(kf, 1.0 / kf)
+    o = sbm.evaluate(md, sbm.node_sets(md), pp, ul, uf, rotated(phf, lambda z: 80.0 * z / 0.5),
+                     rotated(phl, lambda z: -173.0 * np.sign(z)))
+    th_f = math.degrees(2 * kf * md["L2"])
+    good = (abs(o["R_i"] / 25.0 - 1) < 1e-5 and abs(o["theta_f"] - th_f) < 1e-9 and abs(o["ratio"] / 0.8319 - 1) < 1e-5
+            and abs(o["res_outer"] + 80.0) < 1e-9 and abs(o["res_inner"] - 80.0) < 1e-9)
+    report("S0", good, f"post-processing on an exact arc: bend radius {o['R_i']:.6f} (25), angle after release "
+           f"{o['theta_f']:.9f} ({th_f:.9f}), R_i/R_f {o['ratio']:.6f} (0.8319), face stresses {o['res_outer']:.9f} / "
+           f"{o['res_inner']:.9f} (-80 / 80) [bands 1e-5, 1e-9]")
     # elastic limit: bent below first yield (plane-strain fibre: sigma_1 = sy / sqrt(1 - nu + nu^2) when sigma_2 =
     # nu sigma_1) the moment is E' t^3 kappa / 12 and the strip springs back fully
     Ep = c["E"] / (1 - c["nu"] ** 2)
