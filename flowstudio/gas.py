@@ -53,6 +53,10 @@ def state(study) -> dict:
 # the layers on only 41 % of the plate and left 54 inverted cells (skewness ~1100) on the snapped thin slab, and the
 # run blew up after 8 steps. Wall-resolved supersonic layers need a different meshing route (e.g. extruded layers
 # on a clean surface mesh) - not done.
+# 2026-12-14 (B1): the solver set-up is benchmarked on a structured wall-resolved grid shared with SU2
+# (flowstudio/plate2d.py, tests/bench_gas_plate.py turbulent); rhoPimpleFoam was found to lack the viscous work
+# (see write_esi_case), so turbulent runs are on rhoCentralFoam again. The option stays off until users' CAD walls can
+# be meshed to y+ ~ 1 (snappyHexMesh's layers failed on the plate).
 TURBULENT_GAS = False
 
 
