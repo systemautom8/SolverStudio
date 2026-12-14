@@ -212,11 +212,14 @@ def _pybamm(p, model_name, pv=None, initial=None):
 
 
 def batt_dfn(p):
-    return _pybamm(p, "DFN")
+    # in a child process: PyBaMM's solver holds the interpreter lock for seconds (pybamm_run.py)
+    from . import pybamm_run
+    return pybamm_run.run(p, "DFN")
 
 
 def batt_spme(p):
-    return _pybamm(p, "SPMe")
+    from . import pybamm_run
+    return pybamm_run.run(p, "SPMe")
 
 
 # a reduced model of the same package (single particle with electrolyte): shown next to the two DFN solvers, never

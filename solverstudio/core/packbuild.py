@@ -478,7 +478,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     pack = os.path.abspath(a.pack)
     battmo_step = (f"Julia {JULIA_VERSION} (official portable archive) + BattMo.jl {BATTMO_VERSION} (General registry): "
-                   "the battery study's second solver, about 2 GB")
+                   "the battery study's second solver, about 2.5 GB")
     if a.only == "battmo":
         steps = [battmo_step]
     else:

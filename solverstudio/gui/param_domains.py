@@ -705,7 +705,7 @@ class BatterySpec(SystemsSpec):
                 ax.set_ylim(max(lo, -8 * tol), min(hi, 8 * tol))
                 ax.set_xlabel("discharged capacity [Ah]")
                 ax.set_ylabel("voltage difference [mV]")
-                ax.set_title("Voltage difference from PyBaMM DFN at the same discharged capacity")
+                ax.set_title("Difference from PyBaMM DFN (same capacity)")
             gs.append(Graph("Voltage difference between the solvers", plot_d,
                             lambda: [(f"{r['name']} - PyBaMM DFN", diff(r), ("Q [Ah]", "dV [mV]")) for r in others]))
         return gs

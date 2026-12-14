@@ -42,8 +42,9 @@ def check(tag, key, p, refs, allowed=("verified", "same_package")):
                     continue
                 g = abs(v - ref) / abs(ref) <= rt
                 good_all &= g
+        spread = '-' if sp is None else (f'{sp * 100:.3g} %' if k is not None else f'{sp:.3g} (tolerance {tol:g})')
         print(f"{tag} {lab}: {['-' if v is None else f'{v:.6g}' for v in vals]} ref "
-              f"{refs[k][0] if k in refs else '-'} spread {'-' if sp is None else f'{sp * 100:.3g} %'}")
+              f"{refs[k][0] if k in refs else '-'} spread {spread}")
     print(f"{tag} status {st}  {'PASS' if good_all else 'FAIL'}")
     ok &= good_all
 

@@ -263,7 +263,8 @@ def end_of_discharge(t, V, Q, v_cut, dt=None):
     if len(t) == 0:
         # only the state at rest came back: BattMo's nonlinear solver could not take the first step (found
         # 2026-12-14 at 5C with 80 cells per particle) - an error, never a result
-        raise RuntimeError("BattMo's nonlinear solver did not converge on the first time step - no result")
+        raise RuntimeError("BattMo's nonlinear solver did not converge on the first time step (the current step from "
+                           "rest is too large for it at this rate) - no result")
     if len(below) and below[0] == 0:
         # (the phrase is what domains.batt_battmo turns into the study's plain "already at the cut-off" reason)
         raise RuntimeError("no valid states: the cell reached the cut-off voltage in its first step")
@@ -278,7 +279,11 @@ def end_of_discharge(t, V, Q, v_cut, dt=None):
     step = t[-1] - t[-2]
     dtt = min((V[-1] - v_cut) * step / (V[-2] - V[-1]), dt or step)
     if V[-1] - v_cut > 0.05:
-        raise RuntimeError(f"BattMo stopped at {V[-1]:.4f} V, {1000 * (V[-1] - v_cut):.0f} mV above the cut-off")
+        # (seen at 3C: the electrolyte runs empty near the end and BattMo's Newton solver stops; more time-step cuts
+        # did not help - docs/research_battmo_b7.md section 10)
+        raise RuntimeError(f"BattMo's solver stopped at {V[-1]:.4f} V, {1000 * (V[-1] - v_cut):.0f} mV above the "
+                           f"cut-off, after {Q[-1]:.4g} Ah (at high rates the electrolyte runs empty and BattMo's "
+                           "Newton solver cannot go on) - no result")
     rate = (Q[-1] - Q[-2]) / step
     return t[-1] + dtt, Q[-1] + rate * dtt, "extended over the last step"
 
@@ -292,7 +297,7 @@ def series_of(case_out):
     V = np.asarray(case_out["V"], float)
     I = np.asarray(case_out["I"], float)
     Q = np.r_[0.0, np.cumsum(I[1:] * np.diff(t))] / 3600.0
-    if len(t) > 1 and t[0] == 0.0:
+    if len(t) and t[0] == 0.0:            # (also when it is the only state: then no step was taken at all)
         return t[1:], V[1:], I[1:], Q[1:]
     return t, V, I, Q
 
