@@ -1,0 +1,15 @@
+name = "SolverStudioBattMo"
+uuid = "86a7d184-b1f4-4a4d-b8b5-f74a9bf8a88d"
+version = "0.1.0"
+authors = ["SolverStudio"]
+
+[deps]
+BattMo = "6f0c0536-3c2c-4762-a987-c605a8a6f898"
+JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
+PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
+
+[compat]
+BattMo = "=0.2.10"
+JSON = "1"
+PrecompileTools = "1"
+julia = "1.10"

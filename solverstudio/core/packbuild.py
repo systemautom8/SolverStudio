@@ -8,6 +8,10 @@
                               of downloading them from CERN
     --openems-from <folder>   use this unpacked official openEMS Windows package instead of downloading it
     --no-openfoam             leave out ESI OpenFOAM v2412 for Windows (the Flow studies then need WSL)
+    --no-battmo               leave out Julia + BattMo.jl (the battery study then has PyBaMM only: not cross-checked)
+    --only battmo             add Julia + BattMo.jl to an existing pack (nothing else is touched; the manifest is
+                              rewritten from what the folder holds)
+    --battmo-from <folder>    take julia\\ and battmo\\ (with its package depot) from this pack instead of downloading
     --endf-from <folder>      make the ENDF/B-VIII.0 subset (radiation/endf_subset.py, 35 MB) from an unpacked
                               official OpenMC HDF5 library (https://openmc.org/data/; e.g. WSL's ~/nucdata copy - HDF5
                               cannot open \\\\wsl.localhost paths, so copy the folder to a Windows path first)
@@ -26,6 +30,11 @@ What goes in (every version and URL is quoted with its source in docs/research_n
   nucdata\\      (with --endf-from) the ENDF/B-VIII.0 subset of OpenMC's HDF5 library the radiation study reads, 35 MB
   openfoam\\     ESI OpenFOAM v2412 for Windows (official MinGW build; unpacked with 7-Zip, not installed; its
                 serial Pstream library selected - parallel runs would need Microsoft MPI and an administrator), 634 MB
+  julia\\        the official portable Julia for Windows (julialang-s3 archive, SHA-256 checked), unpacked
+  battmo\\       the Julia environment of the battery study's second solver: BattMo.jl from the General registry,
+                every package pinned by Manifest.toml (solverstudio/modules/systems/battmo), its package depot
+                (packages, artifacts, precompiled images - SolverStudio's driver compiled in) and a self-test
+                (docs/research_battmo_b7.md)
   manifest.json what the program reads (solverstudio/core/native.py)
 The pack is used in place: copy the folder next to SolverStudio-AllInOne.exe as "SolverStudio-WindowsPack", or to
 %LOCALAPPDATA%\\SolverStudio\\native. Downloads are deleted after unpacking.
@@ -77,6 +86,15 @@ OPENFOAM_URL = "https://dl.openfoam.com/source/v2412/OpenFOAM-v2412-windows-ming
 LAMMPS_URL = ("https://download.lammps.org/packages/windows/2026-09-30_update1/"
               "LAMMPS-Win10-x64-30Sep2026_update1.exe")
 LAMMPS_SHA256 = "730cb1abe8b397572ef0e3dc3cc3514523ad1aa34f8d858d20998a8bf0897c2b"
+# the official portable Julia (archive, not the installer) and its SHA-256, both from Julia's own release list
+# https://julialang-s3.julialang.org/bin/versions.json (docs/research_battmo_b7.md); BattMo.jl and every package it
+# needs come from the General registry at the versions pinned in solverstudio/modules/systems/battmo/Manifest.toml
+JULIA_VERSION = "1.13.5"
+JULIA_URL = "https://julialang-s3.julialang.org/bin/winnt/x64/1.13/julia-1.13.5-win64.zip"
+JULIA_SHA256 = "2025399ece080ccf36ed28d0a1efc2a16b1744349d295a278d7baf0583a1cccd"
+BATTMO_VERSION = "0.2.10"
+
+
 def find_7zip():
     """7-Zip's 7z.exe (OpenFOAM's and LAMMPS's Windows packages are archives only 7-Zip opens): the usual install
     folders (per machine or per user), then PATH. None when it is not installed."""
@@ -116,6 +134,14 @@ def download(url, dest):
 
 def md5(path):
     h = hashlib.md5()
+    with open(path, "rb") as fh:
+        for b in iter(lambda: fh.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def sha256(path):
+    h = hashlib.sha256()
     with open(path, "rb") as fh:
         for b in iter(lambda: fh.read(1 << 20), b""):
             h.update(b)
@@ -263,6 +289,92 @@ def get_lammps(pack):
     return dst
 
 
+def get_julia(pack, src=None):
+    """The official portable Julia for Windows, unpacked to <pack>\\julia (bin\\julia.exe); the archive's SHA-256 is
+    checked against Julia's release list. src: a pack whose julia\\ is copied instead of downloading."""
+    dst = os.path.join(pack, "julia")
+    if os.path.isfile(os.path.join(dst, "bin", "julia.exe")):
+        return dst
+    if src and os.path.isfile(os.path.join(src, "julia", "bin", "julia.exe")):
+        say("copy", os.path.join(src, "julia"))
+        shutil.copytree(os.path.join(src, "julia"), dst)
+        return dst
+    tmp = tempfile.mkdtemp(prefix="jl_", dir=pack)
+    try:
+        z = download(JULIA_URL, os.path.join(tmp, "julia.zip"))
+        if sha256(z) != JULIA_SHA256:
+            os.remove(z)
+            raise SystemExit("Julia archive: SHA-256 does not match Julia's release list (versions.json)")
+        say("unpack Julia", JULIA_VERSION)
+        with zipfile.ZipFile(z) as zf:
+            zf.extractall(tmp)
+        os.remove(z)
+        exe = glob.glob(os.path.join(tmp, "*", "bin", "julia.exe"))
+        if not exe:
+            raise SystemExit("julia.exe not found in the downloaded archive")
+        shutil.move(os.path.dirname(os.path.dirname(exe[0])), dst)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return dst
+
+
+def get_battmo(pack, src=None):
+    """BattMo.jl for the battery study (second solver): Julia, then the program's Julia project
+    (solverstudio/modules/systems/battmo: Project.toml, Manifest.toml, SolverStudio's driver package) in
+    <pack>\\battmo, its packages downloaded from the General registry into <pack>\\battmo\\depot (Pkg.instantiate,
+    exactly the pinned versions), precompiled (the driver's workload runs one short discharge so a study run finds the
+    simulator compiled) and a self-test discharge. src: a pack whose battmo\\ (with its depot) is copied first - the
+    steps then find everything in place. Precompiling needs ~1-3 GB of memory per task:
+    SOLVERSTUDIO_JULIA_PRECOMPILE_TASKS sets how many run at once (default 2)."""
+    from solverstudio.modules.systems import battmo_jl
+    jl = get_julia(pack, src)
+    home = os.path.join(pack, "battmo")
+    if src and os.path.isdir(os.path.join(src, "battmo", "depot")) and not os.path.isdir(os.path.join(home, "depot")):
+        say("copy", os.path.join(src, "battmo"))
+        shutil.copytree(os.path.join(src, "battmo"), home)
+    battmo_jl.copy_project(home)
+    exe = os.path.join(jl, "bin", "julia.exe")
+    tasks = os.environ.get("SOLVERSTUDIO_JULIA_PRECOMPILE_TASKS", "2")
+    base = [exe, f"--project={home}", "--startup-file=no", "--history-file=no", "--color=no"]
+    say("Julia packages: BattMo.jl", BATTMO_VERSION, "and its dependencies (General registry), then precompile")
+    subprocess.run(base + ["-e", "using Pkg; Pkg.instantiate(); Pkg.precompile(); Pkg.status()"], cwd=home,
+                   env=battmo_jl.julia_env(home, offline=False, precompile_tasks=tasks), check=True,
+                   creationflags=NOWIN)
+    say("BattMo self-test")
+    r = subprocess.run(base + [os.path.join(home, "battmo_run.jl"), "--selftest"], cwd=home,
+                       env=battmo_jl.julia_env(home), capture_output=True, text=True, errors="replace",
+                       creationflags=NOWIN)
+    out = (r.stdout or "") + (r.stderr or "")
+    say(out.strip())
+    if r.returncode != 0:
+        raise SystemExit("BattMo self-test failed: " + out.strip()[-600:])
+    with open(os.path.join(home, "selftest.txt"), "w", encoding="utf-8") as fh:
+        fh.write(out.strip() + "\n")
+    return home
+
+
+def _battmo_versions(pack):
+    """(BattMo version from the pack's Manifest.toml, Julia version from julia\\VERSION-like files) - '' if unknown."""
+    bv = ""
+    try:
+        import tomllib
+        with open(os.path.join(pack, "battmo", "Manifest.toml"), "rb") as fh:
+            man = tomllib.load(fh)
+        bv = str(man.get("deps", {}).get("BattMo", [{}])[0].get("version", ""))
+    except (OSError, ValueError, IndexError, KeyError, ImportError):
+        pass
+    jv = ""
+    for f in glob.glob(os.path.join(pack, "julia", "include", "julia", "julia_version.h")):
+        try:
+            with open(f, encoding="utf-8") as fh:
+                for line in fh:
+                    if "JULIA_VERSION_STRING" in line:
+                        jv = line.split('"')[1]
+        except (OSError, IndexError):
+            pass
+    return bv, jv
+
+
 def _conda_version(envd, pkg):
     for f in glob.glob(os.path.join(envd, "conda-meta", f"{pkg}-*.json")):
         with open(f, encoding="utf-8") as fh:
@@ -326,11 +438,20 @@ def write_manifest(pack):
     if of:
         comp["openfoam"] = {"version": "v2412", "path": os.path.relpath(of[0], pack).replace("\\", "/"),
                             "home": "openfoam", "source": OPENFOAM_URL}
+    # BattMo counts only when its self-test passed (selftest.txt is written after it)
+    if (os.path.isfile(os.path.join(pack, "julia", "bin", "julia.exe"))
+            and os.path.isfile(os.path.join(pack, "battmo", "selftest.txt"))):
+        bv, jv = _battmo_versions(pack)
+        comp["battmo"] = {"version": bv or BATTMO_VERSION, "julia": jv, "path": "julia/bin/julia.exe",
+                          "home": "battmo", "check": "battmo/selftest.txt",
+                          "source": JULIA_URL + " + BattMo.jl from the Julia General registry"}
     man = {"format": 1, "name": "SolverStudio Windows solver pack",
            "built": datetime.datetime.now().isoformat(timespec="seconds"), "builder": "packaging/build_windows_pack.py",
            "components": comp}
-    with open(os.path.join(pack, "manifest.json"), "w", encoding="utf-8") as fh:
+    tmp = os.path.join(pack, "manifest.json.new")
+    with open(tmp, "w", encoding="utf-8") as fh:      # replaced in one step: a program reading it never sees half
         json.dump(man, fh, indent=2)
+    os.replace(tmp, os.path.join(pack, "manifest.json"))
     say("manifest:", ", ".join(f"{k} {v.get('version', '')}" for k, v in comp.items()))
     return man
 
@@ -342,22 +463,40 @@ def main(argv=None):
     ap.add_argument("--openems-from")
     ap.add_argument("--openfoam", action="store_true", help="(accepted for old command lines; it is the default)")
     ap.add_argument("--no-openfoam", action="store_true")
+    ap.add_argument("--no-battmo", action="store_true")
+    ap.add_argument("--only", choices=["battmo"], help="only this step, into an existing pack")
+    ap.add_argument("--battmo-from")
     ap.add_argument("--endf-from")
     ap.add_argument("--manifest-only", action="store_true")
     ap.add_argument("--dry-run", action="store_true", help="list the steps and the tools found; download nothing")
     a = ap.parse_args(argv)
     pack = os.path.abspath(a.pack)
-    steps = ["conda-forge environment (micromamba): Python, FEniCSx, CalculiX, GCC, NumPy, SciPy",
-             "openEMS 0.37.0 (official Windows package)", "pip wheels: PyNEC, geant4_pybind, Kratos DEM, SPlisHSPlasH",
-             "Geant4 data sets (CERN, about 2 GB)", "LAMMPS (official Windows build)"]
-    if not a.no_openfoam:
-        steps.append("ESI OpenFOAM v2412 for Windows")
+    battmo_step = (f"Julia {JULIA_VERSION} (official portable archive) + BattMo.jl {BATTMO_VERSION} (General registry): "
+                   "the battery study's second solver, about 2 GB")
+    if a.only == "battmo":
+        steps = [battmo_step]
+    else:
+        steps = ["conda-forge environment (micromamba): Python, FEniCSx, CalculiX, GCC, NumPy, SciPy",
+                 "openEMS 0.37.0 (official Windows package)",
+                 "pip wheels: PyNEC, geant4_pybind, Kratos DEM, SPlisHSPlasH",
+                 "Geant4 data sets (CERN, about 2 GB)", "LAMMPS (official Windows build)"]
+        if not a.no_openfoam:
+            steps.append("ESI OpenFOAM v2412 for Windows")
+        if not a.no_battmo:
+            steps.append(battmo_step)
     if a.dry_run:
         print(f"pack folder: {pack}")
-        print(f"7-Zip: {find_7zip() or 'NOT FOUND - ' + NO_7ZIP}")
+        if a.only != "battmo":
+            print(f"7-Zip: {find_7zip() or 'NOT FOUND - ' + NO_7ZIP}")
         for k, st_ in enumerate(steps, 1):
             print(f"step {k}/{len(steps)}: {st_}")
         print("dry run: nothing downloaded")
+        return 0
+    if a.only == "battmo":
+        if not os.path.isdir(pack):
+            raise SystemExit(f"--only battmo adds BattMo to an existing pack; {pack} does not exist")
+        get_battmo(pack, a.battmo_from)
+        write_manifest(pack)
         return 0
     if not a.manifest_only and not find_7zip():
         raise SystemExit(NO_7ZIP)                  # checked before any download
@@ -370,6 +509,8 @@ def main(argv=None):
         get_lammps(pack)
         if not a.no_openfoam:
             get_openfoam(pack)
+        if not a.no_battmo:
+            get_battmo(pack, a.battmo_from)
         if a.endf_from:
             from solverstudio.modules.radiation import endf_subset
             endf_subset.main(a.endf_from, os.path.join(pack, "nucdata", "endfb-viii.0-hdf5"))

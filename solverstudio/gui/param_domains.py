@@ -593,7 +593,10 @@ class CombustionSpec(SystemsSpec):
 class BatterySpec(SystemsSpec):
     key, short, icon, study_name = "battery", "Battery", "settings", "Cell 1"
     names = {"batt_dfn": ("PyBaMM DFN", "Doyle-Fuller-Newman model (PyBaMM)"),
-             "batt_spme": ("PyBaMM SPMe", "Single-particle model with electrolyte (PyBaMM)")}
+             "batt_battmo": ("BattMo", "BattMo.jl (SINTEF): the same Doyle-Fuller-Newman (P2D) model in an independent "
+                                       "code, written in Julia - the second solver (Windows solver pack)"),
+             "batt_spme": ("PyBaMM SPMe", "Single-particle model with electrolyte (PyBaMM): a reduced model, shown "
+                                          "for reference only")}
     D_MM, H_MM = 21.0, 70.0          # 21700 format: 21 mm diameter, 70 mm long
 
     def __init__(self):
@@ -603,11 +606,24 @@ class BatterySpec(SystemsSpec):
             Group("cell", "Cell", "body", [], lambda p: "LG M50 21700, 5 Ah nominal (Chen 2020 parameters)",
                   toolbar=False,
                   note="The cell's parameters come from Chen et al. 2020 (PyBaMM set 'Chen2020', an LG M50 21700 "
-                       "cell). Both models compute through the electrode thickness (1-D); the 3-D view colours the "
-                       "whole cell by its state of charge - no variation along the cell is computed."),
+                       "cell). Two independent codes solve the same Doyle-Fuller-Newman model of it: PyBaMM and "
+                       "BattMo.jl (SINTEF), which is given PyBaMM's values and initial state; PyBaMM's simpler SPMe "
+                       "model is shown for reference. Both compute through the electrode thickness (1-D, 20 cells per "
+                       "electrode and separator, 10 per particle, as in Chen 2020); the 3-D view colours the whole "
+                       "cell by its state of charge - no variation along the cell is computed."),
             Group("discharge", "Discharge", "graph", ["SOC0", "C_rate", "V_cut"],
                   lambda p: f"from {p['SOC0']:g} % charge, {p['C_rate']:g} C until {p['V_cut']:g} V"),
         ]
+
+    def ready_text(self):
+        """BattMo needs the Windows solver pack: without it the study still runs, on PyBaMM alone, and its result is
+        marked not cross-checked (the results banner says why) - said here before the run too."""
+        from ..modules.systems import battmo_jl
+        txt = super().ready_text()
+        if not battmo_jl.available():
+            txt += (" BattMo, the second solver, is not installed (Help > Install the Windows solver pack adds Julia "
+                    "and BattMo.jl): the result will be PyBaMM's alone - not cross-checked.")
+        return txt
 
     def geometry(self, p, soc=None):
         r, H = self.D_MM / 2, self.H_MM
@@ -643,25 +659,56 @@ class BatterySpec(SystemsSpec):
                            frame_text=text, start=n - 1))
         return vs
 
+    @staticmethod
+    def _style(r):
+        """Full models solid, the reference-only model dashed."""
+        return dict(ls="--", lw=1.1, alpha=0.8) if "_advisory" in r else dict(ls="-", lw=1.6)
+
     def graphs(self, p, out):
         rr = [x for x in ok_results(out) if "_series" in x]
 
         def plot_q(ax, _k):
             for r in rr:
-                ax.plot(r["_series"]["Q_Ah"], r["_series"]["V"], label=r["name"])
+                ax.plot(r["_series"]["Q_Ah"], r["_series"]["V"], label=r["name"], **self._style(r))
             ax.set_xlabel("discharged capacity [Ah]")
             ax.set_ylabel("voltage [V]")
 
         def plot_t(ax, _k):
             for r in rr:
-                ax.plot(np.asarray(r["_series"]["t_h"]) * 60, r["_series"]["V"], label=r["name"])
+                ax.plot(np.asarray(r["_series"]["t_h"]) * 60, r["_series"]["V"], label=r["name"], **self._style(r))
             ax.set_xlabel("time [min]")
             ax.set_ylabel("voltage [V]")
-        return [Graph("Voltage vs discharged capacity", plot_q,
-                      lambda: [(r["name"], (r["_series"]["Q_Ah"], r["_series"]["V"]), ("Q [Ah]", "V [V]")) for r in rr]),
-                Graph("Voltage vs time", plot_t,
-                      lambda: [(r["name"], (np.asarray(r["_series"]["t_h"]) * 60, r["_series"]["V"]),
-                                ("t [min]", "V [V]")) for r in rr])]
+        gs = [Graph("Voltage vs discharged capacity", plot_q,
+                    lambda: [(r["name"], (r["_series"]["Q_Ah"], r["_series"]["V"]), ("Q [Ah]", "V [V]")) for r in rr]),
+              Graph("Voltage vs time", plot_t,
+                    lambda: [(r["name"], (np.asarray(r["_series"]["t_h"]) * 60, r["_series"]["V"]),
+                              ("t [min]", "V [V]")) for r in rr])]
+        ref = next((r for r in rr if r.get("_fn") == "batt_dfn"), None)
+        others = [r for r in rr if r is not ref]
+        if ref is not None and others:
+            def diff(r):
+                a, b = ref["_series"], r["_series"]
+                Qa, Va, Qb, Vb = (np.asarray(x, float) for x in (a["Q_Ah"], a["V"], b["Q_Ah"], b["V"]))
+                q = np.linspace(max(Qa[0], Qb[0]), min(Qa[-1], Qb[-1]), 1500)
+                return q, 1000.0 * (np.interp(q, Qb, Vb) - np.interp(q, Qa, Va))
+
+            def plot_d(ax, _k):
+                for r in others:
+                    q, d = diff(r)
+                    ax.plot(q, d, label=f"{r['name']} - PyBaMM DFN", **self._style(r))
+                q_end = D.BATT_CURVE_FRACTION * min(float(np.asarray(r["_series"]["Q_Ah"])[-1]) for r in [ref] + others)
+                ax.axvline(q_end, color="#555555", ls=":", lw=1, label=f"{round(100 * D.BATT_CURVE_FRACTION)} % of the "
+                                                                       "discharge (scored up to here)")
+                tol = D.BATT_CURVE_TOL_MV
+                ax.axhspan(-tol, tol, color="#1e7d32", alpha=0.08, label=f"tolerance ±{tol:g} mV")
+                lo, hi = ax.get_ylim()
+                ax.set_ylim(max(lo, -8 * tol), min(hi, 8 * tol))
+                ax.set_xlabel("discharged capacity [Ah]")
+                ax.set_ylabel("voltage difference [mV]")
+                ax.set_title("Voltage difference from PyBaMM DFN at the same discharged capacity")
+            gs.append(Graph("Voltage difference between the solvers", plot_d,
+                            lambda: [(f"{r['name']} - PyBaMM DFN", diff(r), ("Q [Ah]", "dV [mV]")) for r in others]))
+        return gs
 
 
 # ======================================================================= mechanisms (pendulum)

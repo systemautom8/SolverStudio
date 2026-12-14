@@ -9,6 +9,7 @@ A pack is a folder with a manifest.json (written by packaging/build_windows_pack
     openEMS\\       the official openEMS Windows package (openEMS.exe, CSXCAD.dll ...)
     geant4-data\\   the Geant4 data sets (G4NDL, G4EMLOW, ...)
     openfoam\\      ESI OpenFOAM for Windows (MinGW build), when the pack has it
+    julia\\, battmo\\  the official portable Julia and the BattMo.jl environment (battery study's second solver)
 
 Where a pack is looked for, first found wins (roots()): SOLVERSTUDIO_NATIVE_PACK; "SolverStudio-WindowsPack" next to
 the all-in-one exe (SOLVERSTUDIO_EXE_DIR) or next to this program; %LOCALAPPDATA%\\SolverStudio\\native.
@@ -46,6 +47,7 @@ LABELS = {
     "splishsplash": ("SPlisHSPlasH", "Free surface (SPH); with SolverStudio's own SPH the pair without WSL"),
     "openfoam": ("OpenFOAM (ESI, Windows)", "Flow"),
     "lammps": ("LAMMPS", "Granular (DEM)"),
+    "battmo": ("BattMo.jl (Julia)", "Batteries: second solver (P2D / Doyle-Fuller-Newman)"),
 }
 
 _CACHE: dict = {}

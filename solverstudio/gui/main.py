@@ -1202,8 +1202,9 @@ class MainWindow(QMainWindow):
                 return
             if QMessageBox.question(
                     self, APP, "Install the Windows solver pack?\n\nIt downloads CalculiX, FEniCSx, OpenFOAM, LAMMPS, "
-                               "openEMS, NEC-2, Geant4 and their data from each project's official source (about 5 GB "
-                               "of disk, 30-90 minutes depending on the connection) into\n" + dest + "\n\nNo "
+                               "openEMS, NEC-2, Geant4, Julia with BattMo.jl and their data from each project's "
+                               "official source (about 8 GB of disk, 40-120 minutes depending on the connection) "
+                               "into\n" + dest + "\n\nNo "
                                "administrator rights; nothing is installed system-wide. You can keep working "
                                "meanwhile.") != QMessageBox.Yes:
                 return
