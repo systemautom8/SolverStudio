@@ -335,7 +335,8 @@ def _cross_html(cross):
             "stopped": "NOT CROSS-CHECKED: the cross-check was stopped.",
             "failed": "NOT CROSS-CHECKED: " + msg}.get(status, "NOT CROSS-CHECKED: " + msg)
     tbl = "".join(f"<tr><td>{k}</td><td align=right>{a:.5g}</td><td align=right>{b:.5g}</td>"
-                  f"<td align=right>{sp * 100:.2g} % / {tol * 100:g} %</td></tr>" for k, a, b, sp, tol in rows)
+                  f"<td align=right>{sp * 100:.2g} % / {(f'{tol * 100:g} %' if tol is not None else 'shown')}</td></tr>"
+                  for k, a, b, sp, tol in rows)
     html = f"<b>{head}</b>" + (f"<table cellspacing=4><tr><th></th><th>OpenRadioss</th><th>Check</th>"
                                f"<th>diff / tol</th></tr>{tbl}</table>" if rows else "")
     return html, col

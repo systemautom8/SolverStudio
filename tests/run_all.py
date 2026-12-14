@@ -104,7 +104,6 @@ CASES = [
     ("GUI: electric + thermal conductivity", "tests/gui_smoke_electric.py", [], ROOT, 3600),
     ("GUI: acoustic response", "tests/gui_smoke_acoustic_harm.py", [], ROOT, 3600),
     ("GUI: DEM", "tests/gui_smoke_dem.py", [], ROOT, 3600),
-    ("GUI: impact cross-check", "tests/gui_smoke_impact_cross.py", [], ROOT, 3600),
     ("GUI: parametric studies - CAD window, property panels, section, run, results (all 10 types)",
      "tests/gui_smoke_param.py", [], ROOT, 6 * 3600),
     ("GUI: contact", "tests/gui_smoke_contact.py", [], ROOT, 3600),
@@ -220,6 +219,12 @@ CASES = [
      "tests/gui_smoke_illumination.py", [], ROOT, 3600),
     ("Impact prescribed velocity drives only the chosen direction (axis and oblique skew frame) on OpenRadioss",
      "tests/bench_impvel_dir.py", [], ROOT, 1800),
+    ("Impact cross-check B5: fixtures and loads (force / pressure on the deck's time curves, fixed bar on rollers vs the "
+     "exact 1-D wave), contact between two bars (exact momentum transfer), erosion (Johnson-Cook failure strain, test "
+     "and published Ti-6Al-4V sets) - OpenRadioss and the own explicit solver vs exact, cross-check VERIFIED",
+     "tests/bench_impact_b5.py", [], ROOT, 1800),
+    ("GUI: impact cross-check on the I3 drop, loads + fixtures, contact between bodies, erosion (needs "
+     "bench_impact_b5 first); brittle / nothing-acting refused", "tests/gui_smoke_impact_cross.py", [], ROOT, 1800),
     ("DEM particle-wall restitution and friction of their own: rebound, rolling and sliding on an incline, exact, "
      "on the program's DEM pair (LAMMPS + Kratos DEM without WSL, LIGGGHTS + Yade in WSL)",
      "tests/bench_dem_wall_friction.py", [], ROOT, 1800),

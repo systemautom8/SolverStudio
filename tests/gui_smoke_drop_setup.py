@@ -171,6 +171,35 @@ def main():
     check("D8 an impact study offers fixtures, loads, initial velocity / floor - and no drop set-up",
           w.study.type == "impact" and vis["Fixtures"] and vis["External Loads"] and vis["Initial Velocity / Floor"]
           and not vis["Drop Test Setup"], str(vis))
+    # ---- D9 (B5, 2026-12-14) such a study with a fixture and a load is cross-checked: the window's check starter
+    # accepts it (it used to say "fixtures and loads are not modelled by the cross-check solver")
+    from dataclasses import asdict
+    from solverstudio.modules.impact import explicit
+    st9 = w.study
+    f0 = w.tess.faces[0]
+    st9.fixtures.append(model.Fixture(kind="fixed", faces=[f0], name="D9 fixed"))
+    st9.loads.append(model.Load(kind="pressure", faces=[w.tess.faces[-1]], value=1.0, curve="ramp_hold",
+                                rise_ms=0.1, name="D9 pressure"))
+    ext = float(np.ptp(w.tess.nodes, axis=0).max())
+    m9 = mesher.run_mesher(asdict(st9.geometry), "mesh", ext / 6.0, 0.5, os.path.join(OUT, "d9_mesh"))
+    w.mesh = m9
+    try:
+        md = explicit._setup(st9, m9)
+        why = f"{int(md.fix.any(axis=1).sum())} fixed nodes, {len(md.pressures)} pressure load(s)"
+        good = md.fix.any() and len(md.pressures) == 1
+    except explicit.Unsupported as e:
+        why, good = f"refused: {e}", False
+    w._start_crosscheck(os.path.join(OUT, "d9_none"))       # no OpenRadioss result: the check must not say unsupported
+    pump(0.3)
+    started = w.cross is not None and w.cross[0] in ("running", "failed")
+    check("D9 an impact study with a fixture and a load goes to the cross-check (not refused)", good and started,
+          f"{why}; banner {w.cross[0] if w.cross else None}")
+    if w._run is None and w.cross and w.cross[0] == "running":
+        t0 = time.time()
+        while w.cross[0] == "running" and time.time() - t0 < 300:      # let the check's thread end (no result to read)
+            pump(0.5)
+    st9.fixtures.pop()
+    st9.loads.pop()
     w.dirty = False
     check("no warnings", not [m_ for m_ in msgs if m_[0] in ("warning", "critical")], str(msgs)[:300])
     check("no crashes", not crashes, str(crashes)[:300])

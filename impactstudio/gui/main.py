@@ -1307,8 +1307,8 @@ class MainWindow(QMainWindow):
         except Exception as e:  # noqa: BLE001
             self._set_cross(("failed", [], f"{type(e).__name__}: {e}"))
             return
-        self._set_cross(("running", [], "independent explicit solver (corotational tet4, J2) - this takes "
-                                        "a few minutes"))
+        self._set_cross(("running", [], "independent explicit solver (corotational tet4, J2, fixtures, loads, "
+                                        "contact between bodies, erosion) - this takes a few minutes"))
         bridge = getattr(self, "_cross_bridge", None)
         if bridge is None:
             from PySide6.QtCore import QObject, Signal
@@ -1328,21 +1328,9 @@ class MainWindow(QMainWindow):
             try:
                 # its own stop test each step: Stop ends the check at once (it never starts a process)
                 r = explicit.run(study, mesh, log=log, stop=(lambda: run.stopped) if run is not None else None)
-                tr, ir = crosscheck.radioss_history(wd)
-                w = crosscheck.common_window(r["t"], tr)
-                a = crosscheck.metrics_explicit(r, w)
-                b = crosscheck.metrics_radioss(wd, r["mass"], float(np.dot(r["v0"], r["normal"])), window_ms=w,
-                                               g_n=r.get("g_n", 0.0))
-                status, rows = crosscheck.compare(b, a)
-                info = r["info"]
-                if status == "unsupported" and not rows:
-                    info = "the body did not reach the floor within the run - nothing to compare"
-                # decided from what OpenRadioss did (found 2026-12-13: the first body's constant failure strain was
-                # compared with the check's plastic strain - wrong for published failure sets and brittle parts)
-                n_er = crosscheck.radioss_eroded(wd)
-                if n_er:
-                    status, info = "unsupported", (f"OpenRadioss deleted {n_er} eroded element(s); the check solver "
-                                                   "keeps every element")
+                # floor rows, and for fixtures / loads / several bodies / erosion the momentum, energy, displacement,
+                # plastic strain and erosion rows (B5, 2026-12-14; erosion is now modelled by the check too)
+                status, rows, info = crosscheck.evaluate(r, wd)
                 bridge.done.emit((status, rows, info))
             except Exception as e:  # noqa: BLE001
                 if run is not None and run.stopped:
