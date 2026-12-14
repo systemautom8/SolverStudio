@@ -30,6 +30,7 @@ STUDY_TYPES = {
     "vibroacoustic": "Vibro-acoustics (sound coupled to structure: coupled modes, frequency sweep, radiation)",
     "fullwave": "Full-wave electromagnetics (S-parameters, resonances, far field, RCS)",
     "composite_damage": "Composite damage (progressive ply failure: first-ply and ultimate load)",
+    "manufacturing": "Manufacturing (casting solidification, welding, additive manufacturing)",
 }
 ELECTRIC = {"voltage": "Voltage (V)", "current": "Current into the face (A) / charge (C, electrostatics)"}
 EPS0 = 8.8541878128e-12
@@ -223,6 +224,8 @@ class StructStudy:
     # puck, "control" load | disp | coupon, "x_max", "steps", "lc" mm, fracture energies "Gft" "Gfc" "Gmt" "Gmc"
     # N/mm, Hashin "alpha" "ST", Puck "p_pl_t" "p_pl_c", coupon "N" [Nx, Ny, Nxy] N/mm, "coupon_ctrl"}
     damage: dict = field(default_factory=dict)
+    # manufacturing (modules/manufacturing/process.py DEFAULTS): process, casting / welding / additive settings
+    mfg: dict = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------- common result
@@ -268,6 +271,9 @@ class StructResult:
     # full-wave study (modules/fullwave/fullwave.evaluate): S-parameters, resonances and Q, far field, RCS, fields
     fw: dict | None = None
     cdamage: dict | None = None           # composite damage: load-displacement curve, first-ply / ultimate, damage
+    # manufacturing study (modules/manufacturing/process.run): solidification times, peak temperatures, cooling
+    # curves, fusion zone, residual stress / distortion stage
+    mfg: dict | None = None
     notes: list = field(default_factory=list)
     seconds: float = 0.0
 
@@ -371,6 +377,9 @@ def key_outputs(study: StructStudy, r: StructResult) -> dict:
     if study.type == "fullwave":
         from ..fullwave import fullwave as _fw
         return _fw.key_outputs(study, r)
+    if study.type == "manufacturing":
+        from ..manufacturing import process as _mfg
+        return _mfg.key_outputs(study, r)
     if study.type == "creep" and r.disp is not None:
         out["max displacement at the end (mm)"] = float(np.linalg.norm(r.disp, axis=1).max())
         if r.vm is not None:
@@ -555,6 +564,7 @@ def body_material(study, body):
 # benchmarks: tests/bench_multimaterial.py)
 BODY_MATERIAL_TYPES = ("static", "fatigue", "frequency", "buckling", "thermal", "dynamic", "thermal_stress", "contact",
                        "vibroacoustic")
+BODY_MATERIAL_TYPES = BODY_MATERIAL_TYPES + ("manufacturing",)       # casting + mould, plate + part (C5)
 
 
 def has_body_materials(study):
@@ -688,6 +698,9 @@ def effective_study(study, geometry):
     the mesh; contact interfaces become contact pairs and a static study is then solved by the contact solvers."""
     import copy
     from ...core.mesher import SPLIT_OFFSET
+    if study.type == "manufacturing":         # casting-mould interfaces split when an interface coefficient is given
+        from ..manufacturing import process as _mfg
+        return _mfg.effective(study, geometry)
     split = [int(c["face"]) for c in study.connections if c.get("type") != "bonded"]
     if not study.connections:
         return study, geometry

@@ -183,6 +183,12 @@ CASES = [
      "tests/bench_stefan.py", [], ROOT, 3600),
     ("GUI: melting - Transient panel option, run VERIFIED, liquid fraction plot, Actual view of the computed liquid, "
      "refusals", "tests/gui_smoke_melting.py", [], ROOT, 2400),
+    ("Manufacturing (C5): casting (two-phase Neumann, mould three-region, interface coefficient, Chvorinov), welding "
+     "(moving Goldak source vs exact kernel / Rosenthal, bead-on-plate residual stress), additive (layer activation "
+     "exact, element birth stress), thermo-plastic exact bar - scikit-fem / FEniCSx / CalculiX",
+     "tests/bench_manufacturing.py", [], ROOT, 7200),
+    ("GUI: manufacturing - Process panel (casting / welding / additive), refusals, runs VERIFIED with solidification "
+     "time, residual stress and distortion fields, cooling curves", "tests/gui_smoke_manufacturing.py", [], ROOT, 3600),
     ("GUI: radiation actual views - OpenMC photon tracks in slow motion, computed fluence map vs Geant4 cell by cell, "
      "exact beam fluence", "tests/gui_smoke_radiation_actual.py", [], ROOT, 3600),
     ("Radiation B9: 14.1 MeV neutrons through water / polyethylene / iron / lead vs exp(-Sigma_t x) (ENDF/B-VIII.0; "

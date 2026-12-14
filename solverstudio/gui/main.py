@@ -33,6 +33,8 @@ CATALOG = [
     ("Structural", "electronics", "Electronics cooling (boards, components, heat sinks)", "settings", None),
     ("Impact / Explicit", "impact", "Drop Test / Impact / Crush", "drop", None),
     ("Fluid Flow", "flow", "Flow Simulation (internal / external)", "velocity", None),
+    ("Manufacturing", "manufacturing", "Manufacturing: casting solidification, welding, additive (layer by layer)",
+     "graph", None),
     ("Nonlinear", "nonlinear", "Nonlinear (plasticity, large deflection)", "contact", None),
     ("Nonlinear", "contact", "Contact between parts", "contact", None),
     ("Nonlinear", "fatigue", "Fatigue (S-N)", "graph", None),
@@ -348,6 +350,8 @@ class MainWindow(QMainWindow):
                      "electric", "acoustic_harm", "contact", "thermal_stress", "piezo", "dynamic", "creep", "harmonic", "shock",
                      "vibroacoustic", "fullwave", "composite_damage"):
                 self._new_structural(k)
+            elif k == "manufacturing":              # casting / welding / additive (C5)
+                self._new_structural(k)
             elif k == "composite":
                 self._new_structural("static")
             elif k == "prestress_frequency":
@@ -470,6 +474,14 @@ class MainWindow(QMainWindow):
             d.study.t_end, d.study.n_steps = 0.01, 200
         if k == "harmonic":                      # a smooth response curve (the natural frequencies are added anyway)
             d.study.n_freq = 100
+        if k == "manufacturing":                 # a casting of aluminium poured at 700 degC, 2 min in 240 steps
+            from ..core import materials as _mats
+            al = _mats.get("Aluminum 6061-T6").to_dict()
+            d.study.material = al
+            d.study.conductivity, d.study.cp = float(al.get("k_wmk") or d.study.conductivity), \
+                float(al.get("cp") or d.study.cp)
+            d.study.mfg = {"process": "casting", "t_pour": 700.0, "t_mould": 20.0}
+            d.study.transient, d.study.t_end, d.study.n_steps, d.study.t_init = True, 120.0, 240, 20.0
         if k == "vibroacoustic":                 # air, 4 coupled modes, a 20-point sweep, 2 % structural damping
             d.study.n_modes, d.study.n_freq = 4, 20
         if k == "composite_damage" and not d.study.ortho:   # a start laminate to edit: CFRP UD, [0/90]s on axis z

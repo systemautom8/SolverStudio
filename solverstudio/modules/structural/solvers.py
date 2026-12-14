@@ -178,6 +178,10 @@ def available_for(study):
         # progressive ply damage of a laminate: its own pair of solvers (structural/composite_damage.py)
         from . import composite_damage
         return composite_damage.available() if not composite_damage.issues(study) else []
+    if study.type == "manufacturing":
+        # casting / welding / additive manufacturing: its own pair (modules/manufacturing: scikit-fem + FEniCSx)
+        from ..manufacturing import process as _mfg
+        return _mfg.available() if not _mfg.issues(study) else []
     from . import multiphysics
     if multiphysics.is_twoway(study):
         # two-way coupled electric + heat + structure: its own pair of solvers (structural/multiphysics.py); the
@@ -212,6 +216,9 @@ def _run(name, study, mesh, workdir, log=None):
     if study.type == "composite_damage":
         from . import composite_damage
         return composite_damage.run(name, study, mesh, workdir, log)
+    if study.type == "manufacturing":
+        from ..manufacturing import process as _mfg
+        return _mfg.run(name, study, mesh, workdir, log=log)
     mod = ADAPTERS[name][0]
     study = without_stale_ortho(study)
     if study.type == "fatigue":
@@ -378,6 +385,13 @@ TOL = {"dynamic": 0.02, "piezo": 0.01, "thermal_stress": 0.02, "contact": 0.03, 
 # Tighter limits for some outputs (name ending -> tolerance): the frequency of the peak is the natural frequency of the
 # dominant mode (shifted by zeta^2 at most), computed by each solver's own eigen solve - the Frequency study's 1 %.
 KEY_TOL = {"harmonic": {"(Hz)": 0.01}, "shock": {"(Hz)": 0.01, "(%)": 0.01}, "vibroacoustic": {"(Hz)": 0.01}}
+# manufacturing (C5): temperatures, solidification times, fusion zone size of two independent enthalpy solvers (and the
+# residual stress of two independent elastic-plastic solvers) - 3 % as the other derived transient results
+TOL["manufacturing"] = 0.03
+# residual stress and distortion: 5 % - the two thermo-plastic solvers agree to 0.001 % on the same temperature history
+# (bench_manufacturing W3); the band covers the thermal stage's own discretisation difference near the weld pool, which
+# the path-dependent plastic zone carries into the residual state
+KEY_TOL["manufacturing"] = {"(MPa)": 0.05, "(mm)": 0.05, "(°C)": 0.03, "(s)": 0.03}
 
 
 def key_tol(study_type, key):
@@ -425,6 +439,10 @@ def verdict(study, results):
                 # a pressure near a null of the pattern is judged on the scale of the whole pattern (as K_II above)
                 ref = max([ref] + [abs(x) for kk in keys if kk.startswith("directivity: ")
                                    for x in (outs[s_].get(kk) for s_ in outs) if x is not None])
+            if study.type == "manufacturing" and k.startswith("displacement at P"):
+                # a point that hardly moves is judged on the scale of the part's largest distortion (as above)
+                ref = max([ref] + [abs(x) for x in (outs[s_].get("largest distortion (mm)") for s_ in outs)
+                                   if x is not None])
             spread = (max(v) - min(v)) / ref
             worst = max(worst, spread)
         else:

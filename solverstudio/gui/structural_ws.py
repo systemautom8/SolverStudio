@@ -33,8 +33,12 @@ TYPE_ICON = {"static": "load", "frequency": "graph", "buckling": "pressure", "th
              "thermal_stress": "load", "piezo": "settings", "dynamic": "graph", "creep": "graph", "harmonic": "graph",
              "shock": "graph", "vibroacoustic": "velocity", "fullwave": "settings", "composite_damage": "material"}
 
+TYPE_ICON["manufacturing"] = "graph"           # manufacturing (C5)
+
 
 def _load_types(st):
+    if st.type == "manufacturing":                 # manufacturing (C5): the thermal loads of the process
+        return dict(sm.THERMAL)
     if st.type == "thermal_stress":                 # coupled: mechanical, thermal and electrical loads in one menu
         return dict(sm.LOADS, **sm.THERMAL, voltage="Voltage (V) - Joule heating",
                     current="Current into the face (A) - Joule heating")
@@ -83,6 +87,8 @@ def coupling_text(ws) -> str:
 
 
 def _load_title(st):
+    if st.type == "manufacturing":
+        return "Thermal Loads"
     return {"thermal": "Thermal Loads", "electric": "Electrical Loads",
             "acoustic_harm": "Sound Sources", "thermal_stress": "Loads (mechanical, thermal, electrical)",
             "piezo": "Loads and Electrodes", "vibroacoustic": "Loads and Sound Sources"}.get(
@@ -324,6 +330,10 @@ class SolverPanel(Panel):
             from ..modules.structural import composite_damage as _cd
             avail = _cd.available()
             listed = [(n, ("composite_damage",)) for n in _cd.SOLVERS]
+        if st.type == "manufacturing":                 # its own pair (modules/manufacturing/process.py)
+            from ..modules.manufacturing import process as _mp
+            avail = _mp.available()
+            listed = [(n, ("manufacturing",)) for n in _mp.SOLVERS]
         for name, types in listed:
             if st.type not in types:
                 continue
@@ -3005,6 +3015,10 @@ class StructuralWorkspace(QMainWindow):
             act("Apply Material", "material", self.edit_material)
             act("Fluid", "velocity", lambda: self.show_panel(VibroPanel(self)))
             act("Plate", "material", lambda: self.show_panel(PlatePanel(self)))
+        elif self.study.type == "manufacturing":
+            from .mfg_gui import ProcessPanel
+            act("Apply Material", "material", self.edit_material)
+            act("Process", "graph", lambda: self.show_panel(ProcessPanel(self)))
         else:
             act("Apply Material", "material", self.edit_material)
         if self.study.type not in ("thermal", "acoustic", "acoustic_harm", "em_cavity", "electric"):
@@ -3107,6 +3121,11 @@ class StructuralWorkspace(QMainWindow):
             it = QTreeWidgetItem(root, [shock_summary(st)])
             it.setIcon(0, icon("graph"))
             it.setData(0, Qt.UserRole, ("shock", None))
+        if st.type == "manufacturing":
+            from . import mfg_gui
+            it = QTreeWidgetItem(root, [mfg_gui.summary(st)])
+            it.setIcon(0, icon("graph"))
+            it.setData(0, Qt.UserRole, ("mfg", None))
         if st.type == "vibroacoustic":
             from . import vibro_gui
             from ..modules.structural import vibroacoustic as _va
@@ -3286,6 +3305,9 @@ class StructuralWorkspace(QMainWindow):
         elif k == "damage":
             from .damage_gui import DamagePanel
             self.show_panel(DamagePanel(self))
+        elif k == "mfg":
+            from .mfg_gui import ProcessPanel
+            self.show_panel(ProcessPanel(self))
         elif k in ("plate", "plates"):
             from .vibro_gui import PlatePanel
             self.show_panel(PlatePanel(self, i))
@@ -3690,8 +3712,11 @@ class StructuralWorkspace(QMainWindow):
         if st.type == "composite_damage":             # its own checks (fixtures: not for a laminate coupon)
             from ..modules.structural import composite_damage as _cd
             issues += _cd.issues(st, self.tess)
+        if st.type == "manufacturing":
+            from ..modules.manufacturing import process as _mfg
+            issues += _mfg.issues(st, self.tess)
         if st.type not in ("thermal", "acoustic", "acoustic_harm", "em_cavity", "electric", "vibroacoustic",
-                           "composite_damage") and not st.fixtures:
+                           "composite_damage", "manufacturing") and not st.fixtures:
             issues.append("Add at least one fixture.")
         if st.type == "contact":
             if not st.contact_pairs:
@@ -4354,6 +4379,15 @@ class StructResultsPanel(QWidget):
             self.field.addItem("Temperature [°C]", "temp")
             if ws.results and ws.results[0].liquid_frames is not None:
                 self.field.addItem("Liquid fraction (melting, latent heat included)", "liquid")
+            if st.type == "manufacturing" and ws.results and ws.results[0].mfg:
+                if ws.results[0].mfg.get("process") == "casting":
+                    self.field.addItem("Solidification time [s] (0 = mould / never molten)", "mfg_ts")
+                self.field.addItem("Peak temperature [°C]", "mfg_tp")
+                if ws.results[0].mfg.get("mech_solver") and ws.results[0].disp is not None:
+                    self.field.addItem("Residual von Mises stress [MPa] (the solver's own, plasticity included)",
+                                       "mfg_vm")
+                    self.field.addItem("Distortion [mm]", "mfg_u")
+                    self.field.addItem("Equivalent plastic strain", "mfg_pe")
         f.addRow("Result", self.field)
         self.scale = QSlider(Qt.Horizontal)
         self.scale.setRange(0, 100)
@@ -4436,6 +4470,17 @@ class StructResultsPanel(QWidget):
                 f.addRow(QLabel(title + ":"))
                 f.addRow(pl_)
                 self.cd_plots.append(pl_)
+        self.mfg_lab, self.mfg_plots = None, []
+        if st.type == "manufacturing" and ws.results:
+            from . import mfg_gui
+            self.mfg_lab = QLabel(mfg_gui.text(ws))
+            self.mfg_lab.setWordWrap(True)
+            f.addRow(self.mfg_lab)
+            for title, unit, cv, logy, xl in mfg_gui.curves(ws):
+                pl_ = ResponsePlot(cv, marks=[], unit=unit, logy=logy, ylabel=unit, xlabel=xl)
+                f.addRow(QLabel(title + ":"))
+                f.addRow(pl_)
+                self.mfg_plots.append(pl_)
         self.va_lab, self.va_plots = None, []
         if st.type == "vibroacoustic" and ws.results:
             from . import vibro_gui
@@ -5022,6 +5067,24 @@ class StructResultsPanel(QWidget):
                 label, unit = (("von Mises after the creep", "MPa") if key == "creep_vm"
                                else ("Equivalent creep strain", "-"))
                 grid.point_data["Displacement"] = fr[-1] * (self.scale.value() / 100 * 0.08 * bb / umax)
+        elif key in ("mfg_ts", "mfg_tp"):
+            mm_ = r.mfg or {}
+            if key == "mfg_ts":
+                vals = np.nan_to_num(np.asarray(mm_.get("t_solid", np.zeros(len(P))), float), nan=0.0)
+                label, unit = "Solidification time (last to freeze = largest)", "s"
+            else:
+                vals = np.asarray(mm_.get("Tpeak", np.zeros(len(P))), float)
+                label, unit = "Peak temperature", "°C"
+        elif key in ("mfg_vm", "mfg_u", "mfg_pe"):
+            ud = np.asarray(r.disp if r.disp is not None else np.zeros((len(P), 3)), float)
+            umax = float(np.abs(ud).max()) or 1.0
+            grid.point_data["Displacement"] = ud * (self.scale.value() / 100 * 0.08 * bb / umax)
+            if key == "mfg_vm":
+                vals, label, unit = np.asarray(r.vm, float), "Residual von Mises stress", "MPa"
+            elif key == "mfg_pe":
+                vals, label, unit = np.asarray(r.peeq, float), "Equivalent plastic strain", "-"
+            else:
+                vals, label, unit = np.linalg.norm(ud, axis=1), "Distortion", "mm"
         elif key == "volt":
             vals = r.volt
             label, unit = "Electric potential", "V"
