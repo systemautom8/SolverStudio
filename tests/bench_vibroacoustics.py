@@ -24,8 +24,8 @@ V6  published: water-filled rectangular cavity 0.29 x 0.35 x 0.14 m with a simpl
     top (Liao, Zhu, Hou, Yuan, Shock and Vibration 2021, 5565136, Table 1 / Table 2): the first 8 coupled natural
     frequencies vs the published converged values 33.547 46.578 78.571 84.757 125.018 137.218 160.962 172.166 Hz
     (their FEM: 33.509 ... 171.570), tolerance 1 %.
-V7  the study's verdict on a driven run (plate cavity, pressure on the plate, sound pressure and plate displacement at a
-    probe over a sweep): every output from both solvers, 'verified'.
+V7  the study's verdict on a driven run (the V6 cavity filled with air, 1 Pa on the plate, sound pressure and plate
+    displacement at a probe over a sweep 40 / 100 / 160 Hz): every output from both solvers, 'verified'.
 """
 import math
 import os
@@ -284,12 +284,12 @@ def shell_exact(f, a, b, E, nu, rs, rho, c, P, rp):
 
 def v5():
     print("V5 elastic spherical shell under internal pressure radiating into water (coupled exterior)")
-    a, b, R, rp = 80.0, 100.0, 300.0, 200.0
+    a, b, R, rp = 80.0, 100.0, 250.0, 200.0
     geo = {"kind": "parts", "path": "", "scale_to_mm": 1.0, "fragment": True, "dims": {"parts": [
         {"kind": "shell_sphere", "c": [0, 0, 0], "r_in": a, "r_out": b, "name": "Shell"},
         {"kind": "shell_sphere", "c": [0, 0, 0], "r_in": b, "r_out": R, "name": "Fluid"}],
         "clip": {"p0": [0, 0, 0], "size": [R + 5, R + 5, R + 5]}}}
-    m = mesher.run_mesher(geo, "mesh2", 20.0, 0.3, os.path.join(OUT, "v5"))
+    m = mesher.run_mesher(geo, "mesh2", 22.0, 0.3, os.path.join(OUT, "v5"))
     E, nu, rs_ = 70e9, 0.33, 2700.0
     c, rho, P = 1500.0, 1000.0, 1e-3
     fi, fo = m.find_face([30, 30, 30]), m.find_face([R * S3] * 3)
@@ -301,7 +301,7 @@ def v5():
                            loads=[model.Load("pressure", [fi], P)], probe=[rp * S3] * 3, n_freq=1,
                            dyn_probe=[b * S3] * 3)
     st.vibro = {"center": [0, 0, 0]}
-    for f in (2000.0, 5000.0, 10000.0):
+    for f in [float(x) for x in os.environ.get("VA_V5_F", "2000,5000,10000").split(",")]:
         st.f_start = st.f_end = f
         ue, pe, We = shell_exact(f, a * 1e-3, b * 1e-3, E, nu, rs_, rho, c, P * 1e6, rp * 1e-3)
         print(f" {f:g} Hz")
@@ -347,14 +347,17 @@ def v6():
 
 
 def v7():
-    print("V7 driven plate cavity: verdict over a sweep (pressure on the plate)")
+    print("V7 driven plate cavity (air-filled): verdict over a sweep (pressure on the plate)")
+    # (with water the 1 Pa on the plate is almost all carried by the nearly incompressible water: the plate's net load
+    # is a small difference and its displacement an ill-conditioned output - air makes the plate do the work)
     m, st = liao_model()
+    st.sound_speed, st.fluid_density = 343.0, 1.204
     st.n_modes = 0
     st.vibro["plates"][0]["refine"] = 2
     st.loads = [model.Load("pressure", st.vibro["plates"][0]["faces"], 1e-6)]          # 1 Pa
     st.probe = [100.0, 120.0, 70.0]
     st.dyn_probe = [145.0, 175.0, 140.0]
-    st.f_start, st.f_end, st.n_freq = 20.0, 120.0, 3
+    st.f_start, st.f_end, st.n_freq = 40.0, 160.0, 3
     rs = [solvers.run(n, st, m, os.path.join(OUT, "v7_" + n)) for n in solvers_for(st)]
     for r in rs:
         print(f"  {r.solver}: |p| {np.round(np.abs(r.vibro['va_pp']), 5)} Pa, |w| "

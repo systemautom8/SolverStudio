@@ -37,6 +37,26 @@ def edge_mids(tets):
     return d
 
 
+def factor(A):
+    """Sparse LU (SuperLU) of a coupled matrix -> solve(b). Symmetrically scaled to a unit diagonal and factorised in
+    SuperLU's symmetric mode (minimum degree on A + A^T, diagonal pivots unless one is 1000 x smaller than its
+    column): the u-p matrices are structurally symmetric but their blocks differ by many orders of magnitude, and plain
+    partial pivoting then destroys the fill-reducing order (measured 2026-12-13 on the plate cavity: > 100 s -> 0.5 s,
+    the same answers). One step of iterative refinement."""
+    A = A.tocsc()
+    d = np.abs(A.diagonal())
+    d[d == 0] = 1.0
+    s = 1.0 / np.sqrt(d)
+    S = sps.diags(s)
+    lu = spla.splu((S @ A @ S).tocsc(), permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=1e-3,
+                   options=dict(SymmetricMode=True))
+
+    def solve(b):
+        x = s * lu.solve(s * b)
+        return x + s * lu.solve(s * (b - A @ x))
+    return solve
+
+
 class Sub:
     """P2 on some tetrahedra of the global mesh (quadratic geometry); local P2 'nodes' <-> global node ids."""
 
@@ -301,8 +321,15 @@ def main(job_path):
     if has_solid:
         for k in range(3):
             key[sdof[k]] = 4.0 * rank[S.gid] + k
+    from scipy.spatial import cKDTree
     for i, pl in enumerate(plates):
-        key[off_w[i]:off_w[i] + nw[i]] = 4.0 * len(X) + off_w[i] + np.arange(nw[i])
+        # a plate unknown goes next to the face node nearest to it (between that node's displacement and pressure)
+        mc, vg_ = pl["mt"], pl["vg"]
+        a_, b_ = mc.facets
+        mg = np.array([emid[(min(x1, y1), max(x1, y1))] for x1, y1 in zip(vg_[a_].tolist(), vg_[b_].tolist())])
+        pos = np.hstack([mc.p, 0.5 * (mc.p[:, a_] + mc.p[:, b_])]).T
+        near = np.concatenate([vg_, mg])[cKDTree(pos).query(pl["bw"].doflocs.T)[1]]
+        key[off_w[i]:off_w[i] + nw[i]] = 4.0 * rank[near] + 2.5 + 0.5 * np.arange(nw[i]) / nw[i]
     free = free[np.argsort(key[free], kind="stable")]
 
     Fs = np.zeros(ntot)
@@ -368,8 +395,9 @@ def main(job_path):
         t1 = time.time()
         Kr, Mr = Kg[free][:, free].tocsc(), Mg[free][:, free].tocsc()
         sig = -(2 * np.pi) ** 2
-        lu = spla.splu((Kr - sig * Mr).tocsc(), permc_spec="MMD_AT_PLUS_A")
-        op = spla.LinearOperator(Kr.shape, matvec=lambda v: lu.solve(Mr @ v), dtype=float)
+        lu_solve = factor(Kr - sig * Mr)
+        log(f"scikit-fem: modes: {Kr.shape[0]} unknowns factorised ({time.time() - t1:.1f} s)")
+        op = spla.LinearOperator(Kr.shape, matvec=lambda v: lu_solve(Mr @ v), dtype=float)
         k = min(nm + 8, Kr.shape[0] - 2)
         mu_, V = spla.eigs(op, k=k, which="LM", tol=1e-12, maxiter=20000)
         lam_ = sig + 1.0 / mu_
@@ -401,13 +429,11 @@ def main(job_path):
         for f in freqs:
             w = 2 * np.pi * f
             A = (Kf + 1j * eta * Sf - w * w * Mf + 1j * w * Bf).tocsc()
-            if os.environ.get("SS_VA_DUMP"):
-                sps.save_npz(os.environ["SS_VA_DUMP"], A)
             rhs = Fs.astype(complex)
             for v0, fv in vsrc:
                 rhs[off_p:] += 1j * w * v0 * fv
             x = np.zeros(ntot, complex)
-            x[free] = spla.splu(A, permc_spec="MMD_AT_PLUS_A").solve(rhs[free])
+            x[free] = factor(A)(rhs[free])
             p = x[off_p:]
             if job["probe_u"] is not None:
                 ups.append(u_at(x, int(job["probe_u"])))

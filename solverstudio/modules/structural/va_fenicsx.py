@@ -23,6 +23,28 @@ def log(msg):
     print(msg, flush=True)
 
 
+def factor(A):
+    """Sparse LU (SuperLU) of a coupled matrix -> solve(b). Symmetrically scaled to a unit diagonal and factorised in
+    SuperLU's symmetric mode (minimum degree on A + A^T, diagonal pivots unless one is 1000 x smaller than its
+    column): the u-p matrices are structurally symmetric but their blocks differ by many orders of magnitude, and plain
+    partial pivoting then destroys the fill-reducing order (measured 2026-12-13 on the plate cavity: > 100 s -> 0.5 s,
+    the same answers). One step of iterative refinement."""
+    import scipy.sparse as _sps
+    import scipy.sparse.linalg as _spla
+    A = A.tocsc()
+    d = np.abs(A.diagonal())
+    d[d == 0] = 1.0
+    s = 1.0 / np.sqrt(d)
+    S = _sps.diags(s)
+    lu = _spla.splu((S @ A @ S).tocsc(), permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=1e-3,
+                   options=dict(SymmetricMode=True))
+
+    def solve(b):
+        x = s * lu.solve(s * b)
+        return x + s * lu.solve(s * (b - A @ x))
+    return solve
+
+
 def main(job_path):
     here = os.path.dirname(os.path.abspath(__file__))
     if here not in sys.path:
@@ -362,8 +384,8 @@ def main(job_path):
         t1 = time.time()
         Kr, Mr = Kg[free][:, free].tocsc(), Mg[free][:, free].tocsc()
         sg = -(2 * np.pi) ** 2
-        lu = spla.splu((Kr - sg * Mr).tocsc(), permc_spec="MMD_AT_PLUS_A")
-        op = spla.LinearOperator(Kr.shape, matvec=lambda v: lu.solve(Mr @ v), dtype=float)
+        lu_solve = factor(Kr - sg * Mr)
+        op = spla.LinearOperator(Kr.shape, matvec=lambda v: lu_solve(Mr @ v), dtype=float)
         mu_, Vv = spla.eigs(op, k=min(nm + 8, Kr.shape[0] - 2), which="LM", tol=1e-12, maxiter=20000)
         lam_ = sg + 1.0 / mu_
         big = np.abs(lam_.real).max()
@@ -391,13 +413,11 @@ def main(job_path):
         for f in freqs:
             w = 2 * np.pi * f
             A = (Kf + 1j * eta * Sf - w * w * Mf + 1j * w * Bf).tocsc()
-            if os.environ.get("SS_VA_DUMP"):
-                sps.save_npz(os.environ["SS_VA_DUMP"], A)
             rhs = Fs.astype(complex)
             for v0, fv in vsrc:
                 rhs[off_p:] += 1j * w * v0 * fv
             x = np.zeros(ntot, complex)
-            x[free] = spla.splu(A, permc_spec="MMD_AT_PLUS_A").solve(rhs[free])
+            x[free] = factor(A)(rhs[free])
             p = x[off_p:]
             if job["probe_u"] is not None:
                 ups.append(u_at(x, int(job["probe_u"])))
