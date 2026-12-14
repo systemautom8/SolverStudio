@@ -1427,3 +1427,33 @@ Reviews of the parametric studies layer, the Flow / Impact windows, the meshers 
   charge; half-value ticks are capped at 10.
 * Panels that stored part of their values before refusing them (Connections, Acoustics, External, Drop, Nonlinear,
   Fatigue) now check first.
+
+### Third and fourth rounds (same day)
+Reviews of the structural solvers, CFD, the meshers and packaging, the ImpactStudio deck and its check solver, then a
+review of the sweep's own changes:
+* Structural: rollers are checked for a flat face and a coordinate-axis normal in every solver (a curved roller is
+  refused - Elmer uses normal-tangential); a slab held on two opposite faces and unoriented picking triangles count as
+  one direction. Cavity frequencies use c / 2pi (and the fill's permittivity); transient heat on scikit-fem / FEniCSx
+  carried no heat capacity term; hex transient and gravity on CalculiX hex; Kratos contact gravity. A verdict where an
+  output came from only one solver is now 'partly cross-checked', never 'verified'.
+* Meshers: in an assembly of three or more parts a split (contact / free) interface tore the bonded interface next
+  to it and left interface triangles off their own body's elements; where three bodies meet round one edge the split
+  now stays split (check_sweep_regressions S14).
+* ImpactStudio deck: contact part lists ten per line (assemblies over ten bodies lost contact); load curves past a
+  long rise time; a drop with a start gap hit faster than the set speed (now starts slower by exactly the gap's fall,
+  and impossible speeds are refused); loads on excluded bodies refused; edited tensile strength on the published
+  Johnson-Cook materials honoured.
+* Impact cross-check: the check solver yielded late (A + B 1e-12^n, +60 MPa for 4140) and let inverted elements
+  carry on as mirror images (now refused); elements OpenRadioss deleted (any failure model, brittle parts) make the
+  run 'not cross-checked'; a near-zero rebound is judged against the impact speed; a body that never reaches the
+  floor is not 'verified'.
+* Parametric studies: agreeing solvers are not failed against references that hold only in a limit (antenna small
+  loop, fitted buildup factors, a literature flame temperature); those references still score a lone solver.
+* Windows: closing a 'Running' dialog during a run lost the results (structural, DEM, illumination); a reload
+  clears the last geometry error; confirming an unchanged Flow panel keeps its results; acceleration series sampled
+  too coarsely for CFC 1000 are labelled 'unfiltered'; installed library materials that share a name are all kept.
+* Hex meshes: every curved 27-node element is checked for a positive scaled Jacobian (gmsh minSJ); a folded one
+  refuses the mesh with a plain reason instead of giving wrong stiffness.
+* Known limits left as they are: STL files have their flat faces split into patches by the surface classifier
+  (changing it would renumber faces in saved studies); a battery's
+  cut-off voltage is not pre-checked against the initial charge.

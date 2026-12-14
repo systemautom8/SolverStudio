@@ -112,6 +112,15 @@ def _child(job_path, out_path):
             hex_body.append(np.full(len(h), v, np.int64))
     if not hexes:
         raise RuntimeError("hex meshing produced no elements")
+    # every element valid as a CURVED element: the scaled Jacobian (gmsh's minSJ, sampled over the 27-node element)
+    # must stay positive - a curved hex folded at a concave edge gives wrong stiffness without any error (added
+    # 2026-12-13, was a known limit)
+    etags = np.concatenate([gmsh.model.mesh.getElements(3, v)[1][0] for v in vols])
+    q = np.asarray(gmsh.model.mesh.getElementQualities(etags.astype(np.uint64).tolist(), "minSJ"), float)
+    nbad = int((q <= 0).sum())
+    if nbad:
+        raise RuntimeError(f"hex meshing made {nbad} of {len(q)} curved elements invalid (folded, scaled Jacobian "
+                           f"{q.min():.3g}) - use a smaller element size, or the tetrahedral mesher")
     hexes, hex_body = np.vstack(hexes), np.concatenate(hex_body)
     # (name, dim, order, numNodes, localNodeCoord, numPrimaryNodes): reference coordinates of the 27 nodes
     props = gmsh.model.mesh.getElementProperties(12)
