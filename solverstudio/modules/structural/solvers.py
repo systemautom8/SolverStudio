@@ -166,6 +166,10 @@ def without_stale_ortho(study):
 def available_for(study):
     """Solvers that are installed, support the study type and pass the limits above."""
     study = without_stale_ortho(study)
+    if study.type == "vibroacoustic":
+        # sound coupled to structure: its own pair of solvers (structural/vibroacoustic.py)
+        from . import vibroacoustic
+        return vibroacoustic.available() if not vibroacoustic.issues(study) else []
     from . import multiphysics
     if multiphysics.is_twoway(study):
         # two-way coupled electric + heat + structure: its own pair of solvers (structural/multiphysics.py); the
@@ -191,6 +195,9 @@ def run(name, study, mesh, workdir, log=None):
 
 
 def _run(name, study, mesh, workdir, log=None):
+    if study.type == "vibroacoustic":
+        from . import vibroacoustic
+        return vibroacoustic.run(name, study, mesh, workdir, log)
     mod = ADAPTERS[name][0]
     study = without_stale_ortho(study)
     if study.type == "fatigue":
@@ -345,10 +352,14 @@ TOL = {"dynamic": 0.02, "piezo": 0.01, "thermal_stress": 0.02, "contact": 0.03, 
        "harmonic": 0.03,
        # response spectrum: combined displacement, stress and reaction from each solver's own modes and participation
        # factors - the static tolerance of the mode shapes plus the stress recovery of every mode, as harmonic
-       "shock": 0.03}
+       "shock": 0.03,
+       # vibro-acoustics: displacement / pressure amplitudes and radiated power of the two monolithic u-p solvers
+       # (independent assembly, different plate elements: Morley vs C0-IP, which converge from either side - 0.7 % apart
+       # on the Liao cavity-backed plate at the default plate refinement); frequencies 1 %
+       "vibroacoustic": 0.03}
 # Tighter limits for some outputs (name ending -> tolerance): the frequency of the peak is the natural frequency of the
 # dominant mode (shifted by zeta^2 at most), computed by each solver's own eigen solve - the Frequency study's 1 %.
-KEY_TOL = {"harmonic": {"(Hz)": 0.01}, "shock": {"(Hz)": 0.01, "(%)": 0.01}}
+KEY_TOL = {"harmonic": {"(Hz)": 0.01}, "shock": {"(Hz)": 0.01, "(%)": 0.01}, "vibroacoustic": {"(Hz)": 0.01}}
 
 
 def key_tol(study_type, key):
@@ -387,6 +398,10 @@ def verdict(study, results):
                 # K_II next to zero (a crack nearly in mode I): judged on the scale of that tip's K_I
                 ki = [outs[s].get(k.replace("|K_II|", "K_I")) for s in outs]
                 ref = max([ref] + [abs(x) for x in ki if x is not None])
+            if k.startswith("directivity: "):
+                # a pressure near a null of the pattern is judged on the scale of the whole pattern (as K_II above)
+                ref = max([ref] + [abs(x) for kk in keys if kk.startswith("directivity: ")
+                                   for x in (outs[s_].get(kk) for s_ in outs) if x is not None])
             spread = (max(v) - min(v)) / ref
             worst = max(worst, spread)
         else:

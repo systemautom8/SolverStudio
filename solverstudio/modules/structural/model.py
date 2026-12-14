@@ -27,13 +27,15 @@ STUDY_TYPES = {
     "creep": "Creep over time (Norton, load held at a high temperature)",
     "harmonic": "Harmonic response (frequency sweep, modal damping; random vibration)",
     "shock": "Response spectrum (shock: base acceleration spectrum, SRSS / CQC)",
+    "vibroacoustic": "Vibro-acoustics (sound coupled to structure: coupled modes, frequency sweep, radiation)",
 }
 ELECTRIC = {"voltage": "Voltage (V)", "current": "Current into the face (A) / charge (C, electrostatics)"}
 EPS0 = 8.8541878128e-12
 MU0 = 1.25663706212e-6
 FIXTURES = {"fixed": "Fixed geometry", "roller": "Roller/Slider (normal fixed)", "fix_x": "Fixed X",
             "fix_y": "Fixed Y", "fix_z": "Fixed Z", "open": "Open (pressure release, p = 0)",
-            "absorbing": "Anechoic (absorbs plane waves, rho c)"}
+            "absorbing": "Anechoic (absorbs plane waves, rho c)",
+            "radiation": "Open space (radiation boundary, outgoing spherical waves)"}
 ACOUSTIC_LOADS = {"velocity": "Vibrating face (normal velocity amplitude, m/s, into the fluid)"}
 LOADS = {"force": "Force (total, N)", "pressure": "Pressure (MPa, into the face)", "gravity": "Gravity (m/s²)"}
 THERMAL = {"temperature": "Temperature (°C)", "heat_flux": "Heat power (W, into the face)",
@@ -208,6 +210,10 @@ class StructStudy:
     #  "k_beta" (1/K: k (1 + k_beta (T - t0))), "E_table" [[degC, GPa]], "alpha_table" [[degC, 1/K]] (instantaneous),
     #  "deform" (the deformed shape fed back to the current and heat solves)}
     coupling: dict = field(default_factory=dict)
+    # vibro-acoustics (structural/vibroacoustic.py): {"fluid_bodies": [body tags] (None = by name), "plates":
+    # [{"faces", "thickness" mm, "edge" simply | clamped, "refine"}], "center" (radiation centre, mm), "dir_radius"
+    # (directivity ring, mm; 0 = none), "dir_axis", "dir_ref", "dir_span", "dir_step" (deg), "modes"}
+    vibro: dict = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------- common result
@@ -249,6 +255,7 @@ class StructResult:
     # rs_mtot, rs_react (n, 3)) and, after spectrum.finish, the spectrum values rs_sa, the peak modal coordinates rs_q,
     # the effective mass captured rs_frac; disp / vm / reaction are then the combined results
     shock: dict | None = None
+    vibro: dict | None = None             # vibro-acoustics: the sweep and coupled modes (vibroacoustic.RESULT_KEYS)
     notes: list = field(default_factory=list)
     seconds: float = 0.0
 
@@ -467,6 +474,9 @@ def key_outputs(study: StructStudy, r: StructResult) -> dict:
     if study.type == "buckling" and r.factors:
         for i, f in enumerate(r.factors):
             out[f"buckling factor {i + 1}"] = float(f)
+    if study.type == "vibroacoustic":
+        from .vibroacoustic import key_outputs as _va_keys
+        out.update(_va_keys(study, r))
     if study.type == "acoustic_harm" and r.pprobe is not None:
         for f, p in zip(r.freqs, r.pprobe):
             out[f"|p| at probe, {f:g} Hz (Pa)"] = float(p)
@@ -525,7 +535,8 @@ def body_material(study, body):
 
 # study types that solve with a different material per body (tetrahedra; the per-body solver paths and their
 # benchmarks: tests/bench_multimaterial.py)
-BODY_MATERIAL_TYPES = ("static", "fatigue", "frequency", "buckling", "thermal", "dynamic", "thermal_stress", "contact")
+BODY_MATERIAL_TYPES = ("static", "fatigue", "frequency", "buckling", "thermal", "dynamic", "thermal_stress", "contact",
+                       "vibroacoustic")
 
 
 def has_body_materials(study):
