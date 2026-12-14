@@ -195,22 +195,18 @@ def _dat_temps(path, n_nodes):
 
 def lin_ccx(grid, kdiag, q, robin, held, qscale, workdir, flux=()):
     from ..structural.run_calculix import run_ccx
-    here = os.getcwd()
+    workdir = os.path.abspath(workdir)          # no os.chdir: the working folder is the whole window's (threads)
     os.makedirs(workdir, exist_ok=True)
-    os.chdir(workdir)
-    try:
-        for f in ("elec.frd", "elec.dat"):
-            if os.path.exists(f):
-                os.remove(f)
-        with open("elec.inp", "w") as fh:
-            fh.write(_ccx_deck(grid, kdiag, q, robin, held, qscale, flux))
-        ok, log, _ = run_ccx("elec")
-        if not ok or not os.path.exists("elec.dat"):
-            bad = [l for l in log.splitlines() if "ERROR" in l.upper()][-5:]
-            raise RuntimeError("CalculiX failed: " + " | ".join(bad or log.splitlines()[-5:]))
-        T = _dat_temps("elec.dat", len(grid.nodes))
-    finally:
-        os.chdir(here)
+    for f in ("elec.frd", "elec.dat"):
+        if os.path.exists(os.path.join(workdir, f)):
+            os.remove(os.path.join(workdir, f))
+    with open(os.path.join(workdir, "elec.inp"), "w") as fh:
+        fh.write(_ccx_deck(grid, kdiag, q, robin, held, qscale, flux))
+    ok, log, _ = run_ccx("elec", cwd=workdir)
+    if not ok or not os.path.exists(os.path.join(workdir, "elec.dat")):
+        bad = [l for l in log.splitlines() if "ERROR" in l.upper()][-5:]
+        raise RuntimeError("CalculiX failed: " + " | ".join(bad or log.splitlines()[-5:]))
+    T = _dat_temps(os.path.join(workdir, "elec.dat"), len(grid.nodes))
     if T.shape[0] != len(qscale) or np.isnan(T).any():
         raise RuntimeError(f"CalculiX returned {T.shape[0]} of {len(qscale)} load cases")
     return T

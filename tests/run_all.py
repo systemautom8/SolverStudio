@@ -121,6 +121,8 @@ CASES = [
     ("GUI: results slider in place, Play Animation in the window, section", "tests/gui_smoke_results_motion.py", [], ROOT, 1800),
     ("GUI: results cache (C2) - a study opened again unchanged shows its last results at once; a change solves again", "tests/gui_smoke_results_cache.py", [], ROOT, 1800),
     ("GUI: Help > Install the Windows solver pack (dry run through run control; the old packaging command)", "tests/gui_smoke_windows_pack.py", [], ROOT, 600),
+    ("All-in-one exe starter: unpacks once; removes older unpacked copies only when nothing runs from them (a running "
+     "Python, a program working inside); two starts at once unpack once", "tests/check_allinone_stub.py", [], ROOT, 600),
     ("GUI: Connections (bonded / contact) between parts", "tests/gui_smoke_connections.py", [], ROOT, 3600),
     ("GUI: piezoelectric actuator and pyroelectric sensor", "tests/gui_smoke_piezo.py", [], ROOT, 3600),
     ("GUI: hexahedral elements (Mesh panel, plots, exports)", "tests/gui_smoke_hex.py", [], ROOT, 3600),

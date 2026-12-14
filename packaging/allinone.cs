@@ -5,7 +5,8 @@
 //     [build id, 16 ASCII bytes][payload length, 8 bytes little endian]["SSPAYLD1", 8 bytes]
 // First start: the payload is unpacked once to %LOCALAPPDATA%\SolverStudio\pkg\<build id> (a progress window is
 // shown; about 5 GB). Every later start finds the READY marker there and starts the program at once.
-// Older unpacked builds are removed after a successful unpack.
+// Unpacked copies of other builds are removed on each start, but only once nothing runs from them any more: a copy
+// that is still running (an older version left open) is left alone and removed at a later start.
 //
 // Build: packaging\build_allinone.ps1
 using System;
@@ -51,6 +52,8 @@ static class AllInOne
 
     static string Root()
     {
+        string test = Environment.GetEnvironmentVariable("SOLVERSTUDIO_PKG_ROOT");      // tests/check_allinone_stub.py
+        if (!string.IsNullOrEmpty(test)) return test;
         return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SolverStudio", "pkg");
     }
 
@@ -107,6 +110,33 @@ static class AllInOne
         File.WriteAllText(Path.Combine(target, "READY"), DateTime.Now.ToString("s"));
     }
 
+    // Deleting a copy that is still running would pull the program out from under it (its Python keeps loading modules
+    // from there long after it started). Two tests, neither of which changes anything: the main Python DLL, loaded by
+    // every Python process of that copy, cannot be opened for writing while it is loaded; and the folder cannot be
+    // renamed while a program has its working folder inside it. Only a copy that passes both is deleted.
+    static void RemoveOtherBuilds(string keep)
+    {
+        string[] dirs;
+        try { dirs = Directory.GetDirectories(Root()); } catch { return; }
+        foreach (var d in dirs)
+        {
+            if (string.Equals(Path.GetFullPath(d), Path.GetFullPath(keep), StringComparison.OrdinalIgnoreCase)) continue;
+            try
+            {
+                string py = Path.Combine(d, "python");
+                if (Directory.Exists(py))
+                    foreach (var dll in Directory.GetFiles(py, "python3*.dll"))
+                        if (!string.Equals(Path.GetFileName(dll), "python3.dll", StringComparison.OrdinalIgnoreCase))
+                            using (new FileStream(dll, FileMode.Open, FileAccess.ReadWrite,
+                                                  FileShare.ReadWrite | FileShare.Delete)) { }   // throws while loaded
+                string gone = d.EndsWith(".remove", StringComparison.OrdinalIgnoreCase) ? d : d + ".remove";
+                if (gone != d) Directory.Move(d, gone);      // throws while a program works inside it
+                Directory.Delete(gone, true);
+            }
+            catch { }
+        }
+    }
+
     static bool UnpackWithWindow(string exe, long offset, long length, string target)
     {
         var form = new Form
@@ -158,31 +188,33 @@ static class AllInOne
             return 2;
         }
         string target = Path.Combine(Root(), id);
-        if (!File.Exists(Path.Combine(target, "READY")))
+        // a second start while the first one is still unpacking waits for it instead of unpacking over it
+        using (var gate = new Mutex(false, "Local\\SolverStudio.AllInOne.unpack"))
         {
+            try { gate.WaitOne(); } catch (AbandonedMutexException) { }
             try
             {
-                var drive = new DriveInfo(Path.GetPathRoot(Root()));
-                if (drive.AvailableFreeSpace < 6L * 1024 * 1024 * 1024)
+                if (!File.Exists(Path.Combine(target, "READY")))
                 {
-                    MessageBox.Show("SolverStudio needs about 6 GB of free space on drive " + drive.Name +
-                        " to unpack itself; only " + (drive.AvailableFreeSpace / (1024 * 1024 * 1024)) + " GB are free.",
-                        "SolverStudio", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    return 3;
+                    try
+                    {
+                        var drive = new DriveInfo(Path.GetPathRoot(Root()));
+                        if (drive.AvailableFreeSpace < 6L * 1024 * 1024 * 1024)
+                        {
+                            MessageBox.Show("SolverStudio needs about 6 GB of free space on drive " + drive.Name +
+                                " to unpack itself; only " + (drive.AvailableFreeSpace / (1024 * 1024 * 1024)) + " GB are free.",
+                                "SolverStudio", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                            return 3;
+                        }
+                    }
+                    catch { }
+                    Directory.CreateDirectory(Root());
+                    if (!UnpackWithWindow(exe, offset, length, target)) return 4;
                 }
             }
-            catch { }
-            Directory.CreateDirectory(Root());
-            if (!UnpackWithWindow(exe, offset, length, target)) return 4;
-            try      // remove unpacked copies of other builds
-            {
-                foreach (var d in Directory.GetDirectories(Root()))
-                    if (!string.Equals(Path.GetFullPath(d), Path.GetFullPath(target), StringComparison.OrdinalIgnoreCase))
-                        try { Directory.Delete(d, true); } catch { }
-            }
-            catch { }
+            finally { gate.ReleaseMutex(); }
         }
-        if (args.Length == 1 && args[0] == "--unpack-only") return 0;
+        if (args.Length == 1 && args[0] == "--unpack-only") { RemoveOtherBuilds(target); return 0; }
         string py = Path.Combine(target, "python", "pythonw.exe");
         string app = Path.Combine(target, "app");
         if (!File.Exists(py) || !Directory.Exists(Path.Combine(app, "solverstudio")))
@@ -208,6 +240,8 @@ static class AllInOne
             MessageBox.Show("SolverStudio could not be started:\n" + e.Message, "SolverStudio", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 6;
         }
+        // while the program starts: remove unpacked copies of other builds that nothing runs from any more
+        RemoveOtherBuilds(target);
         // a start that fails must not be silent: if the program ends within 20 s with an error, say where to look
         if (p.WaitForExit(20000) && p.ExitCode != 0)
         {

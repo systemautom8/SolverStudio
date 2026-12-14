@@ -49,26 +49,32 @@ def thin_frd(path, every, n_steps):
     os.replace(path + ".thin", path)
 
 
-def run_ccx(deck="job", thin=None, timeout=None):
-    """Run CalculiX on <deck>.inp in the current folder; <deck>.dat / .frd and ccx.log end up here.
-    Returns (ok, log text, solver note). thin=(every, n_steps): thin the .frd of a transient run afterwards."""
+def run_ccx(deck="job", thin=None, timeout=None, cwd=None):
+    """Run CalculiX on <deck>.inp in the folder `cwd` (default: the current folder); <deck>.dat / .frd and ccx.log
+    end up there. Returns (ok, log text, solver note). thin=(every, n_steps): thin the .frd of a transient run
+    afterwards. Code that runs inside the window's own process passes cwd instead of os.chdir: the working folder
+    belongs to the whole process, and solvers and studies run side by side in threads."""
+    wd = os.path.abspath(cwd) if cwd else os.getcwd()
+
+    def at(name):
+        return os.path.join(wd, name)
     exe = native.path("calculix")
     if exe:
         try:
-            r = native.run([exe, "-i", deck], cwd=os.getcwd(), timeout=timeout, extra_env=CCX_ENV)
+            r = native.run([exe, "-i", deck], cwd=wd, timeout=timeout, extra_env=CCX_ENV)
         except OSError as e:
             return False, f"*ERROR CalculiX (Windows build) did not start: {e}", "native"
         log = (r.stdout or "") + (r.stderr or "")
-        with open("ccx.log", "w", encoding="latin-1", errors="replace") as fh:
+        with open(at("ccx.log"), "w", encoding="latin-1", errors="replace") as fh:
             fh.write(log)
-        ok = r.returncode == 0 and os.path.exists(deck + ".dat")
-        if ok and thin and os.path.exists(deck + ".frd"):
-            thin_frd(deck + ".frd", *thin)
+        ok = r.returncode == 0 and os.path.exists(at(deck + ".dat"))
+        if ok and thin and os.path.exists(at(deck + ".frd")):
+            thin_frd(at(deck + ".frd"), *thin)
         return ok, log, "native"
     distro = wsl.distro_for("ccx")
     if not distro:
         raise SystemExit("CalculiX (ccx) is not installed: neither the Windows solver pack nor WSL has it")
-    here = wsl.path(os.getcwd())
+    here = wsl.path(wd)
     envs = " ".join(f"{k}={v}" for k, v in CCX_ENV.items())
     awk = ""
     if thin:
@@ -76,7 +82,11 @@ def run_ccx(deck="job", thin=None, timeout=None):
                "> %s.thin && mv %s.thin %s.frd; " % (thin[0], thin[1], deck, deck, deck, deck))
     r = wsl.native_run(distro, here, f"export {envs}; ccx -i {deck} > ccx.log 2>&1; rc=$?; {awk}echo rc=$rc",
                        inputs=(deck + ".inp",), timeout=timeout)
-    log = open("ccx.log", encoding="latin-1").read() if os.path.exists("ccx.log") else r.stdout
+    if os.path.exists(at("ccx.log")):
+        with open(at("ccx.log"), encoding="latin-1") as fh:
+            log = fh.read()
+    else:
+        log = r.stdout
     return "rc=0" in r.stdout, log, "wsl"
 
 # C3D10 / C3D4 face numbering (CalculiX manual): F1 = 1-2-3, F2 = 1-4-2, F3 = 2-4-3, F4 = 3-4-1

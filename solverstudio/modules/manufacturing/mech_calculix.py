@@ -97,24 +97,21 @@ def solve(job, workdir):
         L.append("*END STEP")
         t_tot += 1.0
         keep_t.append(t_tot)
-    cwd = os.getcwd()
+    workdir = os.path.abspath(workdir)          # no os.chdir: the working folder is the whole window's (threads)
     os.makedirs(workdir, exist_ok=True)
-    os.chdir(workdir)
-    try:
-        with open("mfg.inp", "w", encoding="latin-1") as fh:
-            fh.write("\n".join(L) + "\n")
-        ok, log, _where = run_ccx("mfg")
-        if not ok or not os.path.exists("mfg.frd"):
-            tail = "\n".join([l for l in log.splitlines() if "ERROR" in l][-5:] or log.splitlines()[-12:])
-            raise RuntimeError("CalculiX (manufacturing, thermo-plastic) failed:\n" + tail)
-        fr_all, tt = parse_frd_history("mfg.frd", N)
-        # the U of every load step's end (not the increments, not the birth steps)
-        fr = np.array([fr_all[np.nonzero(np.abs(tt - t_) < 1e-6 * max(t_, 1.0))[0][-1]] for t_ in keep_t])
-        S = parse_frd_last("mfg.frd", N, "STRESS", 6)
-        pe = parse_frd_last("mfg.frd", N, "PE", 1)
-        os.remove("mfg.inp")                         # (the C: drive: no large files kept)
-    finally:
-        os.chdir(cwd)
+    frd = os.path.join(workdir, "mfg.frd")
+    with open(os.path.join(workdir, "mfg.inp"), "w", encoding="latin-1") as fh:
+        fh.write("\n".join(L) + "\n")
+    ok, log, _where = run_ccx("mfg", cwd=workdir)
+    if not ok or not os.path.exists(frd):
+        tail = "\n".join([l for l in log.splitlines() if "ERROR" in l][-5:] or log.splitlines()[-12:])
+        raise RuntimeError("CalculiX (manufacturing, thermo-plastic) failed:\n" + tail)
+    fr_all, tt = parse_frd_history(frd, N)
+    # the U of every load step's end (not the increments, not the birth steps)
+    fr = np.array([fr_all[np.nonzero(np.abs(tt - t_) < 1e-6 * max(t_, 1.0))[0][-1]] for t_ in keep_t])
+    S = parse_frd_last(frd, N, "STRESS", 6)
+    pe = parse_frd_last(frd, N, "PE", 1)
+    os.remove(os.path.join(workdir, "mfg.inp"))  # (the C: drive: no large files kept)
     s = S
     vm = np.sqrt(0.5 * ((s[:, 0] - s[:, 1]) ** 2 + (s[:, 1] - s[:, 2]) ** 2 + (s[:, 2] - s[:, 0]) ** 2)
                  + 3 * (s[:, 3] ** 2 + s[:, 4] ** 2 + s[:, 5] ** 2))
