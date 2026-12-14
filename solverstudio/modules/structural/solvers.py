@@ -138,8 +138,10 @@ LIMITS = {
     and not any(l.kind == "pressure_field" for l in st.loads)
     and not any(c.get("type") == "contact" for c in (st.connections or []))
     and all(f.kind in ("fixed", "fix_x", "fix_y", "fix_z", "roller") for f in st.fixtures),
-    "FEniCSx": lambda st: not st.tcr and not (st.ortho and st.type == "nonlinear") and not (st.type == "nonlinear" and (st.nlgeom and st.plastic and not st.hyper or
-                                                           any(l.kind == "pressure" for l in st.loads))),
+    # plasticity with large deflection: own finite-strain J2 (fenicsx_nl.py, B4 2026-12-14; before, FEniCSx was
+    # excluded and its nonlinear module would have dropped the plasticity)
+    "FEniCSx": lambda st: not st.tcr and not (st.ortho and st.type == "nonlinear") and not (st.type == "nonlinear" and
+                                                           any(l.kind == "pressure" for l in st.loads)),
 }
 
 

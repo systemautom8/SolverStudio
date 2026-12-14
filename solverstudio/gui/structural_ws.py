@@ -405,7 +405,9 @@ class NonlinearPanel(Panel):
         lab = QLabel("<span style='color:#555'>Defaults come from the material (yield, and a straight line to the "
                      "true tensile strength at the uniform elongation). Solvers used: plasticity - CalculiX, "
                      "FEniCSx; large deflection - CalculiX, Kratos, FEniCSx; plasticity together with large "
-                     "deflection - CalculiX only (not cross-checked); rubber-like - CalculiX, FEniCSx, strain "
+                     "deflection - CalculiX, FEniCSx (finite-strain plasticity: the yield strength and tangent "
+                     "modulus are read as true stress against logarithmic plastic strain; stresses shown are true "
+                     "stresses, plastic strains logarithmic); rubber-like - CalculiX, FEniCSx, strain "
                      "energy C10 (I1 - 3) + C01 (I2 - 3) + (J - 1)² / D1 on the volume-preserving invariants, "
                      "large deflection always on, forces keep their direction and size (dead loads).</span>")
         lab.setWordWrap(True)
