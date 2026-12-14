@@ -78,7 +78,10 @@ def friction_force(workdir, study):
 # Cell size along the rim of a liquid's velocity / flow-rate inlets, as a fraction of SU2's surface size (su2_mesh.py:
 # the rim nodes are wall nodes without velocity; the finer the rim, the less the inlet plug has to be sped up).
 # 0 = off (the mesh as before 2026-12-14).
-RIM_REFINE = 0.2
+# OFF: measured 2026-12-14 on the pipe example (verify_flow_pipe_example), 0.2 made it worse - pressure drop SU2
+# 14.26 Pa vs OpenFOAM 9.67 (32 % apart; flow rates 0.21 % apart) where the old mesh gave 10.49 vs 9.81 (7 %).
+# The dead-area ratio fell to 1.020 as intended, so the plug speed-up is not what sets SU2's pressure drop. B3 open.
+RIM_REFINE = 0.0
 
 
 def make_mesh(study, plan, workdir, h_surf=None, log=None, also_msh=False):
