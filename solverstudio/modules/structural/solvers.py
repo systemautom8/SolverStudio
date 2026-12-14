@@ -166,6 +166,10 @@ def without_stale_ortho(study):
 def available_for(study):
     """Solvers that are installed, support the study type and pass the limits above."""
     study = without_stale_ortho(study)
+    if study.type == "fullwave":
+        # full-wave electromagnetics: its own pair (modules/fullwave: FEniCSx N1curl + Elmer VectorHelmholtz)
+        from ..fullwave import fullwave
+        return fullwave.available()
     from . import multiphysics
     if multiphysics.is_twoway(study):
         # two-way coupled electric + heat + structure: its own pair of solvers (structural/multiphysics.py); the
@@ -191,6 +195,9 @@ def run(name, study, mesh, workdir, log=None):
 
 
 def _run(name, study, mesh, workdir, log=None):
+    if study.type == "fullwave":
+        from ..fullwave import fullwave
+        return fullwave.run(name, study, mesh, workdir, log=log)
     mod = ADAPTERS[name][0]
     study = without_stale_ortho(study)
     if study.type == "fatigue":
@@ -361,6 +368,8 @@ def key_tol(study_type, key):
 
 def tol_text(study_type):
     """The tolerance as shown in the verdict banner and the report, e.g. '3 % (1 % on frequencies)'."""
+    if study_type == "fullwave":
+        return "1 % on frequencies, 0.02 on |S|, 5 % on Q and RCS, 0.3 dB on gain"
     txt = f"{TOL.get(study_type, 0.02) * 100:g} %"
     extra = [f"{t * 100:g} % on frequencies" if end == "(Hz)" else
              f"{t * 100:g} % on the effective mass captured" if end == "(%)" else f"{t * 100:g} % on '{end}'"
@@ -373,6 +382,9 @@ def verdict(study, results):
 
     status: 'verified' (>= 2 solvers agree within the study tolerance), 'disagree', 'partial', 'single', or
     'unconverged' (a two-way coupled solve did not converge - multiphysics.py)."""
+    if study.type == "fullwave":            # each output its own tolerance (|S| absolute, gain in dB)
+        from ..fullwave import fullwave
+        return fullwave.verdict(study, results)
     outs = {r.solver: key_outputs(study, r) for r in results}
     def natural(k):     # "mode 10" after "mode 9", "600 Hz" before "1100 Hz"
         return [float(t) if re.fullmatch(r"[0-9.]+", t) else t for t in re.findall(r"[0-9.]+|[^0-9.]+", k)]

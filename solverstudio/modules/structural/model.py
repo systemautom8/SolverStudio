@@ -27,6 +27,7 @@ STUDY_TYPES = {
     "creep": "Creep over time (Norton, load held at a high temperature)",
     "harmonic": "Harmonic response (frequency sweep, modal damping; random vibration)",
     "shock": "Response spectrum (shock: base acceleration spectrum, SRSS / CQC)",
+    "fullwave": "Full-wave electromagnetics (S-parameters, resonances, far field, RCS)",
 }
 ELECTRIC = {"voltage": "Voltage (V)", "current": "Current into the face (A) / charge (C, electrostatics)"}
 EPS0 = 8.8541878128e-12
@@ -208,6 +209,9 @@ class StructStudy:
     #  "k_beta" (1/K: k (1 + k_beta (T - t0))), "E_table" [[degC, GPa]], "alpha_table" [[degC, 1/K]] (instantaneous),
     #  "deform" (the deformed shape fed back to the current and heat solves)}
     coupling: dict = field(default_factory=dict)
+    # full-wave electromagnetics (modules/fullwave/fullwave.py DEFAULTS): mode, body kinds, face kinds, ports, plane
+    # wave, frequency sweep, resonances, elements per wavelength, air margin
+    fw: dict = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------- common result
@@ -249,6 +253,8 @@ class StructResult:
     # rs_mtot, rs_react (n, 3)) and, after spectrum.finish, the spectrum values rs_sa, the peak modal coordinates rs_q,
     # the effective mass captured rs_frac; disp / vm / reaction are then the combined results
     shock: dict | None = None
+    # full-wave study (modules/fullwave/fullwave.evaluate): S-parameters, resonances and Q, far field, RCS, fields
+    fw: dict | None = None
     notes: list = field(default_factory=list)
     seconds: float = 0.0
 
@@ -349,6 +355,9 @@ def mm_units(material: dict):
 def key_outputs(study: StructStudy, r: StructResult) -> dict:
     """The numbers compared between solvers (name -> value)."""
     out = {}
+    if study.type == "fullwave":
+        from ..fullwave import fullwave as _fw
+        return _fw.key_outputs(study, r)
     if study.type == "creep" and r.disp is not None:
         out["max displacement at the end (mm)"] = float(np.linalg.norm(r.disp, axis=1).max())
         if r.vm is not None:
