@@ -75,6 +75,12 @@ def friction_force(workdir, study):
     return q * (cf[tri].mean(axis=1) * area[:, None]).sum(axis=0)
 
 
+# Cell size along the rim of a liquid's velocity / flow-rate inlets, as a fraction of SU2's surface size (su2_mesh.py:
+# the rim nodes are wall nodes without velocity; the finer the rim, the less the inlet plug has to be sped up).
+# 0 = off (the mesh as before 2026-12-14).
+RIM_REFINE = 0.2
+
+
 def make_mesh(study, plan, workdir, h_surf=None, log=None, also_msh=False):
     """Write mesh.su2 for the study. plan = flowstudio.case.plan(study, surf)."""
     os.makedirs(workdir, exist_ok=True)
@@ -88,6 +94,11 @@ def make_mesh(study, plan, workdir, h_surf=None, log=None, also_msh=False):
     if study.type == "internal":
         job.update(mode="internal", patches={f"bc{i}": [int(f) for f in b.faces] for i, b in enumerate(study.boundaries)},
                    h_far=job["h_surf"])
+        gas = getattr(study, "gas", None) is not None and study.gas.enabled
+        if not gas and RIM_REFINE > 0:      # velocity / flow-rate inlets of a liquid: fine cells along their rim
+            job.update(rim_refine=RIM_REFINE, inlets=[int(f) for b in study.boundaries
+                                                      if b.kind in ("inlet_velocity", "inlet_volume_flow",
+                                                                    "inlet_mass_flow") for f in b.faces])
     else:
         lo, hi = plan["domain"]
         blo, bhi = plan["bbox"]

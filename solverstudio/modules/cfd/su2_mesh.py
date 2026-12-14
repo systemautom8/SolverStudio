@@ -35,9 +35,31 @@ def main(job_path):
         gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 16)
         fluid = vols
 
+        rim = float(job.get("rim_refine", 0.0))
+        inlets = [int(f) for f in job.get("inlets", [])]
+        if rim > 0 and inlets:
+            # Fine cells along the rim of the velocity inlets (where the inlet meets the no-slip wall). SU2 is
+            # vertex-based: the rim nodes belong to the wall and carry no velocity, so the inlet speed is scaled up
+            # to deliver the flow (su2.inlet_area_ratio / run_calibrated) - the plug then carries more kinetic
+            # energy than the specified one, by about (area ratio)^2 - 1, and the pressure drop of a developing
+            # flow rises with it. Pipe example (level 3, 2026-12-07): SU2 10.49 Pa against OpenFOAM 9.81 Pa and
+            # Shah's developing-flow correlation 9.78 Pa. A rim band of rim x h_surf cells shrinks the dead area.
+            curves = sorted({abs(int(c)) for f in inlets
+                             for _, c in gmsh.model.getBoundary([(2, f)], combined=False, oriented=False)})
+            fd = gmsh.model.mesh.field.add("Distance")
+            gmsh.model.mesh.field.setNumbers(fd, "CurvesList", curves)
+            gmsh.model.mesh.field.setNumber(fd, "Sampling", 200)
+            th = gmsh.model.mesh.field.add("Threshold")
+            gmsh.model.mesh.field.setNumber(th, "InField", fd)
+            gmsh.model.mesh.field.setNumber(th, "DistMin", 0.0)
+            gmsh.model.mesh.field.setNumber(th, "DistMax", 3.0 * hs)
+            gmsh.model.mesh.field.setNumber(th, "SizeMin", rim * hs)
+            gmsh.model.mesh.field.setNumber(th, "SizeMax", hs)
+            gmsh.model.mesh.field.setAsBackgroundMesh(th)
+
         def sizes(k):
             gmsh.option.setNumber("Mesh.MeshSizeMax", hs * k)
-            gmsh.option.setNumber("Mesh.MeshSizeMin", hs * 0.3 * k)
+            gmsh.option.setNumber("Mesh.MeshSizeMin", hs * min(0.3, rim if rim > 0 and inlets else 0.3) * k)
     else:
         body = gmsh.model.getEntities(3)
         lo, hi = np.array(job["domain"][:3]), np.array(job["domain"][3:])
