@@ -202,6 +202,12 @@ class StructStudy:
     pfield: list = field(default_factory=list)
     t_uniform: float = 120.0                             # uniform part temperature when no thermal loads are given                              # relative permeability of the core (magnetic circuit)
     sigma: float = 5.8e7
+    # two-way coupled electric current + heat + structure (thermal_stress studies; structural/multiphysics.py):
+    # {"on": True | False | absent = on when a property depends on temperature, "iterations", "tol", "relax",
+    #  "rho_beta" (1/K: resistivity 1/sigma x (1 + rho_beta (T - t0))), "t0" (degC, where sigma and k are given),
+    #  "k_beta" (1/K: k (1 + k_beta (T - t0))), "E_table" [[degC, GPa]], "alpha_table" [[degC, 1/K]] (instantaneous),
+    #  "deform" (the deformed shape fed back to the current and heat solves)}
+    coupling: dict = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------- common result
@@ -232,6 +238,9 @@ class StructResult:
     joule_w: float | None = None          # Joule chain: integrated heat source (W)
     current_a: float | None = None        # Joule chain: current through the voltage faces (A)
     heat: float | None = None             # W through the temperature faces (sum)
+    # two-way coupled study (structural/multiphysics.py): {"converged", "iterations", "history" [[iteration or step,
+    # residual(, iterations of the step)]], "measure" (what the residual is), "message", "transient"}
+    coupling: dict | None = None
     # harmonic response (structural/harmonic.py RESULT_KEYS): sweep h_f (Hz), complex probe displacement h_u (n, 3),
     # h_peak [f, amplitude], complex field at the peak h_field (N, 3), h_probe; random: psd_f, psd_u (mm^2/Hz),
     # psd_rms (mm), psd_peak [f, PSD]. disp is then the real field at the worst phase, vm its von Mises stress.
@@ -373,6 +382,12 @@ def key_outputs(study: StructStudy, r: StructResult) -> dict:
             out["Joule heating power (W)"] = float(r.joule_w)
         if r.current_a is not None:
             out["current (A)"] = float(r.current_a)
+        if r.volt is not None and any(l.kind == "current" for l in study.loads):
+            # driven by a current: the voltage it needs follows the (heated) resistance
+            out["voltage across the part (V)"] = float(np.max(r.volt) - np.min(r.volt))
+        if r.coupling and r.coupling.get("transient") and r.frames is not None and len(r.frames) > 2 and r.times:
+            mid = len(r.frames) // 2
+            out[f"max temperature at t = {r.times[mid]:g} s (°C)"] = float(np.max(r.frames[mid]))
         # (the net reaction of a self-equilibrated thermal state is ~0: comparing it would compare round-off)
         if r.reaction is not None and any(l.kind in ("force", "pressure", "gravity") for l in study.loads):
             out["reaction force (N)"] = float(np.linalg.norm(r.reaction))

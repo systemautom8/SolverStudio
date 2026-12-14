@@ -73,20 +73,29 @@ def _fmt(v):
     return f"{v:.5g}"
 
 
+def _unconv(ws):
+    from ..modules.structural import multiphysics
+    return multiphysics.not_converged(ws.results or [])
+
+
 def report_html(panel, image_paths):
     ws = panel.ws
     st, mesh = ws.study, ws.mesh
     status, names, rows, worst = ws.verdict if ws.verdict else ("single", [r.solver for r in ws.results], [], 0.0)
     from ..modules.structural import solvers
     tol = solvers.tol_text((getattr(ws, "_st_run", None) or st).type)     # as solved (static + contact -> contact)
-    col = {"verified": "#1e7d32", "disagree": "#c62828", "single": "#b26a00"}.get(status, "#b26a00")
+    col = {"verified": "#1e7d32", "disagree": "#c62828", "single": "#b26a00",
+           "unconverged": "#c62828"}.get(status, "#b26a00")
     head = {"verified": f"VERIFIED - {len(names)} independent solvers agree (largest difference {worst * 100:.2g} %, "
                         f"tolerance {tol})",
             "disagree": f"UNVERIFIED - the solvers differ by {worst * 100:.3g} % (tolerance {tol}). "
                         "Do not use these numbers until the cause is found.",
             "single": "NOT CROSS-CHECKED - only one solver ran this study, or the solvers had no result in common",
             "partial": f"PARTLY CROSS-CHECKED - the solvers agree where both gave a value (largest difference "
-                       f"{worst * 100:.2g} %, tolerance {tol}); some results came from one solver only"}.get(status, status)
+                       f"{worst * 100:.2g} %, tolerance {tol}); some results came from one solver only",
+            "unconverged": "NOT CONVERGED - the two-way coupled iteration found no solution (" + "; ".join(
+                f"{s}: {msg}" for s, msg in _unconv(ws)) + "). The fields are the last iterate, not a solution."
+            }.get(status, status)
     e = html.escape
     m = st.material
     geo = ws.geometry
@@ -248,6 +257,12 @@ def report_html(panel, image_paths):
                       f"<th>Estimated error</th><th>Max von Mises (MPa)</th><th>Max displacement (mm)</th></tr>{arow}</table>"
                       f"<p style='color:#555'>Estimated error: stress error in the energy norm relative to the total "
                       f"(Zienkiewicz-Zhu). All solvers above ran on the mesh of the last pass.</p>")
+    if any(getattr(r, "coupling", None) for r in (ws.results or [])):
+        from .structural_ws import coupling_text            # two-way coupling: convergence per solver (C4)
+        hrows = "".join(f"<tr><td>{e(r.solver)}</td><td>{e(' '.join(f'{h[1]:.2e}' for h in r.coupling['history'][-8:]))}"
+                        f"</td></tr>" for r in ws.results if r.coupling and r.coupling.get("history"))
+        conv_html += ("<h3>Two-way coupling</h3><p>" + coupling_text(ws) + "</p><table border='1' cellspacing='0' "
+                      "cellpadding='4'><tr><th>Solver</th><th>Last residuals</th></tr>" + hrows + "</table>")
     if st.type == "static" and st.crack and st.crack.get("model") == "full":
         from .structural_ws import crack_text
         conv_html += ("<h3>Fracture mechanics</h3>" + crack_text(ws) +

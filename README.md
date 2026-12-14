@@ -1458,3 +1458,69 @@ review of the sweep's own changes:
   (changing it would renumber faces in saved studies).
 * Battery: a cell that starts at or below its cut-off voltage now gets that reason in words (it was a PyBaMM
   TypeError).
+
+## Added 2026-12-13: two-way coupled current + heat + structure in one study (close-out C4)
+
+The Coupled study (New Study > tick Electric current + Thermal + Stress, or Thermal + Stress) now solves its fields
+together, two-way, to convergence in one run. Thermal Properties has three new groups:
+* **Temperature dependence**: resistivity rho(T) = (1/sigma)(1 + beta (T - T0)), conductivity k(T) = k (1 + gamma
+  (T - T0)), Young's modulus E(T) and the instantaneous expansion alpha(T) as tables (°C and value per row);
+* **Two-way coupling**: on by itself as soon as a property depends on temperature (or the study runs over time, or the
+  deformed shape is fed back); most iterations (default 200), tolerance (1e-6), relaxation factor; "Deformed shape fed
+  back to the current and heat";
+* **Over time**: end time, steps, starting temperature, specific heat (backward Euler, the coupling iterated in every
+  step; the quasi-static stress at every step).
+What is coupled: the current and its Joule heat are recomputed from the temperature at every iteration; the stress uses
+E(T) and eps_th(T) = integral of alpha(T) from the reference temperature (the total, secant form - the incremental form
+-int E alpha dT is a different, path-dependent law, see docs/research_coupled_twoway.md 4); optionally the current and
+heat are solved on the expanded shape. Not fed back: stress on resistivity (piezoresistance), thermoelastic heating,
+magnetic effects of the current (DC, no skin effect, no Lorentz force).
+
+Solvers (structural/multiphysics.py): **scikit-fem** (mp_skfem.py - SolverStudio's own staggered Picard iteration, P2
+tetrahedra, every property at the integration points) and **Elmer** (mp_elmer.py - Elmer's StatCurrentSolver +
+HeatSolver with "Joule Heat" + StressSolver in Elmer's own coupled steady-state iteration; sigma(T), k(T) as 0.5 K
+tables, E(T) as the study's rows, alpha as Elmer's secant coefficient; Displace Mesh for the deformed shape). The
+verdict compares every output (temperatures, current, voltage, Joule power, displacement, reaction). A run whose
+coupled iteration does not converge gets the verdict **NOT CONVERGED** (red banner, tree, report, Run All) with each
+solver's reason - never a silent last iterate. Results: a coupling summary (green / red) with each solver's residual
+graph per iteration (per time step over time), then every field at the converged state (temperature, potential,
+displacement, von Mises from the solvers' own E(T) stress). The one-way chain (CalculiX, FEniCSx, scikit-fem) stays for
+studies without temperature dependence.
+
+### Benchmark `tests/bench_coupled_twoway.py` (exact / published, sources in docs/research_coupled_twoway.md)
+All on the 2 x 2 x 100 mm bar (2,121 nodes, P2) unless said; ALL PASS 2026-12-13, 316 s for every case. Values:
+scikit-fem / Elmer / exact.
+| Case | What | scikit-fem | Elmer | Exact / published |
+|---|---|---|---|---|
+| W1 | current-driven wire, rho(T), m L = 2 (closed form, research note 1) | T max 238.1578 C, U 0.1309833 V, P 25.55746 W, 16 iterations | 238.1577 C, 0.1309832 V, 25.55744 W, 16 it. | 238.1579 C, 0.1309833 V, 25.55746 W |
+| W2b | same, m L = 0.9 pi (near runaway) | 1402.675 C, 59 it. | 1402.675 C, 59 it. | 1402.680 C |
+| W2 | m L = 1.05 pi: no steady state | NOT CONVERGED (diverges: thermal runaway) | NOT CONVERGED after 200 it. | none exists - verdict 'unconverged' |
+| W3 | voltage-driven 0.4 V (current falls 928 -> 266 A) | T max 1009.754 C, I 266.0571 A, P 106.4229 W | 1009.754 C, 266.057 A, 106.4228 W | 1009.754 C, 266.0571 A (closed form = quadrature to 1.1e-16) |
+| W4 | adiabatic copper over time (Guillet & Delamarre eq. 34, Table I values), 60 steps | T(30 ms) 221.211329 C; end displacement 0.342059 mm | 221.211240 C; 0.342059 mm | backward Euler exact 221.211332 C (continuous 219.928, +0.64 % = time-step error); alpha dT L 0.342059 mm |
+| K1 | U-shaped conductor, rho(T) and k(T): Kohlrausch (Falcon et al. eq. 3) | T max 186.82685 C; int k rho dT = phi (U - phi)/2 at every node within 0.0073 % | 186.82690 C; 0.0074 % | 186.82655 C |
+| C1 | bar held axially, E(T), alpha(T) tables, 300 C | sigma 655.200 MPa, lateral 0.009464 mm | 655.200 MPa, 0.009464 mm | -E(T) eps_th(T) = 655.200 MPa (incremental -int E alpha dT would give 690.667) |
+| C2 | W1 + E(T), alpha(T), free | end displacement 0.180398 mm | 0.180398 mm | 1-D int eps_th(T(z)) dz 0.180354 (+0.025 %, 3-D effect) |
+| C3 | deformed shape fed back (eps_th 1 %, 0.01 V) | I 11.200763 A (not fed back 11.089865) | 11.200763 A (11.089865) | U A (1 + eps)/(rho L) 11.200765 A (11.089866) |
+| P1 | published: ANSYS VM119 / Rohsenow & Choi wire, 1000 A, convection | centre 420.43 F, surface 418.33 F | 421.35 F, 419.25 F | targets 419.9 F, 417.9 F (rise within 0.4 %) |
+Every case VERIFIED (solvers within 0.26 % on every output, most within 1e-4 %) except W2, which is 'unconverged' as it
+must be.
+
+### GUI smoke `tests/gui_smoke_coupled_twoway.py`
+ALL PASS 2026-12-13: G1 Thermal Properties panel - entering beta switched Two-way coupling on by itself; a bad
+tolerance and a bad table row refused; switching it off with rho(T) set refused by the preflight; tree line; solvers
+scikit-fem + Elmer. G2 run VERIFIED (T max 238.15787 / 238.15779 vs 238.15788), green coupling summary and residual
+graph, all four fields drawn (12 s). G3 runaway: red NOT CONVERGED banner, coupling summary red, tree "Results - NOT
+CONVERGED (no solution)" (46 s). G4 over time (adiabatic copper, 50 steps): VERIFIED, time slider, T(25 ms)
+179.04377 / 179.0437 vs backward-Euler exact 179.043771 (138 s). The real app (pythonw -m solverstudio) started and
+stayed up; every GUI module imports.
+
+### Limits
+* One material for the whole part, tetrahedra, isotropic; no contact, contact resistance, flow coupling or adaptive
+  mesh in a two-way study (preflight says so). The deformed shape is fed back in steady studies only.
+* The iteration is Picard (with relaxation): it converges whenever a steady state exists for a current-driven
+  conductor with rho rising with T (rate (m L / pi)^2 for the wire), but slowly near runaway (59 iterations at
+  m L = 0.9 pi); strongly coupled cases may need a relaxation factor below 1. A diverging iteration is reported as
+  "no steady state (thermal runaway)" by scikit-fem; Elmer reports "not converged after N iterations".
+* Elmer's property tables span -273 .. 4000 °C (held constant outside); runs are judged on their own temperatures.
+* No radiation or temperature-dependent convection in the coupled study, so the ANSYS VM223 microactuator (radiation
+  + 8 h(T) tables) was not reproduced (research note 3).
