@@ -255,5 +255,29 @@ if sys.platform == "win32":
           pc == psutil.BELOW_NORMAL_PRIORITY_CLASS and cc == psutil.BELOW_NORMAL_PRIORITY_CLASS
           and qn == psutil.NORMAL_PRIORITY_CLASS, f"solver {pc}, its child {cc}, outside a run {qn}")
 
+# ---------------------------------------------------------------- R8 a solver never outlives a killed program
+if sys.platform == "win32":
+    ROOT_ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    code = ("import sys, time; sys.path.insert(0, sys.argv[1]); from solverstudio.core import runctl; "
+            "r = runctl.Run('R8', 'test'); "
+            "import contextlib; ctx = runctl.active(r); ctx.__enter__(); "
+            "p = runctl.popen([sys.executable, '-c', 'import time; time.sleep(120)']); "
+            "q = __import__('subprocess').Popen([sys.executable, '-c', 'import time; time.sleep(8)']); "
+            "print(p.pid, q.pid, flush=True); time.sleep(120)")
+    parent = subprocess.Popen([PY, "-c", code, ROOT_], stdout=subprocess.PIPE, text=True)
+    spid, opid = (int(x) for x in parent.stdout.readline().split())
+    time.sleep(0.5)
+    before = alive(spid)
+    psutil.Process(parent.pid).kill()          # TerminateProcess: the parent ends without any cleanup of its own
+    t0 = time.time()
+    while alive(spid) and time.time() - t0 < 10:
+        time.sleep(0.2)
+    gone = not alive(spid)
+    other = alive(opid)                          # a process outside runctl is not in the job
+    if alive(spid):
+        psutil.Process(spid).kill()
+    check("R8 a solver process ends with the program that started it, even when that program is killed",
+          before and gone and other, f"solver alive before {before}, gone after the kill {gone}, plain child left alone {other}")
+
 print("ALL PASS" if not fails else "SOME FAIL: " + ", ".join(fails))
 sys.exit(0 if not fails else 1)
