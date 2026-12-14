@@ -15,9 +15,14 @@ Welding
   W1 moving Goldak (Gaussian, c_f = c_r) source on a thick body: temperatures at points beside and below the path
      against the exact transient solution (time integral of the Gaussian heat kernel); far field vs Rosenthal
   W2 thin plate, source through the thickness: against the exact line-source solution (Rosenthal thin plate limit)
+  W3 bead on plate with melting + residual stress, the two full chains compared (study verdict)
+  W4 mesh convergence of the peak temperature and the fusion zone at the moving source, both solvers
 Additive
   A1 layer activation: layers deposited at T_dep on an insulated bar every dt_layer - the temperature against the
      exact 1-D solution (Fourier cosine series on the growing bar)
+  A2 / A4 element birth in the thermo-plastic stage: a bar built at once / a bar born against an older one (shared
+     nodes), exact uniaxial answers;  A3 a wall built in 4 layers with residual stress, the two chains compared
+  C5 published: Krajewski et al. 2014 Al plate in green sand (measured 186 s)
 
     python tests/bench_manufacturing.py [C1 C2 ...] [scikit-fem|FEniCSx]
 """
@@ -456,6 +461,55 @@ def a2(solvers_unused):
     agree("A2", res, 0.01, "the residual stress")
 
 
+def a4(solvers_unused):
+    """Element birth against OLD material (shared nodes), exact: bar A (x -10..0, held at x = -10, its end x = 0 free)
+    is heated from 20 to 820 degC and expands freely (stress-free); bar B (x 0..10, held at x = 10) is then BORN at
+    820 degC against A's moved end, strain-free, sharing A's nodes at x = 0; both cool to 20 degC held at both ends.
+    After the birth the bar is uniform, so the axial stress everywhere - next to the shared face too - is the exact
+    uniaxial answer for 0 -> -800 K (as A2). This is the case that tells which element-birth treatment is right:
+    an element born while its shared nodes keep an older state (temperature reference or strain) shows a stress peak
+    next to x = 0."""
+    from solverstudio.modules.manufacturing import mech
+    E, NU, AL, SY, H = 200e3, 0.3, 12e-6, 250.0, 2000.0
+    parts = [{"kind": "box", "p0": [-10, -2, 0], "size": [10, 4, 4], "name": "Old"},
+             {"kind": "box", "p0": [0, -2, 0], "size": [10, 4, 4], "name": "New"}]
+    geo = {"kind": "parts", "path": "", "scale_to_mm": 1.0, "fragment": True, "dims": {"parts": parts}}
+    m = mesher.run_mesher(geo, "mesh2", 2.0, 0.5, os.path.join(OUT, "A4", "mesh"))
+    st = model.StructStudy(name="a4", type="manufacturing", material=metal("A4", 7800, 30, 500, 2e5, 1400),
+                           quadratic=True)
+    st.fixtures = [model.Fixture("fix_x", [m.find_face([-10, 0, 2])]), model.Fixture("fix_x", [m.find_face([10, 0, 2])]),
+                   model.Fixture("fix_y", [m.find_face([-5, -2, 2]), m.find_face([5, -2, 2])]),
+                   model.Fixture("fix_z", [m.find_face([-5, 0, 0]), m.find_face([5, 0, 0])])]
+    temps = [20.0, 820.0, 620.0, 420.0, 220.0, 20.0]
+    frames = np.array([np.full(len(m.nodes), t) for t in temps])
+    n = len(m.tets)
+    newb = [b for b, nm in zip(m.bodies, m.body_names) if nm == "New"]
+    t_on = np.where(np.isin(np.asarray(m.tet_body), newb), 0.5, -np.inf)
+    mat = dict(E=np.full(n, E), nu=np.full(n, NU), alpha=np.full(n, AL), sy=np.full(n, SY), H=np.full(n, H))
+    ex = mech.uniaxial_constrained(E, AL, SY, H, [0.0] + [t - 820.0 for t in temps[2:]])[-1]
+    x = m.nodes[:, 0]
+    res = {}
+    for name in ("scikit-fem", "CalculiX"):
+        wd = os.path.join(OUT, "A4", name)
+        try:
+            jp = mech.prepare(st, m, frames, np.arange(len(temps), dtype=float), t_on, wd, T_ref=20.0, mat=mat)
+            r = mech.run(name, jp, wd)
+        except Exception as e:  # noqa: BLE001
+            report("A4", False, f"{name} failed: {e}")
+            continue
+        sxx = np.asarray(r["stress"])[:, 0]
+        rows = []
+        for lab, lo, hi in (("old bar x -7", -8, -6), ("x -1", -1.01, -0.99), ("shared face x 0", -0.01, 0.01),
+                            ("x +1", 0.99, 1.01), ("new bar x +5", 4, 6)):
+            sel = (x > lo) & (x < hi)
+            rows.append((lab, float(sxx[sel].mean())))
+        res[name] = rows[2][1]
+        report("A4", all(abs(v - ex) / SY < 0.01 for _l, v in rows), f"{name}: axial stress after birth at 820 degC "
+               "against the old bar and cooling to 20 degC: " + "; ".join(f"{l_} {v:.2f} MPa" for l_, v in rows)
+               + f" (exact {ex:.2f} everywhere) [band 1 % of sy]")
+    agree("A4", res, 0.01, "the stress at the shared face")
+
+
 def w3(solvers):
     """Bead on plate, thermal + residual stress through the study's own path: a 316-type plate 20 x 12 x 3 mm clamped
     at one end, a Goldak source (400 W, 5 mm/s) along the middle, melting with latent heat, cooled from below; the two
@@ -464,7 +518,7 @@ def w3(solvers):
     from solverstudio.modules.structural import solvers as ssv
     ss = materials.get("AISI 316 Stainless, annealed").to_dict()
     geo = {"kind": "box", "path": "", "dims": {"x": 20, "y": 12, "z": 3}, "scale_to_mm": 1.0,
-           "refine": [{"center": [x, 0, 3], "radius": 4.0, "size": 1.0} for x in np.arange(-8, 8.5, 2.0)]}
+           "refine": [{"center": [x, 0, 3], "radius": 3.0, "size": 0.7} for x in np.arange(-8, 8.5, 1.0)]}
     m = mesher.run_mesher(geo, "mesh2", 2.0, 0.2, os.path.join(OUT, "W3", "mesh"))
     st = model.StructStudy(name="w3", type="manufacturing", material=ss, quadratic=True,
                            conductivity=float(ss.get("k_wmk") or 16.3), cp=float(ss.get("cp") or 500.0))
@@ -504,6 +558,48 @@ def w3(solvers):
         f"{l_} {a:.5g} / {b:.5g}" for l_, a, b in rows) + f" (largest difference {worst2 * 100:.3f} %) [band 0.5 %]")
 
 
+def w4(solvers):
+    """Mesh convergence at the moving source (the W3 plate, source and material, a 6 mm path, thermal only): the peak
+    temperature and the fusion zone (peak above the liquidus) depth and width on quadratic elements of 1.0, 0.7 and
+    0.5 mm along the path (the Goldak sigma = a / sqrt 6 = 1.02 mm), time step proportional to the element size. Both
+    solvers integrate the Goldak density against the test functions (Galerkin load, degree-4 rule) - each its own code
+    (scikit-fem LinearForm on NumPy; UFL expression of the coordinate in DOLFINx). Checks: the solvers agree at every
+    mesh (0.5 %), and the two finest meshes differ by less than 2.5 % (converged)."""
+    ss = materials.get("AISI 316 Stainless, annealed").to_dict()
+    rows = {}
+    for h, nst in ((1.0, 12), (0.7, 17), (0.5, 24)):
+        geo = {"kind": "box", "path": "", "dims": {"x": 20, "y": 12, "z": 3}, "scale_to_mm": 1.0,
+               "refine": [{"center": [x, 0, 3], "radius": 2.0, "size": h} for x in np.arange(-5, 3.01, 0.5)]}
+        m = mesher.run_mesher(geo, "mesh2", 2.0, 0.2, os.path.join(OUT, "W4", f"mesh{h:g}"))
+        st = model.StructStudy(name="w4", type="manufacturing", material=ss, quadratic=True,
+                               conductivity=float(ss.get("k_wmk") or 16.3), cp=float(ss.get("cp") or 500.0))
+        st.t_init, st.t_end, st.n_steps = 20.0, 1.2, nst
+        st.mfg = {"process": "welding", "power": 500.0, "speed": 5.0, "path": [[-4, 0, 3], [2, 0, 3]],
+                  "depth_dir": [0, 0, -1], "a": 2.5, "b": 2.5, "cf": 2.5, "cr": 5.0, "ff": 2 / 3, "fr": 4 / 3,
+                  "probes": [[0, 3, 3]], "mech": False}
+        st.loads = [model.Load("convection", [m.find_face([0, 0, 0])], 3000.0, value2=20.0)]
+        res = runs(st, m, f"W4_{h:g}", solvers)
+        for n, r in res.items():
+            k = process.key_outputs(st, r)
+            rows[(n, h)] = (k["peak temperature (°C)"], k.get("fusion zone depth (mm)", float("nan")),
+                            k.get("fusion zone width (mm)", float("nan")))
+        print(f"  W4 h {h:g} mm ({len(m.nodes)} nodes): " + "; ".join(
+            f"{n} peak {v[0]:.1f} degC, depth {v[1]:.4f}, width {v[2]:.4f} mm"
+            for (n, hh), v in rows.items() if hh == h), flush=True)
+        if len(res) >= 2:
+            a_, b_ = (rows[(n, h)] for n in res)
+            sp = max(abs(x - y) / max(abs(x), abs(y)) for x, y in zip(a_, b_))
+            report("W4", sp < 0.005, f"h {h:g} mm: the two solvers agree on peak, depth, width within "
+                   f"{sp * 100:.3f} % [band 0.5 %]")
+    for n in solvers:
+        if (n, 0.7) in rows and (n, 0.5) in rows:
+            ch = [abs(x - y) / abs(y) for x, y in zip(rows[(n, 0.7)], rows[(n, 0.5)])]
+            report("W4", max(ch) < 0.025, f"{n}: 0.7 -> 0.5 mm changes peak {ch[0] * 100:.2f} %, depth "
+                   f"{ch[1] * 100:.2f} %, width {ch[2] * 100:.2f} % (1.0 -> 0.7: "
+                   + ", ".join(f"{abs(x - y) / abs(y) * 100:.2f} %" for x, y in zip(rows[(n, 1.0)], rows[(n, 0.7)]))
+                   + ") [converged: band 2.5 %]")
+
+
 def a3(solvers):
     """A wall built in 4 layers on a build plate (316-type steel, layers deposited at 1300 degC every 4 s, the plate's
     bottom held at 20 degC and fixed), then cooled; thermal + residual stress through the study's own path, the two
@@ -538,42 +634,57 @@ def a3(solvers):
 
 def c5(solvers):
     """Published: Krajewski et al. 2014 (Arch. Metall. Mater. 59, 1405): pure Al plate 160 x 160 x 15.8 mm cast into
-    wet green sand, 40 K superheat, mould at 32 degC; measured solidification time 186 s (their code: 202.3 s at a
-    mould conductivity of 0.7 W/m K, 180.3 s at 0.8). An eighth of the plate (symmetry planes insulated) in 25 mm of
-    sand; metal data from their Table 1 (solid density 2660, L 398 kJ/kg, crystallisation 656.27 degC, liquid cp 1086,
-    k 150 = mid of 125-165); sand: their measured density 1372, lambda 0.7 (their best-matching mean value), cp 1000
-    (the MDPI 2024 fit's mid value - Krajewski give none). HEAVY: about 15,000 nodes, minutes per solver."""
-    TP, T0 = 656.27 + 40.0, 32.0
-    al = metal("Pure Al (Krajewski 2014)", 2660.0, 150.0, 1086.0, 398e3, 656.27)
+    wet green sand, 40 K superheat, mould at 32 degC; measured solidification time 186 s at the plate centre
+    (thermocouple TC.C; their Nova Flow & Solid model: 202.3 s at a mould conductivity of 0.7 W/m K, 180.3 s at 0.8).
+    An eighth of the plate (symmetry planes insulated) in 40 mm of sand (more than 2 sqrt(a_M t) = 20 mm at 200 s),
+    perfect contact (the paper gives no interface coefficient); metal from their Table 1 (solid density 2660, L 398
+    kJ/kg, crystallisation 656.27 degC, liquid cp 1086, k 150 = mid of 125-165); sand: measured density 1372, lambda 0.7
+    (Table 2 row), cp 1000 J/kg K - NOT given in the paper ('heat capacity ... taken invariable', value not printed;
+    the MDPI 2024 virgin-sand fit runs 750 at 20 degC to 1250 at 580 degC). Checks: the two solvers agree; the result
+    against the paper's own formula (1) at the same data (Chvorinov with the casting's modulus, sanity band 10 %);
+    the result against the measurement (15 %). The solidification time scales about as 1 / (lambda rho c) of the sand,
+    so the unpublished sand cp decides the last check. HEAVY: about 6,000 nodes, a few minutes per solver."""
+    TP, T0, TM = 656.27 + 40.0, 32.0, 656.27
+    al = metal("Pure Al (Krajewski 2014)", 2660.0, 150.0, 1086.0, 398e3, TM)
     sd = dict(process.MOULDS["Silica sand mould"], name="Green sand (Krajewski 2014)", density=1372.0, k_wmk=0.7,
               cp=1000.0)
-    S = 25.0
+    S = 40.0
     parts = [{"kind": "box", "p0": [0, 0, 0], "size": [80, 80, 7.9], "name": "Casting"},
              {"kind": "box", "p0": [80, 0, 0], "size": [S, 80 + S, 7.9 + S], "name": "Mould"},
              {"kind": "box", "p0": [0, 80, 0], "size": [80, S, 7.9 + S], "name": "Mould"},
              {"kind": "box", "p0": [0, 0, 7.9], "size": [80, 80, S], "name": "Mould"}]
     geo = {"kind": "parts", "path": "", "scale_to_mm": 1.0, "fragment": True, "dims": {"parts": parts}}
-    m = mesher.run_mesher(geo, "mesh2", 6.0, 0.3, os.path.join(OUT, "C5", "mesh"))
+    m = mesher.run_mesher(geo, "mesh2", 9.0, 0.3, os.path.join(OUT, "C5", "mesh"))
     cb = cast_body(m)
     st = model.StructStudy(name="c5", type="manufacturing", material=al, quadratic=True)
     st.body_materials = {str(b): sd for b in m.bodies if b not in cb}
-    st.cp, st.conductivity, st.t_end, st.n_steps = al["cp"], al["k_wmk"], 320.0, 160
+    st.cp, st.conductivity, st.t_end, st.n_steps = al["cp"], al["k_wmk"], 400.0, 200
     st.mfg = {"process": "casting", "t_pour": TP, "t_mould": T0, "cast_bodies": cb, "probes": [[0, 0, 0]]}
-    print(f"  C5 mesh: {len(m.nodes)} nodes", flush=True)
+    # the paper's formula (1): sqrt(t) = sqrt(pi) M_C / (2 F_C b_M (T_cryst - T_amb)) (L_C + c_liq dT_OH), M_C / F_C =
+    # rho V / A of the casting (the eighth: the plate's top and two edges cool, the symmetry planes do not)
+    modulus = 80 * 80 * 7.9 / (80 * 80 + 2 * 80 * 7.9) * 1e-3
+    t_eq1 = exact.chvorinov_B(sd["k_wmk"], sd["density"], sd["cp"], al["density"], al["latent_heat"], al["cp"], TM, TP,
+                              T0) * modulus ** 2
+    print(f"  C5 mesh: {len(m.nodes)} nodes; the paper's formula (1) at the same data: {t_eq1:.1f} s", flush=True)
     res = runs(st, m, "C5", solvers)
     tt = {}
     for n, r in res.items():
         t_num = r.mfg.get("t_total", float("nan"))
         tt[n] = t_num
         last = r.mfg.get("last_xyz", [float("nan")] * 3)
-        report("C5", abs(t_num / 186.0 - 1) < 0.15 and np.linalg.norm(last) < 12.0,
-               f"{n}: solidification time {t_num:.1f} s vs measured 186 s ({(t_num / 186 - 1) * 100:+.1f} %; "
-               f"the paper's own code 202.3 s at the same mould conductivity), last to freeze at "
-               f"({', '.join(f'{v:.1f}' for v in last)}) mm (the plate centre is (0, 0, 0)) [band 15 %]")
+        report("C5", abs(t_num / t_eq1 - 1) < 0.10 and np.linalg.norm(last) < 12.0,
+               f"{n}: solidification time {t_num:.1f} s vs the paper's formula (1) at the same data {t_eq1:.1f} s "
+               f"({(t_num / t_eq1 - 1) * 100:+.1f} %; formula (1) neglects the metal's conduction and the mould's "
+               f"corners), last to freeze at ({', '.join(f'{v:.1f}' for v in last)}) mm (the plate centre is "
+               "(0, 0, 0), where TC.C measured) [sanity band 10 %]")
+        report("C5", abs(t_num / 186.0 - 1) < 0.15,
+               f"{n}: solidification time {t_num:.1f} s vs measured 186 s ({(t_num / 186 - 1) * 100:+.1f} %; the "
+               "paper's own Nova Flow & Solid model 202.3 s at the same sand conductivity; the sand cp is not "
+               f"published - cp {sd['cp']:g} J/kg K assumed, the time scales about as 1 / cp) [band 15 %]")
     agree("C5", tt, 0.03, "the solidification time")
 
 
-CASES = {"C1": c1, "C2": c2, "C3": c3, "C4": c4, "C5": c5, "W1": w1, "W2": w2, "A1": a1, "M1": m1, "A2": a2, "W3": w3, "A3": a3}
+CASES = {"C1": c1, "C2": c2, "C3": c3, "C4": c4, "C5": c5, "W1": w1, "W2": w2, "A1": a1, "M1": m1, "A2": a2, "A4": a4, "W3": w3, "W4": w4, "A3": a3}
 
 
 def main(args):

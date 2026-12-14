@@ -6,8 +6,11 @@ Same physics, own discretisation choices and code: the residual and its Jacobian
 differentiation), capacity and latent heat lumped by a vertex quadrature rule, liquid fraction the smooth step
 x^2 (3 - 2 x) from the solidus to the liquidus, backward Euler, Newton's method with a backtracking line search and
 step halving (down to 1/64). Differences from the scikit-fem solver, on purpose:
-  * the moving source is a P1 function integrated with the consistent (not lumped) rule, its mean over three
-    instants of the step, scaled so that its integral over the active part is exactly Q;
+  * the moving source is the Goldak density written as a UFL expression of the spatial coordinate (its centre and
+    frame as Constants updated every step), integrated against the test functions with a degree-4 rule - the exact
+    Galerkin load up to quadrature (until 2026-12-14 a P1 interpolant of the density: with the Goldak sigma = a / sqrt 6
+    only two elements wide that lost up to 6 % of the peak temperature against scikit-fem at the W3 bench mesh); the
+    mean over three instants of the step, scaled so that its integral over the active part is exactly Q;
   * the interface heat transfer coefficient is lumped at the interface nodes (nodal areas of side a by the vertex
     rule, h a_i (T_a - T_b) at each node pair) instead of the consistent facet mass;
   * element activation enters the forms as a cell indicator (DG0) multiplying conductivity, capacity and latent heat;
@@ -33,13 +36,13 @@ def _setup():
         ss_jit.install()
 
 
-def goldak(Xn, src, t):
-    """Goldak double-ellipsoid shape (unnormalised) at points Xn at time t; zero when the source is off."""
+def goldak_frame(src, t):
+    """(on, centre, travel direction, side direction, depth direction) of the Goldak source at time t."""
     path = np.asarray(src["path"], float)
     lengths = np.linalg.norm(path[1:] - path[:-1], axis=1)
     travelled = float(src["v"]) * (t - float(src.get("t0", 0.0)))
     if travelled < 0.0 or travelled > lengths.sum() + 1e-12:
-        return np.zeros(len(Xn))
+        return 0.0, np.zeros(3), np.array([1.0, 0, 0]), np.array([0, 1.0, 0]), np.array([0, 0, 1.0])
     k = 0
     while k < len(lengths) - 1 and travelled > lengths[:k + 1].sum():
         k += 1
@@ -48,17 +51,7 @@ def goldak(Xn, src, t):
     dn = np.asarray(src.get("depth_dir", [0.0, 0.0, -1.0]), float)
     dn = dn - tang * dn.dot(tang)
     dn = dn / np.linalg.norm(dn)
-    side = np.cross(dn, tang)
-    rel = Xn - centre
-    x1, x2, x3 = rel.dot(tang), rel.dot(side), rel.dot(dn)
-    cf = float(src["cf"])
-    cr = float(src.get("cr", cf))
-    val = np.where(x1 >= 0.0, float(src.get("ff", 1.0)) / cf * np.exp(-3.0 * (x1 / cf) ** 2),
-                   float(src.get("fr", 1.0)) / cr * np.exp(-3.0 * (x1 / cr) ** 2))
-    val *= np.exp(-3.0 * (x2 / float(src["a"])) ** 2)
-    if float(src.get("b", 0.0)) > 0.0:
-        val *= np.exp(-3.0 * (x3 / float(src["b"])) ** 2)
-    return val
+    return 1.0, centre, tang, np.cross(dn, tang), dn
 
 
 def main(job_path):
@@ -130,9 +123,31 @@ def main(job_path):
         x = ufl.max_value(0.0, ufl.min_value(1.0, (u - Ts) / ufl.max_value(Tl - Ts, 1e-9)))
         return x * x * (3.0 - 2.0 * x)
     dtc = fem.Constant(msh, 1.0)
-    Qf = fem.Function(V)
+    src = job.get("source")
+    xs = ufl.SpatialCoordinate(msh)
+    dxq = ufl.Measure("dx", domain=msh, metadata={"quadrature_degree": 4})
+    q_scale = fem.Constant(msh, 0.0)
+    inst = []                                       # per instant of the step: on, centre, d, e, n (Constants)
+    q_expr = 0.0
+    if src:
+        a_, b_ = float(src["a"]), float(src.get("b", 0.0))
+        cf_, cr_ = float(src["cf"]), float(src.get("cr", src["cf"]))
+        ff_, fr_ = float(src.get("ff", 1.0)), float(src.get("fr", 1.0))
+        for _i in range(3):
+            c_ = [fem.Constant(msh, 0.0)] + [fem.Constant(msh, np.zeros(3)) for _ in range(4)]
+            inst.append(c_)
+            on_, cen, d_, e_, n_ = c_
+            rel = xs - cen
+            x1, x2, x3 = ufl.dot(rel, d_), ufl.dot(rel, e_), ufl.dot(rel, n_)
+            g = ufl.conditional(ufl.ge(x1, 0.0), ff_ / cf_ * ufl.exp(-3.0 * x1 ** 2 / cf_ ** 2),
+                                fr_ / cr_ * ufl.exp(-3.0 * x1 ** 2 / cr_ ** 2)) * ufl.exp(-3.0 * x2 ** 2 / a_ ** 2)
+            if b_ > 0.0:
+                g = g * ufl.exp(-3.0 * x3 ** 2 / b_ ** 2)
+            q_expr = q_expr + on_ * g / 3.0
     R = (act * (rc * (T - T0) + rl * (frac(T) - frac(T0))) / dtc * w * dxv
-         + act * k * ufl.inner(ufl.grad(T), ufl.grad(w)) * dx - act * Qf * w * dx)
+         + act * k * ufl.inner(ufl.grad(T), ufl.grad(w)) * dx)
+    if src:
+        R = R - act * q_scale * q_expr * w * dxq
     held_faces, held_val = [], []
     for ld in job.get("loads", []):
         faces = [int(f) for f in ld["faces"]]
@@ -149,7 +164,7 @@ def main(job_path):
     Rf = fem.form(R)
     Jf = fem.form(ufl.derivative(R, T, ufl.TrialFunction(V)))
     one_v = fem.form(act * w * dxv)
-    q_tot = fem.form(act * Qf * dx)
+    q_tot = fem.form(act * q_expr * dxq) if src else None
     cap_form = fem.form(act * rc * w * dxv)
     # interface heat transfer coefficient, lumped at the nodes
     pairs = []                                      # (dofs a, dofs b, h * nodal area)
@@ -173,10 +188,8 @@ def main(job_path):
     else:
         Kint = None
     has_latent = bool(np.any(has & (np.asarray(z["rl"], float) > 0)))
-    src = job.get("source")
     actj = job.get("act")
     T_dep = float(actj["T_dep"]) if actj else 0.0
-    dofX = V.tabulate_dof_coordinates()[:ndof]
     n = max(int(job["n_steps"]), 1)
     dt = float(job["t_end"]) / n
     dtc.value = dt
@@ -284,10 +297,13 @@ def main(job_path):
             n_act += 1
             cache.clear()
         if src:
-            shp = sum(goldak(dofX, src, t1 - dt + f_ * dt) for f_ in (1 / 6, 0.5, 5 / 6)) / 3.0 * (~idle)
-            Qf.x.array[:ndof] = shp
+            for c_, f_ in zip(inst, (1 / 6, 0.5, 5 / 6)):
+                fr_ = goldak_frame(src, t1 - dt + f_ * dt)
+                c_[0].value = fr_[0]
+                for cc, vv in zip(c_[1:], fr_[1:]):
+                    cc.value[:] = vv
             tot = fem.assemble_scalar(q_tot)
-            Qf.x.array[:ndof] = float(src["Q"]) * shp / tot if tot > 0 else 0.0
+            q_scale.value = float(src["Q"]) / tot if tot > 0 else 0.0
         held = np.union1d(held_load, np.nonzero(idle)[0])
         Tval = T0.x.array[:ndof].copy()
         Tval[held_load] = Tload[held_load]

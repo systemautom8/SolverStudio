@@ -9,8 +9,12 @@ the solidus to the liquidus, backward Euler. Added here for manufacturing proces
   * a different initial temperature per body (pour temperature of the casting, mould temperature);
   * interface heat transfer coefficient between two bodies (the two sides of a split interface, q = h (T_a - T_b),
     consistent P1 facet mass on side a, the dofs of side b paired by position);
-  * a moving volumetric heat source (Goldak double ellipsoid along a polyline path at a given speed; the nodal source
-    of each step is the mean over three instants of the step, scaled so that the discrete power is exactly Q);
+  * a moving volumetric heat source (Goldak double ellipsoid along a polyline path at a given speed): the Galerkin load
+    vector int q phi_i dx of the Goldak density itself, integrated with a degree-4 rule per linear tetrahedron (not
+    the density sampled at the nodes: that lumped load, used until 2026-12-14, put up to 6 % more peak temperature
+    under the source than FEniCSx's at the W3 bench mesh - the two loads differ by O(h^2 / sigma^2) and the Goldak
+    sigma = a / sqrt 6 was only two elements); the mean over three instants of the step, scaled so that its integral
+    is exactly Q;
   * element activation (additive manufacturing): each element joins the model at its activation time, its new nodes at
     the deposition temperature; nodes of no active element are held until then;
   * tracked at every step: the solidification time of every node (where the temperature falls through the solidus,
@@ -23,6 +27,19 @@ import sys
 import time
 
 import numpy as np
+
+
+def goldak_centre(src, t):
+    """Centre of the Goldak source at time t, None when it is off."""
+    P = np.asarray(src["path"], float)
+    seg = np.diff(P, axis=0)
+    ls = np.linalg.norm(seg, axis=1)
+    s = float(src["v"]) * (t - float(src.get("t0", 0.0)))
+    if s < 0 or s > ls.sum() + 1e-12 or ls.sum() <= 0:
+        return None
+    cum = np.concatenate([[0.0], np.cumsum(ls)])
+    i = min(int(np.searchsorted(cum, s, side="right")) - 1, len(ls) - 1)
+    return P[i] + seg[i] / ls[i] * (s - cum[i])
 
 
 def goldak_shape(Xn, src, t):
@@ -89,6 +106,41 @@ def solve(job):
     mr = fe.MeshTet(np.ascontiguousarray(P.T), np.ascontiguousarray(T4.T))
     b = fe.Basis(mr, fe.ElementTetP1())
     b0 = b.with_element(fe.ElementTetP0())
+    # the moving source: the Galerkin load int q phi_i dx with a degree-4 rule (11 points per tet), evaluated only on
+    # the elements within 4 source lengths of the source (beyond, the Goldak factor is below exp(-48)); a source
+    # through the thickness (b = 0) on every element
+    src = job.get("source")
+    if src:
+        bq = fe.Basis(mr, fe.ElementTetP1(), intorder=4)
+        XQ = np.moveaxis(np.asarray(bq.mapping.F(bq.X)), 0, -1)          # (nel, nq, 3) quadrature points
+        WQ = np.asarray(bq.dx)                                          # (nel, nq) weights x |J|
+        PHI = np.stack([np.asarray(bq.basis[a][0].value) for a in range(4)])   # (4, nel, nq)
+        EDOF = np.asarray(bq.element_dofs)                              # (4, nel)
+        CEN = X.mean(axis=1)
+        HEL = np.max(np.linalg.norm(X - CEN[:, None, :], axis=2), axis=1)
+        R_CUT = 4.0 * max(float(src["a"]), float(src.get("b", 0.0)), float(src["cf"]),
+                          float(src.get("cr", src["cf"])))
+        from scipy.spatial import cKDTree as _KD
+        cen_tree = _KD(CEN)
+
+    def src_load(times_, active_):
+        """Galerkin load of the Goldak density averaged over the instants times_ (unscaled)."""
+        out = np.zeros(N)
+        sel = set()
+        for tq in times_:
+            c = goldak_centre(src, tq)
+            if c is not None:
+                sel.update(cen_tree.query_ball_point(c, R_CUT + float(HEL.max())) if float(src.get("b", 0.0)) > 0
+                           else range(len(CEN)))
+        sel = np.array(sorted(sel), np.int64)
+        sel = sel[active_[sel] > 0] if len(sel) else sel
+        if not len(sel):
+            return out
+        Xs = XQ[sel].reshape(-1, 3)
+        g = (sum(goldak_shape(Xs, src, tq) for tq in times_) / len(times_)).reshape(len(sel), -1)
+        for a in range(4):
+            np.add.at(out, EDOF[a, sel], (g * PHI[a, sel] * WQ[sel]).sum(axis=1))
+        return out
 
     @fe.BilinearForm
     def cond(u, v, w):
@@ -196,11 +248,10 @@ def solve(job):
             lu = None
         f = S["f"]
         if src:
-            shp = sum(goldak_shape(P, src, t1 - dt + c_ * dt) for c_ in (1 / 6, 0.5, 5 / 6)) / 3.0
-            shp = shp * (S["vol"] > 1e-300)
-            tot = float((shp * S["vol"]).sum())
+            ld = src_load([t1 - dt + c_ * dt for c_ in (1 / 6, 0.5, 5 / 6)], active)
+            tot = float(ld.sum())                        # = int q dx over the active part (the P1 functions sum to 1)
             if tot > 0:
-                f = f + float(src["Q"]) * shp * S["vol"] / tot
+                f = f + float(src["Q"]) * ld / tot
         Tval = S["Tval"].copy()
         Tval[S["idle"]] = T[S["idle"]]
         if S["linear"]:
