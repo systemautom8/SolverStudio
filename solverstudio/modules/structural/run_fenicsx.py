@@ -28,7 +28,14 @@ def main(job_path):
             from .common import load_job
             st_, mesh_, _ = load_job(job_path)
             laminate.tet_ply(mesh_, st_.ortho)             # raises when the mesh does not match the layup
-            if laminate.is_cyl(st_.ortho):
+            if laminate.is_dome(st_.ortho):
+                # laid on a dome (B16): one stiffness tensor per element in GLOBAL axes (the element's normal, hoop
+                # and meridian at its centroid - as CalculiX and scikit-fem)
+                import numpy as _np
+                cf = job_path.replace(".json", "_Ccell.npy")
+                _np.save(cf, laminate.element_tensors(mesh_, st_.ortho).reshape(-1, 81))
+                job["study"]["_Ccell"] = fp(cf)
+            elif laminate.is_cyl(st_.ortho):
                 # wound on a cylinder: one stiffness tensor per element, handed over in a file
                 import numpy as _np
                 cf = job_path.replace(".json", "_Ccell.npy")

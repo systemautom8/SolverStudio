@@ -392,7 +392,7 @@ def main(job_path, mesh_path, out_path):
             Cc = fem.Constant(msh, Cg)
         i_, j_, k_, l_ = ufl.indices(4)
 
-        if st.get("_Ccell"):
+        if st.get("_Ccell") and st.get("_cyl"):
             # the stiffness is in local (radial, hoop, axial) axes: the strain is turned into them at every
             # integration point, the stress back (Q rows = radial, hoop, axial unit vectors at the point)
             xs = ufl.SpatialCoordinate(msh)

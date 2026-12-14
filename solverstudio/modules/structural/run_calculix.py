@@ -203,8 +203,8 @@ def write_inp(st, mesh, path):
             L += ["*CREEP, LAW=NORTON", f"{st.creep_A:.9e}, {st.creep_n:.9e}, {st.creep_m:.9e}"]
     if st.type == "contact" or multi:
         pass
-    elif st.ortho and st.type != "thermal" and st.ortho.get("layup") and st.ortho.get("layup_kind") in ("cylinder",
-                                                                                                       "sphere"):
+    elif st.ortho and st.type != "thermal" and st.ortho.get("layup") and st.ortho.get("layup_kind") in (
+            "cylinder", "sphere", "ellipsoid", "torisphere"):
         # plies wound on a cylinder: CalculiX's own cylindrical orientation (local 1 = radial, 2 = hoop, 3 = axial)
         # and, per ply, the fully anisotropic stiffness in those axes (a ply at an angle is not orthotropic there)
         from . import laminate
@@ -218,8 +218,8 @@ def write_inp(st, mesh, path):
             L += [f"*MATERIAL, NAME=MP{k + 1}", "*ELASTIC, TYPE=ANISO", ", ".join(f"{x:.9e}" for x in d[:8]),
                   ", ".join(f"{x:.9e}" for x in d[8:16]), ", ".join(f"{x:.9e}" for x in d[16:]),
                   "*DENSITY", f"{rho:.9e}"]
-        if laminate.is_sphere(st.ortho):
-            # on a sphere: CalculiX has no spherical system - every element gets its own local axes (radial, hoop,
+        if laminate.is_sphere(st.ortho) or laminate.is_dome(st.ortho):
+            # on a sphere or a dome (normal, hoop, meridian): CalculiX has no spherical system - every element gets its own local axes (radial, hoop,
             # meridian at its centroid) through a *DISTRIBUTION
             _r, rh, th, _m = laminate.cyl_frames(st.ortho, mesh.nodes[mesh.tets[:, :4]].mean(axis=1))
             L += ["*DISTRIBUTION, NAME=DSPH", ", 1., 0., 0., 0., 1., 0."]

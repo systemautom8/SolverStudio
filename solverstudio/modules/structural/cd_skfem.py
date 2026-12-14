@@ -1,0 +1,508 @@
+"""scikit-fem solver of the composite damage study (structural/composite_damage.py has the job format and the
+algorithm; structural/clt.py the ply criteria and damage laws, shared with the exact CLT reference).
+
+    python -m solverstudio.modules.structural.cd_skfem cd_job.json
+
+3-D: solid laminate, P2 (quadratic tetrahedra, the mesher's own mid-side nodes) or P1; every element lies in one ply
+and carries that ply's material axes. 2-D: a flat laminate as a membrane (plane-stress CLT per element: the A matrix
+of the whole layup, every ply with its own damage), P1 triangles.
+The damage of an element (each ply of it in 2-D) is evaluated from the strain at its centroid and kept constant over
+the element; the stiffness is assembled by scikit-fem with the element's damaged tensor (4th-order tensor rotated to
+global axes with the element's material axes). Linear algebra: SciPy (SuperLU).
+"""
+from __future__ import annotations
+
+import json
+import sys
+import time
+
+import numpy as np
+import scipy.sparse as sps
+import scipy.sparse.linalg as spla
+
+from . import clt
+
+TET10_EDGES = ((0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3))
+_V = [(0, 0), (1, 1), (2, 2), (1, 2), (0, 2), (0, 1)]
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def voigt_to_tensor(C6):
+    """(M, 6, 6) engineering-Voigt stiffness -> (M, 3, 3, 3, 3)."""
+    M = len(C6)
+    C = np.zeros((M, 3, 3, 3, 3))
+    for a, (i, j) in enumerate(_V):
+        for b, (k, l) in enumerate(_V):
+            for (p, q) in {(i, j), (j, i)}:
+                for (r, s) in {(k, l), (l, k)}:
+                    C[:, p, q, r, s] = C6[:, a, b]
+    return C
+
+
+class Model:
+    """Mesh, basis and the node -> dof map of one run."""
+
+    def __init__(self, job, z):
+        import skfem as fe
+        self.fe = fe
+        self.dim = int(job["dim"])
+        X = np.asarray(z["X"], float)
+        cells = np.asarray(z["cells"], np.int64)
+        self.X, self.cells = X, cells
+        nn = len(X)
+        if self.dim == 3:
+            corners = np.unique(cells[:, :4])
+            cmap = -np.ones(nn, np.int64)
+            cmap[corners] = np.arange(len(corners))
+            m1 = fe.MeshTet(np.ascontiguousarray(X[corners].T), np.ascontiguousarray(cmap[cells[:, :4]].T))
+            quad = cells.shape[1] == 10
+            if quad:
+                emid = {}
+                for k, (a, b) in enumerate(TET10_EDGES):
+                    A, B, Mn = cells[:, a], cells[:, b], cells[:, 4 + k]
+                    emid.update(zip(zip(np.minimum(A, B).tolist(), np.maximum(A, B).tolist()), Mn.tolist()))
+                ea, eb = corners[m1.edges[0]], corners[m1.edges[1]]
+                mids = np.array([emid[(min(x, y), max(x, y))] for x, y in zip(ea.tolist(), eb.tolist())], np.int64)
+                m = fe.MeshTet2(np.ascontiguousarray(np.hstack([X[corners].T, X[mids].T])), np.ascontiguousarray(m1.t))
+                if not np.array_equal(m.edges, m1.edges):
+                    raise SystemExit("internal: quadratic mesh edges differ from the linear ones")
+                e = fe.ElementVector(fe.ElementTetP2())
+            else:
+                m, mids, e = m1, np.zeros(0, np.int64), fe.ElementVector(fe.ElementTetP1())
+            self.m, self.m1, self.e = m, m1, e
+            self.b = fe.Basis(m, e, intorder=2 if quad else 1)
+            self.bc = fe.Basis(m, e, quadrature=(np.full((3, 1), 0.25), np.array([1.0 / 6.0])))
+            dof = -np.ones((nn, 3), np.int64)
+            for c in range(3):
+                dof[corners, c] = self.b.nodal_dofs[c]
+                if len(mids):
+                    dof[mids, c] = self.b.edge_dofs[c]
+            self.cmap = cmap
+            self.fkey = {tuple(f): i for i, f in enumerate(np.sort(m1.facets, axis=0).T.tolist())}
+        else:
+            m = fe.MeshTri(np.ascontiguousarray(X[:, :2].T), np.ascontiguousarray(cells[:, :3].T))
+            e = fe.ElementVector(fe.ElementTriP1())
+            self.m = self.m1 = m
+            self.e = e
+            self.b = fe.Basis(m, e, intorder=1)
+            self.bc = fe.Basis(m, e, quadrature=(np.full((2, 1), 1.0 / 3.0), np.array([0.5])))
+            dof = np.stack([self.b.nodal_dofs[0], self.b.nodal_dofs[1]], axis=1)
+        self.dof = dof
+        self.N = self.b.N
+        self.nel = self.m.t.shape[1]
+        # element sizes
+        if self.dim == 3:
+            P = X[cells[:, :4]]
+            self.size = np.abs(np.einsum("mi,mi->m", P[:, 1] - P[:, 0],
+                                         np.cross(P[:, 2] - P[:, 0], P[:, 3] - P[:, 0]))) / 6.0
+        else:
+            P = X[cells[:, :3], :2]
+            self.size = 0.5 * np.abs((P[:, 1, 0] - P[:, 0, 0]) * (P[:, 2, 1] - P[:, 0, 1])
+                                     - (P[:, 2, 0] - P[:, 0, 0]) * (P[:, 1, 1] - P[:, 0, 1]))
+
+    def facets(self, tris):
+        loc = np.sort(self.cmap[np.asarray(tris)[:, :3]], axis=1)
+        return np.array([self.fkey[tuple(t)] for t in loc.tolist()], np.int64)
+
+    def _B(self):
+        """Strain-displacement matrices of every element at every quadrature point from scikit-fem's basis
+        functions: (M, nq, 6, nloc) in 3-D (engineering Voigt 11 22 33 23 13 12), (M, nq, 3, nloc) in 2-D."""
+        if getattr(self, "Bm", None) is None:
+            cols = []
+            for phi in self.b.basis:
+                G = np.asarray(phi[0].grad)                 # (dim, dim, nel, nq)
+                if self.dim == 3:
+                    v = [G[0, 0], G[1, 1], G[2, 2], G[1, 2] + G[2, 1], G[0, 2] + G[2, 0], G[0, 1] + G[1, 0]]
+                else:
+                    v = [G[0, 0], G[1, 1], G[0, 1] + G[1, 0]]
+                cols.append(np.stack(v, axis=-1))           # (nel, nq, nv)
+            self.Bm = np.stack(cols, axis=-1)
+            self.dxm = np.asarray(self.b.dx)                # (nel, nq) weights x |J|
+            ed = np.asarray(self.b.element_dofs)            # (nloc, nel)
+            nloc = ed.shape[0]
+            self.rows = np.repeat(ed.T, nloc, axis=1).ravel()
+            self.cols = np.tile(ed.T, (1, nloc)).ravel()
+        return self.Bm
+
+    def assemble(self, Cel):
+        """Stiffness for element tensors: 3-D (M, 3, 3, 3, 3) global, 2-D (M, 3, 3) membrane A (N/mm):
+        K_e = sum_q B^T C B w |J| over scikit-fem's quadrature."""
+        B = self._B()
+        if self.dim == 3:
+            C6 = np.empty((self.nel, 6, 6))
+            for a, (i, j) in enumerate(_V):
+                for b_, (k, l) in enumerate(_V):
+                    C6[:, a, b_] = Cel[:, i, j, k, l]
+        else:
+            C6 = Cel
+        Ke = np.einsum("eqai,eab,eqbj,eq->eij", B, C6, B, self.dxm, optimize=True)
+        K = sps.coo_matrix((Ke.ravel(), (self.rows, self.cols)), shape=(self.N, self.N)).tocsr()
+        return K
+
+    def centroid_strain(self, u):
+        """(M, 3, 3) global strain tensor at every element centroid (3-D), (M, 3) (ex, ey, gxy) in 2-D."""
+        g = self.bc.interpolate(u).grad                   # (dim, dim, nel, 1)
+        G = np.moveaxis(g[..., 0], -1, 0)                 # (M, dim, dim)
+        eps = 0.5 * (G + np.swapaxes(G, 1, 2))
+        if self.dim == 3:
+            return eps
+        return np.stack([eps[:, 0, 0], eps[:, 1, 1], 2 * eps[:, 0, 1]], axis=1)
+
+    def load_vector(self, loads):
+        fe = self.fe
+        from skfem.helpers import dot
+        f = np.zeros(self.N)
+        for ld in loads:
+            fb = fe.FacetBasis(self.m, self.e, facets=self.facets(np.asarray(ld["tris"], np.int64)))
+            if ld["kind"] == "traction":
+                t = np.asarray(ld["t"], float)
+
+                @fe.LinearForm
+                def tr(v, w, t=t):
+                    return t[0] * v[0] + t[1] * v[1] + t[2] * v[2]
+                f += tr.assemble(fb)
+            else:
+                @fe.LinearForm
+                def pr(v, w, p=float(ld["p"])):
+                    return -p * dot(w.n, v)          # outward normal; pressure pushes into the face
+                f += pr.assemble(fb)
+        return f
+
+
+class Reduced:
+    """u = T q: fixed dofs removed, in-plane dofs of a coupon's sides slaved to three macro strains (ex, ey, gxy),
+    one driven set (control displacement or a macro strain) given by its unit vector g in q."""
+
+    def __init__(self, model, job):
+        N = model.N
+        dof = model.dof
+        fixed = set()
+        for fx in job["fix"]:
+            nodes = np.asarray(fx["nodes"], np.int64)
+            for c in fx["comps"]:
+                fixed.update(dof[nodes, int(c)].tolist())
+        ctl = job["control"]
+        slaved = {}
+        self.macro = ctl["kind"] == "coupon"
+        if self.macro:
+            nodes = np.asarray(ctl["nodes"], np.int64)
+            e1, e2 = np.asarray(ctl["e1"], float), np.asarray(ctl["e2"], float)
+            x0 = np.asarray(ctl["x0"], float)
+            d = model.X[nodes] - x0
+            xi, eta = d @ e1, d @ e2
+            for c in ctl["inplane"]:
+                # u_c = e1_c (ex xi + g/2 eta) + e2_c (ey eta + g/2 xi)
+                coef = np.stack([e1[c] * xi, e2[c] * eta, 0.5 * (e1[c] * eta + e2[c] * xi)], axis=1)
+                for n_, cf in zip(nodes.tolist(), coef):
+                    slaved[int(dof[n_, c])] = cf
+            for n_ in ctl["pin"]:
+                fixed.add(int(dof[int(n_), int(ctl["normal"])]))
+        drv = []
+        if ctl["kind"] == "disp":
+            drv = sorted(set(dof[np.asarray(ctl["nodes"], np.int64), int(ctl["comp"])].tolist()))
+        free = np.array(sorted(set(range(N)) - fixed - set(slaved)), np.int64)
+        nq = len(free) + (3 if self.macro else 0)
+        rows = list(free)
+        cols = list(range(len(free)))
+        vals = [1.0] * len(free)
+        if self.macro:
+            for dd, cf in slaved.items():
+                for k in range(3):
+                    if cf[k] != 0:
+                        rows.append(dd)
+                        cols.append(len(free) + k)
+                        vals.append(float(cf[k]))
+        self.T = sps.csr_matrix((vals, (rows, cols)), shape=(N, nq))
+        pos = -np.ones(N, np.int64)
+        pos[free] = np.arange(len(free))
+        self.nq = nq
+        self.g = np.zeros(nq)
+        if ctl["kind"] == "disp":
+            self.g[pos[drv]] = 1.0
+        elif self.macro and ctl.get("ctrl") is not None:
+            self.g[len(free) + int(ctl["ctrl"])] = 1.0
+        self.d = np.nonzero(self.g)[0]
+        self.o = np.nonzero(self.g == 0)[0]
+        self.nfree = len(free)
+
+    def _factor(self, A):
+        """Direct solve of the unknown block A (sparse part by SuperLU in symmetric mode, macro strains by a Schur
+        complement) -> function rhs -> x."""
+        o = self.o
+        sp = np.nonzero(o < self.nfree)[0]
+        dn = np.nonzero(o >= self.nfree)[0]
+        lu = spla.splu(A[sp][:, sp].tocsc(), permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.0,
+                       options=dict(SymmetricMode=True))
+        if len(dn):
+            Ksd = A[sp][:, dn].toarray()
+            Y = lu.solve(Ksd)
+            S = A[dn][:, dn].toarray() - Ksd.T @ Y
+        def apply(b):
+            x = np.zeros(len(b))
+            xs = lu.solve(b[sp])
+            if len(dn):
+                xd = np.linalg.solve(S, b[dn] - Ksd.T @ xs)
+                xs = xs - Y @ xd
+                x[dn] = xd
+            x[sp] = xs
+            return x
+        return apply
+
+    def solve(self, K, f, lam, s):
+        """Displacements for the load factor lam (f = the reference load, reduced) and the driven value s. Returns
+        (u, generalised reaction on the driven set, q) or raises RuntimeError on a singular matrix. The last direct
+        factorisation is kept: the next system (the same mesh, a little more damage) is solved by conjugate gradients
+        preconditioned with it, and factorised anew when that needs more than 40 iterations."""
+        Kr = (self.T.T @ K @ self.T).tocsr()
+        q = np.zeros(self.nq)
+        q[self.d] = s * self.g[self.d]
+        o = self.o
+        A = Kr[o][:, o].tocsr()
+        b = (lam * f - Kr[:, self.d] @ q[self.d])[o]
+        x = None
+        if getattr(self, "_pre", None) is not None and np.any(b):
+            it = [0]
+
+            def cb(_x):
+                it[0] += 1
+            M = spla.LinearOperator(A.shape, matvec=self._pre)
+            x, info = spla.cg(A, b, x0=self._pre(b), rtol=1e-11, maxiter=40, M=M, callback=cb)
+            if info != 0 or not np.all(np.isfinite(x)):
+                x = None
+        if x is None:
+            self._pre = self._factor(A)
+            x = self._pre(b)
+            if not np.all(np.isfinite(x)) or np.linalg.norm(A @ x - b) > 1e-6 * max(np.linalg.norm(b), 1e-300):
+                self._pre = None
+                raise RuntimeError("singular stiffness")
+        q[o] = x
+        r = Kr[self.d] @ q - lam * f[self.d]
+        return self.T @ q, float(self.g[self.d] @ r), q
+
+
+def main(job_path):
+    t0 = time.time()
+    job = json.load(open(job_path, encoding="utf-8"))
+    z = np.load(job["mesh"])
+    p = job["mat"]
+    model = Model(job, z)
+    dim = model.dim
+    M = model.nel
+    method, crit = job["method"], job["criterion"]
+    ctl = job["control"]
+    red = Reduced(model, job)
+    f_full = model.load_vector(job.get("loads", [])) if dim == 3 else np.zeros(model.N)
+    f = red.T.T @ f_full
+    if red.macro:
+        f[red.nfree:] = float(ctl["area"]) * np.asarray(ctl["N"], float)
+        if ctl.get("ctrl") is not None:
+            f[red.nfree:] = 0.0
+    load_ctrl = not len(red.d)
+    log(f"scikit-fem: {M} elements, {model.N} dofs, {len(red.o)} unknowns; {method}, {crit}, "
+        f"{'load' if load_ctrl else 'displacement'} control ({time.time() - t0:.1f} s)")
+    Q = clt.Q0(p)
+    # ---- points where damage lives: one per element (3-D), one per element and ply (2-D)
+    if dim == 3:
+        R = np.asarray(z["R"], float)                   # (M, 3, 3) rows = material axes 1, 2, 3
+        npl = 1
+    else:
+        plies = [(float(t), float(a)) for t, a in job["plies"]]
+        npl = len(plies)
+        Tp = np.array([clt.T_strain(a) for _t, a in plies])
+        tp = np.array([t for t, _a in plies])
+    lc = float(job.get("lc", 0) or 0)
+    Lc = np.full(M, lc) if lc > 0 else (np.cbrt(model.size) if dim == 3 else 2.0 * np.sqrt(model.size / np.sqrt(3.0)))
+    Lc_pt = np.repeat(Lc, npl)
+
+    def ply_strain(u):
+        """(M * npl, 3) ply strains (e11, e22, g12) in material axes."""
+        e = model.centroid_strain(u)
+        if dim == 3:
+            em = np.einsum("mip,mpq,mjq->mij", R, e, R)
+            return np.stack([em[:, 0, 0], em[:, 1, 1], 2 * em[:, 0, 1]], axis=1)
+        return np.einsum("kij,mj->mki", Tp, e).reshape(-1, 3)
+
+    def tensors(d4, e_pt):
+        """Element stiffness from the damage of its points and their strains (sign of the effective stress)."""
+        sh = e_pt @ Q.T
+        act = np.array([clt.active(d, s) for d, s in zip(d4, sh)])          # (P, 3): df, dm, ds
+        if dim == 3:
+            E1, E2, E3 = p["E1"], p["E2"], p["E3"]
+            n12, n13, n23 = p["nu12"], p["nu13"], p["nu23"]
+            S = np.zeros((M, 6, 6))
+            S[:, 0, 0] = 1.0 / ((1 - act[:, 0]) * E1)
+            S[:, 1, 1] = 1.0 / ((1 - act[:, 1]) * E2)
+            S[:, 2, 2] = 1.0 / E3
+            S[:, 0, 1] = S[:, 1, 0] = -n12 / E1
+            S[:, 0, 2] = S[:, 2, 0] = -n13 / E1
+            S[:, 1, 2] = S[:, 2, 1] = -n23 / E2
+            S[:, 3, 3] = 1.0 / ((1 - act[:, 1]) * p["G23"])
+            S[:, 4, 4] = 1.0 / ((1 - act[:, 2]) * p["G13"])
+            S[:, 5, 5] = 1.0 / ((1 - act[:, 2]) * p["G12"])
+            Cl = voigt_to_tensor(np.linalg.inv(S))
+            t = np.einsum("mls,mijkl->mijks", R, Cl)
+            t = np.einsum("mkr,mijks->mijrs", R, t)
+            t = np.einsum("mjq,mijrs->miqrs", R, t)
+            return np.einsum("mip,miqrs->mpqrs", R, t)
+        Qd = np.array([clt.damaged_Q(p, a) for a in act]).reshape(M, npl, 3, 3)
+        return np.einsum("k,kji,mkjl,klo->mio", tp, Tp, Qd, Tp)
+
+    def measure(u, lam, reac, q):
+        """(load, displacement) of a curve point."""
+        if red.macro:
+            mac = q[red.nfree:]
+            if ctl.get("ctrl") is not None:
+                return reac / float(ctl["area"]), float(mac[int(ctl["ctrl"])])
+            k = int(np.argmax(np.abs(ctl["N"])))
+            return lam * float(ctl["N"][k]), float(mac[k])
+        pr = job["probe"]
+        U = float((u[model.dof[np.asarray(pr["nodes"], np.int64)]] @ np.asarray(pr["dir"], float)[:model.dim]).mean())
+        return (lam if load_ctrl else reac), U
+
+    d4 = np.zeros((M * npl, 4))
+    st = clt.CDMState(M * npl, clt.crack_band_r(p, Lc_pt) if method == "cdm" else None)
+    curve, events = [], []
+    notes = []
+    zero = np.zeros(M * npl * 3).reshape(-1, 3)
+    K = model.assemble(tensors(d4, zero))
+    u1, r1, q1 = red.solve(K, f, 1.0 if load_ctrl else 0.0, 0.0 if load_ctrl else 1.0)
+    e1 = ply_strain(u1)
+    fac0 = clt.factors(e1 @ Q.T, p, "hashin" if method == "cdm" else crit)
+    k0 = int(np.argmin(fac0.min(axis=1)))
+    x_fpf = float(fac0.min())
+    fpf_pt = (k0 % npl, int(np.argmin(fac0[k0])), k0 // npl)
+    U1, P1 = measure(u1, 1.0, r1, q1)[1], measure(u1, 1.0, r1, q1)[0]
+    log(f"first failure at driver {x_fpf:.6g} (point {k0}, mode {clt.MODES[fpf_pt[1]]})")
+    x_max = float(job.get("x_max", 0) or 0) or (np.inf if method == "discount" else 3.0 * x_fpf)
+    curve.append((0.0, 0.0, 0.0, 0.0))
+    u_peak, d_peak, best = u1 * 0, d4.copy(), -np.inf
+    converged = True
+    if method == "discount":
+        x, u_ref, r_ref = 0.0, np.linalg.norm(u1), r1
+        batch = float(job.get("batch", 1e-6))
+        for it in range(int(job.get("max_events", 2000))):
+            if it:
+                K = model.assemble(tensors(d4, zero))
+                try:
+                    u1, r1, q1 = red.solve(K, f, 1.0 if load_ctrl else 0.0, 0.0 if load_ctrl else 1.0)
+                except RuntimeError:
+                    break
+                if x > 0:                          # the same driver after the failures: the load dropped / moved
+                    P, U = measure(u1 * x, x, r1 * x, q1 * x)
+                    curve.append((x, P, U, 0.0))
+            if load_ctrl and np.linalg.norm(u1) > float(job.get("collapse", 1e3)) * u_ref:
+                break
+            if not load_ctrl and abs(r1) < 1e-6 * abs(r_ref):
+                break
+            fac = clt.factors(ply_strain(u1) @ Q.T, p, crit)
+            fac = np.where(clt.discount_open(d4), fac, np.inf)
+            if not np.isfinite(fac).any():
+                break
+            xe = max(x, float(fac.min()))
+            if xe > x_max:
+                P, U = measure(u1 * x_max, x_max, r1 * x_max, q1 * x_max)
+                curve.append((x_max, P, U, 0.0))
+                break
+            x = xe
+            P, U = measure(u1 * x, x, r1 * x, q1 * x)
+            if P > best:
+                best, u_peak, d_peak = P, u1 * x, d4.copy()
+            hit = fac <= x * (1 + batch)
+            curve.append((x, P, U, float(hit.sum())))
+            plies_hit = sorted({int(i) % npl if dim == 2 else int(i) for i in np.nonzero(hit.any(axis=1))[0]})
+            events.append((x, P, int(hit[:, 0].sum() + hit[:, 1].sum()), int(hit[:, 2].sum() + hit[:, 3].sum())))
+            clt.discount(d4, hit)
+            if len(events) % 25 == 0:
+                log(f"  event {len(events)}: driver {x:.6g}, load {P:.6g}, {len(plies_hit)} point(s)")
+        u_end = u1 * x
+    else:
+        steps = int(job.get("steps", 50))
+        tol, maxit = float(job.get("tol", 1e-6)), int(job.get("maxit", 30 if load_ctrl else 100))
+        u = u1 * 0.0
+
+        def equilibrium(xv, u_start):
+            """Secant iterations at driver value xv from u_start -> (ok, u, reaction, q, d)."""
+            ut = u_start
+            for _ in range(maxit):
+                e = ply_strain(ut)
+                d = clt.cdm_update(st, e, p, Lc_pt)
+                Kt = model.assemble(tensors(d, e))
+                try:
+                    un, rn, qn = red.solve(Kt, f, xv if load_ctrl else 0.0, 0.0 if load_ctrl else xv)
+                except RuntimeError:
+                    return False, ut, 0.0, None, d
+                if not np.all(np.isfinite(un)) or np.linalg.norm(un) > 1e4 * max(np.linalg.norm(ut), 1e-12):
+                    return False, un, rn, qn, d
+                dn = np.linalg.norm(un - ut)
+                ut = un
+                if dn <= tol * max(np.linalg.norm(un), 1e-30):
+                    e = ply_strain(ut)
+                    d2 = clt.cdm_update(st, e, p, Lc_pt)
+                    if np.max(np.abs(d2 - d)) <= 1e-6:
+                        return True, ut, rn, qn, d2
+            return False, ut, rn, qn, d
+        if load_ctrl:
+            x, h = x_fpf, x_fpf / max(steps, 1)
+            u = u1 * x_fpf
+            P, U = measure(u, x, 0.0, q1 * x)
+            curve.append((x, P, U, 0.0))
+            best, u_peak, d_peak = P, u.copy(), st.d.copy()
+            while x < x_max and h > 1e-3 * x_fpf:
+                ok, un, rn, qn, d = equilibrium(x + h, u * (x + h) / x)
+                if ok:
+                    x += h
+                    u = un
+                    clt.cdm_update(st, ply_strain(u), p, Lc_pt, commit=True)
+                    P, U = measure(u, x, rn, qn)
+                    curve.append((x, P, U, float((st.d > 0).sum())))
+                    best, u_peak, d_peak = P, u.copy(), st.d.copy()
+                else:
+                    h *= 0.5
+            u_end = u
+        else:
+            xs = np.linspace(0.0, x_max, steps + 1)[1:]
+            xprev = 0.0
+            for xv in xs:
+                ok, un, rn, qn, d = equilibrium(xv, u * (xv / xprev) if xprev > 0 else u1 * xv)
+                sub = 0
+                while not ok and sub < 4:          # the step in halves
+                    sub += 1
+                    n_sub = 2 ** sub
+                    ok, uu = True, u
+                    for j in range(1, n_sub + 1):
+                        xj = xprev + (xv - xprev) * j / n_sub
+                        okj, uu, rn, qn, d = equilibrium(xj, uu)
+                        ok &= okj
+                        clt.cdm_update(st, ply_strain(uu), p, Lc_pt, commit=True)
+                    un = uu
+                if not ok:
+                    converged = False
+                u = un
+                clt.cdm_update(st, ply_strain(u), p, Lc_pt, commit=True)
+                P, U = measure(u, 0.0, rn, qn)
+                curve.append((float(xv), P, U, float((st.d > 0).sum())))
+                if P > best:
+                    best, u_peak, d_peak = P, u.copy(), st.d.copy()
+                xprev = xv
+            u_end = u
+        d4 = st.d
+        if (st.r < 1).any():
+            notes.append(f"{int((st.r < 1).any(axis=1).sum())} damage point(s) start at a lowered strength "
+                         "sqrt(2 E G / Lc): the element is larger than the crack band allows - refine the mesh.")
+    cv = np.array(curve, float)
+    ip = int(np.argmax(cv[:, 1]))
+    nodes_u = lambda u: np.stack([u[model.dof[:, c]] for c in range(model.dof.shape[1])], axis=1)  # noqa: E731
+    out = dict(solver="scikit-fem", curve=cv, x_fpf=x_fpf, fpf_ply=fpf_pt[0] if dim == 2 else -1,
+               fpf_elem=fpf_pt[2], fpf_mode=fpf_pt[1], peak=cv[ip], d_end=d4.reshape(M, npl, 4),
+               d_peak=d_peak.reshape(M, npl, 4), u_peak=nodes_u(u_peak), u_end=nodes_u(u_end),
+               P1=P1, U1=U1, events=np.array(events, float).reshape(-1, 4), converged=converged,
+               lc=Lc, notes=np.array(notes + [f"scikit-fem: {M} elements, {model.N} dofs, {time.time() - t0:.1f} s"]))
+    np.savez(job["out"], **out)
+    log(f"scikit-fem done in {time.time() - t0:.1f} s: peak load {cv[ip, 1]:.6g}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

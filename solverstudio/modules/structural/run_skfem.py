@@ -504,6 +504,11 @@ def spectrum_modes(fe, st, b, K, D, rhof, to_nodes):
     return out
 
 
+def laminate_is_dome(o) -> bool:
+    from .laminate import is_dome
+    return is_dome(o)
+
+
 def assembly_threads() -> int:
     """Threads for scikit-fem's assembly: half the logical CPUs, at most 8 (measured 2026-12-10 on 104 445 dofs of P2
     elasticity: 51.7 s on 1 thread, 20.1 s on 4, 15.4 s on 8, 14.3 s on 12 - the same matrix to the last bit). The
@@ -825,7 +830,20 @@ def main(job_path):
                 return sum(Ct[i, j, k, l] * eu[k, l] * ev[i, j] for i in range(3) for j in range(3)
                            for k in range(3) for l in range(3) if Ct[i, j, k, l] != 0)
             return aniso
-        if st.ortho.get("layup") and st.ortho.get("layup_kind") in ("cylinder", "sphere"):
+        if st.ortho.get("layup") and laminate_is_dome(st.ortho):
+            # laid on a dome (B16): one global stiffness tensor per element (normal, hoop and meridian at its
+            # centroid - as CalculiX's *DISTRIBUTION)
+            from . import laminate
+            Ce = laminate.element_tensors(mesh, st.ortho)                        # (M, 3, 3, 3, 3), global
+            nq_ = np.asarray(b.global_coordinates().value).shape[2]
+            Cq = np.ascontiguousarray(np.broadcast_to(np.moveaxis(Ce, 0, -1)[..., None],
+                                                      Ce.shape[1:] + (Ce.shape[0], nq_)))
+
+            @fe.BilinearForm
+            def aniso_d(u, v, w):
+                return np.einsum("ijklen,klen,ijen->en", Cq, sym_grad(u), sym_grad(v), optimize=True)
+            K = aniso_d.assemble(b)
+        elif st.ortho.get("layup") and st.ortho.get("layup_kind") in ("cylinder", "sphere"):
             # plies wound on a cylinder: the stiffness differs from element to element (it follows the hoop
             # direction) - passed to the form as one piecewise-constant field per tensor component
             from . import laminate

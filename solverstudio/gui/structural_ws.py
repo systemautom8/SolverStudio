@@ -31,7 +31,7 @@ TYPE_ICON = {"static": "load", "frequency": "graph", "buckling": "pressure", "th
              "nonlinear": "contact", "fatigue": "graph", "acoustic": "velocity", "em_cavity": "settings",
              "electric": "settings", "acoustic_harm": "velocity", "contact": "contact",
              "thermal_stress": "load", "piezo": "settings", "dynamic": "graph", "creep": "graph", "harmonic": "graph",
-             "shock": "graph", "vibroacoustic": "velocity"}
+             "shock": "graph", "vibroacoustic": "velocity", "composite_damage": "material"}
 
 
 def _load_types(st):
@@ -45,6 +45,8 @@ def _load_types(st):
     if st.type == "vibroacoustic":                  # structure loads and sound sources, all as amplitudes
         from .vibro_gui import LOADS as _VA_LOADS
         return dict(_VA_LOADS)
+    if st.type == "composite_damage":               # scaled by the load factor (no gravity)
+        return {"force": sm.LOADS["force"], "pressure": sm.LOADS["pressure"]}
     return {"thermal": sm.THERMAL, "electric": sm.ELECTRIC, "acoustic_harm": sm.ACOUSTIC_LOADS}.get(st.type, sm.LOADS)
 
 
@@ -318,6 +320,10 @@ class SolverPanel(Panel):
             from ..modules.structural import vibroacoustic as _va
             avail = _va.available()
             listed = [(n, ("vibroacoustic",)) for n in _va.SOLVERS]
+        if st.type == "composite_damage":              # its own pair (structural/composite_damage.py)
+            from ..modules.structural import composite_damage as _cd
+            avail = _cd.available()
+            listed = [(n, ("composite_damage",)) for n in _cd.SOLVERS]
         for name, types in listed:
             if st.type not in types:
                 continue
@@ -649,12 +655,22 @@ class CompositePanel(Panel):
         self.lkind.addItem("Wound on a cylinder: stacked radially, angles from the cylinder axis", "cylinder")
         self.lkind.addItem("Laid on a sphere (dome): stacked radially from the centre, angles from the meridian",
                            "sphere")
-        self.lkind.setCurrentIndex({"cylinder": 1, "sphere": 2}.get(o.get("layup_kind"), 0))
+        self.lkind.addItem("Laid on an ellipsoidal dome: stacked along the normal of its inner surface", "ellipsoid")
+        self.lkind.addItem("Laid on a torispherical dome (crown + knuckle): stacked along the inner surface's normal",
+                           "torisphere")
+        self.lkind.setCurrentIndex({"cylinder": 1, "sphere": 2, "ellipsoid": 3, "torisphere": 4}.get(
+            o.get("layup_kind"), 0))
         ly.addRow(self.lkind)
+        dm_ = o.get("dome") or {}
+        self.dome_w = {k: dspin(float(dm_.get(k, 0) or 0), 0, 1e6, 4, "mm", 1) for k in ("a", "b", "R", "r")}
+        for k, lab_ in (("a", "Dome base radius a (inner surface)"), ("b", "Ellipsoidal dome height b (inner)"),
+                        ("R", "Torispherical crown radius R (inner)"), ("r", "Torispherical knuckle radius r (inner)")):
+            ly.addRow(lab_, self.dome_w[k])
+            self.dome_w[k].valueChanged.connect(self._layup_info)
         self.ax_p = [dspin(x, -1e6, 1e6, 4, "mm") for x in o.get("axis_point", [0.0, 0.0, 0.0])]
         self.ax_d = [dspin(x, -1e3, 1e3, 4) for x in o.get("axis_dir", [0.0, 0.0, 1.0])]
-        for lab_, ws_ in (("Cylinder axis point / sphere centre", self.ax_p),
-                          ("Cylinder axis / sphere pole direction", self.ax_d)):
+        for lab_, ws_ in (("Cylinder axis point / sphere centre / dome base centre", self.ax_p),
+                          ("Cylinder axis / sphere or dome pole direction", self.ax_d)):
             row = QHBoxLayout()
             for x in ws_:
                 row.addWidget(x)
@@ -720,20 +736,33 @@ class CompositePanel(Panel):
             rows.append([t, a])
         return rows
 
+    def _dome(self):
+        k = self.lkind.currentData()
+        if k == "ellipsoid":
+            return {"a": self.dome_w["a"].value(), "b": self.dome_w["b"].value()}
+        if k == "torisphere":
+            return {"a": self.dome_w["a"].value(), "R": self.dome_w["R"].value(), "r": self.dome_w["r"].value()}
+        return None
+
     def _layup_dict(self, rows):
         o = {"dir1": [x.value() for x in self.d1], "dir2": [x.value() for x in self.d2], "layup": rows}
-        if self.lkind.currentData() in ("cylinder", "sphere"):
+        if self.lkind.currentData() in ("cylinder", "sphere", "ellipsoid", "torisphere"):
             o.update(layup_kind=self.lkind.currentData(), axis_point=[x.value() for x in self.ax_p],
                      axis_dir=[x.value() for x in self.ax_d])
+            if self._dome():
+                o["dome"] = self._dome()
         return o
 
     def _layup_info(self, *_):
         from ..modules.structural import ortho, laminate
         if not hasattr(self, "layup_info"):
             return
-        cyl = self.lkind.currentData() in ("cylinder", "sphere")
+        cyl = self.lkind.currentData() in ("cylinder", "sphere", "ellipsoid", "torisphere")
         for x in self.ax_p + self.ax_d:
             x.setEnabled(cyl)
+        for k, w_ in self.dome_w.items():
+            w_.setEnabled(self.lkind.currentData() == "ellipsoid" and k in ("a", "b")
+                          or self.lkind.currentData() == "torisphere" and k in ("a", "R", "r"))
         try:
             rows = self._read_layup()
             if not rows:
@@ -743,11 +772,13 @@ class CompositePanel(Panel):
             tess = self.main.tess
             if cyl:
                 _p, n = laminate.cyl_axis(o)
-                txt = (f"{laminate.describe(o)}; {'pole' if laminate.is_sphere(o) else 'axis'} direction "
+                txt = (f"{laminate.describe(o)}; {'pole' if laminate.is_sphere(o) or laminate.is_dome(o) else 'axis'} "
+                       "direction "
                        f"({n[0]:.3g}, {n[1]:.3g}, {n[2]:.3g})")
                 if tess is not None:
                     _n, b = laminate.stack(o, tess.nodes)
-                    txt += f"; the wall runs from radius {b[0]:.4g} to {b[-1]:.4g} mm"
+                    txt += (f"; the wall is {b[-1] - b[0]:.4g} mm thick" if laminate.is_dome(o) else
+                            f"; the wall runs from radius {b[0]:.4g} to {b[-1]:.4g} mm")
             else:
                 n = ortho.axes(o)[2]
                 txt = f"{laminate.describe(o)}; stacked along ({n[0]:.3g}, {n[1]:.3g}, {n[2]:.3g})"
@@ -773,9 +804,12 @@ class CompositePanel(Panel):
         rows = self._read_layup()
         if rows:
             o["layup"] = rows
-            if self.lkind.currentData() in ("cylinder", "sphere"):
+            if self.lkind.currentData() in ("cylinder", "sphere", "ellipsoid", "torisphere"):
                 o.update(layup_kind=self.lkind.currentData(), axis_point=[x.value() for x in self.ax_p],
                          axis_dir=[x.value() for x in self.ax_d])
+                if self._dome():
+                    o["dome"] = self._dome()
+                    laminate.dome_profile(o, 11)          # plain message for impossible dimensions
                 laminate.cyl_axis(o)
             if self.main.tess is not None:
                 laminate.stack(o, self.main.tess.nodes)       # the plies must fill the part
@@ -3005,8 +3039,11 @@ class StructuralWorkspace(QMainWindow):
         lb.setMenu(m)
         if self.study.type not in ("acoustic", "em_cavity", "shock"):     # shock: the base motion is the load
             tb.addWidget(lb)
-        if self.study.type in ("static", "frequency", "fatigue"):
+        if self.study.type in ("static", "frequency", "fatigue", "composite_damage"):
             act("Composite", "material", lambda: self.show_panel(CompositePanel(self)))
+        if self.study.type == "composite_damage":
+            from .damage_gui import DamagePanel
+            act("Damage", "graph", lambda: self.show_panel(DamagePanel(self)))
         if self.study.type in ("static", "frequency", "buckling", "thermal", "thermal_stress", "nonlinear", "fatigue",
                                "contact", "harmonic"):
             act("Connections", "contact", lambda: self.show_panel(ConnectionsPanel(self)))
@@ -3086,6 +3123,11 @@ class StructuralWorkspace(QMainWindow):
                                           f"({len(p_.get('faces', []))} faces)"])
                 c_.setIcon(0, icon("material"))
                 c_.setData(0, Qt.UserRole, ("plate", i_))
+        if st.type == "composite_damage":
+            from ..modules.structural import composite_damage as _cd
+            it = QTreeWidgetItem(root, [_cd.summary(st)])
+            it.setIcon(0, icon("graph"))
+            it.setData(0, Qt.UserRole, ("damage", None))
         if st.type == "creep":
             it = QTreeWidgetItem(root, [f"Creep: {st.creep_hours:g} h at {st.creep_T:g} °C, rate {st.creep_A:.3g} "
                                         f"q^{st.creep_n:g}" + (f" t^{st.creep_m:g}" if st.creep_m else "")])
@@ -3238,6 +3280,9 @@ class StructuralWorkspace(QMainWindow):
         elif k == "vibro":
             from .vibro_gui import VibroPanel
             self.show_panel(VibroPanel(self))
+        elif k == "damage":
+            from .damage_gui import DamagePanel
+            self.show_panel(DamagePanel(self))
         elif k in ("plate", "plates"):
             from .vibro_gui import PlatePanel
             self.show_panel(PlatePanel(self, i))
@@ -3639,8 +3684,11 @@ class StructuralWorkspace(QMainWindow):
         if st.type == "vibroacoustic":
             from ..modules.structural import vibroacoustic as _va
             issues += _va.issues(st, self.tess)
-        if st.type not in ("thermal", "acoustic", "acoustic_harm", "em_cavity", "electric", "vibroacoustic") and \
-                not st.fixtures:
+        if st.type == "composite_damage":             # its own checks (fixtures: not for a laminate coupon)
+            from ..modules.structural import composite_damage as _cd
+            issues += _cd.issues(st, self.tess)
+        if st.type not in ("thermal", "acoustic", "acoustic_harm", "em_cavity", "electric", "vibroacoustic",
+                           "composite_damage") and not st.fixtures:
             issues.append("Add at least one fixture.")
         if st.type == "contact":
             if not st.contact_pairs:
@@ -3713,7 +3761,7 @@ class StructuralWorkspace(QMainWindow):
                 issues.append(str(e))
         if (st.ortho or {}).get("layup"):
             from ..modules.structural import laminate
-            if st.type not in solvers.LAYUP_TYPES or st.prestress:
+            if st.type not in solvers.LAYUP_TYPES + ("composite_damage",) or st.prestress:
                 issues.append("A layup (Composite) is available in Static and Frequency studies (without pre-stress): "
                               "remove the layup or use one of those study types.")
             elif st.element == "hex" or st.adaptive:
@@ -4286,6 +4334,11 @@ class StructResultsPanel(QWidget):
             for i, fq in enumerate(r0.freqs or []):
                 spl = float(spl_db([r0.pprobe[i]], pref)[0]) if r0.pprobe is not None else float("nan")
                 self.field.addItem(f"|p| at {fq:g} Hz [Pa]  (probe {spl:.1f} dB re {pref * 1e6:g} µPa)", ("hp", i))
+        elif st.type == "composite_damage":
+            from .damage_gui import FIELDS as _CDF
+            self.field.addItem("Displacement at the ultimate load [mm]", "disp")
+            for k_, lab_, _a in _CDF:
+                self.field.addItem(lab_, k_)
         elif st.type == "vibroacoustic":
             v0 = (ws.results[0].vibro or {}) if ws.results else {}
             for i, fq in enumerate(v0.get("va_mf", [])):
@@ -4369,6 +4422,17 @@ class StructResultsPanel(QWidget):
             f.addRow(self.rs_table)
             self.solver.currentIndexChanged.connect(self._fill_modes)
             self._fill_modes()
+        self.cd_lab, self.cd_plots = None, []
+        if st.type == "composite_damage" and ws.results:
+            from . import damage_gui
+            self.cd_lab = QLabel(damage_gui.text(ws))
+            self.cd_lab.setWordWrap(True)
+            f.addRow(self.cd_lab)
+            for title, unit, cv, xl in damage_gui.curves(ws):
+                pl_ = ResponsePlot(cv, unit=unit, logy=False, ylabel=unit, xlabel=xl)
+                f.addRow(QLabel(title + ":"))
+                f.addRow(pl_)
+                self.cd_plots.append(pl_)
         self.va_lab, self.va_plots = None, []
         if st.type == "vibroacoustic" and ws.results:
             from . import vibro_gui
@@ -4759,6 +4823,14 @@ class StructResultsPanel(QWidget):
                 vals = np.minimum(ft.study_safety(r.vm, stt), 100.0)
                 label, unit = "Factor of safety", "(capped at 100)"
             grid.point_data["Displacement"] = np.zeros_like(P)
+        elif isinstance(key, str) and key.startswith("cd_"):
+            # composite damage: the plies' damage (nodal: the largest of the elements / plies at a node)
+            from .damage_gui import FIELDS as _CDF
+            lab_, arr_ = next((l_, a_) for k_, l_, a_ in _CDF if k_ == key)
+            u = r.disp if r.disp is not None else np.zeros_like(P)
+            vals = np.asarray((r.cdamage or {}).get(arr_, np.zeros(len(P))), float)
+            label, unit = lab_.split(" (")[0], "0 intact .. 1 failed"
+            grid.point_data["Displacement"] = u * (self.scale.value() / 100 * 0.08 * bb / (np.abs(u).max() or 1.0))
         elif key == "cf_idx":
             u = r.disp
             vals = r.fidx if r.fidx is not None else np.zeros(len(P))

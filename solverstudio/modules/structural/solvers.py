@@ -149,7 +149,7 @@ LAYUP_SOLVERS = ("CalculiX", "scikit-fem", "FEniCSx")
 LAYUP_TYPES = ("static", "frequency")
 
 
-ORTHO_TYPES = ("static", "frequency", "fatigue")      # the study types that offer the Composite panel
+ORTHO_TYPES = ("static", "frequency", "fatigue", "composite_damage")      # the study types that offer the Composite panel
 
 
 def without_stale_ortho(study):
@@ -170,6 +170,10 @@ def available_for(study):
         # sound coupled to structure: its own pair of solvers (structural/vibroacoustic.py)
         from . import vibroacoustic
         return vibroacoustic.available() if not vibroacoustic.issues(study) else []
+    if study.type == "composite_damage":
+        # progressive ply damage of a laminate: its own pair of solvers (structural/composite_damage.py)
+        from . import composite_damage
+        return composite_damage.available() if not composite_damage.issues(study) else []
     from . import multiphysics
     if multiphysics.is_twoway(study):
         # two-way coupled electric + heat + structure: its own pair of solvers (structural/multiphysics.py); the
@@ -198,6 +202,9 @@ def _run(name, study, mesh, workdir, log=None):
     if study.type == "vibroacoustic":
         from . import vibroacoustic
         return vibroacoustic.run(name, study, mesh, workdir, log)
+    if study.type == "composite_damage":
+        from . import composite_damage
+        return composite_damage.run(name, study, mesh, workdir, log)
     mod = ADAPTERS[name][0]
     study = without_stale_ortho(study)
     if study.type == "fatigue":
@@ -356,7 +363,11 @@ TOL = {"dynamic": 0.02, "piezo": 0.01, "thermal_stress": 0.02, "contact": 0.03, 
        # vibro-acoustics: displacement / pressure amplitudes and radiated power of the two monolithic u-p solvers
        # (independent assembly, different plate elements: Morley vs C0-IP, which converge from either side - 0.7 % apart
        # on the Liao cavity-backed plate at the default plate refinement); frequencies 1 %
-       "vibroacoustic": 0.03}
+       "vibroacoustic": 0.03,
+       # composite damage: first-ply and ultimate loads of the two implicit damage solvers (the ultimate of continuum
+       # damage under load control is found by halving the load step to 1e-3 x the first-ply load; ply discount
+       # fails the elements within 1 % of the next failure load together)
+       "composite_damage": 0.03}
 # Tighter limits for some outputs (name ending -> tolerance): the frequency of the peak is the natural frequency of the
 # dominant mode (shifted by zeta^2 at most), computed by each solver's own eigen solve - the Frequency study's 1 %.
 KEY_TOL = {"harmonic": {"(Hz)": 0.01}, "shock": {"(Hz)": 0.01, "(%)": 0.01}, "vibroacoustic": {"(Hz)": 0.01}}
