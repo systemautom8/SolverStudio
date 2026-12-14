@@ -33,12 +33,17 @@ def find_su2():
 def crosscheck_size(study, plan):
     """Surface element size (mm) of SU2's mesh for the cross-check of a FlowStudio study.
 
-    Viscous (incompressible) flow: SU2's linear tetrahedra need about half OpenFOAM's cell size for the same wall
-    shear (pipe study: +7.3 % at 0.6 mm, +2.5 % at 0.4 mm on a 10 mm pipe) -> 0.55 x.
+    Viscous (incompressible) flow: SU2 is vertex-based - its wall nodes carry no velocity, so a layer of about half a
+    near-wall cell carries no flow and the channel is effectively narrower; the pressure drop is then too high by an
+    amount that shrinks with the cell (pipe study: +7.3 % at 0.6 mm, +2.5 % at 0.4 mm on a 10 mm pipe). At 0.55 x
+    OpenFOAM's cell the pipe example (File > Examples, level 3) was 7.5 % apart (SU2 10.40 Pa, a near-parabolic profile
+    by mid-pipe and dp/dz 1.8 x Hagen-Poiseuille there; OpenFOAM 9.67, Shah's developing-flow correlation 9.78);
+    Weighted-least-squares gradients did not change it (58.9 against 56.8 Pa/m) and JST diverged. At 0.40 x it is
+    0.24 % apart (SU2 9.646 Pa, 151,104 nodes = 2.4 x; 2026-12-14, plan item B3) -> 0.40 x.
     Inviscid gas flow has no wall shear to resolve: the same size as OpenFOAM's cells (the ramp benchmark agrees
     to 0.01 % at 1.2 x). At 0.55 x the Mach 2 cone needed 4.7 million tetrahedra and hours (2026-12-07)."""
     gas = getattr(study, "gas", None) is not None and study.gas.enabled
-    return (1.0 if gas else 0.55) * plan["cell_mm"]
+    return (1.0 if gas else 0.40) * plan["cell_mm"]
 
 
 def friction_force(workdir, study):
@@ -80,7 +85,9 @@ def friction_force(workdir, study):
 # 0 = off (the mesh as before 2026-12-14).
 # OFF: measured 2026-12-14 on the pipe example (verify_flow_pipe_example), 0.2 made it worse - pressure drop SU2
 # 14.26 Pa vs OpenFOAM 9.67 (32 % apart; flow rates 0.21 % apart) where the old mesh gave 10.49 vs 9.81 (7 %).
-# The dead-area ratio fell to 1.020 as intended, so the plug speed-up is not what sets SU2's pressure drop. B3 open.
+# The dead-area ratio fell to 1.020 as intended, so the plug speed-up is not what sets SU2's pressure drop. The cause
+# is the no-flow layer along EVERY wall of a vertex-based mesh, fixed by the smaller cross-check cell (crosscheck_size,
+# 0.40 x: the pipe example 0.24 % apart, B3 closed 2026-12-14).
 RIM_REFINE = 0.0
 
 

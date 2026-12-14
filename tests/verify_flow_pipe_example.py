@@ -6,11 +6,14 @@ OpenFOAM v2412 (the application's run) and SU2 through the application's own cro
 su2.run_calibrated, crosscheck.compare - what the Flow tab does after a run).
 
 Before (2026-12-07 / -13): pressure drop OpenFOAM 9.81 Pa, SU2 10.49 Pa (6.5 % apart, WSL), 7.8 % apart without WSL ->
-UNVERIFIED. Cause: SU2 is vertex-based, the nodes on the inlet rim belong to the no-slip wall and carry no velocity, so
-the inlet speed is scaled up by the dead-area ratio (1.089 on this mesh) to deliver the flow, and the faster plug
-brings about (1.089^2 - 1) = 19 % more kinetic energy in - a developing flow's pressure drop grows with it. Fix: fine
-cells along the inlet rim of SU2's mesh (su2.RIM_REFINE = 0.2 x its surface size; ratio 1.020; 62,737 -> 114,183
-nodes).
+UNVERIFIED (Shah's developing-flow correlation: 9.78 Pa). First guess (fine cells along the inlet rim, the rim nodes
+being wall nodes without velocity): measured worse, 14.26 against 9.67 Pa - dropped. Second guess (average the inlet
+pressure by mass flux): refuted by SU2's own result - the rim nodes carry NEGATIVE pressure and the whole inlet plane
+sits ~5 Pa high - dropped. Cause found 2026-12-14: SU2's flow develops too fast (near-parabolic by mid-pipe, centreline
+2.05 x the mean) and its developed pressure gradient is 1.8 x Hagen-Poiseuille - the no-flow layer of half a cell
+along every wall of a vertex-based mesh; neither weighted-least-squares gradients nor JST change it, a smaller cell
+does. Fix: SU2's cross-check cell 0.40 x OpenFOAM's (su2.crosscheck_size; was 0.55 x): 62,737 -> 151,104 nodes,
+pressure drop 9.646 against OpenFOAM 9.669 Pa, 0.24 % apart.
 
 Checks (B3, fixed before the run): the application's cross-check says 'verified' - pressure drop and inlet mass flow
 within its 5 %; SU2's mesh at most 3 x the nodes of the old one (the run time is printed; B3 asks for no 10 x run time).
