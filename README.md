@@ -1805,3 +1805,53 @@ Two independent solvers for every output:
 | heat: enthalpy (latent heat), interface coefficient, moving source, activation | scikit-fem (`modules/manufacturing/heat_skfem.py`; the Thermal study's melting Newton step reused) | FEniCSx / DOLFINx 0.11 native (`heat_fenicsx.py`: UFL residual with automatic Jacobian, consistent source integral, lumped interface, cell-indicator activation) |
 | residual stress: J2 with linear isotropic hardening, thermal strain, element birth | scikit-fem own radial return and consistent tangent (`mech_skfem.py`) on scikit-fem's temperatures | CalculiX `*PLASTIC`, `*MODEL CHANGE` (`mech_calculix.py`) on FEniCSx's temperatures |
 The verdict compares every output of the two chains (3 %). Sources and derivations: docs/research_manufacturing.md.
+
+### Benchmark `tests/bench_manufacturing.py` (sources and derivations in docs/research_manufacturing.md), 2026-12-14
+| Case | What | scikit-fem | FEniCSx (+ CalculiX) | Exact / published |
+|---|---|---|---|---|
+| C1 | two-phase Neumann: liquid bar at 1100 degC, end held at 800 (Tm 1000) | front 8.473 / 11.995 / 14.700 mm at 10 / 20 / 30 s (-0.26 / -0.15 / -0.09 %); T within 0.01 % of Ti - Tw | same to 4 digits | 8.495 / 12.013 / 14.713 mm |
+| C2 | poured at 1050 degC into a MOULD body (k 5, rho c 2.4e6), perfect contact | shell 3.410 / 4.718 / 6.673 mm (+2.7 / +2.0 / +1.5 %); contact T 946.63 (-0.07 % of Tp - T0) | shell 3.361 / 4.669 / 6.624 mm (+1.2 / +0.9 / +0.75 %); 946.63 | three-region similarity solution: 3.320 / 4.626 / 6.575 mm, Tc 947.37 |
+| C3 | interface coefficient h 1000 W/m2K, 10 mm casting on a chill held at 20 degC | 19.829 s (+1.17 %, Biot 0.01); interface drop 975.2 K (-0.49 %) | 19.829 s; 975.2 K | superheat 1.742 s + rho L (V/A) / (h dT) = 19.599 s; drop Tm - T0 = 980 K |
+| C4 | Chvorinov: pure Al half-plate 6 mm in silica sand, pour 700 degC | 95.51 s (-2.8 %) | 95.51 s | B (V/A)^2 = 2.73 s/mm2 x 36 = 98.28 s (sanity band 10 %) |
+| C5 | published: Krajewski et al. 2014, pure Al plate 160 x 160 x 15.8 mm in green sand | not run (heavy-run lock held) | not run | measured 186 s (their code 202.3 s at lambda 0.7) |
+| W1 | moving Goldak (Gaussian) source on a thick block, 5 points at 4 s | within 1.42 % of the largest rise | within 1.05 % | exact transient (Gaussian heat kernel); its 0.05 mm limit = Rosenthal point source within 0.009 % |
+| W2 | thin plate, source through the thickness | within 0.30 % | within 0.28 % | exact; = Rosenthal line source within 0.008 % |
+| W3 | bead on a 316 plate, heat + residual stress through the study path | same temperatures: J2 vs CalculiX *PLASTIC within 0.001 % (u, von Mises at 3 probes, largest distortion) | full chains: temperatures within 0.14 %, peak 1833 / 1761 degC, distortion 0.0173 / 0.0180 mm, residual von Mises within 0.5 - 4.6 %, one small displacement 15.7 % | cross-check (study verdict) - the full-chain re-run after the last fixes is owed (below) |
+| A1 | 4 layers of 1 mm laid at 1000 degC every 2 s on an insulated bar | mean T 300.000 degC (exact energy 300.000); profile within 0.06 % at 12 s, 0.78 % at 6.5 s | same | 1-D cosine series on the growing bar |
+| M1 | bar held at both ends, heated 500 K and cooled (E 200 GPa, sy 250, H 2000) | residual 266.15 MPa | CalculiX 266.15 MPa | exact uniaxial elastic-plastic 266.15 MPa |
+| A2 | the same bar BUILT at 820 degC (element birth), cooled to 20 | 266.53 MPa | CalculiX (*MODEL CHANGE) 266.53 MPa | exact 266.53 MPa |
+| A3 | wall built in 4 layers on a plate, heat + residual stress | not run (heavy-run lock held) | not run | cross-check (study verdict) |
+
+### GUI smoke `tests/gui_smoke_manufacturing.py`
+G1 offered (catalogue, dialog, toolbar Process / Thermal Loads, Solvers panel scikit-fem + FEniCSx), G2 casting panel
+(casting body, pour / mould temperatures, sand mould applied to the mould body, interface coefficient, refusals), G3
+welding panel (path, source, residual stress option, refusals: one-point path, more load steps than time steps,
+residual stress without fixtures), G4 additive panel, G5 abuse of the Process panel in every workspace and process
+(27 steps, no exception) - `--panels` run ALL PASS 2026-12-14. Full runs: an earlier pass (before the residual stress
+option) ran G2 casting VERIFIED (0.35 %) and G4 additive VERIFIED; G3 welding on a 2 mm mesh without path refinement
+said DISAGREE on the peak temperature (4695 / 3915 degC) - which led to the automatic path refinement. The real app
+(`python -m solverstudio`) starts and stays up.
+
+### Limits (C5)
+* Properties are temperature-independent (room-temperature values of each material; equal in solid and liquid). Real
+  welding residual stress needs the yield strength and stiffness falling with temperature: the residual stresses here
+  are those of that simplified material (with the material yielding at its room-temperature strength even when molten).
+* No weld-pool flow (Marangoni / convection), no evaporation: the peak temperature at the source is too high (the
+  thermal field outside the fusion zone is the useful part). No phase transformations (martensite) in the stress.
+* Small strain in the thermo-plastic stage (no large rotations); no contact between the part and its fixtures.
+* Additive: layers by element centroid (a mesh not aligned with the layer planes gives jagged layers: keep the element
+  size at most the layer thickness, or model the layers as bodies); only the CAD faces carry Thermal Loads (the growing
+  top surface of the part is insulated); the cut from the build plate (AM-Bench bridge release) is not modelled.
+* CalculiX measures thermal strain from each node's initial temperature: a node shared by an old and a newly built
+  element keeps the old reference (scikit-fem uses each element's own birth temperature) - the one place the two
+  thermo-plastic solvers are not the same model.
+* Sheet-forming springback (process 4 of the brief) is not built (see the plan status row).
+
+### Runs owed (the shared heavy-run lock was held by the main campaign all session)
+* `python tests/bench_manufacturing.py W3` - full-chain verdict after the last fixes (same source time rule in both
+  heat solvers, interpolated fusion boundary, 5 % on stress / distortion, distortion scale for small displacements);
+  about 12 min.
+* `python tests/bench_manufacturing.py A3` - additive with residual stress through the study path; minutes.
+* `python tests/bench_manufacturing.py C5` - the published Krajewski plate (16,600 nodes); about 10-20 min per solver.
+* `python tests/gui_smoke_manufacturing.py` - the full GUI runs (G2 - G4).
+* `python tests/bench_manufacturing.py C1 C2 C4` - re-confirm after the last commits (C1 FEniCSx 2.5 min).

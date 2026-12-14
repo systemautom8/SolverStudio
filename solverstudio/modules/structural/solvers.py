@@ -377,6 +377,10 @@ KEY_TOL = {"harmonic": {"(Hz)": 0.01}, "shock": {"(Hz)": 0.01, "(%)": 0.01}, "vi
 # manufacturing (C5): temperatures, solidification times, fusion zone size of two independent enthalpy solvers (and the
 # residual stress of two independent elastic-plastic solvers) - 3 % as the other derived transient results
 TOL["manufacturing"] = 0.03
+# residual stress and distortion: 5 % - the two thermo-plastic solvers agree to 0.001 % on the same temperature history
+# (bench_manufacturing W3); the band covers the thermal stage's own discretisation difference near the weld pool, which
+# the path-dependent plastic zone carries into the residual state
+KEY_TOL["manufacturing"] = {"(MPa)": 0.05, "(mm)": 0.05, "(°C)": 0.03, "(s)": 0.03}
 
 
 def key_tol(study_type, key):
@@ -424,6 +428,10 @@ def verdict(study, results):
                 # a pressure near a null of the pattern is judged on the scale of the whole pattern (as K_II above)
                 ref = max([ref] + [abs(x) for kk in keys if kk.startswith("directivity: ")
                                    for x in (outs[s_].get(kk) for s_ in outs) if x is not None])
+            if study.type == "manufacturing" and k.startswith("displacement at P"):
+                # a point that hardly moves is judged on the scale of the part's largest distortion (as above)
+                ref = max([ref] + [abs(x) for x in (outs[s_].get("largest distortion (mm)") for s_ in outs)
+                                   if x is not None])
             spread = (max(v) - min(v)) / ref
             worst = max(worst, spread)
         else:

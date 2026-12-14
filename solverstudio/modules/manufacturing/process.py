@@ -441,7 +441,16 @@ def weld_outputs(st, mesh, m):
         n = n - d * (n @ d)
         n /= (np.linalg.norm(n) or 1.0)
         e = np.cross(n, d)
-        r = mesh.nodes[fz] - P[0]
+        # the fusion boundary (peak = liquidus) located on the element edges by linear interpolation of the peak
+        # temperature, not at the last node inside it (that quantised the size to the element size)
+        T4 = linear_parts(mesh)[0]
+        ed = np.unique(np.sort(np.concatenate([T4[:, [a, b]] for a, b in ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3),
+                                                                         (2, 3))]), axis=1), axis=0)
+        ta, tb_ = Tp[ed[:, 0]], Tp[ed[:, 1]]
+        cut = (ta >= tl) != (tb_ >= tl)
+        f_ = (tl - ta[cut]) / (tb_[cut] - ta[cut])
+        pts = mesh.nodes[ed[cut, 0]] + f_[:, None] * (mesh.nodes[ed[cut, 1]] - mesh.nodes[ed[cut, 0]])
+        r = np.vstack([mesh.nodes[fz], pts]) - P[0]
         out["fz_width"] = float(2 * np.abs(r @ e).max())
         out["fz_depth"] = float((r @ n).max())
     return out

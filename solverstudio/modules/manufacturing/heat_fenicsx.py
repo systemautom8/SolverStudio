@@ -6,8 +6,8 @@ Same physics, own discretisation choices and code: the residual and its Jacobian
 differentiation), capacity and latent heat lumped by a vertex quadrature rule, liquid fraction the smooth step
 x^2 (3 - 2 x) from the solidus to the liquidus, backward Euler, Newton's method with a backtracking line search and
 step halving (down to 1/64). Differences from the scikit-fem solver, on purpose:
-  * the moving source is a P1 function integrated with the consistent (not lumped) rule, evaluated at the middle of
-    the step, scaled so that its integral over the active part is exactly Q;
+  * the moving source is a P1 function integrated with the consistent (not lumped) rule, its mean over three
+    instants of the step, scaled so that its integral over the active part is exactly Q;
   * the interface heat transfer coefficient is lumped at the interface nodes (nodal areas of side a by the vertex
     rule, h a_i (T_a - T_b) at each node pair) instead of the consistent facet mass;
   * element activation enters the forms as a cell indicator (DG0) multiplying conductivity, capacity and latent heat;
@@ -284,7 +284,7 @@ def main(job_path):
             n_act += 1
             cache.clear()
         if src:
-            shp = goldak(dofX, src, t1 - 0.5 * dt) * (~idle)
+            shp = sum(goldak(dofX, src, t1 - dt + f_ * dt) for f_ in (1 / 6, 0.5, 5 / 6)) / 3.0 * (~idle)
             Qf.x.array[:ndof] = shp
             tot = fem.assemble_scalar(q_tot)
             Qf.x.array[:ndof] = float(src["Q"]) * shp / tot if tot > 0 else 0.0
