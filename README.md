@@ -1871,13 +1871,13 @@ stiffness) solve it in Static and Frequency studies.
 | D3 WWFE-I case 8: same, SR 2:1 | initial / final (MPa) | 242.5 / 770.9 (-4.6 %) | 242.5 / 770.9 | 242.5 / 770.9 | test 450 / 808; WWFE 15-256 / 320-840 |
 | D4 continuum damage, IM7-8552 single ply, Lc 0.5 / 0.1 mm | peak (MPa), energy per volume (mJ/mm^3) | fibre tension 2325.4, 163; compression 1199.8, 212.59; matrix tension 160.14, 2.774; compression 199.71, 7.879 | 2325.4, 162.64; 1198.2, 212.03; 160.14, 2.7707; 199.27, 7.8659 | same as scikit-fem | strength X and G / Lc: 2326.2, 163; 1200.1, 212.6; 160.2, 2.774; 199.8, 7.879 |
 | D4 crack band (Lc 1 mm > 2 E G / X^2) | peak, energy | 70.948, 0.27732 | 70.798, 0.27674 | 70.798, 0.27674 | sqrt(2 E G / Lc) = 70.976, G / Lc = 0.2774 |
-| D5 continuum damage, load control, IM7-8552 (UD strengths), [0/90]s | first / ultimate (N/mm) | 327.512 / 624.321 | 327.512 / 624.321 | 327.512 / 624.321 | CLT, the same steps (0.5 %) |
-| D5 [0/45/-45/90]s | first / ultimate | 512.4 / 879.406 | 512.4 / 879.406 | 512.4 / 879.406 | CLT |
+| D5 continuum damage, load control, IM7-8552 (UD strengths), [0/90]s | first / ultimate (N/mm) | 327.512 / 624.461 (limit load) | 327.512 / 624.321 | 327.512 / 624.321 | CLT: first ply exact, ultimate = the first maximum of the strain-controlled path (0.5 %) |
+| D5 [0/45/-45/90]s | first / ultimate | 512.4 / 996.559 (limit load) | 512.4 / 994.056 | 512.4 / 994.056 | CLT (until 2026-12-14 the reference and both solvers stopped at 879.406, where plain secant iterations stalled) |
 | D7 [0/90]s strip 12 x 3 x 1 mm, displacement control, free edges | first-ply load, ultimate (N) | (CLT 184.7 / 745.3 MPa for the infinite laminate) | 547.82, 2175.85 | 547.82, 2175.85 | VERIFIED (0.000 %) |
-`tests/bench_composite_damage.py` ALL PASS (D1-D5, D7: 29 + 119 + 67 s). D6 (open-hole tension, IM7-8552
-[90/0/+-45]3s, d 6 mm, w 36 mm, test 438.7 MPa) is a heavy run (minutes per solver as the damage spreads): not in the
-default run, `python tests/bench_composite_damage.py D6` with the shared heavy-run lock - NOT RUN YET (see the plan's
-C6 row).
+`tests/bench_composite_damage.py` ALL PASS (D1-D5, D7: 29 + 119 + 67 s; since the follow-up also D8). D6 (open-hole
+tension, IM7-8552 [90/0/+-45]3s, d 6 mm, w 36 mm, test 438.7 MPa) and D6S (d 2-10 mm) are heavy runs, not in the
+default run: `python tests/bench_composite_damage.py D6` / `D6S` with the shared heavy-run lock - results in the C6
+follow-up section below.
 
 ### Laminates on domes `tests/bench_laminate_dome.py` (B16; in run_all)
 Quarter dome, [0/90/0] CFRP plies of 0.3 mm, p = 1 MPa, polar opening 5 mm pulled by the closed crown's axial force,
@@ -1914,7 +1914,9 @@ per unit crack area - the law of Camanho et al.'s open-hole model; it starts twi
 (initiation kept: for coarse elements away from the damage - the run counts the ones that failed). New group
 **Residual thermal stress (curing)**: temperature change ΔT and the ply's thermal expansion α1, α2 (×10⁻⁶/°C; preset
 IM7-8552 −5.5 / 25.8, ΔT −155 °C from the paper); applied first with no load (the part expands freely), then the load
-grows; with ply discount and continuum damage, Hashin and Puck. Both solvers (independent code): the thermal load from
+grows; with ply discount and continuum damage, Hashin and Puck. **Viscous regularisation η** (Abaqus: d_v' = (d −
+d_v)/η, a fraction of the load ramp; 0 = none): a matrix crack that pops in is a local snap-back with no static
+solution next to the last one - with a small η the halved steps converge, η → 0 is rate-independent. Both solvers (independent code): the thermal load from
 the damaged plies' thermal stresses (scikit-fem: element forces from its basis functions; FEniCSx: a DG0 stress field
 in a UFL form); the first failure on the thermal + load path - scikit-fem / CLT bisect each mode's convex exposure,
 FEniCSx solves Hashin's quadratics exactly (and bisects Puck's). Equilibrium: secant iterations with Anderson
@@ -1944,6 +1946,39 @@ New benchmark cases (`tests/bench_composite_damage.py`, both solvers):
   114.442, ultimate 621.847 N/mm on both (CLT 114.442, limit load 621.896).
   `python tests/bench_composite_damage.py D4 D5 D8`: ALL PASS (577 s); D1-D3 and D7 unchanged (ALL PASS).
 
+**Open-hole tension, what it took** (D6 / D6S, research 12; numbers in the table below). (1) Converged equilibria:
+with the paper's −155 °C cure and the brittle in-situ matrix (0.15-1 mm elements are close to or above the matrix
+snap-back size 0.196 mm), matrix cracks pop in - local snap-backs with no static solution next to the last one; a
+run without viscosity crawled in halved steps and then failed to converge while the load still rose. The paper ran
+an implicit dynamic analysis; here a viscous regularisation of 1e-3 of the ramp (η → 0 is rate-independent) lets
+every step up to the peak converge. (2) An element size at which the crack band can localise: in this quasi-
+isotropic laminate the 0 deg plies' initial softening slope A E1 t0/t must beat the 14-22 GPa the other plies keep
+without them, so l* ≥ 0.74-1.05 mm; with 0.15 mm triangles the fibre damage spread evenly over the ~1.5 mm strip
+where the off-axis matrix had cracked (ten rows, each dissipating G1+) and the strength rose with refinement (d 6 mm:
+488.5 / 524.3 MPa at 1.0 / 0.5 mm, d 2 mm: 644.7 / 658.7 / 701.9 at 1.0 / 0.5 / 0.15 mm). Camanho et al.'s own OHT9
+mesh has 0.83 mm rows in the ligament (their Fig. 11). The benchmark meshes the fracture zone with 1.0 mm triangles.
+(3) The paper's exponential softening (−7 % against linear at d 2 mm) and its cure (no net effect at d 2 mm: the
+0 deg fibres start 40.5 MPa in compression, the matrix 40.5 MPa in tension). (4) Where the strength is lowered: the
+1.0 mm fracture-zone elements are 5 x the matrix snap-back size, so there the matrix starts at the lowered strength of
+TM eq. 41 (as the paper's TM prescribes and the app always did); the coarse elements beyond (1-2 mm) keep their
+strength - lowered they cracked everywhere at a fifth of the failure load (the lowered matrix strength 50 MPa is less
+than the curing stress plus a little load), which made the steps tiny and changed the far-field stiffness; kept,
+they stay undamaged up to the peak (counted in every run).
+
+Exploration that led there (scikit-fem, far-field strength in MPa; test 555.7 / 438.7 / 373.7 at d 2 / 6 / 10):
+| Variant (exponential, ΔT −155 °C unless noted) | d 2 mm | d 6 mm | d 10 mm |
+|---|---|---|---|
+| first version: linear, no cure, 0.15 mm, plain secant (reported / last converged step) | - | 548.0 / 534.1 | - |
+| 0.15 mm, no viscosity (steps stopped converging; largest converged load) | - | 521.3 | - |
+| 0.15 mm, η 1e-3, coarse elements keep their strength | 701.9 | - | - |
+| 0.5 mm, same | 658.7 | 524.3 | - |
+| 1.0 mm, same | 644.7 | 488.5 | 440.8 |
+| 0.5 mm: linear softening / no cure / no matrix damage / Gmt = G6 / every element lowered | 706.2 / 660.3 / 818.7 / 660.6 / 630.3 | - | - |
+| 1.0 mm, LaRC04 matrix-tension activation (paper eq. 24) instead of Hashin's | 636.4 | 489.9 | - |
+| 1.0 mm, every element at the lowered strength, η 1e-3 / 3e-3 / 1e-2 | 611.7 | 465.6 / 493.8 / 602.1 | (too slow) |
+| 1.0 mm, lowered in the fracture zone only, η 1e-3 | 632.7 | 495.5 | OHT_M10 |
+OHT_ETA_ROWS
+
 ### Limits
 * Plane-stress ply criteria and damage (the through-thickness stresses of solid elements do not enter); no
   delamination (no cohesive interfaces between plies), no in-situ strength correction (enter in-situ values when
@@ -1957,14 +1992,21 @@ New benchmark cases (`tests/bench_composite_damage.py`, both solvers):
   peak. The characteristic length of a tetrahedron is the cube root of its volume (no source gives one for solids);
   a point whose fibres have failed completely is removed (Abaqus/Explicit's rule) - with the exponential law the
   fibres approach that only slowly.
+* Crack band and element size: the energy is regularised per element row, so the damage must localise into one row.
+  In a multidirectional laminate (every ply in every element) the 0 deg fibre softening localises only when
+  A E1 t0/t exceeds the stiffness the other plies keep (quasi-isotropic carbon / epoxy: elements of about 1 mm and
+  more); much finer elements spread the fibre damage over many rows and overestimate the strength (research 12f).
+  With in-situ matrix strengths such elements are far above the matrix snap-back size (0.2 mm for IM7-8552), so the
+  matrix strength is lowered (TM eq. 41) or kept (the "keep" choice) - two approximations; the matrix energy is small
+  next to the fibre's, but the lowered strength lets the matrix crack early.
 * Ply discount fails, together, every element within 1 % (`batch`) of the next failure load in a non-uniform part
   (exact event by event in a uniform one) - a speed / resolution trade.
 * Both solvers use the same elements and the same damage points, so they agree closely (D7: to the digits shown):
   the agreement checks two independent assemblies and ply-law codes; the exact / published answers check the model.
 * Not done: OpenRadioss (impact with its composite law and /FAIL/HASHIN) - ImpactStudio has no composite shell /
   ply set-up, and a check needs an exact single-element answer or a second explicit solver; left for a later item.
-  D6 (open-hole tension against Camanho et al.'s test) and the THIN dome case are written but are heavy runs not yet
-  run (see the plan's rows).
+  The THIN dome case is written but is a heavy run not yet run (see the plan's rows); D6 / D6S (open-hole tension) -
+  see the C6 follow-up above.
 
 ## Added 2026-12-14: manufacturing simulation - casting, welding, additive manufacturing (close-out C5)
 

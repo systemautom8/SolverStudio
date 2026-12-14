@@ -11,12 +11,12 @@ G3  Continuum damage, one 0 deg ply, strain-controlled coupon past the peak, IM7
 G4  Composite panel: the ellipsoidal / torispherical dome options (read-out, impossible dimensions refused, the dome
     stored with the layup); the Damage panel refuses Puck with continuum damage (it switches to Hashin) and a
     strain-controlled coupon with two resultants.
-G5  (C6 follow-up) Damage panel: exponential softening, the crack band choice and the residual thermal stress preset
-    (IM7-8552: -5.5 / 25.8 x 1e-6 / degC, dT -155 degC); a cured [0/90]s IM7-8552 coupon (unidirectional strengths)
-    under Nx, continuum damage: VERIFIED, the first-ply resultant = CLT on the thermal + load path (0.1 %) and the
-    ultimate = the laminate's limit load (first maximum of the strain-controlled CLT path, 0.5 %), the results text
-    names the temperature change; a temperature change without expansion coefficients is refused; the softening and
-    crack band choices are off for ply discount.
+G5  (C6 follow-up) Damage panel: exponential softening, the crack band choice, the viscous regularisation and the
+    residual thermal stress preset (IM7-8552: -5.5 / 25.8 x 1e-6 / degC, dT -155 degC); a cured [0/90]s IM7-8552
+    coupon (unidirectional strengths) under Nx, continuum damage: VERIFIED, the first-ply resultant = CLT on the
+    thermal + load path (0.1 %) and the ultimate = the laminate's limit load (first maximum of the strain-controlled
+    CLT path, 0.5 %), the results text names the temperature change; the viscosity is stored; a temperature change
+    without expansion coefficients is refused; the softening, crack band and viscosity are off for ply discount.
 """
 import os
 import sys
@@ -228,9 +228,12 @@ def main():
     composite(ws5, IM7, ud, "0.25 0\n0.25 90\n0.25 90\n0.25 0")
     d = damage_gui.DamagePanel(ws5)
     d.method.setCurrentIndex(d.method.findData("discount"))
-    check("G5 softening and crack band off for ply discount", not d.soft.isEnabled() and not d.cband.isEnabled())
+    check("G5 softening, crack band, viscosity off for ply discount", not d.soft.isEnabled() and not d.cband.isEnabled()
+          and not d.visc.isEnabled())
     d.method.setCurrentIndex(d.method.findData("cdm"))
-    check("G5 softening and crack band on for continuum damage", d.soft.isEnabled() and d.cband.isEnabled())
+    check("G5 softening, crack band, viscosity on for continuum damage", d.soft.isEnabled() and d.cband.isEnabled()
+          and d.visc.isEnabled())
+    d.visc.setValue(0.0)
     d.epre.setCurrentIndex(d.epre.findData(next(k for k in damage_gui.ENERGY_PRESETS if k.startswith("IM7"))))
     d.soft.setCurrentIndex(d.soft.findData("exponential"))
     d.cband.setCurrentIndex(d.cband.findData("lower"))
@@ -280,6 +283,11 @@ def main():
     check("G5 results text names the cure", rp.cd_lab is not None and "ΔT -155" in rp.cd_lab.text(),
           rp.cd_lab.text()[-300:] if rp.cd_lab else "")
     ws5.close_results()
+    d = damage_gui.DamagePanel(ws5)
+    d.visc.setValue(0.001)
+    d.apply()
+    check("G5 viscous regularisation stored", st5.damage["visc"] == 0.001 and "viscosity 0.001" in cdm.summary(st5),
+          cdm.summary(st5))
     d = damage_gui.DamagePanel(ws5)
     d.tpre.setCurrentIndex(0)
     d.dT.setValue(-100.0)

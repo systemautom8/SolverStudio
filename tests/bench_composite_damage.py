@@ -31,14 +31,15 @@ D5  Continuum damage, load control, [0/90]s and [0/45/-45/90]s IM7-8552 with its
     maximum of its strain-controlled CLT path (exact for uniform stress; load control cannot pass it).
 D6  Open-hole tension, IM7-8552 [90/0/+-45]3s, d = 6 mm, w = 36 mm (Camanho, Maimi, Davila 2007, research 6, 7, 12):
     measured 438.7 MPa. Continuum damage on the laminate as a membrane (2-D, every ply in every element, P1
-    triangles 0.15 mm within 3 mm of the hole edge and in the net section |x| < 1.5 mm, growing to 2 mm over 6 mm),
-    the paper's exponential softening and residual thermal stress (dT -155 degC), elements outside the fine zone
-    keeping their strength (they must stay undamaged up to the peak - counted), both solvers, displacement control
-    (secant iterations with Anderson acceleration to 1e-4, damage to 1e-3; a step that does not converge is halved
-    from the last converged state up to 6 times; the ultimate = the largest converged load; the run stops when the
-    load has fallen below half its peak): the far-field strength within 15 % of the test and the solvers within 3 %.
-    A HEAVY run (minutes per solver): not in the default run - ask for it by name,
-    `python tests/bench_composite_damage.py D6`, with the shared heavy-run lock.
+    triangles of 1.0 mm within 3 mm of the hole edge and in the net section |x| < 1.5 mm, growing to 2 mm over 6 mm -
+    1.0 mm is the smallest size at which the 0 deg fibre damage localises into one element row, research 12f), the
+    paper's exponential softening and residual thermal stress (dT -155 degC), the fracture zone at the crack band's
+    lowered strength (TM eq. 41) and the coarse elements beyond at their full strength (they must stay undamaged up
+    to the peak - counted), a small viscous regularisation (research 12e), both solvers, displacement control (secant
+    iterations with Anderson acceleration to 1e-4, damage to 1e-3; a step that does not converge is halved from the
+    last converged state up to 6 times; the ultimate = the largest converged load; the run stops when the load has
+    fallen below 90 % of its peak): the far-field strength within 15 % of the test and the solvers within 3 %.
+    Not in the default run - ask for it by name, `python tests/bench_composite_damage.py D6`.
 D6S Size effect (research 6, Tables 7 and 8): the same coupon at d = 2, 4, 6, 8, 10 mm, w/d = 6 (OHT11, OHT10, OHT3,
     OHT6, OHT9; measured 555.7, 480.6, 438.7, 375.7, 373.7 MPa; the paper's own model 553.6, 463.0, 430.0, 415.0,
     405.6): each within 15 % of its test, the solvers within 3 %, and the strength falls as the hole grows on each
@@ -49,7 +50,8 @@ D7  A 3-D laminate strip under displacement control through the study's own fixt
 D8  Residual thermal stress (research 12b), IM7-8552 [0/90]s, dT -155 degC: the free thermal strain and the ply
     residual stresses = the cross-ply closed form (1e-9); ply discount (Hashin, Puck) first-ply and ultimate of both
     FE solvers = CLT on the thermal + load path (0.1 %); continuum damage with exponential softening = CLT (0.1 % /
-    0.5 % of the limit load).
+    0.5 % of the limit load); the 2-D membrane path of D6 on a uniform [90/0/+-45] strip, cured, driven displacement,
+    one characteristic length: far-field stress at first failure and at the peak = CLT (0.1 % / 0.5 %).
 """
 import math
 import os
@@ -328,6 +330,42 @@ def clt_limit(L, lc, law="linear", e_max=0.04, steps=4000):
     return float(N[k[0]]) if len(k) else float(N.max())
 
 
+def d4_viscous(which):
+    """D4 (viscous regularisation, research 2: Abaqus d_v' = (d - d_v) / eta, backward Euler per step): one 90 deg
+    IM7-8552 ply in matrix tension (Lc 0.1 mm, exponential softening), strain control, eta = 0.03 of the strain ramp.
+    Exact for uniform stress: both FE solvers = CLT with the same steps and the same eta (peak 0.5 %, area 1 %);
+    the rate effect: CLT's peak with eta 0.03 more than 1 % above the rate-independent peak on the same steps, and
+    with eta 0.0001 equal to it (0.1 %: eta -> 0 is the rate-independent law)."""
+    G = dict(IM7_G)
+    p = clt.ply_props(IM7, G)
+    h, lc, eta, steps = 0.5, 0.1, 0.03, 400
+    Xe, e0, A, _stress, _energy = exp_closed(p["E2"], p["Yt"], G["Gmt"], lc)
+    x_max = e0 * (1 + math.log(25) / A) * 1.5
+    L = clt.Laminate(p, [(h, 90)])
+    curves = {}
+    for tag, et in (("CLT", eta), ("CLT eta 1e-4", 1e-4), ("CLT inviscid", 0.0)):
+        rows, _st = L.cdm_path([1.0, 0, 0], lc, ctrl=0, x_max=x_max, steps=steps, law="exponential", visc=et)
+        curves[tag] = (np.array([0.0] + [r[0] for r in rows]), np.array([0.0] + [r[1][0] / h for r in rows]))
+    got, ne = fe_coupon(IM7, [(h, 90)], dict(G, method="cdm", control="coupon", N=[1.0, 0, 0], coupon_ctrl=0,
+                                              x_max=x_max, steps=steps, lc=lc, softening="exponential", visc=eta),
+                        "D4v_90_t", which)
+    xr, sr = curves["CLT"]
+    pk_r = float(sr.max())
+    pk_0, pk_i = float(curves["CLT eta 1e-4"][1].max()), float(curves["CLT inviscid"][1].max())
+    check("D4", pk_r > pk_i * 1.01 and rel(pk_0, pk_i) < 1e-3,
+          f"viscous eta {eta:g}: CLT peak {pk_r:.5g} MPa, {100 * (pk_r / pk_i - 1):.2f} % above the rate-independent "
+          f"{pk_i:.5g} on the same steps (Yt {Xe:.5g}); eta 1e-4: {pk_0:.5g}")
+    for sname, v in got.items():
+        cv = np.asarray(v["r"].cdamage["curve"], float)
+        x, s = cv[:, 2], cv[:, 1] / h
+        pk = float(s.max())
+        k = int(np.argmin(np.abs(xr - x[-1])))
+        en, en_ref = float(np.trapezoid(s, x)), float(np.trapezoid(sr[:k + 1], xr[:k + 1]))
+        check("D4", rel(pk, pk_r) < 5e-3 and rel(en, en_ref) < 0.01,
+              f"viscous eta {eta:g} {sname:10s}: peak {pk:.5g} MPa (CLT {pk_r:.5g}), area to strain {x[-1]:.4g}: "
+              f"{en:.5g} mJ/mm3 (CLT {en_ref:.5g}); {ne} elements")
+
+
 def d5(which):
     G = dict(IM7_G)
     mat = dict(IM7, Yt=62.3, S12=92.3)               # the unidirectional (not in-situ) strengths: matrix cracks first
@@ -443,6 +481,62 @@ def d8(which):
         check("D8", rel(v["P_ult"], ult) < 5e-3 and rel(v["P_fpf"], x0) < 1e-3,
               f"cdm exp. [0/90]s {s:10s}: first ply {v['P_fpf']:.6g}, ultimate {v['P_ult']:.6g} N/mm (CLT {x0:.6g} / "
               f"{ult:.6g}); {ne} elements, {v['s']:.1f} s")
+    d8_membrane(which)
+
+
+def d8_membrane(which):
+    """D8 (d): the 2-D membrane path of the open-hole runs on a uniform strip - [90/0/+-45] IM7-8552 (in-situ
+    strengths, the OHT laminate), cured at dT -155 degC, the right end driven (both ends' sides free), continuum
+    damage with exponential softening and one characteristic length for every element (0.15 mm): the strip stays
+    uniform, so the far-field stress at first failure and at the peak = CLT on the thermal + load path (0.1 % /
+    0.5 % of the strain-controlled limit load)."""
+    import gmsh
+    L_, W_, hm, lc = 12.0, 4.0, 0.8, 0.15
+    gmsh.initialize()
+    gmsh.option.setNumber("General.Terminal", 0)
+    gmsh.model.occ.addRectangle(-L_ / 2, -W_ / 2, 0, L_, W_)
+    gmsh.model.occ.synchronize()
+    gmsh.option.setNumber("Mesh.MeshSizeMax", hm)
+    gmsh.model.mesh.generate(2)
+    tags, xyz, _ = gmsh.model.mesh.getNodes()
+    _t, ntags = gmsh.model.mesh.getElementsByType(2)
+    gmsh.finalize()
+    X = xyz.reshape(-1, 3)
+    idx = -np.ones(int(tags.max()) + 1, np.int64)
+    idx[tags.astype(np.int64)] = np.arange(len(tags))
+    T = idx[ntags.astype(np.int64).reshape(-1, 3)]
+    left = np.nonzero(np.abs(X[:, 0] + L_ / 2) < 1e-9)[0]
+    right = np.nonzero(np.abs(X[:, 0] - L_ / 2) < 1e-9)[0]
+    corner = left[np.argmin(np.abs(X[left, 1]))]
+    t_ply = 0.131 * 6
+    lay = [(t_ply, 90), (t_ply, 0), (t_ply, 45), (t_ply, -45)]
+    h = sum(t for t, _a in lay)
+    model = dict(OHT_MODEL, crack_band="lower")
+    p = clt.ply_props(IM7, dict(IM7_G, **model))
+    job = {"dim": 2, "mat": p, "method": "cdm", "criterion": "hashin", "lc": lc, "plies": [list(x) for x in lay],
+           "fix": [{"nodes": left.tolist(), "comps": [0]}, {"nodes": [int(corner)], "comps": [1]}],
+           "loads": [], "control": {"kind": "disp", "nodes": right.tolist(), "comp": 0},
+           "probe": {"nodes": right.tolist(), "dir": [1.0, 0.0, 0.0]}, "x_max": 0.03 * L_, "steps": 150,
+           "drop": 0.5, "tol": 1e-6, "dtol": 1e-6}
+    job.update(cdm.thermal_job(model))
+    Lam = clt.Laminate(p, lay, dT=model["dT"])
+    eT = np.linalg.solve(Lam.A(), Lam.Nth())
+    e1 = np.linalg.solve(Lam.A(), [1.0, 0, 0])
+    x0 = float(np.min(clt.affine_events(Lam.ply_strains(eT) @ Lam.Q.T, Lam.ply_strains(e1, False) @ Lam.Q.T, p,
+                                        "hashin")))
+    ult = clt_limit(Lam, lc, law="exponential", e_max=0.03)
+    res = {}
+    for name in solver_names(which):
+        t0 = time.time()
+        z = cdm.run_job(name, job, {"X": X, "cells": T}, os.path.join(OUT, "D8_membrane", name))
+        s_f = float(z["x_fpf"]) * float(z["P1"]) / (W_ * h)
+        s_u = float(np.asarray(z["peak"])[1]) / (W_ * h)
+        res[name] = s_u
+        check("D8", rel(s_f, x0 / h) < 1e-3 and rel(s_u, ult / h) < 5e-3,
+              f"2-D membrane [90/0/+-45] strip {name:10s}: first failure {s_f:.5g} MPa (CLT {x0 / h:.5g}), peak "
+              f"{s_u:.5g} MPa (CLT limit {ult / h:.5g}); {len(T)} triangles, {time.time() - t0:.0f} s")
+    if len(res) < 2:
+        check("D8", False, f"membrane strip: only {list(res)} ran")
 
 
 # ------------------------------------------------------------------------------------------ D6
@@ -454,10 +548,18 @@ OHT_PAPER = {2: 553.6, 4: 463.0, 6: 430.0, 8: 415.0, 10: 405.6}
 # d 2, 4, 8, 10 (D6S) the same 15 % / 3 %, and the strength must fall as the hole grows (2 > 4 > 6 > 8 > 10) on
 # each solver. Fixed 2026-12-14 BEFORE the first run of d 2, 4, 8, 10; never to be widened.
 OHT_BAND, OHT_SOLVERS = 0.15, 0.03
-# the paper's model where the app has the choice (research 6, 10, 11): exponential softening (TM-2006-214282
-# eq. 33), residual thermal stress dT -155 degC with a11 -5.5e-6, a22 25.8e-6 / degC; elements larger than the
-# crack band (outside the fine zone) keep their strength (they must stay undamaged up to the peak - counted)
-OHT_MODEL = dict(softening="exponential", crack_band="keep", dT=-155.0, cte1=-5.5, cte2=25.8)
+# the paper's model where the app has the choice (research 6, 10, 11, 12): exponential softening (TM-2006-214282
+# eq. 33), residual thermal stress dT -155 degC with a11 -5.5e-6, a22 25.8e-6 / degC; in the fracture zone an
+# element larger than a mode's crack band starts at the lowered strength sqrt(2 E G / Lc) (TM eq. 41, as the app
+# always did) - the coarse elements beyond keep their strength (refined where cracks start, as the paper asks; they
+# must stay undamaged up to the peak - counted); a small viscous regularisation so that the steps converge where a
+# matrix crack pops in (the paper ran an implicit dynamic analysis there - research 12e)
+OHT_MODEL = dict(softening="exponential", crack_band="lower", dT=-155.0, cte1=-5.5, cte2=25.8, visc=1e-3)
+# element size of the fracture zone: the smallest that lets the 0 deg fibre damage localise into one element row
+# (research 12f: the 0 deg ply's initial softening slope in the laminate, A E1 t0 / t, must exceed the stiffness of
+# the rest of the laminate, 14.3-21.9 GPa -> l* >= 0.74-1.05 mm; Camanho et al.'s own OHT9 mesh has 0.83 mm rows);
+# smaller elements spread the fibre damage over the matrix-cracked strip and dissipate several times G1+
+OHT_H = 1.0
 OHT_RES = {}                                         # d -> {solver: result} of this run (D6 and D6S share it)
 
 
@@ -535,12 +637,15 @@ def oht_mesh(d, w, length, h_fine, h_coarse, r_fine=None, band=1.5, ramp=6.0):
     return X[used], remap[T]
 
 
-def oht_job(d, model=None, h_fine=0.15, h_coarse=2.0, steps=60, **mesh_kw):
+def oht_job(d, model=None, h_fine=OHT_H, h_coarse=2.0, steps=60, **mesh_kw):
     """The 2-D membrane job of an open-hole tension coupon of hole diameter d (w = 6 d, length 2 w; specimen length
     not published - research 6, gap 6): [90/0/+-45]3s as one ply per orientation of 6 x 0.131 mm (in a membrane the
     order of the plies does not matter), IM7-8552 with the in-situ strengths of a thin embedded ply; the left end
     held along x (one node also along y), the right end driven along x to 1.6 % strain (beyond the failure strain
-    12 900 microstrain). Continuum damage on the model of OHT_MODEL (or `model`). -> (job, X, T, w, h)."""
+    12 900 microstrain). Continuum damage on the model of OHT_MODEL (or `model`). With the crack band "lower" only
+    the fracture zone (the fine disk round the hole and the net-section band, where the crack is expected) takes
+    the lowered strength of TM eq. 41; the coarse elements beyond keep theirs (they must stay undamaged up to the
+    peak - counted by oht_run). -> (job, X, T, w, h)."""
     model = dict(OHT_MODEL if model is None else model)
     w = 6 * d
     length = 2 * w
@@ -548,6 +653,10 @@ def oht_job(d, model=None, h_fine=0.15, h_coarse=2.0, steps=60, **mesh_kw):
     lay = [(t_ply, 90), (t_ply, 0), (t_ply, 45), (t_ply, -45)]
     h = sum(t for t, _a in lay)
     X, T = oht_mesh(d, w, length, h_fine, h_coarse, **mesh_kw)
+    cen = X[T[:, :3], :2].mean(axis=1)
+    r_fine = mesh_kw.get("r_fine") or d / 2 + max(d / 2, 3.0)
+    band = mesh_kw.get("band", 1.5)
+    zone = (np.hypot(cen[:, 0], cen[:, 1]) <= r_fine) | (np.abs(cen[:, 0]) <= (band if band is not None else -1.0))
     left = np.nonzero(np.abs(X[:, 0] + length / 2) < 1e-9)[0]
     right = np.nonzero(np.abs(X[:, 0] - length / 2) < 1e-9)[0]
     corner = left[np.argmin(np.abs(X[left, 1]))]
@@ -557,9 +666,11 @@ def oht_job(d, model=None, h_fine=0.15, h_coarse=2.0, steps=60, **mesh_kw):
     job = {"dim": 2, "mat": p, "method": "cdm", "criterion": "hashin", "lc": 0.0, "plies": [list(x) for x in lay],
            "fix": [{"nodes": left.tolist(), "comps": [0]}, {"nodes": [int(corner)], "comps": [1]}],
            "loads": [], "control": {"kind": "disp", "nodes": right.tolist(), "comp": 0},
-           "probe": {"nodes": right.tolist(), "dir": [1.0, 0.0, 0.0]}, "x_max": u_max, "steps": steps, "drop": 0.5,
+           "probe": {"nodes": right.tolist(), "dir": [1.0, 0.0, 0.0]}, "x_max": u_max, "steps": steps, "drop": 0.9,
            "tol": 1e-4, "dtol": 1e-3, "aa": 5, "cutbacks": 6}
     job.update(cdm.thermal_job(model))
+    if job["crack_band"] == "lower":
+        job["_arrays"] = {"cb_lower": zone}
     return job, X, T, w, h
 
 
@@ -569,13 +680,18 @@ def oht_run(name, d, job, X, T, w, h, tag):
     iteration counts, time."""
     wait_memory()
     t0 = time.time()
-    z = cdm.run_job(name, job, {"X": X, "cells": T}, os.path.join(OUT, tag, name))
+    job = dict(job)
+    extra = job.pop("_arrays", {})
+    z = cdm.run_job(name, job, dict({"X": X, "cells": T}, **extra), os.path.join(OUT, tag, name))
     pk = np.asarray(z["peak"], float)
     bad = np.asarray(z["bad"], float)
     big = np.asarray(z["big"], bool).reshape(-1, 4)
     dpk = np.asarray(z["d_peak"], float).reshape(-1, 4)
+    npl = len(job["plies"])
+    far = ~np.repeat(np.asarray(extra.get("cb_lower", np.zeros(len(T), bool)), bool), npl)
     return {"strength": float(pk[1]) / (w * h), "x_peak": float(pk[0]), "to_peak": not np.any(bad <= pk[0]),
-            "big_damaged": int(((dpk > 0) & big).any(axis=1).sum()), "stats": np.asarray(z["stats"]).tolist(),
+            "big_damaged": int((((dpk > 0) & big).any(axis=1) & far).sum()),
+            "stats": np.asarray(z["stats"]).tolist(),
             "s": time.time() - t0, "n": len(T), "notes": [str(x) for x in z["notes"]]}
 
 
@@ -602,7 +718,7 @@ def oht_case(which, d, tag):
               f"OHT d {d:g} mm, w {w:g} mm {name:10s}: far-field strength {r['strength']:.1f} MPa (test {test:g}: "
               f"{100 * (r['strength'] - test) / test:+.1f} %; Camanho et al. model {paper:g}); {r['n']} triangles, "
               f"{r['s']:.0f} s; every step to the peak converged: {r['to_peak']}; {it} iterations, {cut} halvings, "
-              f"{forced} unconverged step(s) after the peak; points beyond the crack band damaged at the peak: "
+              f"{forced} unconverged step(s) after the peak; coarse points beyond the fracture zone damaged at the peak: "
               f"{r['big_damaged']}")
     if len(res) >= 2:
         v = [r["strength"] for r in res.values()]
@@ -671,7 +787,7 @@ def main(which=None):
     parts = [a for a in (which or []) if a.startswith("D")]
     names = [a for a in (which or []) if not a.startswith("D")]
     for tag, fn in (("D1", lambda: d1()), ("D2", lambda: d2(names)), ("D3", lambda: d3(names)),
-                    ("D4", lambda: (d4(names), d4_exponential(names))), ("D5", lambda: d5(names)),
+                    ("D4", lambda: (d4(names), d4_exponential(names), d4_viscous(names))), ("D5", lambda: d5(names)),
                     ("D6", lambda: d6(names)), ("D6S", lambda: d6s(names)), ("D7", lambda: d7(names)),
                     ("D8", lambda: d8(names))):
         # D6 / D6S (open-hole tension, d 6 / d 2 ... 10 mm) are heavy runs (minutes to an hour per solver as the

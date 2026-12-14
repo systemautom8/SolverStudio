@@ -694,3 +694,54 @@ strain-controlled curve).
 The paper's mesh near the hole and its element size are not given (only "ABAQUS [45] four-node S4 shell elements",
 [C07] PDF p.17; the mesh-objectivity study of a [90]24 notched specimen used "6 and 20 elements along the fracture
 plane", PDF p.16).
+
+### 12e. Viscous regularisation (why the open-hole runs need it)
+
+The source is section 2 (Abaqus, quoted there): "d_v' = (1/η)(d − d_v), where η is the viscosity coefficient
+representing the relaxation time of the viscous system"; "the damaged response is σ = C_d ε with C_d using the viscous
+damage values"; a small viscosity "usually helps improve the rate of convergence of the model in the softening regime."
+
+**DERIVED (how the app integrates it).** One backward-Euler step of pseudo-time Δt from the last converged state:
+d_v = (d_v,old + (Δt/η) d) / (1 + Δt/η), never decreasing, d = the rate-independent damage of the current strain.
+Pseudo-time = the driver divided by its end value (the whole load ramp is 1), so η is a fraction of the ramp. Held at a
+constant strain, d_v approaches d by the factor 1/(1 + Δt/η) per step (with Δt = η: 1/2, 3/4, 7/8, ... of d - checked
+in the code to the last digit).
+
+Why it is needed in the open-hole runs: the in-situ transverse strength (160.2 MPa) with G2+ = 0.2774 N/mm puts the
+matrix modes of the fine elements (Lc 0.15-0.18 mm) close to the snap-back limit 0.196 mm, so their exponential A is
+6.5 to 30 - each matrix crack drops its stress almost at once. A crack that pops in is a local snap-back of the
+structure: next to the last equilibrium there is no static one at a slightly larger displacement, and halving the
+step does not help (the 2026-12-14 run without viscosity crawled from 0.3660 to 0.3669 mm in halved steps and then
+failed; later steps failed while the load still rose). [C07] went through such events with an implicit DYNAMIC
+analysis ("The use of an implicit dynamic finite element model enables the prediction of the load drop that occurs
+when the specimens fail catastrophically", PDF p.17); the quasi-static counterpart is the viscous regularisation: with
+a halved step Δt/η falls and the step converges, while η → 0 is the rate-independent law (D4: η = 1e-4 gives the
+rate-independent curve; η = 0.03 lifts a single ply's peak by 2.3 %).
+
+**The rate effect is not small in an open hole** (measured 2026-12-14, scikit-fem, d 6 mm coupon, 1.0 mm
+elements, every element at the lowered strength): η = 1e-2 / 3e-3 / 1e-3 of the ramp gave 602.1 / 493.8 /
+465.6 MPa. DERIVED reading: the final crack runs across the ligament element by element, and with viscosity
+each element needs a few η of pseudo-time to lose its stiffness - the crack speed is limited, so the load keeps
+rising while the crack crosses N elements, by about K_el N η x_end (K_el ≈ 97 kN/mm, x_end = 1.15 mm: some kN for
+N = 10-30 at η = 1e-3). The open-hole benchmark therefore takes η small enough that a further reduction no
+longer changes the strength (checked with η and η/3, see the README).
+
+### 12f. Element size: the crack band must be able to localise (DERIVED, and what the paper's mesh shows)
+
+The crack band model "assumes that the failure process zone can be represented by a damaged finite element zone of one
+element width" (section 10, TM PDF p.26). In a multidirectional laminate modelled as one membrane (every ply in every
+element) that only happens if the softening of the 0 deg plies overcomes the stiffness of the rest of the laminate:
+the band's tangent A E1 t0/t (exponential law, initial slope per ply −A E1, 0 deg plies a quarter of the thickness)
+must exceed the uniaxial modulus of the laminate without its 0 deg fibres. CLT for [90/0/±45] IM7-8552 (the app's
+clt.py): without the 0 deg fibres E_x = 21.9 GPa with every matrix intact, 14.3 GPa with every matrix cracked; so
+A ≥ 0.33-0.51, and with A = 2 l* X_T² / (2 E1 G1+ − l* X_T²) (TM eq. 38): l* ≥ 0.74-1.05 mm. At l* = 0.15 mm
+(A = 0.060, slope −2.6 GPa) the fibre damage cannot localise: in the 2026-12-14 runs with 0.15 mm triangles the 0 deg
+fibre damage at the peak of the d 6 mm coupon was spread evenly (d ≈ 0.55) over |x| ≤ 0.7 mm, the strip where the
+off-axis matrix had cracked - about ten element rows, each dissipating G1+ - and the strength rose with refinement
+(d 2 mm: 644.7 / 658.7 / 701.9 MPa at 1.0 / 0.5 / 0.15 mm; d 6 mm: 488.5 / 524.3 MPa at 1.0 / 0.5 mm).
+
+Camanho et al.'s own mesh agrees with this: their Fig. 11 ("Evolution of fiber fracture in the top 0° ply for the
+specimen OHT9", [C07] PDF p.35) **[read from rendered page]** shows a half model whose ligament band is meshed with
+quadrilaterals about 0.83 mm along the load and 0.32 mm across (measured on the page against the 10 mm hole), and the
+fibre fracture at the hole edge in one row of them. The open-hole benchmark therefore meshes the fracture zone with
+1.0 mm triangles (characteristic length 2 √(A/√3) ≈ 1 mm, eq. 31), the smallest size that localises.

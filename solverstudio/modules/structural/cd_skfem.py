@@ -12,7 +12,9 @@ global axes with the element's material axes). Linear algebra: SciPy (SuperLU).
 Job extras (C6 follow-up): "softening" linear | exponential, "crack_band" lower | keep, "dT" (degC) and "cte"
 [a1, a2, a3] (1 / degC): the temperature change is applied first with no load (the thermal stresses of the damaged
 plies as element forces; the driven set free), then the load; "aa" (Anderson memory, 0 = plain secant),
-"cutbacks" (halvings of a step that does not converge under a driven displacement).
+"cutbacks" (halvings of a step that does not converge under a driven displacement), "visc" (viscous regularisation,
+a fraction of the load ramp). Optional mesh array "cb_lower" (M,) bool: only these elements take the crack band's
+lowered strength (the zone where the crack is expected), the others keep theirs.
 """
 from __future__ import annotations
 
@@ -442,7 +444,8 @@ def main(job_path):
 
     def probe(u):
         pr = job["probe"]
-        return float((u[model.dof[np.asarray(pr["nodes"], np.int64)]] @ np.asarray(pr["dir"], float)[:model.dim]).mean())
+        uu = u[model.dof[np.asarray(pr["nodes"], np.int64)]]
+        return float((uu @ np.asarray(pr["dir"], float)[:model.dim]).mean())
 
     U_th = [0.0, np.zeros(3)]                                              # probe / macro strains of the thermal state
 
@@ -457,7 +460,13 @@ def main(job_path):
         return (lam if load_ctrl else reac), probe(u) - U_th[0]
 
     d4 = np.zeros((M * npl, 4))
-    st = clt.CDMState(M * npl, clt.crack_band_r(p, Lc_pt, keep) if method == "cdm" else None)
+    r_cb = clt.crack_band_r(p, Lc_pt, keep)
+    if "cb_lower" in z.files:
+        # the lowered strength only in the marked elements (where cracks are expected - a refined zone whose
+        # elements are still above a mode's crack band); every other element keeps its strength
+        low = np.repeat(np.asarray(z["cb_lower"], bool), npl)
+        r_cb = np.where(low[:, None], clt.crack_band_r(p, Lc_pt, False), 1.0)
+    st = clt.CDMState(M * npl, r_cb if method == "cdm" else None)
     curve, events = [], []
     notes = []
     K, _fr = system(d4, zero, 0.0)
@@ -540,18 +549,22 @@ def main(job_path):
         dtol = float(job.get("dtol", 1e-6))             # largest change of a damage variable in the last iteration
         aa_m = int(job.get("aa", 5))                    # Anderson acceleration memory (0: plain secant iterations)
         n_cut = int(job.get("cutbacks", 6))             # displacement control: a step is halved up to n_cut times
+        visc = float(job.get("visc", 0) or 0)           # viscous regularisation (pseudo-time: driver / x_max)
+        t_ref = abs(x_max) if np.isfinite(x_max) and x_max else 1.0
 
-        def equilibrium(xv, u_start, stage="load"):
+        def equilibrium(xv, u_start, stage="load", dt=0.0):
             """Secant iterations at driver xv from u_start (Anderson-accelerated) -> (ok, u, reaction, q, d).
-            stage "thermal": the temperature change alone (the driven set free, no load)."""
+            stage "thermal": the temperature change alone (the driven set free, no load); dt: the pseudo-time of
+            the step (viscous regularisation)."""
             ut = u_start
             mix = anderson(aa_m)
             rn, qn, un = 0.0, np.zeros(red.nq), ut
-            d = st.d
+            vs = visc if stage == "load" else 0.0
+            d = st.dv
             for _ in range(maxit):
                 stats["iterations"] += 1
                 e = ply_strain(ut)
-                d = clt.cdm_update(st, e, p, Lc_pt, law=law)
+                d = clt.cdm_update(st, e, p, Lc_pt, law=law, visc=vs, dt=dt)
                 lam = xv if load_ctrl and stage == "load" else 0.0
                 Kt, fr = system(d, e, lam)
                 try:
@@ -565,23 +578,24 @@ def main(job_path):
                     return False, un, rn, qn, d
                 dn = np.linalg.norm(un - ut)
                 if dn <= tol * max(np.linalg.norm(un), 1e-30):
-                    d2 = clt.cdm_update(st, ply_strain(un), p, Lc_pt, law=law)
+                    d2 = clt.cdm_update(st, ply_strain(un), p, Lc_pt, law=law, visc=vs, dt=dt)
                     if np.max(np.abs(d2 - d)) <= dtol:
                         return True, un, rn, qn, d2
                 ut = mix(ut, un)
             return False, un, rn, qn, d
 
-        def commit(u):
-            return clt.cdm_update(st, ply_strain(u), p, Lc_pt, commit=True, law=law)
+        def commit(u, dt=0.0, stage="load"):
+            return clt.cdm_update(st, ply_strain(u), p, Lc_pt, commit=True, law=law,
+                                  visc=visc if stage == "load" else 0.0, dt=dt)
         if thermal:                                     # the temperature change first, no load
             ok, u_th, _r, q_th, _d = equilibrium(0.0, u_th, stage="thermal")
-            commit(u_th)
+            commit(u_th, stage="thermal")
             if not ok:
                 converged = False
                 notes.append("The temperature change alone did not converge (secant iterations).")
-            if (st.d > 0).any():
-                notes.append(f"{int((st.d > 0).any(axis=1).sum())} damage point(s) already damaged by the temperature "
-                             "change alone.")
+            if (st.dv > 0).any():
+                notes.append(f"{int((st.dv > 0).any(axis=1).sum())} damage point(s) already damaged by the "
+                             "temperature change alone.")
             if not load_ctrl:
                 s_th = float(red.g[red.d] @ q_th[red.d]) / float(red.g[red.d] @ red.g[red.d])
         U_th[0] = probe(u_th) if not red.macro else 0.0
@@ -595,16 +609,16 @@ def main(job_path):
             u = u_th + u1 * x_fpf
             P, U = measure(u, x, 0.0, q_th + q1 * x)
             curve.append((x, P, U, 0.0))
-            best, u_peak, d_peak = P, u.copy(), st.d.copy()
+            best, u_peak, d_peak = P, u.copy(), st.dv.copy()
             while x < x_max and h > 1e-3 * x_fpf:
-                ok, un, rn, qn, d = equilibrium(x + h, u_th + (u - u_th) * (x + h) / x)
+                ok, un, rn, qn, d = equilibrium(x + h, u_th + (u - u_th) * (x + h) / x, dt=h / t_ref)
                 if ok:
                     x += h
                     u = un
-                    commit(u)
+                    commit(u, h / t_ref)
                     P, U = measure(u, x, rn, qn)
-                    curve.append((x, P, U, float((st.d > 0).sum())))
-                    best, u_peak, d_peak = P, u.copy(), st.d.copy()
+                    curve.append((x, P, U, float((st.dv > 0).sum())))
+                    best, u_peak, d_peak = P, u.copy(), st.dv.copy()
                     if not halved:
                         h = min(2.0 * h, 8.0 * h0)
                 else:
@@ -614,19 +628,20 @@ def main(job_path):
         else:
             # displacement / strain control: steps of x_max / steps; a step that does not converge is tried again
             # from the last converged state with half the length, down to 1 / 2^cutbacks of a step; if even that
-            # does not converge (the equilibrium path turns back - an unstable failure), the step is taken
-            # unconverged (marked; the next step is tried once) and the run goes on past the peak. The peak is the
-            # largest load of the converged points.
+            # does not converge, the step is taken unconverged (marked) and the run goes on. Once the load has
+            # fallen below 90 % of its largest value (an unstable failure behind), a step is tried only once. The
+            # peak is the largest load of the converged points.
             h0 = x_max / max(steps, 1)
             h, x = h0, 0.0
             u, u_prev, h_prev = u_th.copy(), None, h0
-            forced_last = False
             best_any = -np.inf
+            P = 0.0
             while abs(x) < abs(x_max) * (1 - 1e-12):
                 h = h if abs(x + h) <= abs(x_max) else x_max - x
                 pred = u + u1 * h if u_prev is None else u + (u - u_prev) * (h / h_prev)
-                ok, un, rn, qn, d = equilibrium(x + h, pred)
-                if not ok and not forced_last and abs(h) > abs(h0) / 2 ** n_cut * (1 + 1e-9):
+                ok, un, rn, qn, d = equilibrium(x + h, pred, dt=abs(h) / t_ref)
+                post = np.isfinite(best_any) and abs(P) < 0.9 * best_any
+                if not ok and not post and abs(h) > abs(h0) / 2 ** n_cut * (1 + 1e-9):
                     h *= 0.5
                     stats["cutbacks"] += 1
                     continue
@@ -636,22 +651,21 @@ def main(job_path):
                     stats["forced"] += 1
                 x += h
                 u_prev, u, h_prev = u, un, h
-                commit(u)
+                commit(u, abs(h) / t_ref)
                 P, U = measure(u, 0.0, rn, qn)
-                curve.append((float(x), P, U, float((st.d > 0).sum())))
+                curve.append((float(x), P, U, float((st.dv > 0).sum())))
                 best_any = max(best_any, abs(P))
                 if ok and abs(P) > best:
-                    best, u_peak, d_peak = abs(P), u.copy(), st.d.copy()
-                log(f"  step {len(curve) - 1}: driver {x:.6g}, load {P:.6g}, damaged points {int((st.d > 0).sum())}"
+                    best, u_peak, d_peak = abs(P), u.copy(), st.dv.copy()
+                log(f"  step {len(curve) - 1}: driver {x:.6g}, load {P:.6g}, damaged points {int((st.dv > 0).sum())}"
                     f"{'' if ok else ' (not converged)'} ({time.time() - t0:.1f} s)")
-                forced_last = not ok
-                # after a converged step the step grows back to its full length; after an unconverged one (the
-                # path turned back: cut-backs did not help) the run goes on with full steps
+                # after a converged step the step grows back towards its full length; after an unconverged one the
+                # next step starts at full length again
                 h = h * 2.0 if ok and abs(2.0 * h) <= abs(h0) * (1 + 1e-9) else h0
                 if abs(P) < drop * max(best, best_any):  # the load has fallen away after the peak: the run is over
                     break
             u_end = u
-        d4 = st.d
+        d4 = st.dv
         if keep and (st.snap & big).any():
             notes.append(f"{int((st.snap & big).any(axis=1).sum())} damage point(s) larger than the crack band allows "
                          "(2 E G / X^2) failed at once at their full strength: they dissipate more than G - refine "

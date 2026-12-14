@@ -17,7 +17,7 @@ ENERGY_PRESETS = {
 # residual thermal stress (curing): ply expansion along / across the fibre (1e-6 / degC) and the temperature change
 # from the stress-free temperature (degC), with sources (docs/research_composite_damage.md sections 6, 6b)
 THERMAL_PRESETS = {
-    "IM7-8552 (Camanho et al. 2007: -5.5 / 25.8, ΔT -155 °C)": dict(cte1=-5.5, cte2=25.8, dT=-155.0),
+    "IM7-8552 (Camanho et al. 2007)": dict(cte1=-5.5, cte2=25.8, dT=-155.0),
 }
 HELP = ("<span style='color:#555'>The laminate, its plies and the strengths Xt, Xc, Yt, Yc, S12 are set in "
         "Composite. Initiation: Hashin's four modes (fibre / matrix, tension / compression) or Puck's action-plane "
@@ -27,7 +27,12 @@ HELP = ("<span style='color:#555'>The laminate, its plies and the strengths Xt, 
         "fracture energy is spread over the element (characteristic length: the cube root of the element volume, "
         "or the length given). An element too large for its energy (Lc > 2 E G / X²) either starts at the lowered "
         "strength √(2 E G / Lc) or keeps its strength and fails at once (use that for coarse elements away from the "
-        "damage). Residual thermal stress: the temperature change from curing is applied first with no load. First-"
+        "damage). The crack band needs the damage to localise into one element row: in a multidirectional "
+        "laminate much finer elements spread the fibre damage and overestimate the strength (carbon / epoxy "
+        "quasi-isotropic: about 1 mm). Viscous regularisation (Abaqus): damage follows its rate-independent value "
+        "with a delay η (a fraction of the load ramp) - a small η lets the steps converge where a matrix crack "
+        "pops in; η → 0 is rate-independent. Residual thermal stress: the temperature change from curing is "
+        "applied first with no load. First-"
         "ply failure = the first mode that fails; ultimate = the largest load reached (converged). Two independent "
         "solvers (scikit-fem, FEniCSx). No delamination; plane-stress ply criteria.</span>")
 
@@ -81,6 +86,8 @@ class DamagePanel(Panel):
             self.cband.addItem(v, k)
         self.cband.setCurrentIndex(max(self.cband.findData(c["crack_band"]), 0))
         e.addRow("Element larger than 2EG/X²", self.cband)
+        self.visc = dspin(float(c["visc"] or 0), 0, 1, 5, "", 1e-4)
+        e.addRow("Viscous regularisation η (0 = none)", self.visc)
         t = self.group("Residual thermal stress (curing)")
         self.tpre = QComboBox()
         self.tpre.addItem("(values below)", "")
@@ -128,7 +135,7 @@ class DamagePanel(Panel):
 
     def _enable(self, *_):
         cdm = self.method.currentData() == "cdm"
-        for w in list(self.G.values()) + [self.lc, self.steps, self.epre, self.soft, self.cband]:
+        for w in list(self.G.values()) + [self.lc, self.steps, self.epre, self.soft, self.cband, self.visc]:
             w.setEnabled(cdm)
         if cdm:
             self.crit.setCurrentIndex(max(self.crit.findData("hashin"), 0))
@@ -154,6 +161,7 @@ class DamagePanel(Panel):
                      "lc": self.lc.value(), "alpha": self.alpha.value(), "ST": self.st_.value(),
                      "p_pl_t": self.ppt.value(), "p_pl_c": self.ppc.value(), "N": N, "coupon_ctrl": ctrl,
                      "softening": self.soft.currentData(), "crack_band": self.cband.currentData(),
+                     "visc": self.visc.value(),
                      "dT": self.dT.value(), **{k: w.value() for k, w in self.cte.items()},
                      **{k: w.value() for k, w in self.G.items()}}
 

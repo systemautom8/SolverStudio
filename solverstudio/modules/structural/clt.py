@@ -339,18 +339,20 @@ def equivalent(e, s, Lc, alpha=0.0):
 
 class CDMState:
     """History of the continuum damage at n points: damage d (n, 4), equivalent displacement at initiation d0 and at
-    full damage df (n, 4; d0 = 0: not initiated), snap (n, 4): the mode dropped at once (snap-back element)."""
+    full damage df (n, 4; d0 = 0: not initiated), snap (n, 4): the mode dropped at once (snap-back element), dv (n, 4):
+    the viscous damage (viscous regularisation; = d without it)."""
 
     def __init__(self, n, r=None):
         self.d = np.zeros((n, 4))
         self.d0 = np.zeros((n, 4))
         self.df = np.zeros((n, 4))
         self.snap = np.zeros((n, 4), bool)
+        self.dv = np.zeros((n, 4))
         self.r = np.ones((n, 4)) if r is None else np.asarray(r, float)
 
     def copy(self):
         c = CDMState(len(self.d), self.r.copy())
-        c.d, c.d0, c.df, c.snap = self.d.copy(), self.d0.copy(), self.df.copy(), self.snap.copy()
+        c.d, c.d0, c.df, c.snap, c.dv = self.d.copy(), self.d0.copy(), self.df.copy(), self.snap.copy(), self.dv.copy()
         return c
 
 
@@ -377,9 +379,12 @@ def crack_band_r(p, Lc, keep=False) -> np.ndarray:
     return np.minimum(np.nan_to_num(r, nan=1.0, posinf=1.0), 1.0)
 
 
-def cdm_update(state, e, p, Lc, commit=False, law="linear"):
+def cdm_update(state, e, p, Lc, commit=False, law="linear", visc=0.0, dt=0.0):
     """Mode damages (n, 4) for the ply strains e (n, 3) after the history in `state` (changed only with commit);
     e = the MECHANICAL strains (total minus the free thermal strain).
+    visc > 0: viscous regularisation (Abaqus, research 2: d_v' = (d - d_v) / visc, the stiffness uses d_v), integrated
+    over the step dt (pseudo-time) by backward Euler: d_v = (d_v,old + dt / visc d) / (1 + dt / visc) - the returned
+    damage is d_v; the inviscid d is kept in state.d.
     Initiation: Hashin's index of the effective stress reaches 1; delta0 and sigma0 are the equivalent displacement
     and stress ON the initiation surface for the current strain direction (the current values times the mode's load
     factor - 1 / sqrt(F) for the quadratic modes), delta_f = 2 G_c / sigma0; then, never decreasing,
@@ -418,9 +423,14 @@ def cdm_update(state, e, p, Lc, commit=False, law="linear"):
     # stiffness left keeps growing with the strain and starts a meaningless matrix mode
     gone = (d[:, 0] >= D_MAX) | (d[:, 1] >= D_MAX)
     d[gone] = D_MAX
+    if visc > 0 and dt > 0:
+        k = dt / visc
+        dv = np.minimum(np.maximum((state.dv + k * d) / (1.0 + k), state.dv), D_MAX)
+    else:
+        dv = d
     if commit:
-        state.d, state.d0, state.df, state.snap = d, d0, dfn, snap
-    return d
+        state.d, state.d0, state.df, state.snap, state.dv = d, d0, dfn, snap, dv
+    return dv
 
 
 def active_v(d4, s_hat):
@@ -539,16 +549,18 @@ class Laminate:
             return events, float("inf"), float("inf"), d4
         return events, events[0][0], max(e[0] for e in events), d4
 
-    def cdm_path(self, N, Lc, ctrl=None, x_max=3.0, steps=300, tol=1e-9, maxit=500, law="linear", keep=False):
+    def cdm_path(self, N, Lc, ctrl=None, x_max=3.0, steps=300, tol=1e-9, maxit=500, law="linear", keep=False,
+                 visc=0.0):
         """Continuum damage. Load control (ctrl None): N grown as x N, x from 0 to x_max times the first-ply load, up
         to the last load with equilibrium (the peak, within one step). Strain control (ctrl = 0, 1, 2): that mid-plane
         strain prescribed, 0 .. x_max from the free thermal state, the other two resultants zero. With dT the
-        temperature change comes first (no load). Returns rows (x, N (3,), e0 - e0_thermal (3,), d4 (n, 4),
-        converged) and the damage state."""
+        temperature change comes first (no load). visc: viscous regularisation (cdm_update), the pseudo-time of a
+        step = its share of the whole grid. Returns rows (x, N (3,), e0 - e0_thermal (3,), d4 (n, 4), converged)
+        and the damage state."""
         with np.errstate(all="ignore"):
-            return self._cdm_path(N, Lc, ctrl, x_max, steps, tol, maxit, law, keep)
+            return self._cdm_path(N, Lc, ctrl, x_max, steps, tol, maxit, law, keep, visc)
 
-    def _cdm_path(self, N, Lc, ctrl, x_max, steps, tol, maxit, law="linear", keep=False):
+    def _cdm_path(self, N, Lc, ctrl, x_max, steps, tol, maxit, law="linear", keep=False, visc=0.0):
         N = np.asarray(N, float)
         n = len(self.t)
         st = CDMState(n, crack_band_r(self.p, np.full(n, Lc), keep))
@@ -574,11 +586,14 @@ class Laminate:
         else:
             grid = np.linspace(0.0, x_max, steps + 1)[1:]
         e0 = eT.copy()
+        span = abs(grid[-1]) if len(grid) else 1.0
+        x_prev = 0.0 if ctrl is not None else grid[0] * 0.0
         for x in grid:
             ok = False
+            dt = abs(x - x_prev) / span
             e_try = eT + (e0 - eT) * (x / max(rows[-1][0], 1e-300)) if rows else e0
             for _ in range(maxit):
-                d4 = cdm_update(st, self.ply_strains(e_try), self.p, Lc, law=law)
+                d4 = cdm_update(st, self.ply_strains(e_try), self.p, Lc, law=law, visc=visc, dt=dt)
                 A = self.A(d4, e_try)
                 Nt = self.Nth(d4, e_try)
                 if ctrl is None:
@@ -598,6 +613,7 @@ class Laminate:
             if not ok and ctrl is None:
                 break
             e0 = e_try
-            d4 = cdm_update(st, self.ply_strains(e0), self.p, Lc, commit=True, law=law)
+            d4 = cdm_update(st, self.ply_strains(e0), self.p, Lc, commit=True, law=law, visc=visc, dt=dt)
             rows.append((float(x), self.resultant(e0, d4), e0 - eT, d4.copy(), ok))
+            x_prev = x
         return rows, st

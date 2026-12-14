@@ -16,6 +16,10 @@ st.damage holds the settings (DEFAULTS below):
              kept, more energy dissipated - for coarse elements away from the damage);
   dT, cte1, cte2  residual thermal stress (curing): the temperature change dT (degC) applied first with no load,
              the ply's expansion coefficients along / across the fibre in 1e-6 / degC (cte3 = cte2);
+  visc       viscous regularisation (Abaqus: d_v' = (d - d_v) / visc, the stiffness takes d_v) in units of the
+             whole load ramp (pseudo-time = driver / end of the driver); 0 = none. A local unstable step (a matrix
+             crack popping in) has no static solution next to the last one: with a small viscosity the halved
+             steps converge, and visc -> 0 gives the rate-independent answer;
   criterion  "hashin" | "puck" (initiation; continuum damage always uses Hashin's modes);
   control    "load"      the study's loads times a load factor (up to the ultimate load: the peak);
              "disp"      the faces of the (one) Force load move along its axis direction, 0 .. x_max mm (the
@@ -49,13 +53,11 @@ SOLVERS = ("scikit-fem", "FEniCSx")
 DEFAULTS = {"method": "discount", "criterion": "hashin", "control": "load", "x_max": 0.0, "steps": 50, "lc": 0.0,
             "alpha": 0.0, "ST": 0.0, "Gft": 0.0, "Gfc": 0.0, "Gmt": 0.0, "Gmc": 0.0, "p_pl_t": 0.0, "p_pl_c": 0.0,
             "N": [100.0, 0.0, 0.0], "coupon_ctrl": None, "batch": 0.01, "softening": "linear",
-            "crack_band": "lower", "dT": 0.0, "cte1": 0.0, "cte2": 0.0}
+            "crack_band": "lower", "dT": 0.0, "cte1": 0.0, "cte2": 0.0, "visc": 0.0}
 METHODS = {"discount": "Ply discount (instant stiffness loss)",
            "cdm": "Continuum damage (energy-based softening, mesh-regularised)"}
-SOFTENING = {"linear": "Linear (Lapczyk-Hurtado / Abaqus)",
-             "exponential": "Exponential (Maimí et al.: same energy, twice the initial slope)"}
-CRACK_BAND = {"lower": "Lower its strength to √(2EG/Lc) (energy kept)",
-              "keep": "Keep its strength, fail at once (initiation kept)"}
+SOFTENING = {"linear": "Linear (Abaqus)", "exponential": "Exponential (Maimí et al.)"}
+CRACK_BAND = {"lower": "Lower its strength (energy kept)", "keep": "Keep its strength (fails at once)"}
 CRITERIA = {"hashin": "Hashin (fibre / matrix, tension / compression)", "puck": "Puck (fibre fracture, IFF A / B / C)"}
 CONTROLS = {"load": "Load control: the study's loads x a load factor",
             "disp": "Displacement control: the Force load's faces move along its axis",
@@ -119,6 +121,11 @@ def issues(st, mesh=None) -> list:
             out.append("Softening after initiation: linear or exponential.")
         if c["crack_band"] not in CRACK_BAND:
             out.append("Elements larger than the crack band: lower their strength or keep it.")
+        try:
+            if float(c["visc"] or 0) < 0:
+                out.append("Viscous regularisation: 0 or a small positive value (a fraction of the load ramp).")
+        except (TypeError, ValueError):
+            out.append("Viscous regularisation: a number.")
     try:
         dT, a1, a2 = (float(c[k] or 0) for k in ("dT", "cte1", "cte2"))
     except (TypeError, ValueError):
@@ -271,7 +278,7 @@ def thermal_job(c) -> dict:
     """The job keys of the softening law, the crack band choice and the residual thermal stress (both solvers)."""
     a1, a2 = float(c.get("cte1", 0) or 0) * 1e-6, float(c.get("cte2", 0) or 0) * 1e-6
     return {"softening": c.get("softening", "linear") or "linear", "crack_band": c.get("crack_band", "lower") or
-            "lower", "dT": float(c.get("dT", 0) or 0), "cte": [a1, a2, a2]}
+            "lower", "dT": float(c.get("dT", 0) or 0), "cte": [a1, a2, a2], "visc": float(c.get("visc", 0) or 0)}
 
 
 def run_job(name, job, arrays, workdir, log=None):
@@ -402,6 +409,7 @@ def summary(st) -> str:
     bits = [METHODS.get(c["method"], c["method"]).split(" (")[0],
             "Hashin" if c["method"] == "cdm" else CRITERIA.get(c["criterion"], "").split(" (")[0],
             f"{c['softening']} softening" if c["method"] == "cdm" else "",
+            f"viscosity {float(c['visc'] or 0):g}" if c["method"] == "cdm" and float(c["visc"] or 0) else "",
             {"load": "load control", "disp": f"displacement control to {c['x_max']:g} mm",
              "coupon": "laminate coupon N = (" + ", ".join(f"{x:g}" for x in c["N"]) + ") N/mm"}.get(c["control"], ""),
             f"cured with ΔT {float(c['dT'] or 0):g} °C" if float(c["dT"] or 0) else ""]
