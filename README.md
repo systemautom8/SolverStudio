@@ -1969,3 +1969,81 @@ said DISAGREE on the peak temperature (4695 / 3915 degC) - which led to the auto
 * `python tests/bench_manufacturing.py C5` - the published Krajewski plate (16,600 nodes); about 10-20 min per solver.
 * `python tests/gui_smoke_manufacturing.py` - the full GUI runs (G2 - G4).
 * `python tests/bench_manufacturing.py C1 C2 C4` - re-confirm after the last commits (C1 FEniCSx 2.5 min).
+
+## Added 2026-12-14: magnetostatics on any CAD shape, with air (close-out B10)
+
+New Study > Electromagnetics > **Magnetostatics on any CAD shape** (study type `mag3d`, `gui/mag3d_ws.py`,
+`modules/mag3d/`): 3-D magnetostatics on any meshed STEP / IGES / STL body or set of bodies. The axisymmetric coil and
+permanent-magnet studies stay as they are; this one has no symmetry assumption.
+* **Air made automatically**: the bodies sit in an air sphere (radius 4 x their bounding radius by default, Mesh panel);
+  on its surface the field is closed (B . n held: n x A = 0, or the applied field). The air is meshed at the size of the
+  body next to it, growing with the distance (growth per mm set in the Mesh panel).
+* **Materials** (one row per body, details of the selected body below the table): air; magnetic material (linear,
+  mu_r); soft iron by a **B-H curve** (the TEAM 13 steel preset, or a custom table H A/m, B T per line - monotone cubic
+  interpolation, saturated slope mu0 above the last point); **permanent magnet** (remanence Br, direction, recoil
+  permeability); **coil** (total ampere-turns spread over the winding's cross-section, or a current density in A/mm²,
+  around a chosen axis; the path follows the body - a circle or a rounded rectangle whose straight lengths are found
+  from the body's own shape; the cross-section area is measured on the mesh).
+* **Applied Field**: a uniform B0 (held on the outer sphere as n x A = n x (B0 x r / 2)).
+* **Probes / Forces**: B at probe points (x y z per line); the force on any body: Maxwell stress in the air around it
+  in the volume ("eggshell") form, a shell of 0.45 x the gap to the next body (at most half the body's size); the
+  results warn when the shell is less than two elements thick.
+* **Results**: verdict banner, value table per solver (stored energy 2 %, mean |B| per body and |B| at probes 3 %,
+  forces 5 % of the body's force - with a floor of 1 % of the Maxwell stresses that cancel in it, so a zero force is
+  compared sensibly); |B|, |H|, Bx, By, Bz on the model (fields jump between bodies: drawn body by body; the air on or
+  off), the Section tool for a cut plane; energy, forces, probes, max / mean |B| per body in text.
+
+Two independent solvers on the same 10-node mesh (straight edges), both vector-potential formulations on edge elements
+but separate codes, each with its own handling of the gauge, the source and the nonlinearity:
+* **FEniCSx** (DOLFINx 0.11 of the Windows solver pack; `fx_mag3d.py`): N1curl degree 2 (1 selectable); the coil load
+  made discretely divergence-free (J - grad p, p in H1_0) and the singular, consistent system solved by conjugate
+  gradients (no gauge; a LU of the regularised system had 79 M fill entries for 53 k unknowns, CG 2 s); B-H curves by
+  Newton (tangent nu I + 2 dnu/d(b^2) B (x) B at the quadrature points) with a backtracking line search.
+* **Elmer** (MagnetoDynamics, `WhitneyAVSolver` + `MagnetoDynamicsCalcFields`; `run_elmer_m3.py`): quadratic edge
+  elements with the Piola transform, `Fix Input Current Density` (its own Helmholtz projection), `Magnetization` for
+  magnets, `H-B Curve` (Elmer's spline and Newton), the coils' current density as Lua expressions (MATC took > 10 min
+  for a 12,000-element coil), BiCGStab(4) unpreconditioned; B read back element by element (DG output).
+Both return B at the 10 nodes of every element; H, probes, section fluxes, forces and energy are computed from it by the
+same code (`mag3d.py`). Sources and derivations: docs/research_mag3d.md.
+
+### Benchmark `tests/bench_mag3d.py` (in run_all), 2026-12-14
+Every exact answer includes the study's outer sphere (the problem actually solved); R -> infinity in brackets.
+| Case | What | FEniCSx | Elmer | Exact / published | Band |
+|---|---|---|---|---|---|
+| S1 | soft sphere mu_r 100 in 0.1 T | 0.29215 T (-0.09 %) | 0.29215 T (-0.09 %) | 0.29241 T (0.29412) | 1 % |
+| S2 | sphere of TEAM 13 steel in 0.6 T (nonlinear) | 1.76696 T (-0.13 %), 2 Newton steps | 1.76701 T (-0.13 %) | 1.76923 T (1.77876) | 1 % |
+| S3 | magnet sphere Br 1.2 T, mu_r 1.05: inside / 5 mm outside / energy | 0.78421 T (-0.03 %), 0.22753 T (-1.40 %), 787.15 mJ (-0.56 %) | 0.78421 T (-0.03 %), 0.22537 T (-2.34 %), 786.40 mJ (-0.65 %) | 0.78444 T (0.78689), 0.23076 T, 791.54 mJ | 1 / 3 / 2 % |
+| C1 | thick solenoid 20/30 x 40 mm, 1000 A-turns: B at the centre | 19.5686 mT (-0.32 %) | 19.6019 mT (-0.15 %) | 19.6306 mT (19.6909) | 1 % |
+| F1 | two magnet spheres a 5 mm, 15 mm apart: force | 2.9270 / -2.9277 N (-1.2 %) | 2.9300 / -2.9199 N (-1.1 / -1.5 %) | 2.9630 N (dipole, exact) | 3 % |
+| T22 | TEAM 22 SMES, 3-parameter optimum: stored energy | 179.5005 MJ (-0.29 %) | 179.5197 MJ (-0.28 %) | 180.0277 MJ (published) | 1 % |
+| T13 | TEAM 13, 1000 AT: mean |B| at 22 search coils in the steel vs measured | not run yet (heavy) | not run yet | measured (problem statement) | 10 % |
+Every case ran VERIFIED (the two solvers within 2-22 % of their tolerances). Run times 10-75 s per solver per case
+(meshes 13-35 k elements). T13 is a heavy run (about 100 k second-order elements, nonlinear) and is its own run_all
+entry: `python tests/bench_mag3d.py T13`. A coarse trial during development (first order, 34 k elements, one element
+across the 3.2 mm plates) came out 18-39 % below the measurements and second order on a still coarser mesh 21-29 %
+below - the thin plates need the finer mesh of the scored run, whose result is not known yet.
+
+### GUI smoke `tests/gui_smoke_mag3d.py` - ALL PASS
+G1 every panel (Materials: every body kind's page, a falling custom B-H table refused, a custom table kept, magnet +
+linear iron; Applied Field; Probes / Forces - a two-number probe line refused; Mesh; Solvers; tree), G2 magnet over an
+iron block run VERIFIED (20 field views drawn for both solvers, the block pulled towards the magnet 0.4307 / 0.4316 N),
+G3 coil by ampere-turns VERIFIED, B at the centre -0.32 / -0.15 % of exact, G4 Run All kind, autosave record and
+restore, New Study catalogue. gui_smoke_new_study (mag3d entry): PASS; gui_smoke_panels and gui_abuse_panels for the
+type: PASS; the real app starts and stays up.
+
+### Limits (B10)
+* Statics only: no eddy currents, no time stepping, no motion (no back-EMF / torque over an angle sweep).
+* The air region is a sphere with B . n held on it (truncation, no infinite elements): the bodies' own field there must
+  be small - (a / R)^3 of a dipole; open magnets need a larger air factor. No symmetry planes: the whole model is
+  meshed (TEAM 13 is solved in full).
+* Coil paths are circles or rounded rectangles around an axis with a uniform winding (uniform |J| over the cross-
+  section); other paths (a coil that bends out of its plane, a straight bus bar) are not offered.
+* Forces from the Maxwell stress in the air around a body: the body must have air around it (a shell of at least two
+  elements); a body touching another body gets no force.
+* Magnets are linear (constant recoil permeability, no demagnetisation knee); B-H curves are single-valued (no
+  hysteresis), isotropic.
+* Elmer's iterative solve (BiCGStab, no preconditioner) and FEniCSx's Jacobi CG slow down on fine meshes with
+  high-permeability iron; studies above ~200 k second-order elements take many minutes.
+
+### Runs owed (the shared heavy-run lock was held by the main campaign all session; free RAM was below 6 GB)
+* `python tests/bench_mag3d.py T13` - TEAM 13 against the measurements (both solvers; tens of minutes, a few GB).

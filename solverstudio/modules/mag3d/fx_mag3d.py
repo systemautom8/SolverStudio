@@ -12,8 +12,9 @@ Equation (SI units, the mesh scaled from mm to m):  curl( nu(|B|) curl A ) = J +
     (Newton: tangent nu I + 2 dnu/d(b^2) B (x) B, quadrature-point values), outer sphere: n x A = n x (B0 x r / 2)
     (B0 the applied uniform field, 0 = flux kept inside).
 Gauge: the curl-curl operator is singular on gradients. The coil source is made discretely divergence-free first
-(J -> J - grad p with p in H1_0 of the same degree, so its load has no gradient part), then K + eps M with eps 1e-9 of
-the curl-curl scale is solved (the curl of the answer changes by O(eps)).
+(J -> J - grad p with p in H1_0 of the same degree, so its load has no gradient part); the singular but consistent
+system is then solved by conjugate gradients (Jacobi), which stay in the range of the operator - no gauge needed for
+the curl. Fallback when CG does not converge: sparse LU of K + eps M, eps 1e-9 of the curl-curl scale.
 Output: B at the 10 nodes of every tetrahedron (element by element, so the jumps of B at material faces are kept).
 """
 import json
