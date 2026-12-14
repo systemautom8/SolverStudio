@@ -342,3 +342,8 @@ Run time of a study run (1C): PyBaMM DFN ~3 s solve + ~5 s child start, BattMo ~
 in 14.5 s and wrote no new compiled file (370 -> 370) - the driver sits in the depot (`depot\dev`), whose sources
 Julia records as `@depot` paths (`base/loading.jl`, `replace_depot_path`: `path = replace(path, depot => "@depot";
 count=1)`), and Julia checks sources by size and content hash (`any_includes_stale`).
+Path lengths: the longest file inside the pack is 164 characters below the pack folder
+(`battmo\depot\packages\DifferentiationInterface\...\DifferentiationInterfaceSparseConnectivityTracerExt.jl`); with
+the default pack folder `%LOCALAPPDATA%\SolverStudio\native` (48 characters here) that is 212, under Windows' 260.
+`--battmo-from` checked: a fresh folder got Julia and the environment copied from the built pack, the self-test passed
+and nothing was recompiled (370 compiled files), 85 s in all.
