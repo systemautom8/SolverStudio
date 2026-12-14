@@ -3,15 +3,19 @@ mech_calculix.py).
 
     python -m solverstudio.modules.manufacturing.mech_skfem job.json
 
-Small strain, quadratic tetrahedra (P2 on the corner mesh, mid-side values from the edge dofs), the temperature
-history of the thermal stage as the load (one load step per saved temperature frame), thermal strain alpha (T - T_ref),
-J2 plasticity with linear isotropic hardening (yield sy + H ep), properties per element (each body its own material,
+Small strain, quadratic tetrahedra (P2 on the corner mesh, mid-side values from the edge dofs, the 4-point rule as
+C3D10), the temperature history of the thermal stage as the load (one load step per saved temperature frame, each in 4
+equal increments with the temperature ramped linearly - as CalculiX's increments), thermal strain alpha (T - T_ref), J2
+plasticity with linear isotropic hardening (yield sy + H ep), properties per element (each body its own material,
 temperature-independent). Per quadrature point the radial return; equilibrium by Newton's method with the consistent
 tangent  K 1x1 + 2 G theta 1_dev - 2 G theta_bar N x N,  theta = 1 - 3 G dep / q_trial, theta_bar = 3 G / (3 G + H)
-- (1 - theta). Element birth (additive manufacturing): an element joins at its activation time strain-free at the
-temperature it has then (its strain and temperature at birth are its references); before that it has 1e-6 of its
-stiffness. Outputs: the displacement (distortion) and von Mises stress at the end (residual), the equivalent plastic
-strain, the displacement at every frame.
+- (1 - theta) (checked against finite differences of the residual), with a backtracking line search; the tangent and
+the internal forces are contracted from the basis functions' strains kept per element. Element birth (additive
+manufacturing): an element joins at the end of the load step it is due in, strain-free at the temperature it then has
+(its strain and temperature become its references); before that it has 1e-6 of its stiffness. Nodal stresses: the
+4 point values extrapolated to the corners, mid-side nodes the mean of their corners, averaged over the elements
+around a node (the usual C3D10 recovery). Outputs: the displacement (distortion) and von Mises stress at the end
+(residual), the equivalent plastic strain, the displacement at every frame.
 """
 from __future__ import annotations
 
@@ -40,7 +44,8 @@ def solve(job):
     cmap[corners] = np.arange(len(corners))
     m = fe.MeshTet(P[corners].T.copy(), cmap[tets[:, :4]].T.copy())
     # (element order of m = tets order; scikit-fem keeps the given t, only orients it)
-    b = fe.Basis(m, fe.ElementVector(fe.ElementTetP2()))
+    # 4-point rule (as C3D10): the plastic state lives at the same points in both solvers
+    b = fe.Basis(m, fe.ElementVector(fe.ElementTetP2()), intorder=2)
     bs = b.with_element(fe.ElementTetP2())
     ekey = {tuple(sorted(e)): i for i, e in enumerate(m.edges.T)}
     mids = []
@@ -141,15 +146,11 @@ def solve(job):
         return sig, dep, dpl, theta, tbar, N, G, Kb
 
     out_u, n_newton, n_fact, lu_prev = [np.zeros((len(P), 3))], 0, 0, None
-    for k in range(1, len(times)):
-        Tq = scal(frames[k])
-        born = (~alive) & (t_on < times[k] - 1e-12)
-        if born.any():
-            # strain-free birth: the current strain and temperature become the element's references
-            e_now = strain(u)
-            e_birth[:, :, born] = e_now[:, :, born]
-            T_birth[born] = Tq[born]
-            alive |= born
+    N_SUB = 4                      # each load step in 4 equal increments, the temperature ramped linearly (as CalculiX)
+    steps = [(k, j) for k in range(1, len(times)) for j in range(1, N_SUB + 1)]
+    for k, j in steps:
+        Tq = scal(frames[k - 1] + (frames[k] - frames[k - 1]) * (j / N_SUB))
+        born = np.zeros_like(alive)
         stiff = np.where(alive, 1.0, 1e-6)[:, None] * np.ones((1, nq))
         u_it = u.copy()
         ok = False
@@ -193,30 +194,55 @@ def solve(job):
         u = u_it
         ep = ep + dpl
         eq = eq + dep
+        if j < N_SUB:
+            continue
+        born = (~alive) & (t_on < times[k] - 1e-12)
+        if born.any():
+            # strain-free birth at the end of the step it is due in: the strain and temperature then become the
+            # element's references (CalculiX: *MODEL CHANGE ADD with the node's birth temperature as reference)
+            e_birth[:, :, born] = strain(u)[:, :, born]
+            T_birth[born] = Tq[born]
+            alive |= born
+            lu_prev = None
         out_u.append(to_nodes(u))
         if k % max(len(times) // 10, 1) == 0:
             print(f"  step {k} / {len(times) - 1}: {n_newton} Newton iterations, {time.time() - t_start:.1f} s",
                   flush=True)
 
-    @fe.LinearForm
-    def proj(v, w):
-        return w["g"] * v
+    # nodal values: the 4 quadrature-point values of each element extrapolated linearly to its corners, a mid-side
+    # node the mean of its two corners, every node the mean over the elements around it (the usual C3D10 recovery)
+    xq = np.asarray(b.quadrature[0])                                     # (3, 4) reference points
+    A = np.vstack([1.0 - xq.sum(0), xq[0], xq[1], xq[2]]).T             # (4 points, 4 corners) barycentric
+    Ainv = np.linalg.inv(A)
+    tcorn = corners[np.asarray(m.t)]                                     # (4, nel) global corner nodes
+    from ...core.mesher import TET10_EDGES as _E
 
-    @fe.LinearForm
-    def one(v, w):
-        return v
-    msum = one.assemble(bs)
-    q = np.sqrt(1.5 * np.einsum("ijen,ijen->en", *(2 * [sig - E3 * ((sig[0, 0] + sig[1, 1] + sig[2, 2]) / 3)])))
-    vm = proj.assemble(bs, g=q) / msum
-    pe = proj.assemble(bs, g=eq) / msum
-    sn = np.zeros((len(P), 6))
-    for j, (a, c) in enumerate(((0, 0), (1, 1), (2, 2), (0, 1), (1, 2), (2, 0))):
-        sn[:, j] = (proj.assemble(bs, g=sig[a, c]) / msum)[nds]
-    note = (f"scikit-fem J2 thermo-plastic (P2): {len(times) - 1} load steps, {n_newton} Newton iterations, "
+    def nodal(gq):
+        vc = Ainv @ gq.T                                                 # (4 corners, nel)
+        acc, cnt = np.zeros(len(P)), np.zeros(len(P))
+        np.add.at(acc, tcorn.ravel(), vc.ravel())
+        np.add.at(cnt, tcorn.ravel(), 1.0)
+        if tets.shape[1] == 10:
+            # mid-side node k of tets row e sits between tets[e, a] and tets[e, c]
+            for kk, (a, c) in enumerate(_E):
+                ia = np.argmax(tcorn == tets[:, a][None, :], axis=0)
+                ic = np.argmax(tcorn == tets[:, c][None, :], axis=0)
+                val = 0.5 * (vc[ia, np.arange(nel)] + vc[ic, np.arange(nel)])
+                np.add.at(acc, tets[:, 4 + kk], val)
+                np.add.at(cnt, tets[:, 4 + kk], 1.0)
+        return acc / np.maximum(cnt, 1.0)
+    dev = sig - E3 * ((sig[0, 0] + sig[1, 1] + sig[2, 2]) / 3)
+    sn = np.stack([nodal(sig[a, c]) for a, c in ((0, 0), (1, 1), (2, 2), (0, 1), (1, 2), (2, 0))], axis=1)
+    vm = np.sqrt(0.5 * ((sn[:, 0] - sn[:, 1]) ** 2 + (sn[:, 1] - sn[:, 2]) ** 2 + (sn[:, 2] - sn[:, 0]) ** 2)
+                 + 3 * (sn[:, 3] ** 2 + sn[:, 4] ** 2 + sn[:, 5] ** 2))
+    pe = nodal(eq)
+    del dev
+    note = (f"scikit-fem J2 thermo-plastic (P2): {len(times) - 1} load steps x {N_SUB} increments, "
+            f"{n_newton} Newton iterations, "
             f"{n_fact} factorisations")
     print(note, flush=True)
-    np.savez_compressed(job["out"], solver="scikit-fem", disp=out_u[-1], frames=np.array(out_u), vm=vm[nds],
-                        peeq=pe[nds], stress=sn, notes=np.array([note]), seconds=time.time() - t_start)
+    np.savez_compressed(job["out"], solver="scikit-fem", disp=out_u[-1], frames=np.array(out_u), vm=vm,
+                        peeq=pe, stress=sn, notes=np.array([note]), seconds=time.time() - t_start)
 
 
 if __name__ == "__main__":

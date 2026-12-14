@@ -57,6 +57,8 @@ def prepare(st, mesh, frames, times, t_on, workdir, T_ref=None, mat=None):
 def run(name, jp, workdir, log=None):
     """name: 'scikit-fem' or 'CalculiX' -> result dict (disp, frames, vm, peeq, stress)."""
     from ...core import runctl
+    jp = os.path.abspath(jp)
+    workdir = os.path.abspath(workdir)
     job = json.load(open(jp, encoding="utf-8"))
     if name == "scikit-fem":
         here = os.path.dirname(os.path.abspath(__file__))

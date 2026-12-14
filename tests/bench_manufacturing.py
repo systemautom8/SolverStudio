@@ -464,14 +464,14 @@ def w3(solvers):
     from solverstudio.modules.structural import solvers as ssv
     ss = materials.get("AISI 316 Stainless, annealed").to_dict()
     geo = {"kind": "box", "path": "", "dims": {"x": 20, "y": 12, "z": 3}, "scale_to_mm": 1.0,
-           "refine": [{"center": [x, 0, 3], "radius": 2.5, "size": 1.0} for x in np.arange(-7, 7.5, 1.5)]}
+           "refine": [{"center": [x, 0, 3], "radius": 4.0, "size": 1.0} for x in np.arange(-8, 8.5, 2.0)]}
     m = mesher.run_mesher(geo, "mesh2", 2.0, 0.2, os.path.join(OUT, "W3", "mesh"))
     st = model.StructStudy(name="w3", type="manufacturing", material=ss, quadratic=True,
                            conductivity=float(ss.get("k_wmk") or 16.3), cp=float(ss.get("cp") or 500.0))
     st.t_init, st.t_end, st.n_steps = 20.0, 12.0, 120
-    st.mfg = {"process": "welding", "power": 400.0, "speed": 5.0, "path": [[-6, 0, 3], [6, 0, 3]],
-              "depth_dir": [0, 0, -1], "a": 1.5, "b": 1.5, "cf": 1.5, "cr": 3.0, "ff": 2 / 3, "fr": 4 / 3,
-              "probes": [[0, 3, 3], [0, -4, 0], [9, 5, 3]], "mech": True, "mech_steps": 30}
+    st.mfg = {"process": "welding", "power": 500.0, "speed": 5.0, "path": [[-6, 0, 3], [6, 0, 3]],
+              "depth_dir": [0, 0, -1], "a": 2.5, "b": 2.5, "cf": 2.5, "cr": 5.0, "ff": 2 / 3, "fr": 4 / 3,
+              "probes": [[0, 3, 3], [0, -4, 0], [9, 5, 3]], "mech": True, "mech_steps": 16}
     st.fixtures = [model.Fixture("fixed", [m.find_face([-10, 0, 1.5])])]
     st.loads = [model.Load("convection", [m.find_face([0, 0, 0])], 3000.0, value2=20.0)]
     res = runs(st, m, "W3", solvers)
@@ -484,6 +484,24 @@ def w3(solvers):
               flush=True)
     report("W3", status == "verified", f"verdict {status}, largest difference {worst * 100:.2f} % over {len(rows)} "
            f"outputs ({', '.join(names)})")
+    # the two thermo-plastic solvers on the SAME temperature history (scikit-fem's): their difference is then theirs
+    from solverstudio.modules.manufacturing import mech
+    sk = res["scikit-fem"]
+    jp = os.path.join(OUT, "W3", "scikit-fem", "mech", "mfg_mech.json")
+    try:
+        cc = mech.run("CalculiX", jp, os.path.join(OUT, "W3", "ccx_same_T"))
+    except Exception as e:  # noqa: BLE001
+        report("W3", False, f"CalculiX on scikit-fem's temperatures failed: {e}")
+        return
+    rows = []
+    for i, n_ in enumerate(sk.mfg["probe_nodes"]):
+        rows.append((f"|u| P{i + 1}", float(np.linalg.norm(sk.disp[n_])), float(np.linalg.norm(cc["disp"][n_]))))
+        rows.append((f"von Mises P{i + 1}", float(sk.vm[n_]), float(cc["vm"][n_])))
+    rows.append(("largest |u|", float(np.linalg.norm(sk.disp, axis=1).max()),
+                 float(np.linalg.norm(cc["disp"], axis=1).max())))
+    worst2 = max(abs(a - b) / max(abs(a), abs(b), 1e-12) for _l, a, b in rows)
+    report("W3", worst2 < 0.005, "same temperatures, scikit-fem J2 vs CalculiX *PLASTIC: " + "; ".join(
+        f"{l_} {a:.5g} / {b:.5g}" for l_, a, b in rows) + f" (largest difference {worst2 * 100:.3f} %) [band 0.5 %]")
 
 
 def a3(solvers):

@@ -325,6 +325,7 @@ def run_heat(name, jp, workdir, log=None):
     import subprocess
     import sys
     from ...core import runctl
+    jp, workdir = os.path.abspath(jp), os.path.abspath(workdir)
     job = json.load(open(jp, encoding="utf-8"))
     if os.path.exists(job["out"]):
         os.remove(job["out"])

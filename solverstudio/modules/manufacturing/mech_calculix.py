@@ -16,6 +16,8 @@ import time
 
 import numpy as np
 
+N_SUB = 4          # increments per load step at most 1/4 (the temperature ramps linearly within a step)
+
 
 def _set(L, kind, name, ids):
     L.append(f"*{kind}, {kind}={name}")
@@ -70,7 +72,7 @@ def solve(job, workdir):
     late = np.isfinite(t_on) & (t_on >= 0.0)
     added = np.zeros(len(tets), bool)
     for k in range(1, len(times)):
-        L += ["*STEP, INC=1000", "*STATIC", "0.1, 1.0, 1e-8, 1.0"]
+        L += ["*STEP, INC=1000", "*STATIC", f"{1.0 / N_SUB}, 1.0, 1e-8, {1.0 / N_SUB}"]
         if k == 1 and late.any():
             _set(L, "ELSET", "ELATE", np.nonzero(late)[0])
             L += ["*MODEL CHANGE, TYPE=ELEMENT, REMOVE", "ELATE"]
