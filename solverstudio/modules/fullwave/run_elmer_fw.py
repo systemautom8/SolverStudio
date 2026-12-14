@@ -36,7 +36,84 @@ def _write_mesh(mesh, groups, folder):
     write_mesh(None, mesh, groups, folder, single=False)
 
 
-def _sif(prob, mesh, i_f, exc, eigen, groups, roles, name, quad=True, k_at=None, J=None):
+MAX_ITER = 6000              # iterative driven solves: the iteration limit (not converged -> the run stops)
+def n_dofs(mesh):
+    """Unknowns of Elmer's quadratic edge elements on the mesh: 2 per edge + 2 per triangular face (20 per
+    tetrahedron) - the same space as FEniCSx's N1curl degree 2 (before the conductor dofs are removed)."""
+    T = np.sort(np.asarray(mesh.tets)[:, :4], axis=1).astype(np.int64)
+    n = int(T.max()) + 1
+    e = np.concatenate([T[:, [i, j]] for i, j in ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3))])
+    f = np.concatenate([T[:, list(c)] for c in ((0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3))])
+    ne = len(np.unique(e[:, 0] * n + e[:, 1]))
+    nf = len(np.unique((f[:, 0] * n + f[:, 1]) * n + f[:, 2]))
+    return 2 * ne + 2 * nf
+
+
+ITER_BYTES_PER_DOF = 6.2e3   # measured: ElmerSolver peaked at 0.23 GB on 37,256 unknowns (iterative, 2026-12-14)
+
+
+def memory_need(nd):
+    """Bytes ElmerSolver needs for one iterative driven solve of nd unknowns: the measured peak per unknown
+    (matrix of the real 2 nd x 2 nd system, its ILU1 factors, the Krylov vectors, mesh and output), doubled for
+    margin. (The direct solver's need depends on the fill of the factors, not on nd alone - it is not estimated;
+    an out-of-memory stop of UMFPack is reported in plain words by _run.)"""
+    return 2.0 * ITER_BYTES_PER_DOF * nd + 100e6
+
+
+def choose_linear(prob, nd, log=None):
+    """The linear solver of the driven solves. Open studies (an absorbing sphere): iterative - BiCGStab(l) with the
+    damped ILU1 preconditioner solved a ka = 1 sphere of 37,256 unknowns in 41 iterations / 13 s where UMFPack took
+    308 s, and UMFPack ran out of memory on 51,908 (bench S1, 2026-12-14); closed guides and cavities: UMFPack (the
+    ILU iterations were slow there, see _sif). Iterative runs are checked against the free memory first (a
+    RuntimeError in plain words instead of a crash)."""
+    spec = os.environ.get("ELMER_FW_LINEAR", "auto")
+    if spec == "auto":
+        spec = "iter" if prob.get("open") else "direct"
+    if spec != "direct":
+        need = memory_need(nd)
+        have = free_memory()
+        if have is not None and need > have:
+            raise RuntimeError(f"Elmer: this mesh has {nd:,} unknowns and needs about {need / 1e9:.1f} GB of "
+                               f"memory, but only {have / 1e9:.1f} GB is free - close other programs or use fewer "
+                               "elements per wavelength (Elmer was not started).")
+    if log:
+        log(f"  Elmer: {nd:,} unknowns, " + ("direct (UMFPack)" if spec == "direct" else
+                                              "iterative (BiCGStab(l), damped ILU1)"))
+    return spec
+
+
+def free_memory():
+    try:
+        import psutil
+        return float(psutil.virtual_memory().available)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _iter_lines(spec):
+    """Iterative settings of a driven solve - BiCGStab(l) with ILU and the 'damped' preconditioner Elmer documents
+    for the vector Helmholtz equation (the ILU of the matrix with a complex shift of the mass term: Preconditioning
+    Damp Coefficient im = -1, mass-proportional; Elmer's VectorHelmholtzWaveguide test case,
+    docs/research_fullwave.md). spec 'iter[:<method>:<precond>:<damp im>:<degree>]' (developer overrides)."""
+    p = (spec.split(":") + [""] * 5)[:5]
+    meth = p[1] or "BiCGStabl"
+    pre = p[2] or "ILU1"
+    damp = p[3] or "-1"
+    deg = p[4] or "4"
+    L = ['  Linear System Symmetric = False', '  Linear System Scaling = True',
+         '  Linear System Solver = Iterative', f'  Linear System Iterative Method = {meth}',
+         f'  BiCGstabl polynomial degree = {deg}', '  Linear System GCR Restart = 200',
+         f'  Linear System Preconditioning = {pre}', '  Linear System ILUT Tolerance = 3e-3',
+         f'  Linear System Max Iterations = {MAX_ITER}', '  Linear System Convergence Tolerance = 1.0e-9',
+         '  Linear System Residual Output = 25', '  Linear System Abort Not Converged = True']
+    if damp != "none":
+        L += ['  Linear System Preconditioning Damp Coefficient = Real 0.0',
+              f'  Linear System Preconditioning Damp Coefficient im = Real {damp}',
+              '  Mass-proportional Damping = True']
+    return L
+
+
+def _sif(prob, mesh, i_f, exc, eigen, groups, roles, name, quad=True, k_at=None, J=None, linear="direct"):
     """One ElmerSolver input. i_f: index of the sweep frequency; eigen: the eigen settings (lossless: metal walls are
     held as perfect conductors - Elmer's eigen solver takes Dirichlet and natural conditions only); k_at: a driven
     solve at this wavenumber instead (permittivities and wall impedances evaluated there); J: MATC expressions of
@@ -99,11 +176,13 @@ def _sif(prob, mesh, i_f, exc, eigen, groups, roles, name, quad=True, k_at=None,
               '  Eigen System Select = smallest magnitude',
               f'  Eigen System Shift = {_num(1.6 * eigen["shift"] / 0.7)}', '  Eigen System Max Iterations = 3000',
               '  Linear System Solver = Direct', '  Linear System Direct Method = UMFPack']
-    else:
+    elif linear == "direct":
         # UMFPack (direct): BiCGStab(l) with ILU0-2 took 225 iterations / 47 s on a 1,154-element guide that UMFPack
         # solves in under 3 s, and ILU1 had not converged after 3 minutes on 1,867 elements (2026-12-13)
         L += ['  Linear System Symmetric = False',
               '  Linear System Solver = Direct', '  Linear System Direct Method = UMFPack']
+    else:
+        L += _iter_lines(linear)
     L += ['  Steady State Convergence Tolerance = 1e-9', '  Solver Timing = True', 'End', '',
           'Solver 2', '  Equation = "calcfields"', '  Procedure = "VectorHelmholtz" "VectorHelmholtzCalcFields"',
           '  Calculate Elemental Fields = False', '  Calculate Nodal Fields = True',
@@ -170,6 +249,12 @@ def _run(exe, sif_name, wd, log=None):
         fh.write(txt)
     bad = [l for l in txt.splitlines() if "ERROR" in l.upper() and "ERROR CODE: 0" not in l.upper()]
     if p.returncode != 0 or bad:
+        if "umf4" in txt:
+            raise RuntimeError("Elmer: the direct solver (UMFPack) ran out of memory on this mesh (" +
+                               " | ".join(bad[-2:]) + ") - use fewer elements per wavelength.")
+        if re.search(r"did not converge|diverged|failed convergence|numerical error", txt, re.I):
+            raise RuntimeError(f"Elmer: the iterative solver did not converge within {MAX_ITER} iterations "
+                               "(no result from Elmer: the study is not cross-checked) - " + " | ".join(bad[-2:]))
         raise RuntimeError("ElmerSolver (VectorHelmholtz) failed: " + " | ".join((bad or txt.splitlines())[-4:]))
     return txt
 
@@ -343,6 +428,8 @@ def solve(prob, mesh, wd, log=None):
             log(f"Elmer eigenmodes: k0 = {np.sqrt(out['eig_k2'].real)} 1/mm")
     k0s, excs = prob.get("k0", []), prob.get("exc", [])
     if k0s and excs:
+        nd = n_dofs(mesh)
+        linear = choose_linear(prob, nd, log)
         N = len(mesh.nodes)
         E = np.zeros((len(k0s), len(excs), N, 3), np.complex64)
         H = np.zeros_like(E)
@@ -351,7 +438,7 @@ def solve(prob, mesh, wd, log=None):
                 name = f"f{i}_e{j}"
                 sif = name + ".sif"
                 with open(os.path.join(wd, sif), "w") as fh:
-                    fh.write(_sif(prob, mesh, i, ex, None, groups, roles, name))
+                    fh.write(_sif(prob, mesh, i, ex, None, groups, roles, name, linear=linear))
                 for f in glob.glob(os.path.join(wd, name, "*.vtu")):
                     os.remove(f)
                 _run(exe, sif, wd, log)

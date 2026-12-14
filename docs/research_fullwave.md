@@ -122,3 +122,31 @@ zero of [r j1(kr)]', k R = 2.7437) - the same numbers.
   air sphere at 5 elements per wavelength (12 % of a ka = 1 conductor's), the scattered-field one 0.
 * Linear algebra: FEniCSx - SuperLU in symmetric mode (the system is complex symmetric): 2.9 s instead of 46.6 s on
   10,828 unknowns; Elmer - UMFPack (BiCGStab(l) + ILU took 225 iterations / 47 s where UMFPack needed 3 s).
+
+## 8. Elmer's iterative solver for the vector Helmholtz equation (2026-12-14)
+
+**Source:** ElmerCSC/elmerfem, test case `fem/tests/VectorHelmholtzWaveguide/waveguide.sif` (the settings Elmer's own
+regression test uses for VectorHelmholtzSolver).
+**URL:** https://raw.githubusercontent.com/ElmerCSC/elmerfem/devel/fem/tests/VectorHelmholtzWaveguide/waveguide.sif
+**Date read:** 2026-12-14
+
+**Quotes** (Solver 1 lines, via the fetch tool):
+> `Linear System Iterative Method = String "bicgstabl"`
+> `BiCGstabl polynomial degree = Integer 4`
+> `Linear System Preconditioning Damp Coefficient = Real 0.0`
+> `Linear System Preconditioning Damp Coefficient im = Real -1`
+> `Mass-proportional Damping = True`
+> `Linear System Preconditioning = String "ILU0"`
+> `Linear System Max Iterations = Integer 4000`
+> `Linear System Convergence Tolerance = 1.0e-7`
+
+**What the app takes (run_elmer_fw.py `_iter_lines`):** BiCGStab(l), degree 4, the damped (complex-shifted,
+mass-proportional) preconditioner with the same coefficients, ILU1 instead of ILU0 (42 iterations; whole Elmer run 12 s
+instead of 22 s with ILU0 on a 4,755-element ka = 1 sphere), 1e-9 instead of 1e-7 and 6000 iterations; a solve that does not
+reach the tolerance stops the run (Abort Not Converged) - no unconverged answer is used.
+
+**Findings (2026-12-14):** UMFPack ran out of memory ("Error occurred in umf4num: -1", UMFPACK_ERROR_out_of_memory) on
+the S1 mesh of 7,556 tetrahedra / 51,908 unknowns while ~6 GB were free; on a 5,645-element S1 mesh (37,256 unknowns)
+UMFPack took 308 s and the iterative solver 13 s with the same answer to 7 digits (monostatic RCS 1161.909 mm2 both)
+and a peak of 0.23 GB. Open studies (absorbing sphere) use the iterative solver; closed guides / cavities keep UMFPack
+(there the undamped ILU iterations were slow - section 7).

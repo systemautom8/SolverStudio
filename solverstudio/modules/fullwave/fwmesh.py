@@ -238,6 +238,15 @@ def _child(job_path, out_path):
             flip[i] = True
     tris[flip] = tris[flip][:, [0, 2, 1]]
     gmsh.finalize()
+    # keep only the nodes of the field region's elements: faces between two removed conductors (a wire touching the
+    # cap of its outer conductor, bench A1) stay meshed as surfaces after the conductors are removed, and their nodes
+    # belong to no element - the solvers' node matching then fails ("dof/node matching failed", 2026-12-14)
+    if len(used) < len(coords):
+        remap = np.full(len(coords), -1, np.int64)
+        remap[used] = np.arange(len(used))
+        coords, tets, tris = coords[used], remap[tets], remap[tris]
+        if (tris < 0).any():
+            raise RuntimeError("A face triangle has a node on no element (mesh not conformal).")
     bodies = sorted({int(t) for t in tb})
     bnames = [("Air" if b == AIR_TAG else names[vols.index(b)] if b in vols else f"Body {b}") for b in bodies]
     np.savez_compressed(out_path, nodes=coords, node_ids=np.arange(1, len(coords) + 1), tets=tets, tet_body=tb,
