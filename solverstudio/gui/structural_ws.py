@@ -3188,6 +3188,9 @@ class StructuralWorkspace(QMainWindow):
                 it = QTreeWidgetItem(root, [txt])
                 it.setIcon(0, icon("graph"))
                 it.setData(0, Qt.UserRole, ("expansion", None))
+        # sheet-forming springback sets the strip's supports, its bend and its mesh itself (Process): Fixtures and
+        # loads are listed only if some were added, marked as not used
+        sb_ = st.type == "manufacturing" and (st.mfg or {}).get("process") == "springback"
         if st.type in ("thermal", "electric"):
             txt = (f"Thermal conductivity: {st.conductivity:g} W/m·K" if st.type == "thermal" else
                    f"Electrical conductivity: {st.sigma:g} S/m" if st.elec_mode == "dc" else
@@ -3196,18 +3199,21 @@ class StructuralWorkspace(QMainWindow):
             it = QTreeWidgetItem(root, [txt])
             it.setIcon(0, icon("settings"))
             it.setData(0, Qt.UserRole, ("conduction", None))
-        else:
-            fx = QTreeWidgetItem(root, ["Fixtures"])
+        elif not sb_ or st.fixtures:
+            fx = QTreeWidgetItem(root, ["Fixtures" + (" (not used: springback holds the strip itself)" if sb_ else "")])
             fx.setIcon(0, icon("fixture"))
             fx.setData(0, Qt.UserRole, ("fixtures", None))
             for i, x in enumerate(st.fixtures):
                 c = QTreeWidgetItem(fx, [f"{x.name or sm.FIXTURES[x.kind]} ({len(x.faces)} faces)"])
                 c.setIcon(0, icon("fixture"))
                 c.setData(0, Qt.UserRole, ("fixture", i))
-        ld = QTreeWidgetItem(root, [_load_title(st)])
-        ld.setIcon(0, icon("load"))
-        ld.setData(0, Qt.UserRole, ("loads", None))
-        for i, x in enumerate(st.loads):
+        ld = None
+        if not sb_ or st.loads:
+            ld = QTreeWidgetItem(root, [_load_title(st) + (" (not used: springback bends the strip itself)" if sb_
+                                                           else "")])
+            ld.setIcon(0, icon("load"))
+            ld.setData(0, Qt.UserRole, ("loads", None))
+        for i, x in enumerate(st.loads if ld is not None else []):
             u = LOAD_UNITS.get(x.kind, "")
             nm = (x.name or x.kind).split(" (")[0]          # "Force (total, N)" -> "Force": the unit follows the value
             c = QTreeWidgetItem(ld, [f"{nm} ({x.value:g}{' ' + u if u else ''}, {len(x.faces)} faces)"
@@ -3253,11 +3259,20 @@ class StructuralWorkspace(QMainWindow):
             ck.setData(0, Qt.UserRole, ("crack", None))
         mesher_name = {"blended": "Blended curvature-based", "curvature": "Curvature-based", "standard": "Standard"}.get(
             getattr(st, "mesher", "blended"), "Blended curvature-based")
-        it = QTreeWidgetItem(root, ["Mesh" + (f" ({self.mesh.summary()})" if self.mesh else
-                                              f" ({mesher_name}, " + (f"{st.mesh_size:g} mm" if st.mesh_size else
-                                                                      "automatic size") + ")")])
-        it.setIcon(0, icon("mesh"))
-        it.setData(0, Qt.UserRole, ("mesh", None))
+        if sb_:
+            from ..modules.manufacturing import springback as _sbm
+            p_ = _sbm.params(st)
+            n_ = _sbm.element_count(p_["L"], p_["t"], p_["nt"]) if min(p_["L"], p_["t"]) > 0 else 0
+            it = QTreeWidgetItem(root, [f"Mesh (the strip's own: {n_:,} quadratic tetrahedra on half of it, "
+                                        f"{p_['nt']} through the thickness - Process)"])
+            it.setIcon(0, icon("mesh"))
+            it.setData(0, Qt.UserRole, ("mfg", None))             # (set in the Process panel)
+        else:
+            it = QTreeWidgetItem(root, ["Mesh" + (f" ({self.mesh.summary()})" if self.mesh else
+                                                  f" ({mesher_name}, " + (f"{st.mesh_size:g} mm" if st.mesh_size else
+                                                                          "automatic size") + ")")])
+            it.setIcon(0, icon("mesh"))
+            it.setData(0, Qt.UserRole, ("mesh", None))
         avail =[n for n in solvers.available_for(st) if n not in self.disabled]
         it = QTreeWidgetItem(root, [f"Solvers: {', '.join(avail) or 'none installed'}"])
         it.setIcon(0, icon("settings"))

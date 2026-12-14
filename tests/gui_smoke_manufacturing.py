@@ -12,10 +12,11 @@ G3 welding: a 316-type steel plate, a Goldak source along a straight path (Proce
 G4 additive: a wall built in layers on a build plate (two bodies), Process panel, residual stress; run -> VERIFIED.
 G6 sheet-forming springback: a casting study switched to springback in the Process panel (strip 40 x 10 x 1 mm, 90
    degrees, aluminium 6061-T6); refusals (no bend angle, a strip shorter than 4 thicknesses, a bend tighter than 2.5
-   thicknesses, a material without yield stress); the study's part becomes the strip; the Solvers panel lists FEniCSx
-   and CalculiX; run -> VERIFIED with the bend angle after release, springback angle, R_i / R_f, moment and residual
-   stresses in the table, every field drawn at the strip's true shape, the two through-thickness graphs with the exact
-   curve, the results text with the exact answer.
+   thicknesses, a material without yield stress); the study's part becomes the strip; the tree lists the process and
+   the strip's own mesh (no Fixtures / loads); the Solvers panel lists FEniCSx and CalculiX; run -> VERIFIED with the
+   bend angle after release, springback angle, R_i / R_f, moment and residual stresses in the table, every field drawn
+   at the strip's true shape (in one piece: its middle section stays at x = 0), the two through-thickness graphs with
+   the exact curve, the results text with the exact answer.
 G5 abuse: the Process panel of every workspace in every process (springback included) with numbers at their minimum /
    maximum and nonsense text - only the panel's own message may come back; the pre-run check and the tree never
    raise.
@@ -326,9 +327,11 @@ def main():
     back = (p6b.proc.currentData() == "springback" and abs(p6b.sb["L"].value() - 40.0) < 1e-9 and
             int(p6b.sb["nt"].value()) == 4)
     ws6.close_panel()
+    # the tree: the process line, the strip's own mesh; no Fixtures / loads (the process holds and bends the strip)
+    tree_ok = (any(t.startswith("Springback:") for t in tree6) and any(t.startswith("Mesh (the strip's own") for t in tree6)
+               and not any(t.startswith(("Fixtures", "Thermal Loads")) for t in tree6))
     report("G6 panel", offered and shown and no_yield and no_angle and short and tight and strip and back and
-           not issues6 and rows6 == ["CalculiX", "FEniCSx"] and sorted(sol6) == ["CalculiX", "FEniCSx"] and
-           any(t.startswith("Springback:") for t in tree6),
+           not issues6 and rows6 == ["CalculiX", "FEniCSx"] and sorted(sol6) == ["CalculiX", "FEniCSx"] and tree_ok,
            f"offered {offered}, group shown {shown}, refused: no yield {no_yield}, no angle {no_angle}, short {short}, "
            f"too tight {tight}; part is the strip {strip}; reopened {back}; issues {issues6}; solver rows {rows6}; "
            f"solvers {sol6}; tree {tree6}")
@@ -342,15 +345,25 @@ def main():
                 "bending moment under load (N·mm per mm width)", "residual stress, outer face (MPa)",
                 "residual stress, inner face (MPa)", "bend radius under load, mid-thickness (mm)"]
         ex6 = (ws6.results[0].mfg or {}).get("exact") or {}
-        good = (status == "verified" and all(k in keys for k in want) and
+        # the drawn strip is in one piece: its middle section stays at x = 0, bent and released, for every solver (the
+        # half model's middle-plane slide taken off before mirroring - springback.to_display_vec)
+        mid_u = []
+        for r_ in ws6.results:
+            xn = np.asarray(r_.nodes, float)
+            midn = np.abs(xn[:, 0]) < 1e-9 * float(np.abs(xn).max())
+            for ud_ in (r_.disp, (r_.mfg or {}).get("u_load")):
+                mid_u.append(float(np.abs(np.asarray(ud_, float)[midn, 0]).max()) if midn.any() else float("inf"))
+        mid_ok = bool(mid_u) and max(mid_u) < 1e-6
+        good = (status == "verified" and all(k in keys for k in want) and mid_ok and
                 all(f in fields for f in ("sb_res", "sb_load", "sb_vm", "sb_pe", "sb_u", "sb_ul")) and
                 "temp" not in fields and len(rp.mfg_plots) == 2 and "Exact" in rp.mfg_lab.text() and
                 not rp.scale.isVisibleTo(rp) and bool(ex6) and
                 sorted(n.split(" ")[0] for n in names_) == ["CalculiX", "FEniCSx"])
         vals = {k: v for k, v, _s in rows}
         report("G6 run", good, f"verdict {status} ({worst * 100:.3f} %), outputs {keys}, angle after release "
-               f"{vals.get('bend angle after release (°)')} (exact {ex6.get('theta_f', float('nan')):.5g}), fields drawn "
-               f"{n_drawn}, graphs {len(rp.mfg_plots)}; {rp.mfg_lab.text()[:400]}")
+               f"{vals.get('bend angle after release (°)')} (exact {ex6.get('theta_f', float('nan')):.5g}), the drawn "
+               f"strip's middle section moved along x by {max(mid_u) if mid_u else float('nan'):.1e} mm (in one piece), "
+               f"fields drawn {n_drawn}, graphs {len(rp.mfg_plots)}; {rp.mfg_lab.text()[:400]}")
         w.grab().save(os.path.join(OUT, "g6_results.png"))
     else:
         report("G6 run", "--panels" in sys.argv, "no results" + (" (--panels: not run)" if "--panels" in sys.argv

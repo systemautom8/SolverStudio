@@ -154,9 +154,10 @@ class ProcessPanel(Panel):
             if k in tips:
                 self.sb[k].setToolTip(tips[k])
         mat = st.material or {}
-        self.sb_mat = QLabel(f"<span style='color:#555'>Material: {mat.get('name', '?')}, E {mat.get('E', 0):g} GPa, "
+        # two short lines, not word-wrapped: a wrapped label in this form row was cut to its first line (seen in the
+        # real program 2026-12-14)
+        self.sb_mat = QLabel(f"<span style='color:#555'>Material: {mat.get('name', '?')}<br>E {mat.get('E', 0):g} GPa, "
                              f"Poisson's ratio {mat.get('nu', 0):g}, yield {mat.get('yield_mpa', 0) or 0:g} MPa</span>")
-        self.sb_mat.setWordWrap(True)
         sbf.addRow(self.sb_mat)
         r = self.group("Residual stress and distortion")
         self.g_mech = r.parentWidget()

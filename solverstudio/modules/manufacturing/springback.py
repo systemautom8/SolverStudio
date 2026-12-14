@@ -277,9 +277,16 @@ def tangential_stress(Xd, S, phi_end, L2):
     return tangential(Xd, None, S, phi_end, L2)
 
 
-def to_display_vec(u, src, mirrored):
-    """Nodal vectors of the half model -> the whole strip (u_x changes sign on the mirrored half)."""
-    v = np.asarray(u, float)[src].copy()
+def to_display_vec(u, src, mirrored, mid=None):
+    """Nodal vectors of the half model -> the whole strip (u_x changes sign on the mirrored half). mid (displacements:
+    the middle plane's nodes): the half model's middle plane slides along x as the arc's chord shortens (its end
+    section stays in place) - that slide is taken off first, so the middle section stays at x = 0 where the two halves
+    meet (found 2026-12-14 in the real program: mirrored with the slide, the halves were drawn ~11 mm apart, joined
+    by one stretched row of elements)."""
+    v = np.asarray(u, float).copy()
+    if mid is not None and len(mid):
+        v[:, 0] -= v[np.asarray(mid), 0].mean()
+    v = v[src]
     v[mirrored, 0] *= -1.0
     return v
 
@@ -426,12 +433,12 @@ def run(name, study, workdir, log=None):
     from ...core.mesher import MeshData
     dm = MeshData(dpath)
     r = StructResult(solver=res["solver"], nodes=dm.nodes)
-    r.disp = to_display_vec(res["u_end"], src, mir)
+    r.disp = to_display_vec(res["u_end"], src, mir, sets["mid"])          # (relative to the strip's middle)
     S = to_display_tensor(res["s_end"], src, mir)
     r.vm = np.sqrt(0.5 * ((S[:, 0] - S[:, 1]) ** 2 + (S[:, 1] - S[:, 2]) ** 2 + (S[:, 2] - S[:, 0]) ** 2)
                    + 3 * (S[:, 3] ** 2 + S[:, 4] ** 2 + S[:, 5] ** 2))
     r.peeq = np.asarray(res["peeq"], float)[src]
-    ul = to_display_vec(res["u_load"], src, mir)
+    ul = to_display_vec(res["u_load"], src, mir, sets["mid"])
     m.update(process="springback", mesh_path=dpath, u_load=ul, notes_solver=res.get("notes", ""),
              stt_end=tangential_stress(dm.nodes, S, m["phi_end_release"], md["L2"]))
     if res.get("s_load") is not None:

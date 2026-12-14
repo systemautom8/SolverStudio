@@ -766,6 +766,27 @@ def s0(_solvers):
     report("S0", good, f"post-processing on an exact arc: bend radius {o['R_i']:.6f} (25), angle after release "
            f"{o['theta_f']:.9f} ({th_f:.9f}), R_i/R_f {o['ratio']:.6f} (0.8319), face stresses {o['res_outer']:.9f} / "
            f"{o['res_inner']:.9f} (-80 / 80) [bands 1e-5, 1e-9]")
+    # the whole strip as the results draw it: the half model's middle plane slides along x (here 3.7 mm, as the
+    # chord shortens) - taken off, the half mirrored: every node of BOTH halves on its circle about the arc's centre
+    # (radius R0 - z), the middle section at x = 0 (found 2026-12-14: mirrored with the slide, the halves were drawn
+    # apart, joined by a stretched row of elements)
+    sets_ = sbm.node_sets(md)
+    os.makedirs(OUT, exist_ok=True)
+    dpath, src, mir = sbm.display_mesh(md, pp, os.path.join(OUT, "S0_display.npz"))
+    with np.load(dpath) as zd:
+        Xd = zd["nodes"]
+    xd = Xd + sbm.to_display_vec(ul + np.array([3.7, 0.0, 0.0]), src, mir, sets_["mid"])
+    zc = Xd[:, 2] - pp["t"] / 2                                  # reference z of each node (mid-thickness 0)
+    on_arc = np.abs(np.hypot(xd[:, 0], xd[:, 2] - (25.0 + pp["t"] / 2)) - (25.0 - zc)).max()
+    mid0 = np.abs(xd[sets_["mid"], 0]).max()
+    report("S0", on_arc < 1e-9 and mid0 < 1e-9 and mir.sum() > 0,
+           f"the whole strip as drawn (the half's middle-plane slide of 3.7 mm taken off, mirrored, {int(mir.sum())} "
+           f"mirrored nodes): every node on its arc to {on_arc:.1e} mm, the middle section at x = 0 to {mid0:.1e} mm "
+           "[band 1e-9]")
+    try:
+        os.remove(dpath)
+    except OSError:
+        pass
     # elastic limit: bent below first yield (plane-strain fibre: sigma_1 = sy / sqrt(1 - nu + nu^2) when sigma_2 =
     # nu sigma_1) the moment is E' t^3 kappa / 12 and the strip springs back fully
     Ep = c["E"] / (1 - c["nu"] ** 2)
