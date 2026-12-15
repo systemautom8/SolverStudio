@@ -189,8 +189,13 @@ def _wall_heat(case, region, fo="whf"):
         glob.glob(os.path.join(case, "postProcessing", fo, "*", "wallHeatFlux.dat"))
     if not files:
         raise RuntimeError("OpenFOAM wrote no wall heat flux (postProcessing/.../wallHeatFlux.dat)")
+    def start(f):
+        try:
+            return float(os.path.basename(os.path.dirname(f)))
+        except ValueError:
+            return -1.0
     out = {}
-    for line in open(sorted(files)[-1], encoding="latin-1"):
+    for line in open(max(files, key=start), encoding="latin-1"):
         if line.startswith("#") or not line.strip():
             continue
         f = line.split()
@@ -401,11 +406,14 @@ def cavity_foam(Ra, workdir, n=64, grade=1.06, iters=6000, tol=1e-7, log=print):
                 frontAndBack={"type": "empty"}), "0/fluid")
     out = foam_run(inst, ["chtMultiRegionSimpleFoam"], case, "solver.log")
     it = [int(x) for x in re.findall(r"^Time = (\d+)", out, re.M)]
-    conv = "converged in" in out or "reached convergence" in out.lower()
     q = _wall_heat(case, "fluid")
     depth = float(np.ptp(g.z)) * 1e-3
     Nu = abs(q["hot"]) / (depth * ph["k"] * ph["dT"])
     Nu_c = abs(q["cold"]) / (depth * ph["k"] * ph["dT"])
+    # converged = the cavity's energy balance closed: the heat in through the hot wall equals the heat out through the
+    # cold wall to 1e-3 (chtMultiRegionSimpleFoam v2412 prints no convergence message: it does not stop on
+    # residualControl; E7 2026-12-14 at 6000 iterations: hot and cold wall within 1e-5 at every Ra)
+    conv = abs(Nu - Nu_c) <= 1e-3 * max(Nu, 1e-12)
     log(f"OpenFOAM Ra {Ra:.0e}: {it[-1] if it else '?'} iterations, Nu hot {Nu:.5f}, cold {Nu_c:.5f}")
     return {"Nu": Nu, "Nu_cold": Nu_c, "iterations": it[-1] if it else 0, "converged": conv, "cells": len(g.hexes)}
 
@@ -720,7 +728,57 @@ def study_elmer(p, workdir, log=print):
     return o
 
 
-def study_foam(p, workdir, log=print, iters=4000, tol=1e-6):
+SETTLE = 1e-4           # OpenFOAM conjugate: settled when the hottest solid moves < 1e-4 of its rise over 500 iterations
+SETTLE_WINDOW = 500
+
+
+def solid_tmax_history(text):
+    """[(iteration, hottest solid temperature K)] from chtMultiRegionSimpleFoam's log: after each solid region's solve
+    the solver prints 'Min/max T:<min> <max>'."""
+    out, it, cur, solid = [], None, None, False
+    for line in text.splitlines():
+        if line.startswith("Time = "):
+            if it is not None and cur is not None:
+                out.append((it, cur))
+            try:
+                it = int(float(line.split("=", 1)[1]))
+            except ValueError:
+                it = None
+            cur, solid = None, False
+        elif line.startswith("Solving for solid region"):
+            solid = True
+        elif line.startswith("Solving for fluid region"):
+            solid = False
+        elif solid and line.startswith("Min/max T:"):
+            try:
+                v = float(line.split(":", 1)[1].split()[1])
+            except (IndexError, ValueError):
+                continue
+            cur = v if cur is None else max(cur, v)
+    if it is not None and cur is not None:
+        out.append((it, cur))
+    return out
+
+
+def settled(hist, T_amb, window=SETTLE_WINDOW, tol=SETTLE):
+    """(settled?, change of the hottest solid over the last `window` iterations / its rise over the ambient)."""
+    if len(hist) < 2:
+        return False, float("inf")
+    it_end, t_end = hist[-1]
+    before = [t for i, t in hist if i <= it_end - window]
+    if not before:
+        return False, float("inf")
+    drift = abs(t_end - before[-1]) / max(abs(t_end - T_amb), 1e-9)
+    return drift <= tol, drift
+
+
+def study_foam(p, workdir, log=print, iters=4000, tol=1e-6, max_iters=None):
+    """OpenFOAM's conjugate solve. chtMultiRegionSimpleFoam (ESI v2412) does not stop on residualControl, so the run
+    goes in chunks of `iters` iterations until the hottest solid has settled (SETTLE over SETTLE_WINDOW iterations).
+    E8 on the finer conjugate grid, 2026-12-15: after 4000 iterations the hottest solid still moved 1.6e-3 of its rise
+    per 500 (0.1 K short); settled to 2.5e-6 at 8000, the heat into the air then 1.0000 W (0.9984 at 4000). Not
+    settled after max_iters (4 x iters) -> an error, no OpenFOAM result (as Elmer's pseudo time steps)."""
+    max_iters = int(max_iters or 4 * iters)
     from . import model as M
     inst = foam_install()
     if inst is None:
@@ -799,7 +857,27 @@ def study_foam(p, workdir, log=print, iters=4000, tol=1e-6):
                    {q: {"type": "noSlip"} for q in pt}, f"0/{nm}")
             _field(os.path.join(z, "p_rgh"), "volScalarField", "p_rgh", "[1 -1 -2 0 0 0 0]", "uniform 100000",
                    {q: {"type": "fixedFluxPressure", "value": "uniform 100000"} for q in pt}, f"0/{nm}")
-    out = foam_run(inst, ["chtMultiRegionSimpleFoam"], case, "solver.log")
+    outs, end, Ta_K = [], int(iters), float(p["Ta"]) + 273.15
+    cd = os.path.join(case, "system", "controlDict")
+    while True:
+        outs.append(foam_run(inst, ["chtMultiRegionSimpleFoam"], case,
+                             "solver.log" if not outs else f"solver_{len(outs) + 1}.log"))
+        ok_, drift = settled(solid_tmax_history("\n".join(outs)), Ta_K)
+        if ok_ or end >= max_iters:
+            break
+        end += int(iters)
+        txt = open(cd, encoding="latin-1").read()
+        txt = re.sub(r"startFrom\s+\w+;", "startFrom latestTime;", txt)
+        txt = re.sub(r"endTime\s+\d+;", f"endTime {end};", txt)
+        with open(cd, "w") as fh:
+            fh.write(txt)
+        log(f"OpenFOAM conjugate: not settled after {end - int(iters)} iterations (the hottest solid moved "
+            f"{drift:.1e} of its rise over the last {SETTLE_WINDOW}) - continuing to {end}")
+    if not ok_:
+        raise RuntimeError(f"OpenFOAM (conjugate) did not settle: after {end} iterations the hottest solid still moves "
+                           f"{drift:.2e} of its rise per {SETTLE_WINDOW} iterations (needs < {SETTLE:g}) - no OpenFOAM "
+                           "result, the study is not cross-checked.")
+    out = "\n".join(outs)
     last = _last_time(case)
     Tcell = np.full(len(g.hexes), np.nan)
     for nm, b in regs:
@@ -829,7 +907,8 @@ def study_foam(p, workdir, log=print, iters=4000, tol=1e-6):
     o["_field"] = {"nodes": g.nodes, "hexes": g.hexes, "body": g.body, "T": Tn / np.maximum(cnt, 1), "u": np.zeros(0),
                    "flows": {k: o[k] for k in ("Q_board", "Q_components", "Q_sink") if k in o},
                    "iterations": it[-1] if it else 0, "conjugate": True}
-    log(f"OpenFOAM conjugate: {g.summary()}, {it[-1] if it else '?'} iterations")
+    log(f"OpenFOAM conjugate: {g.summary()}, {it[-1] if it else '?'} iterations, the hottest solid settled to "
+        f"{drift:.1e} of its rise over the last {SETTLE_WINDOW}")
     return o
 
 

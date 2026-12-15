@@ -800,6 +800,24 @@ two spread the heat differently.
 - `cht.fluid_solution` now sets `maxIter 50` for p_rgh. The converged answer does not change, because those
   iterations reduced nothing.
 
+**E8 re-run on the new grid (2026-12-15):**
+- PASS. OpenFOAM vs Elmer: junction +1.29 %, case +2.11 %, board +1.12 %.
+- OpenFOAM took 4 min (54 before), but it had not settled at its fixed 4000 iterations:
+  - The hottest solid still moved 1.6e-3 of its rise per 500 iterations.
+  - The thinner cells slow SIMPLE down, and chtMultiRegionSimpleFoam (ESI v2412) does not stop on `residualControl`;
+    its log has no convergence message.
+- **What the app takes:** `cht.study_foam` runs in chunks of 4000 iterations until the hottest solid moves less than
+  1e-4 of its rise over 500 iterations (`SETTLE`). After 16000 iterations it stops with an error, so there is no
+  OpenFOAM result, as with Elmer's pseudo time steps.
+- E8 with it:
+  - Not settled at 4000; settled to 2.5e-6 at 8000.
+  - Junction 102.91 degC (102.80 at 4000).
+  - Heat into the air 1.0000 W (0.9984).
+  - OpenFOAM vs Elmer 1.42 / 2.25 / 1.27 %.
+- The cavity routine (E7) had a "converged" flag that looked for a convergence message this solver never prints. It
+  now means the cavity's energy balance is closed: hot-wall and cold-wall heat equal to 1e-3. At 6000 iterations they
+  agree to 1e-5 at every Ra.
+
 ---
 
 ## 16. Default cells through the board (conduction study) and Elmer's factorisation reuse (own measurement, 2026-12-14)

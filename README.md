@@ -1706,6 +1706,10 @@ moves the exact values with them):
   - **Re-run 2026-12-15 on the new grid (24,800 cells): PASS.** OpenFOAM vs Elmer: junction +1.29 %, case
     +2.11 %, board +1.12 %, Tmax +1.29 %. OpenFOAM's heat into the air was 0.9984 W, and its part took 4 min
     (54 before).
+  - OpenFOAM's conjugate solve now runs until the hottest solid has settled: less than 1e-4 of its rise over 500
+    iterations; not settled after 16000 is an error, as Elmer's check. Its log prints no convergence message.
+    E8: settled at 8000 iterations, junction +0.10 K, heat into the air 1.0000 W; OpenFOAM vs Elmer
+    1.42 / 2.25 / 1.27 %.
   - Run E7 and E8 alone: `python tests/bench_electronics_thermal.py E7 E8` (a separate run_all row).
 `tests/gui_smoke_electronics.py` G1-G11 ALL PASS: every panel opened, changed and applied (layer table, component
 editor, heat sink, cooling with only the applicable values shown, mesh), refusals (component off the board, heat sink
