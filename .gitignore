@@ -15,6 +15,7 @@ packaging/_stage/
 packaging/_payload.zip
 packaging/_allinone_stub.exe
 packaging/*.exe
+packaging/dist/
 *.exe
 *.dll
 
