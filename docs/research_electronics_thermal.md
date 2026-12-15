@@ -802,6 +802,61 @@ two spread the heat differently.
 
 ---
 
+## 16. Default cells through the board (conduction study) and Elmer's factorisation reuse (own measurement, 2026-12-14)
+
+No outside source for the grid study. It is a numerical study of the app's own default model.
+
+**What was measured:**
+- The default electronics study (100 x 80 mm board with the default stack, k 20.9 / 0.44; U1 two-resistor package
+  under the finned heat sink; U2 6 x 5 x 1 mm block, 0.6 W; natural convection and radiation).
+- Solved with scikit-fem, the three conduction solvers being the same trilinear elements on the same grid, so they
+  share this error and still agree to 1e-7.
+- Only the cells through the orthotropic board were varied, at a 2 mm in-plane cell.
+- The table gives each rise against 16 cells through the board.
+
+| board cells | bricks | U2 junction | U2 case | board under U2 | U1 junction | scikit-fem time |
+|---|---|---|---|---|---|---|
+| **2 (old default)** | 8,034 | **-5.8 %** | -5.1 % | **-7.6 %** | -0.2 % | 7 s |
+| 4 | 13,716 | -1.8 % | -1.7 % | -2.6 % | -0.1 % | |
+| **6 (new default)** | 19,398 | **-0.8 %** | -0.8 % | **-1.2 %** | 0.0 % | 19 s |
+| 8 | 25,080 | -0.4 % | -0.4 % | -0.6 % | 0.0 % | 31 s |
+| 12 | 36,444 | -0.1 % | -0.1 % | -0.2 % | 0.0 % | 71 s |
+
+- The package's own cells in height do not matter here: 6 / 2 and 6 / 6 give the same answer to 0.04 %.
+- Halving the in-plane cell (4 cells, 1 mm in plane, 0.5 mm in height) moved U2 by 0.04 K.
+- A small package on the thin anisotropic board needs the cells through the board, as the conjugate grid does
+  (section 15).
+- **What the app takes:** `model.DEFAULTS["board_cells"]` = 6. Older saved studies keep their own value.
+
+**Run time:**
+- Per solver, as the window runs them (child processes, 7 film-coefficient iterations, busy PC):
+  - 2 cells: scikit-fem 12 s, CalculiX 35 s, Elmer 22 s.
+  - 6 cells: CalculiX 87 s, Elmer 140 s before the change below.
+- Elmer was spending about 10 s on each of the run's three load cases, re-factorising the same matrix each time.
+
+**Elmer: `Linear System Refactorize = False`**
+- **Source:** ElmerCSC/elmerfem, fem/src/DirectSolve.F90, subroutine UMFPack_SolveSystem.
+- **URL:** https://raw.githubusercontent.com/ElmerCSC/elmerfem/devel/fem/src/DirectSolve.F90
+- **Date read:** 2026-12-14
+- **Quotes** (via the fetch tool; the ElmerSolver Manual for Elmer 26.1 does not list this keyword):
+  > `  Factorize = ListGetLogical( Solver % Values, &`
+  > `     'Linear System Refactorize', stat )`
+  > `  IF ( .NOT. stat ) Factorize = .TRUE.`
+
+  The factorisation is guarded by
+  > `IF ( Factorize .OR. A% UmfPack_Numeric==0 ) THEN`
+- **Meaning:** with False, UMFPack keeps its first numeric factorisation, which needs the same matrix in every load
+  case.
+  - In `solve.lin_elmer` that holds: the conductivities and film coefficients are those of the run.
+  - Only the heat sources, ambient temperatures and held temperatures change between load cases.
+- **Checked:**
+  - The saved 8-cell run gave bit-identical temperatures on all 31,292 nodes in all three load cases.
+  - Run time fell from 32 s to 15 s.
+  - With held edges and without, Elmer stays 1.9e-7 / 1.7e-7 from scikit-fem.
+- **What the app takes:** the keyword, when a run has more than one load case and uses the direct solver.
+
+---
+
 ## What was not found
 
 | Item | Missing piece | What was tried |
@@ -842,3 +897,5 @@ two spread the heat differently.
 * Sections 13, 14: the OpenFOAM and Elmer keywords of modules/electronics/cht.py.
 * Section 15 (own measurement, 2026-12-14): `cht.CONJ_Z_CELLS` = 8 (least cells through the board and every package
   in the conjugate grid) and p_rgh `maxIter 50`.
+* Section 16 (own measurement, 2026-12-14): the default `board_cells` = 6 (was 2) and Elmer's
+  `Linear System Refactorize = False` across one run's load cases.

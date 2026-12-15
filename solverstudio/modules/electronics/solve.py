@@ -285,6 +285,11 @@ def lin_elmer(grid, kdiag, q, robin, held, qscale, workdir, flux=()):
               '  Linear System Convergence Tolerance = 1.0e-12', '  Linear System Abort Not Converged = True']
     else:
         S += ['  Linear System Solver = Direct', '  Linear System Direct Method = UMFPack']
+        if nC > 1:
+            # every load case of this run has the same matrix (conductivities and film coefficients; only the
+            # sources, ambient and held temperatures change): UMFPack keeps its first factorisation
+            # (DirectSolve.F90 UMFPack_SolveSystem; 2026-12-14: bit-identical temperatures, 32 -> 15 s per run)
+            S += ['  Linear System Refactorize = False']
     S += ['End', '', 'Solver 2', '  Exec Solver = After Timestep', '  Equation = "ResultOutput"',
           '  Procedure = "ResultOutputSolve" "ResultOutputSolver"', '  Output File Name = case',
           '  Vtu Format = True', '  Ascii Output = True', 'End', '']

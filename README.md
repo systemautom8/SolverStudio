@@ -1649,6 +1649,13 @@ table per solver, 3-D views, graphs, CSV, report). Code: `solverstudio/modules/e
   and Elmer (FlowSolve with Boussinesq + HeatSolver on one mesh).
 * **Mesh**: all parts are boxes, so a rectilinear grid of bricks whose lines pass through every part's faces fits the
   model exactly; the same grid goes to every solver (cells grow away from the parts in the conjugate air box).
+  - Default: 6 cells through the orthotropic board (was 2; changed 2026-12-14).
+  - Why: the three conduction solvers share the grid, so they agree to 1e-7 whatever its error. Against 16 cells,
+    2 cells left the default study's small package 5.8 % low on its junction rise and 7.6 % low on the board under
+    it. 6 cells cut that to 0.8 % / 1.2 % (research section 16).
+  - The conjugate grid takes at least 8 cells through the board and every package (section 15).
+  - Elmer reuses its factorisation across a run's load cases. The temperatures are bit-identical, and a run is
+    about twice as fast.
 
 ### Solvers (two or three independent ones on every output)
 scikit-fem (trilinear hexahedra, own assembly, direct solve), CalculiX (DC3D8 heat-transfer bricks, *CONDUCTIVITY

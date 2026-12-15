@@ -41,7 +41,10 @@ DEFAULTS = {
     "edge_hold": 0, "edge_T": 40.0,
     "sink_on": "U1", "sink_L": 30.0, "sink_W": 30.0, "sink_t": 2.0, "fins": 7, "fin_t": 1.0, "fin_h": 15.0,
     "sink_k": 201.0, "sink_eps": 0.85, "tim_t": 100.0, "tim_k": 5.2,
-    "mesh_h": 2.0, "mesh_hz": 1.0, "board_cells": 2, "comp_cells": 4,
+    # board_cells 6 (was 2): the orthotropic board's cells through its thickness - with 2 a small package's rise came
+    # out 5.8 % low (its board 7.6 %) on the default study, with 6 0.8 % (1.2 %), against 16 cells
+    # (research_electronics_thermal.md section 16)
+    "mesh_h": 2.0, "mesh_hz": 1.0, "board_cells": 6, "comp_cells": 4,
 }
 
 

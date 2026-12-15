@@ -292,6 +292,10 @@ class ElectronicsSpec(PD.SystemsSpec):
                "board_cells": dict(lo=1, hi=20, integer=True), "comp_cells": dict(lo=1, hi=50, integer=True),
                "radiation": dict(lo=0, hi=1, integer=True), "edge_hold": dict(lo=0, hi=1, integer=True)}
         super().__init__(rng)
+        self.meta["board_cells"].tip = (
+            "A small package on the thin board needs cells through its thickness: with 6 (the default) the default "
+            "study is within about 1 % of a much finer grid, with 2 a small package came out 6 % too cool. The three "
+            "solvers share this grid, so they agree whatever its error. The conjugate option uses at least 8.")
         self.meta["radiation"] = Meta("Radiation to the surroundings", 1, choices=[1, 0], labels={1: "on", 0: "off"})
         self.meta["edge_hold"] = Meta("Board edges", 0, choices=[0, 1],
                                       labels={0: "cooled by the air", 1: "held at a temperature (clamped to a chassis)"})
