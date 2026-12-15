@@ -13,6 +13,10 @@ FSI2 periodic (Re 100, rho_s / rho_f = 10): uy(A) amplitude 5 %, frequency 3 %, 
      drag mean 5 %, drag amplitude 15 %, lift amplitude 10 % on each solver  (LONG: hours, see --help)
 FSI3 periodic (Re 200, rho_s / rho_f = 1): uy amplitude 5 %, frequency 3 %, ux mean / amplitude 15 %, drag mean 5 %,
      drag amplitude 20 %, lift amplitude 10 %  (LONG)
+CSM3 the flap alone swinging under gravity (dt 0.005, 10 s): uy mean / amplitude 3 %, ux mean / amplitude 5 %,
+     frequency 2 % (tolerances fixed 2026-12-14 before its first run; by name)
+CFD3 the flow around the rigid flap, Re 200 (dt 0.005, 8 s): drag mean 5 %, drag amplitude 30 %, lift amplitude 10 %,
+     frequency 3 % (fixed before its first run; by name)
 Every case also reports whether the two solvers agree within the same tolerances (the study's VERIFIED rule).
 
     python tests/bench_flutter.py                    P0 CSM1 CFD1 FSI1, both solvers, mesh level 2 (run_all)
@@ -40,6 +44,10 @@ PINNED = {
     "FSI2": {"uy_amp": (8.16e-2, 0.05), "uy_freq": (1.93, 0.03), "ux_mean": (-1.485e-2, 0.10),
              "ux_amp": (1.270e-2, 0.10), "drag_mean": (215.06, 0.05), "drag_amp": (77.65, 0.15),
              "lift_amp": (237.8, 0.10)},
+    "CSM3": {"uy_mean": (-63.607e-3, 0.03), "uy_amp": (65.160e-3, 0.03), "ux_mean": (-14.305e-3, 0.05),
+             "ux_amp": (14.305e-3, 0.05), "uy_freq": (1.0995, 0.02)},
+    "CFD3": {"drag_mean": (439.45, 0.05), "drag_amp": (5.6183, 0.30), "lift_amp": (437.81, 0.10),
+             "lift_freq": (4.3956, 0.03)},
     "FSI3": {"uy_amp": (3.499e-2, 0.05), "uy_freq": (5.46, 0.03), "ux_mean": (-2.88e-3, 0.15),
              "ux_amp": (2.72e-3, 0.15), "drag_mean": (460.5, 0.05), "drag_amp": (27.74, 0.20),
              "lift_amp": (153.91, 0.10)},

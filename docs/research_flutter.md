@@ -166,6 +166,15 @@ CSM tests (https://wwwold.mathematik.tu-dortmund.de/~featflow/en/benchmarks/cfdb
 > | 4+3 | 13148 | 251448 | -7.18777 | -66.1029 ; | 5+1 | 22772 | 435776 | -7.18767 | -66.1023
 > (| 2+0 | 320 | 6468 | -7.17301 | -66.0263)
 
+### 3.4 The dynamic partial tests (added 2026-12-14 to locate a partitioned-coupling error; quoted from the same pages)
+> "Results for CFD3" ... "Δt=0.005" ... | 4+0 | 36864 | 705152 | 439.45 ± 5.6183 [4.3956] | -11.893 ± 437.81 [4.3956]
+> (| 1+0 | 576 | 11536 | 416.83 ± 3.4023 [4.3956] | -23.897 ± 346.72 [4.3956] ; | 2+0 | 2304 | 44960 | 437.41 ± 5.5856
+> [4.3956] | -12.673 ± 434.74 [4.3956])   (columns: drag | lift)
+> "The CSM3 test is computed as a time dependent case starting from the undeformed configuration"; "Results for CSM3
+> with timesteps Δt=0.02, 0.01, 0.005": the Δt = 0.005 block, | 4+0 | 5120 | 98820 | -14.305 ± 14.305 [1.0995] |
+> -63.607 ± 65.160 [1.0995]   (columns: ux of A [ × 10-3] | uy of A [ × 10-3]; Δt = 0.01: -14.645 ± 14.650 [1.0978] |
+> -64.766 ± 64.948 [1.0978])
+
 ## 4. What tests/bench_flutter.py scores, and its tolerances (fixed 2026-12-14 before any solver run)
 
 Reference row per case = the finest published row: FSI1 level 7+0; FSI2 level 4+0 with Δt = 0.0005; FSI3 level 4+0
@@ -193,6 +202,12 @@ below; two solvers "agree" on an output when they are within the same tolerance 
 | FSI3 | drag mean | 460.5 N/m | 5 % | levels: 458.2 - 460.5 |
 | FSI3 | drag amplitude | 27.74 N/m | 20 % | levels: 26.50 - 28.80 (8 %); other groups 22.66 - 40.50 |
 | FSI3 | lift amplitude | 153.91 N/m | 10 % | levels: 145.6 - 154.9 (6 %); other groups up to 188.7 |
+| CSM3 (added later, fixed before its first run) | uy mean, amplitude | -63.607e-3, 65.160e-3 m | 3 % | levels and steps within 1.9 % |
+| CSM3 | ux mean, amplitude | -14.305e-3, 14.305e-3 m | 5 % | steps 0.02 - 0.005: 2.4 % |
+| CSM3 | frequency | 1.0995 Hz | 2 % | 1.0956 - 1.0995 |
+| CFD3 (added later, fixed before its first run) | drag mean | 439.45 N/m | 5 % | levels 2 - 4 within 0.5 % |
+| CFD3 | drag amplitude | 5.6183 N/m | 30 % | a small ripple on 439 N/m: levels 1 - 4: 3.40 - 5.62 |
+| CFD3 | lift amplitude, frequency | 437.81 N/m, 4.3956 Hz | 10 %, 3 % | levels 2 - 4: 434.7 - 437.8; 4.3825 - 4.3956 |
 
 Shown but not scored (they are near zero, a relative tolerance means nothing): uy(A) mean, lift mean; the drag and ux
 frequencies (twice the transverse frequency) are shown as a check.

@@ -37,6 +37,11 @@ CASES = {
     "FSI3": dict(U=2.0, rho_s=1000.0, mu_s=2.0e6, nu_s=0.4, kind="transient", t_end=10.0, dt=0.002),
     "CFD1": dict(U=0.2, rho_s=1000.0, mu_s=0.5e6, nu_s=0.4, kind="steady", rigid=True),
     "CSM1": dict(U=0.0, rho_s=1000.0, mu_s=0.5e6, nu_s=0.4, kind="steady", structure_only=True, g=2.0),
+    # the dynamic partial tests (each half alone over time): the flap swinging under gravity, the flow around the
+    # rigid flap (Re 200); added 2026-12-14 to locate a partitioned-coupling error, tolerances fixed before their runs
+    "CSM3": dict(U=0.0, rho_s=1000.0, mu_s=0.5e6, nu_s=0.4, kind="transient", structure_only=True, g=2.0,
+                 t_end=10.0, dt=0.005),
+    "CFD3": dict(U=2.0, rho_s=1000.0, mu_s=0.5e6, nu_s=0.4, kind="transient", rigid=True, t_end=8.0, dt=0.005),
 }
 RAMP = 2.0                      # s: the benchmark's smooth start (1 - cos(pi t / 2)) / 2 for t < 2
 
@@ -58,6 +63,15 @@ SCORED = {
              ("drag_mean", "drag: mean", "N/m", 215.06, 0.05),
              ("drag_amp", "drag: amplitude", "N/m", 77.65, 0.15),
              ("lift_amp", "lift: amplitude", "N/m", 237.8, 0.10)],
+    "CSM3": [("uy_mean", "y-displacement of A: mean", "m", -63.607e-3, 0.03),
+             ("uy_amp", "y-displacement of A: amplitude", "m", 65.160e-3, 0.03),
+             ("ux_mean", "x-displacement of A: mean", "m", -14.305e-3, 0.05),
+             ("ux_amp", "x-displacement of A: amplitude", "m", 14.305e-3, 0.05),
+             ("uy_freq", "frequency (y-displacement of A)", "Hz", 1.0995, 0.02)],
+    "CFD3": [("drag_mean", "drag: mean", "N/m", 439.45, 0.05),
+             ("drag_amp", "drag: amplitude", "N/m", 5.6183, 0.30),
+             ("lift_amp", "lift: amplitude", "N/m", 437.81, 0.10),
+             ("lift_freq", "frequency (lift)", "Hz", 4.3956, 0.03)],
     "FSI3": [("uy_amp", "y-displacement of A: amplitude", "m", 3.499e-2, 0.05),
              ("uy_freq", "frequency (y-displacement of A)", "Hz", 5.46, 0.03),
              ("ux_mean", "x-displacement of A: mean", "m", -2.88e-3, 0.15),
