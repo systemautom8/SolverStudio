@@ -175,7 +175,7 @@ def sif(p, m, mode, opts):
               '  Nonlinear System Newton After Iterations = 1', '  Nonlinear System Newton After Tolerance = 1.0e-1',
               f'  Steady State Convergence Tolerance = {_num(opts["ss_tol"])}', '  Calculate Loads = True'] + \
              ([f'  Steady State Relaxation Factor = {_num(opts["relax"])}'] if mode == "fsi" and opts["relax"] < 1
-              else []) + (direct if opts.get("flow_ls", "direct") == "direct" else
+              else []) + (['  Steady State Aitken Relaxation = Logical True'] if opts.get("aitken") else []) + (direct if opts.get("flow_ls", "direct") == "direct" else
                           ['  Linear System Solver = Iterative', '  Linear System Iterative Method = BiCGStabl',
                            '  BiCGStabl Polynomial Degree = 4', '  Linear System Preconditioning = ILU1',
                            '  Linear System Max Iterations = 500', '  Linear System Convergence Tolerance = 1.0e-10',
@@ -298,7 +298,7 @@ def read_scalars(path):
 
 
 def run(p, mesh_path, workdir, log=None, frames=60, f_guess=None, relax=None, flow_nl=None, ss_max=None,
-        ss_tol=None, bossak=None, stiffen=True, load=None, flow_ls="direct"):
+        ss_tol=None, bossak=None, stiffen=True, load=None, flow_ls="direct", aitken=False):
     from . import flutter as F
     exe = find_elmer()
     if not exe:
@@ -326,7 +326,7 @@ def run(p, mesh_path, workdir, log=None, frames=60, f_guess=None, relax=None, fl
     opts = dict(relax=float(relax), flow_nl=int(flow_nl or (8 if steady else 1)),
                 ss_max=ss_max or (300 if steady else 60), ss_tol=ss_tol or (1e-7 if steady else 1e-5),
                 bossak=bossak if bossak is not None else 0.0, stiffen=stiffen, load=str(load), flow_ls=str(flow_ls),
-                zones=zones)
+                zones=zones, aitken=bool(aitken))
     if not steady:
         dt, t_end = float(p["dt"]), float(p["t_end"])
         n = int(round(t_end / dt))

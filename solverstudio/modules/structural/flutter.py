@@ -172,7 +172,7 @@ def make_mesh(p, level, path):
     xa, ya = point_a(p)
     own = not gmsh.isInitialized()
     if own:
-        gmsh.initialize(["-noenv"] if "-noenv" in getattr(gmsh, "__doc__", "") else [])
+        gmsh.initialize(interruptible=False)
     try:
         gmsh.option.setNumber("General.Terminal", 0)
         gmsh.model.add("flutter")
@@ -300,6 +300,26 @@ def make_mesh(p, level, path):
     if path:
         np.savez(path, **out)
     return out
+
+
+def make_mesh_child(p, level, path, timeout=1800):
+    """make_mesh in a child Python (through core.runctl: Stop ends it): Gmsh keeps global state, and two studies may
+    mesh at the same time (Run All, two at a time) - the program's own mesher does the same (core/mesher.py)."""
+    import subprocess
+    import sys
+    from ...core import runctl
+    job = os.path.splitext(path)[0] + "_mesh_job.json"
+    save_json(job, dict(params={k: v for k, v in p.items() if isinstance(v, (int, float, str, bool))}, level=int(level),
+                        path=os.path.abspath(path)))
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    exe = sys.executable
+    if os.path.basename(exe).lower() == "pythonw.exe" and os.path.isfile(os.path.join(os.path.dirname(exe), "python.exe")):
+        exe = os.path.join(os.path.dirname(exe), "python.exe")
+    r = runctl.run([exe, "-m", "solverstudio.modules.structural.flutter", "mesh", job], cwd=root,
+                   capture_output=True, text=True, timeout=timeout)
+    if r.returncode != 0 or not os.path.isfile(path):
+        raise RuntimeError("meshing failed: " + ((r.stderr or "") + (r.stdout or "")).strip()[-600:])
+    return dict(np.load(path))
 
 
 def mesh_stats(m):
@@ -586,7 +606,7 @@ def solve(p, workdir, solvers=("fenicsx", "elmer"), level=2, log=None, frames=60
     if issues:
         raise ValueError(" ".join(issues))
     mesh_path = os.path.join(workdir, f"mesh_L{level}.npz")
-    m = make_mesh(p, level, mesh_path)
+    m = make_mesh_child(p, level, mesh_path)
     nt, nn, nf, ns = mesh_stats(m)
     say(f"mesh level {level}: {nt} triangles ({nf} fluid, {ns} flap), {nn} nodes")
     f_guess = None
@@ -613,3 +633,11 @@ def solve(p, workdir, solvers=("fenicsx", "elmer"), level=2, log=None, frames=60
     cmp_ = compare(results, p)
     cmp_.update(results=results, mesh=mesh_path, level=level)
     return cmp_
+
+
+if __name__ == "__main__":                 # python -m solverstudio.modules.structural.flutter mesh job.json
+    import sys as _sys
+    if len(_sys.argv) == 3 and _sys.argv[1] == "mesh":
+        with open(_sys.argv[2], encoding="utf-8") as _fh:
+            _job = json.load(_fh)
+        make_mesh(_job["params"], _job["level"], _job["path"])

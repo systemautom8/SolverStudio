@@ -223,8 +223,28 @@ Precedents for exactly this discretisation:
   (SolverStudio's code is its own; only these choices are taken over.)
 
 ### 5.2 Elmer 26.1 (CSC, native Windows build): partitioned, Elmer's own solvers and coupling loop
-FlowSolve (Navier-Stokes in ALE form, stabilised equal-order elements), ElasticSolve (finite elasticity), MeshSolve
-(mesh motion) iterated inside every time step by Elmer's coupled-system loop with relaxation. Elmer Models Manual
+FlowSolve (Navier-Stokes in ALE form, stabilised equal-order P2 elements, BDF2), ElasticSolve (finite elasticity,
+Bossak with alpha 0 = Newmark's average acceleration), MeshSolve (linear-elastic mesh motion, a fictional stiffness
+higher near the flap: 100 within one flap thickness of it, 10 within three, 1 beyond - zones of the fluid mesh, each
+its own body) iterated inside every time step by Elmer's coupled-system loop. How the flap is loaded and what is
+relaxed (measured 2026-12-14, FSI1, mesh level 1):
+| set-up | ux(A) | uy(A) | drag | lift | coupled iterations |
+|---|---|---|---|---|---|
+| FSI BC, flap displacement relaxed 0.5 | -7.7 % | -17.5 % | +0.04 % | -26.2 % | 18 |
+| nodal loads, flap displacement relaxed 0.5 | -2.5 % | -28.2 % | +0.03 % | -16.7 % | 18 |
+| FSI BC, nothing relaxed | -3.2 % | +1.3 % | +0.03 % | -0.3 % | 47 |
+| nodal loads, nothing relaxed | +0.01 % | -0.10 % | +0.03 % | +0.35 % | 155 |
+Relaxing the flap's displacement corrupts the mesh: ElasticSolve moves the mesh by its new (unrelaxed) solution, the
+coupled loop then relaxes the stored solution, and the next call undoes the move with the relaxed values - the
+difference stays in the mesh (Elmer source, fem/src/modules/ElasticSolve.F90: `CALL DisplaceMesh( Mesh, Displacement,
+-1, ...)` at the start, `CALL DisplaceMesh( Mesh, Displacement, 1, ...)` in PostProcess; the relaxation is applied
+afterwards by ComputeChange, fem/src/SolverBasics.F90, called from MainUtils.F90 once the solver has returned:
+`x(1:n) = (1-Relaxation)*x0(1:n) + Relaxation*x(1:n)`; github.com/ElmerCSC/elmerfem, devel branch, read 2026-12-14). The fluid then sees about twice the flap's deflection (both relaxed rows fit the lift-vs-deflection
+relation of the correct runs with the deflection doubled). So: steady runs load the flap with the consistent nodal
+loads and relax nothing; over time (where an unrelaxed Dirichlet-Neumann loop diverges for a light flap) "FSI BC"
+reads the flow, and the FLOW is relaxed between coupled iterations (FlowSolve's "Steady State Relaxation Factor",
+0.5), which moves no mesh. A MATC expression for the mesh stiffness was tried first: evaluated at every assembly it
+cost 1.5 s of every coupled iteration (11.7 s a time step); the zones give the same kind of field at 3.6 s a step. Elmer Models Manual
 (https://www.nic.funet.fi/pub/sci/physics/elmer/doc/ElmerModelsManual.pdf, read 2026-12-14):
 - ElasticSolve, chapter 7 "Finite Elasticity": rho0 u'' - Div S = b0, S = F Sigma(C), "In the basic case it is
   assumed that either Sigma(C) = lambda/2 [tr(C - I)] I + mu (C - I)" (7.2) = lambda tr(E) I + 2 mu E with
@@ -258,9 +278,11 @@ Elmer's own FSI tests use these keywords together (https://github.com/ElmerCSC/e
 Different programs (DOLFINx forms compiled by FFCx vs Elmer's Fortran solvers), different fluid discretisations
 (inf-sup stable Taylor-Hood vs Elmer's stabilised equal-order elements), different coupling (one monolithic Newton
 system vs a partitioned loop of three separate solvers), different time integration (theta scheme on the first-order
-system vs Elmer's BDF for the fluid and Bossak for the structure), different mesh motion (harmonic with 1/J vs
-Elmer's linear-elastic mesh), different force evaluation (residual of the fluid momentum at the wetted dofs vs Elmer's
-nodal loads). They share only the geometry and the mesh generator (Gmsh); the mesh is an input, not a solver.
+system vs Elmer's BDF2 for the fluid and Bossak / Newmark for the structure), different mesh motion (biharmonic over
+time, harmonic with 1/J when steady, vs Elmer's linear-elastic mesh by zones), different force evaluation (residual
+of the fluid momentum at the wetted dofs vs Elmer's nodal loads) and force transfer (none needed in one system vs
+Elmer's FSI BC / nodal loads). They share only the geometry and the mesh generator (Gmsh); the mesh is an input, not
+a solver.
 
 ## 6. Notes
 - Outflow pressure level: the benchmark sets "the reference pressure at the outflow to have zero mean value". Both
@@ -322,3 +344,14 @@ diagonals: 17 s -> 1.3 s a factorisation).
 | CFD1 | 1 | steady | drag 14.2881 (-0.03 %), lift 1.12343 (+0.39 %) | 7 s |
 | FSI1 | 1 (harmonic mesh motion) | steady | ux 2.2617e-5 (-0.39 %), uy 8.2636e-4 (+0.67 %), drag 14.28923 (-0.04 %), lift 0.76759 (+0.50 %) | 11 s |
 | FSI2 | 1: 45,942 unknowns (biharmonic) | 0.01 s, 15 s | uy amplitude 8.3265e-2 (+2.04 %), frequency 1.9231 Hz (-0.36 %), ux mean -1.5487e-2 (+4.29 %), ux amplitude 1.3425e-2 (+5.71 %), drag mean 218.08 (+1.40 %), drag amplitude 76.83 (-1.06 %), lift amplitude 233.36 (-1.87 %); not scored: uy mean 1.295e-3 (published 1.30e-3), lift mean 1.40 (0.61), drag frequency 3.853 Hz (3.86) | 36 min |
+
+### 9.2 Elmer
+| case | mesh | dt | output: value (vs reference) | wall |
+|---|---|---|---|---|
+| CSM1 | 1 (the flap's 438 triangles) | steady | ux -7.16080e-3 (-0.37 %), uy -6.59618e-2 (-0.21 %) - FEniCSx's numbers to 6 digits (same mesh, same element, same law) | 1 s |
+| CFD1 | 1 (the fluid's 3,150 triangles) | steady | drag 14.29705 (+0.03 %), lift 1.12225 (+0.29 %) | 5 s |
+| FSI1 | 1 (nodal loads, nothing relaxed) | steady | ux 2.27079e-5 (+0.01 %), uy 8.20030e-4 (-0.10 %), drag 14.29815 (+0.03 %), lift 0.76644 (+0.35 %); 155 coupled iterations | 90 s |
+
+### 9.3 The two solvers against each other (FSI1, level 1)
+ux 2.2617e-5 / 2.2708e-5 (0.40 % apart), uy 8.2636e-4 / 8.2003e-4 (0.77 %), drag 14.2892 / 14.2982 (0.06 %), lift
+0.76759 / 0.76644 (0.15 %): within the tolerances of section 4 - VERIFIED.
