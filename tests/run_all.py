@@ -341,10 +341,15 @@ CASES = [
      "(light case; the thin case, membrane theory scored: bench_laminate_dome.py thin)", "tests/bench_laminate_dome.py",
      [], ROOT, 3600),
     ("3-D magnetostatics on CAD with air (B10): soft / nonlinear / magnet spheres exact, thick solenoid exact, force "
-     "between two magnets exact, TEAM 22 stored energy - FEniCSx N1curl + Elmer WhitneyAV", "tests/bench_mag3d.py", [],
+     "between two magnets exact, TEAM 22 stored energy; symmetry planes (quarter solenoid, half magnet pair, quarter "
+     "TEAM 22) - FEniCSx N1curl + Elmer WhitneyAV", "tests/bench_mag3d.py", [], ROOT, 3600),
+    ("3-D magnetostatics B10, heavy: TEAM 13 (nonlinear steel, 1000 AT, half model) mean flux densities at the search "
+     "coils vs the published measurements", "tests/bench_mag3d.py", ["T13"], ROOT, 14400),
+    ("3-D magnetostatics B10, heavy: TEAM 13 on the finer mesh (h 2.4 mm in the steel) - the convergence check",
+     "tests/bench_mag3d.py", ["T13F"], ROOT, 14400),
+    ("3-D magnetostatics B10: the TEAM 13 CG failure of 2026-12-14 reproduced on a small mesh (one projection pass: "
+     "CG diverges below the gradient floor) and the shipped solver on the same mesh", "tests/b10_repro_cg.py", [],
      ROOT, 3600),
-    ("3-D magnetostatics B10, heavy: TEAM 13 (nonlinear steel, 1000 AT) mean flux densities vs the published "
-     "measurements", "tests/bench_mag3d.py", ["T13"], ROOT, 14400),
     ("GUI: 3-D magnetostatics (Materials with every body kind, Applied Field, Probes / Forces, Mesh, Solvers; runs "
      "VERIFIED, fields, restore)", "tests/gui_smoke_mag3d.py", [], ROOT, 3600),
     # B1 / B2 / B3 (2026-12-14): flat plates on ONE structured wall-resolved grid for both solvers (flowstudio/plate2d.py);

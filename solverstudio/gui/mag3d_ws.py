@@ -336,10 +336,39 @@ class M3MeshPanel(Panel):
                      "growing with the distance.</span>")
         lab.setWordWrap(True)
         self.body.addWidget(lab)
+        # symmetry planes: one per axis, through the bodies' centre by default; the positive side is kept
+        s = self.group("Symmetry planes (solve one side only)")
+        have = {p["axis"]: p for p in m["symmetry"]}
+        P = ws.tess.nodes if ws.tess is not None else np.zeros((1, 3))
+        ctr = 0.5 * (P.max(0) + P.min(0))
+        self.sym = {}
+        for i, ax in enumerate("xyz"):
+            cb = QComboBox()
+            cb.addItem("none", None)
+            for k, txt in m3.SYM_FIELDS.items():
+                cb.addItem(txt, k)
+            cur = have.get(ax)
+            cb.setCurrentIndex(max(cb.findData(cur["field"]) if cur else 0, 0))
+            at = dspin(float(cur["at"]) if cur and cur.get("at") is not None else float(ctr[i]), -1e6, 1e6, 3, "mm")
+            row = QHBoxLayout()
+            row.addWidget(cb, 1)
+            row.addWidget(QLabel("at"))
+            row.addWidget(at)
+            s.addRow(f"Plane {ax} =", row)
+            self.sym[ax] = (cb, at)
+        lab = QLabel("<span style='color:#555'>Only the side of each plane towards + is meshed and solved (half the "
+                     "elements per plane). Choose 'B normal' where the currents and magnets are mirror images "
+                     "across the plane (a coil's mid-plane), 'B along' where the mirror reverses them (a plane "
+                     "through a coil's axis). Energy and forces are reported for the whole model; probes on the "
+                     "other side are mirrored.</span>")
+        lab.setWordWrap(True)
+        self.body.addWidget(lab)
 
     def apply(self):
+        sym = [{"axis": ax, "at": at.value(), "field": cb.currentData(), "keep": 1}
+               for ax, (cb, at) in self.sym.items() if cb.currentData()]
         m3_of(self.main).update(h=self.h.value(), circle=int(self.circle.value()), grow=self.grow.value(),
-                                order=int(self.order.currentData()), air_factor=self.air.value())
+                                order=int(self.order.currentData()), air_factor=self.air.value(), symmetry=sym)
 
 
 class M3SolverPanel(Panel):
@@ -433,6 +462,13 @@ class Mag3dWorkspace(StructuralWorkspace):
                                               f" (air sphere {m['air_factor']:g} x the bounding radius)")])
         ms.setIcon(0, icon("mesh"))
         ms.setData(0, Qt.UserRole, ("m3_mesh", None))
+        if m.get("symmetry"):
+            c = QTreeWidgetItem(ms, ["Symmetry: " + ", ".join(
+                f"{p['axis']} = {p['at']:g} mm" if p.get("at") is not None else f"{p['axis']} through the centre"
+                for p in m["symmetry"]) + " - " + ", ".join(
+                f"B {'normal to' if p['field'] == 'normal' else 'along'} {p['axis']}" for p in m["symmetry"])])
+            c.setIcon(0, icon("mesh"))
+            c.setData(0, Qt.UserRole, ("m3_mesh", None))
         avail = [n for n in m3.available() if n not in self.disabled]
         it = QTreeWidgetItem(root, [f"Solvers: {', '.join(avail) or 'none installed'}"])
         it.setIcon(0, icon("settings"))
@@ -639,6 +675,12 @@ def summary_text(res):
     """Energy, forces, probes of one solver's result, as HTML lines."""
     names = res.get("names", {})
     L = [f"<b>Stored energy</b> {res['energy']:.6g} J"]
+    sym = res.get("symmetry") or []
+    if sym:
+        part = {1: "half", 2: "a quarter"}.get(len(sym), "an eighth")
+        L.append(f"<span style='color:#555'>Solved on {part} of the model (symmetry planes "
+                 + ", ".join(f"{p['axis']} = {float(p['at']):g} mm" for p in sym)
+                 + "); energy and forces are those of the whole model.</span>")
     for b, fv in (res.get("forces") or {}).items():
         F = np.asarray(fv[0])
         L.append(f"<b>Force on {names.get(int(b), b)}</b> ({F[0]:.4g}, {F[1]:.4g}, {F[2]:.4g}) N, "

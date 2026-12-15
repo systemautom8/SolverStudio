@@ -2387,6 +2387,13 @@ permanent-magnet studies stay as they are; this one has no symmetry assumption.
   around a chosen axis; the path follows the body - a circle or a rounded rectangle whose straight lengths are found
   from the body's own shape; the cross-section area is measured on the mesh).
 * **Applied Field**: a uniform B0 (held on the outer sphere as n x A = n x (B0 x r / 2)).
+* **Symmetry planes** (Mesh panel, added in the B10 follow-up): a plane x, y or z = const (one per axis, through the
+  bodies' centre by default); only its + side is meshed and solved - half the elements per plane. "B normal to the
+  plane" where the currents and magnets are mirror images (a coil's mid-plane: the natural condition H x n = 0), "B
+  along the plane" where the mirror reverses them (a plane through a coil's axis: n x A held). A wrong choice for a
+  coil or magnet the plane cuts, or a body wholly on the other side, is refused before the run in plain words. Energy
+  and forces are reported for the whole model (a cut body's force is F + its mirror image), probes on the other side
+  are mirrored.
 * **Probes / Forces**: B at probe points (x y z per line); the force on any body: Maxwell stress in the air around it
   in the volume ("eggshell") form, a shell of 0.45 x the gap to the next body (at most half the body's size); the
   results warn when the shell is less than two elements thick.
@@ -2397,10 +2404,16 @@ permanent-magnet studies stay as they are; this one has no symmetry assumption.
 
 Two independent solvers on the same 10-node mesh (straight edges), both vector-potential formulations on edge elements
 but separate codes, each with its own handling of the gauge, the source and the nonlinearity:
-* **FEniCSx** (DOLFINx 0.11 of the Windows solver pack; `fx_mag3d.py`): N1curl degree 2 (1 selectable); the coil load
-  made discretely divergence-free (J - grad p, p in H1_0) and the singular, consistent system solved by conjugate
-  gradients (no gauge; a LU of the regularised system had 79 M fill entries for 53 k unknowns, CG 2 s); B-H curves by
-  Newton (tangent nu I + 2 dnu/d(b^2) B (x) B at the quadrature points) with a backtracking line search.
+* **FEniCSx** (DOLFINx 0.11 of the Windows solver pack; `fx_mag3d.py`): N1curl degree 2 (1 selectable); no gauge:
+  every load made exactly consistent (its gradient part removed with the discrete gradient G, f - C KL^-1 G^T f, twice:
+  G^T f at round-off) and the singular system solved by our own preconditioned conjugate gradients with an
+  auxiliary-space preconditioner (Hiptmair-Xu, as hypre's AMS, which the pack does not have: l1-Jacobi on the edges,
+  the lowest-order edges, the vertex space through the Nedelec interpolation with a reluctivity-weighted Laplacian,
+  SuperLU) - 50-270 iterations instead of 600-2,000 with Jacobi; the CG keeps its best iterate and stops if the true
+  residual stalls or rises. B-H curves by Newton (tangent nu I + 2 dnu/d(b^2) B (x) B at the quadrature points) with
+  a line search on the energy (convex: the step where d . r(x + a d) changes sign), inexact solves following the
+  residual, a Picard step when a Newton solve fails; a run that would not fit in the free memory is refused before it
+  starts.
 * **Elmer** (MagnetoDynamics, `WhitneyAVSolver` + `MagnetoDynamicsCalcFields`; `run_elmer_m3.py`): quadratic edge
   elements with the Piola transform, `Fix Input Current Density` (its own Helmholtz projection), `Magnetization` for
   magnets, `H-B Curve` (Elmer's spline and Newton), the coils' current density as Lua expressions (MATC took > 10 min
@@ -2447,10 +2460,27 @@ type: PASS; the real app starts and stays up.
 * Elmer's iterative solve (BiCGStab, no preconditioner) and FEniCSx's Jacobi CG slow down on fine meshes with
   high-permeability iron; studies above ~200 k second-order elements take many minutes.
 
-### Runs owed (the shared heavy-run lock was held by the main campaign all session; free RAM was below 6 GB)
-* `python tests/bench_mag3d.py T13` - TEAM 13 against the measurements (both solvers; tens of minutes, a few GB).
+### Runs owed
+See "TEAM 13 against its measurements (B10 follow-up)" below.
 
-## Added 2026-12-14: the impact cross-check covers fixtures, loads, contact between parts and erosion (close-out B5)
+### TEAM 13 against its measurements (B10 follow-up, 2026-12-14)
+The first T13 run (whole model, 752,326 unknowns) never finished: Newton 1-6 each with a Jacobi CG of ~2,500
+iterations (140-190 s), then at Newton 7 "CG did not converge (40000 iterations, residual 7.6e+03)" and a sparse LU that
+took 13.7 GB (0.3 GB left) and was stopped. What was wrong and what changed:
+* **The CG failure** - found with `tests/b10_repro_cg.py` (coarse TEAM 13, 211 k unknowns, ~5 min): the coil load was
+  made divergence-free by one Poisson solve to 1e-12, which leaves a fixed gradient part (5.9e-10) in every Newton load;
+  the curl-curl operator cannot produce gradients, so once the loads shrink and CG's target falls below that part CG
+  cannot converge, and its iterate drifts along the null space until the true residual explodes (reproduced: 1.2e-9 at
+  2,000 iterations, then |x| x 10^7 and a true residual of 1.2e2). It was not the size. Fix: the gradient part removed
+  twice with the exact discrete gradient (round-off), and our own CG that watches its true residual and keeps its best
+  iterate.
+* **The slow Newton** (residual only 2e-2 -> 5.7e-4 in 7 steps): replaced by a line search on the energy and inexact
+  solves - 8 steps to 1e-10, quadratic at the end.
+* **The cost**: the auxiliary-space preconditioner (above) - on the coarse TEAM 13, CG 37 s instead of 128 s with
+  Jacobi (1,089 against 6,848 iterations); and a lighter model - **half of it**, cut at the coil's mid-plane z = 0
+  (B normal there): 61,653 elements, 395,512 unknowns at the same element sizes.
+* **The memory guard** refuses a run whose estimate (4 matrices of 45 nonzeros per row + the mesh) exceeds 70 % of the
+  free memory before anything is assembled; the LU fallback only when it fits.
 
 Drop / impact / dynamic-load studies are solved by OpenRadioss; the independent explicit solver
 (`solverstudio/modules/impact/explicit.py`) used to refuse fixtures, loads, more than one body and element erosion, so

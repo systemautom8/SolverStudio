@@ -6,6 +6,10 @@ What a study has (StructStudy.type == "mag3d", the settings in StructStudy.mag3d
   Br in T along a direction, recoil permeability mu_r), or coil (total ampere-turns NI or a current density J; the
   winding goes around an axis and follows the coil body: a circle or a rounded rectangle, found from the body's shape);
 * an applied uniform field B0 (the outer sphere holds n x A = n x (B0 x r / 2); B0 = 0 keeps the flux inside);
+* symmetry planes x / y / z = const (one per axis): only one side is meshed and solved. 'normal' = B normal to the
+  plane (the currents are mirror images: a coil's mid-plane), 'tangential' = B along it (the currents reverse in the
+  mirror: a plane through a coil's axis). Energy and forces are reported for the whole model, probes on the other
+  side are mirrored;
 * outputs: B and H on the model (and on a cut plane - the view's Section tool), B at probe points, the force on each
   body (Maxwell stress, eggshell volume form), the stored energy, the mean |B| in each body.
 
@@ -26,11 +30,13 @@ import time
 import numpy as np
 
 from .bh import BHCurve, MU0, PRESETS
-from .m3mesh import AIR_TAG, OUTER_TAG
+from .m3mesh import AIR_TAG, OUTER_TAG, SYM_TAG
 
 SOLVERS = ("FEniCSx", "Elmer")
 DEFAULTS = {"bodies": {}, "B0": [0.0, 0.0, 0.0], "probes": [], "forces": None, "h": 0.0, "air_factor": 4.0,
-            "circle": 24, "order": 2, "grow": 0.25, "far_div": 6.0}
+            "circle": 24, "order": 2, "grow": 0.25, "far_div": 6.0, "symmetry": []}
+SYM_FIELDS = {"normal": "B normal to the plane (currents mirror-symmetric, e.g. a coil's mid-plane)",
+              "tangential": "B along the plane (currents reversed in the mirror, e.g. a plane through a coil's axis)"}
 BODY_KINDS = {"air": "Air (mu_r = 1)", "linear": "Magnetic material (linear, mu_r)",
               "nonlinear": "Soft iron (B-H curve, nonlinear)", "magnet": "Permanent magnet (remanence, direction)",
               "coil": "Coil (ampere-turns or current density)"}
@@ -50,6 +56,20 @@ def settings(st) -> dict:
         raise ValueError("Element order: 1 or 2.")
     if float(m["air_factor"]) < 1.5:
         raise ValueError("Air region: the sphere radius must be at least 1.5 x the bodies' bounding radius.")
+    sy = []
+    for s in (m.get("symmetry") or []):
+        ax = str(s.get("axis", "")).lower()
+        if ax not in ("x", "y", "z"):
+            raise ValueError("Symmetry plane: the axis must be x, y or z.")
+        fld = str(s.get("field", "normal"))
+        if fld not in SYM_FIELDS:
+            raise ValueError("Symmetry plane: the field is 'normal' or 'tangential' to it.")
+        at = s.get("at")
+        sy.append({"axis": ax, "at": None if at in (None, "") else float(at),
+                   "keep": 1 if float(s.get("keep", 1)) >= 0 else -1, "field": fld})
+    if len({s["axis"] for s in sy}) != len(sy):
+        raise ValueError("Symmetry planes: at most one per axis.")
+    m["symmetry"] = sy
     for b, k in m["bodies"].items():
         kind = k.get("kind", "air")
         if kind not in BODY_KINDS:
@@ -100,6 +120,54 @@ def issues(st, tess=None) -> list:
         for b in m["bodies"]:
             if b not in tags:
                 out.append(f"Body {b} of the settings is not in the geometry (re-open Materials).")
+        out += _symmetry_issues(m, tess)
+    return out
+
+
+def _symmetry_issues(m, tess):
+    """Symmetry planes against the CAD (the picking tessellation): no body wholly on the removed side; a coil or magnet
+    the plane cuts must have the symmetry the plane's field condition assumes."""
+    out = []
+    if not m["symmetry"]:
+        return out
+    fb = np.asarray(tess.face_body)
+    P_all = np.asarray(tess.nodes, float)
+    ctr = 0.5 * (P_all.max(0) + P_all.min(0))
+    names = dict(zip([int(b) for b in tess.bodies], list(tess.body_names)))
+    for s in m["symmetry"]:
+        ax = "xyz".index(s["axis"])
+        at = float(ctr[ax] if s.get("at") is None else s["at"])
+        n = np.zeros(3)
+        n[ax] = 1.0
+        nm = f"{s['axis']} = {at:g} mm"
+        for b in tess.bodies:
+            faces = [int(f) for f in fb[fb[:, 1] == int(b), 0]]
+            if not faces:
+                continue
+            P = P_all[tess.face_nodes(faces)]
+            lo, hi = float(P[:, ax].min()), float(P[:, ax].max())
+            tol = 1e-6 * max(float(np.ptp(P_all)), 1.0)
+            if (hi < at - tol) if s["keep"] > 0 else (lo > at + tol):
+                out.append(f"Symmetry plane {nm}: {names.get(int(b), b)} lies wholly on the side that is not solved.")
+                continue
+            if not (lo < at - tol and hi > at + tol):
+                continue                                  # not cut by the plane: its mirror image is another body
+            k = m["bodies"].get(str(int(b))) or {}
+            if k.get("kind") == "coil":
+                a = np.asarray(k.get("axis", [0, 0, 1]), float)
+                na = abs(float(a @ n)) / max(np.linalg.norm(a), 1e-300)
+                want = "normal" if na > 0.999 else ("tangential" if na < 1e-3 else None)
+                if want != s["field"]:
+                    out.append(f"Symmetry plane {nm} cuts the coil {names.get(int(b), b)}: " +
+                               ("its axis must be along or across the plane." if want is None else
+                                f"a plane {'across' if want == 'normal' else 'along'} a coil's axis needs 'B "
+                                f"{'normal to' if want == 'normal' else 'along'} the plane'."))
+            elif k.get("kind") == "magnet":
+                d = np.asarray(k.get("dir", [0, 0, 1]), float)
+                dn = abs(float(d @ n)) / max(np.linalg.norm(d), 1e-300)
+                if s["field"] == "normal" and dn < 1 - 1e-9 or s["field"] == "tangential" and dn > 1e-9:
+                    out.append(f"Symmetry plane {nm} cuts the magnet {names.get(int(b), b)}: its magnetisation "
+                               f"must be {'normal to' if s['field'] == 'normal' else 'along'} the plane.")
     return out
 
 
@@ -110,6 +178,9 @@ def coil_frame(mesh, body, k):
     a = np.asarray(k.get("axis", [0, 0, 1]), float)
     a /= np.linalg.norm(a)
     P = mesh.nodes[np.unique(mesh.tets[mesh.tet_body == int(body)][:, :4])]
+    for s in sym_planes(mesh):                        # a body cut by a symmetry plane: its whole shape
+        if _touches(mesh, s, P):
+            P = np.vstack([P, _mirror(P, s)])
     c = k.get("center")
     if c is None:
         lo, hi = P.min(0), P.max(0)
@@ -144,13 +215,91 @@ def coil_direction(P, fr):
 
 
 def coil_section(mesh, body, fr):
-    """Area (mm^2) of the coil's winding cross-section: the body cut by the half-plane through the axis along e1."""
-    tri, _tet, _lam = plane_section(mesh, np.asarray(fr["center"], float), np.asarray(fr["e2"], float),
-                                    body=int(body))
-    c = tri.mean(1)
-    keep = (c - np.asarray(fr["center"], float)) @ np.asarray(fr["e1"], float) > 0
+    """Area (mm^2) of the coil's winding cross-section: the body cut by the half-plane through the axis along e1.
+    With symmetry planes (the coil cut by them): a plane across the axis halves the section (x 2); planes along the
+    axis turn the half-plane into the kept side."""
+    c0 = np.asarray(fr["center"], float)
+    a = np.asarray(fr["axis"], float)
+    d, nrm, factor = np.asarray(fr["e1"], float), np.asarray(fr["e2"], float), 1.0
+    inside = []
+    for s in sym_planes(mesh):
+        if not _touches(mesh, s, mesh.nodes[np.unique(mesh.tets[mesh.tet_body == int(body)][:, :4])]):
+            continue
+        na = abs(float(s["normal"] @ a))
+        if na > 0.999:
+            factor *= 2.0
+        elif na < 1e-3:
+            inside.append(s["keep"] * s["normal"])
+        else:
+            raise ValueError(f"Coil {body}: its axis is neither along nor across the symmetry plane.")
+    if inside:
+        d = np.sum(inside, axis=0)
+        d /= np.linalg.norm(d)
+        nrm = np.cross(a, d)
+    tri, _tet, _lam = plane_section(mesh, c0, nrm, body=int(body))
+    if not len(tri):
+        return 0.0
+    keep = (tri.mean(1) - c0) @ d > 0
     tri = tri[keep]
-    return float(0.5 * np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1).sum())
+    return factor * float(0.5 * np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1).sum())
+
+
+# ------------------------------------------------------------------------------------------------- symmetry
+def sym_planes(mesh):
+    """The mesh's symmetry planes: dicts with axis / at (mm) / keep / field, ax (index), normal, point."""
+    out = []
+    for s in (getattr(mesh, "symmetry", None) or []):
+        ax = "xyz".index(s["axis"])
+        n = np.zeros(3)
+        n[ax] = 1.0
+        p = np.asarray(getattr(mesh, "center", np.zeros(3)), float).copy()
+        p[ax] = float(s["at"])
+        out.append(dict(s, ax=ax, normal=n, point=p))
+    return out
+
+
+def _mirror(P, s):
+    Q = np.array(P, float, copy=True)
+    Q[..., s["ax"]] = 2.0 * float(s["at"]) - Q[..., s["ax"]]
+    return Q
+
+
+def _touches(mesh, s, P):
+    tol = 1e-6 * max(float(np.ptp(mesh.nodes)), 1.0)
+    return len(P) > 0 and float(np.min(np.abs(P[:, s["ax"]] - float(s["at"])))) < tol
+
+
+def _check_symmetry(mesh, regions, B0):
+    """The sources must have the symmetry the planes assume (plain-words ValueError otherwise)."""
+    B0 = np.asarray(B0, float)
+    for s in sym_planes(mesh):
+        n, nm = s["normal"], f"{s['axis']} = {float(s['at']):g} mm"
+        if np.linalg.norm(B0) > 0:
+            bn = abs(float(B0 @ n)) / np.linalg.norm(B0)
+            if s["field"] == "normal" and bn < 1 - 1e-9 or s["field"] == "tangential" and bn > 1e-9:
+                raise ValueError(f"Symmetry plane {nm}: the applied field must be "
+                                 f"{'normal to' if s['field'] == 'normal' else 'along'} the plane.")
+        for b, g in regions.items():
+            if g["kind"] not in ("coil", "magnet"):
+                continue
+            P = mesh.nodes[np.unique(mesh.tets[mesh.tet_body == int(b)][:, :4])]
+            if not _touches(mesh, s, P):
+                continue
+            if g["kind"] == "magnet":
+                br = np.asarray(g["Br"], float)
+                bn = abs(float(br @ n)) / max(np.linalg.norm(br), 1e-300)
+                if s["field"] == "normal" and bn < 1 - 1e-9 or s["field"] == "tangential" and bn > 1e-9:
+                    raise ValueError(f"Magnet {b} is cut by the symmetry plane {nm}: its magnetisation must be "
+                                     f"{'normal to' if s['field'] == 'normal' else 'along'} the plane for "
+                                     f"'{s['field']}' symmetry.")
+            else:
+                na = abs(float(np.asarray(g["coil"]["axis"], float) @ n))
+                want = "normal" if na > 0.999 else ("tangential" if na < 1e-3 else None)
+                if want != s["field"]:
+                    raise ValueError(f"Coil {b} is cut by the symmetry plane {nm}: " +
+                                     ("its axis must be along or across the plane." if want is None else
+                                      f"a coil {'across' if want == 'normal' else 'along'} its axis needs the field "
+                                      f"{'normal to' if want == 'normal' else 'along'} the plane."))
 
 
 # ------------------------------------------------------------------------------------------------- problem
@@ -184,7 +333,10 @@ def build_problem(st, mesh):
             fr["area_mm2"] = area
             reg["coil"] = fr
         regions[str(b)] = reg
-    return {"regions": regions, "B0": m["B0"], "order": int(m["order"]), "outer": OUTER_TAG}
+    _check_symmetry(mesh, regions, m["B0"])
+    sym = [{"point": s["point"].tolist(), "normal": s["normal"].tolist(), "field": s["field"], "tag": SYM_TAG + i}
+           for i, s in enumerate(sym_planes(mesh))]
+    return {"regions": regions, "B0": m["B0"], "order": int(m["order"]), "outer": OUTER_TAG, "symmetry": sym}
 
 
 def available():
@@ -210,7 +362,7 @@ def mesh_study(st, geometry, workdir, log=None):
     hb = {int(k): float(v["h"]) for k, v in m["bodies"].items() if float(v.get("h", 0) or 0) > 0}
     return m3mesh.run(geometry, os.path.join(workdir, "mesh"), h=float(m["h"]), h_body=hb,
                       air_factor=float(m["air_factor"]), circle=int(m["circle"]), grow=float(m["grow"]),
-                      far_div=float(m["far_div"]), log=log)
+                      far_div=float(m["far_div"]), log=log, symmetry=m["symmetry"])
 
 
 def run(name, st, mesh, workdir, log=None):
@@ -391,11 +543,23 @@ def locate(mesh, pts, prefer=None):
 
 
 def B_at(mesh, B_el, pts, prefer=None):
+    """B (T) at points (mm); points on the removed side of a symmetry plane are mirrored into the model and B
+    mirrored back: B(sigma x) = -sigma B(x) for 'normal' planes, +sigma B(x) for 'tangential' ones."""
+    pts = np.atleast_2d(np.asarray(pts, float)).copy()
+    flips = []
+    for s in sym_planes(mesh):
+        m_ = (pts[:, s["ax"]] - float(s["at"])) * s["keep"] < 0
+        pts[m_] = _mirror(pts[m_], s)
+        flips.append((s, m_))
     el, lam = locate(mesh, pts, prefer)
     out = np.full((len(el), 3), np.nan)
     ok = el >= 0
     if ok.any():
         out[ok] = np.einsum("kn,knc->kc", shape10(lam[ok]), B_el[el[ok]])
+    for s, m_ in reversed(flips):
+        out[m_, s["ax"]] *= -1.0                                  # sigma B
+        if s["field"] == "normal":
+            out[m_] *= -1.0
     return out
 
 
@@ -438,7 +602,9 @@ def energy(prob, mesh, B_el):
 def force(prob, mesh, B_el, body, shell=None):
     """Force (N) on a body: Maxwell stress T = (B B - |B|^2 I / 2) / mu0 in the air around it, in the volume
     ('eggshell') form F = -integral_air T . grad g dV with g = 1 on the body falling linearly to 0 at the distance
-    `shell` (default: 0.45 x the gap to the nearest other body, at most half the body's size)."""
+    `shell` (default: 0.45 x the gap to the nearest other body, at most half the body's size). Symmetry planes: a
+    body cut by one gets the whole body's force F + sigma F (the mirror half's force is the mirror image); the shell
+    of a body that does not reach a plane stays short of it (0.9 x the distance: its mirror image is another body)."""
     from scipy.spatial import cKDTree
     T4 = mesh.tets[:, :4]
     tb = mesh.tet_body
@@ -447,9 +613,14 @@ def force(prob, mesh, B_el, body, shell=None):
     others = np.unique(T4[(tb != int(body)) & (tb != AIR_TAG)])
     others = np.setdiff1d(others, on)
     size = float(np.ptp(P[on], axis=0).max())
+    sp = sym_planes(mesh)
+    touched = [s for s in sp if _touches(mesh, s, P[on])]
     if shell is None:
         gap = float(cKDTree(P[on]).query(P[others])[0].min()) if len(others) else np.inf
         shell = min(0.45 * gap, 0.5 * size)
+        for s in sp:
+            if s not in touched:
+                shell = min(shell, 0.9 * float(np.min(np.abs(P[on, s["ax"]] - float(s["at"])))))
     d, _ = cKDTree(P[on]).query(P)
     g = np.clip(1.0 - d / shell, 0.0, 1.0)
     g[on] = 1.0
@@ -476,6 +647,10 @@ def force(prob, mesh, B_el, body, shell=None):
     # against max(|F|, 1e-2 of it) - a body in a uniform field has F = 0 out of stresses of thousands of newtons
     S = float(np.einsum("e,q,eq->", vol, QW, np.linalg.norm(TS, axis=(2, 3)) * np.linalg.norm(grad, axis=1)[:, None])
               * 1e-6)
+    for s in touched:                                  # the mirror half: F + sigma F
+        F = 2.0 * F
+        F[s["ax"]] = 0.0
+        S *= 2.0
     return F, shell, S
 
 
@@ -504,7 +679,8 @@ def evaluate(st, prob, mesh, sol):
     out = {"solver": str(sol.get("solver", "")), "B_el": B.astype(np.float32)}
     H = H_of_B(prob, mesh, B)
     out["H_el"] = H.astype(np.float32)
-    out["energy"] = energy(prob, mesh, B)
+    out["energy"] = energy(prob, mesh, B) * 2.0 ** len(sym_planes(mesh))      # the whole model
+    out["symmetry"] = [{"axis": p["axis"], "at": float(p["at"]), "field": p["field"]} for p in sym_planes(mesh)]
     vol = tet_volumes(mesh)
     N = shape10(QP)
     names = dict(zip(mesh.bodies, mesh.body_names))

@@ -10,6 +10,12 @@ full circle. 10-node tetrahedra with straight mid-edge nodes (the geometry is li
 second-order). The CAD's own face numbers are kept (checked), so faces picked on the picking tessellation are the faces
 of the solve mesh.
 
+Symmetry planes (job "symmetry": [{"axis": "x"|"y"|"z", "at": mm, "keep": +1|-1, "field": ...}]): the model and the air
+sphere are cut by the plane (through the sphere's centre, which is moved onto it) and only the kept side is meshed -
+half the elements per plane. The cut faces are tagged SYM_TAG + i (plane i); which condition holds there is the
+solvers' business (mag3d.build_problem). Faces cut by a plane are new faces (the face numbers of the whole CAD are not
+kept then).
+
     python -m solverstudio.modules.mag3d.m3mesh job.json out.npz
 """
 from __future__ import annotations
@@ -23,6 +29,40 @@ import numpy as np
 
 AIR_TAG = 900000            # tet_body of the air region
 OUTER_TAG = 9000001         # face tag of the outer air sphere
+SYM_TAG = 9000002           # face tag of the first symmetry plane (the i-th: SYM_TAG + i)
+
+
+def _cut(gmsh, occ, sym, center, radius, vols, air):
+    """Cut the bodies and the air by the symmetry planes; returns ({body: [pieces]}, [air pieces])."""
+    pieces = {v: [v] for v in vols}
+    air = list(air)
+    for s in sym:
+        ax = "xyz".index(s["axis"])
+        at = float(s["at"])
+        keep = 1 if float(s.get("keep", 1)) >= 0 else -1
+        lo = np.asarray(center, float) - 2.0 * radius
+        size = np.full(3, 4.0 * radius)
+        lo[ax] = at - 4.0 * radius if keep > 0 else at           # the box covers the side that is removed
+        box = occ.addBox(*lo, *size)
+        owners = [(b, p) for b, ps in pieces.items() for p in ps] + [(None, a) for a in air]
+        _out, omap = occ.fragment([(3, p) for _b, p in owners], [(3, box)])
+        occ.synchronize()
+        removed = {t for d, t in omap[-1] if d == 3}
+        new_pieces, new_air = {v: [] for v in vols}, []
+        for i, (b, _p) in enumerate(owners):
+            kept = [t for d, t in omap[i] if d == 3 and t not in removed]
+            if b is None:
+                new_air += kept
+            else:
+                new_pieces[b] += kept
+        occ.remove([(3, t) for t in sorted(removed)], recursive=True)
+        occ.synchronize()
+        gone = [v for v, ps in new_pieces.items() if not ps]
+        if gone:
+            raise RuntimeError(f"Bodies {gone} lie entirely on the removed side of the symmetry plane "
+                               f"{s['axis']} = {at:g}.")
+        pieces, air = new_pieces, sorted(set(new_air))
+    return pieces, air
 
 
 def _child(job_path, out_path):
@@ -55,6 +95,12 @@ def _child(job_path, out_path):
     ref = {f: (float(occ.getMass(2, f)), np.array(occ.getCenterOfMass(2, f))) for f in cad_faces}
     bb = np.array(gmsh.model.getBoundingBox(-1, -1))
     center = 0.5 * (bb[:3] + bb[3:]) if job.get("center") is None else np.asarray(job["center"], float)
+    sym = [dict(s) for s in (job.get("symmetry") or [])]
+    for s in sym:                              # a symmetry plane goes through the sphere's centre
+        ax = "xyz".index(s["axis"])
+        if s.get("at") is None:
+            s["at"] = float(center[ax])
+        center[ax] = float(s["at"])
     lo, hi = bb[:3], bb[3:]
     rb = float(np.max(np.linalg.norm(np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1])
                                                  for z in (lo[2], hi[2])]) - center, axis=1)))
@@ -81,11 +127,33 @@ def _child(job_path, out_path):
             outer.append(f)
     if len(outer) != 1:
         raise RuntimeError("The outer air sphere could not be identified.")
+    pieces = {v: [v] for v in vols}
+    symf = {}
+    if sym:
+        pieces, air = _cut(gmsh, occ, sym, center, radius, vols, air)
+        kept = {p for ps in pieces.values() for p in ps} | set(air)
+        outer = []
+        for _d, f in gmsh.model.getEntities(2):
+            up, _ = gmsh.model.getAdjacencies(2, f)
+            up = [v for v in up if v in kept]
+            if len(up) != 1:
+                continue                                         # inner face (or a leftover of the cut)
+            b0 = np.array(gmsh.model.getBoundingBox(2, f))
+            on = [i for i, s in enumerate(sym) if abs(b0["xyz".index(s["axis"])] - float(s["at"])) < 1e-6 * radius
+                  and abs(b0[3 + "xyz".index(s["axis"])] - float(s["at"])) < 1e-6 * radius]
+            if on:
+                symf[f] = on[0]
+            elif up[0] in air:
+                outer.append(f)
+            else:
+                raise RuntimeError(f"Face {f} of a body is on the outside of the model after the symmetry cut.")
+        if not outer:
+            raise RuntimeError("The outer air sphere could not be identified after the symmetry cut.")
     # ---- sizes
     D = float(np.max(hi - lo))
     h0 = float(job.get("h", 0.0)) or D / 12.0
     hb = {int(k): float(v) for k, v in (job.get("h_body") or {}).items() if float(v) > 0}
-    region = {v: hb.get(v, h0) for v in vols}
+    region = {p: hb.get(v, h0) for v, ps in pieces.items() for p in ps}
     h_far = max(radius / float(job.get("far_div", 6.0)), max(region.values()))
     fids = []
     for v, h in region.items():
@@ -107,7 +175,7 @@ def _child(job_path, out_path):
         fr = gmsh.model.mesh.field.add("Restrict")
         gmsh.model.mesh.field.setNumber(fr, "InField", ft)
         gmsh.model.mesh.field.setNumbers(fr, "VolumesList", air)
-        gmsh.model.mesh.field.setNumbers(fr, "SurfacesList", [outer[0]])
+        gmsh.model.mesh.field.setNumbers(fr, "SurfacesList", sorted(outer))
         fids.append(fr)
     fm = gmsh.model.mesh.field.add("Min")
     gmsh.model.mesh.field.setNumbers(fm, "FieldsList", fids)
@@ -133,7 +201,7 @@ def _child(job_path, out_path):
     lut = np.zeros(int(ntags.max()) + 1, np.int64)
     lut[ntags] = np.arange(len(ntags))
     tets, tb = [], []
-    tags = [(v, v) for v in vols] + [(v, AIR_TAG) for v in air]
+    tags = [(p, v) for v in vols for p in pieces[v]] + [(v, AIR_TAG) for v in air]
     for v, tag in tags:
         et, _, en = gmsh.model.mesh.getElements(3, v)
         for t_, e_ in zip(et, en):
@@ -145,10 +213,15 @@ def _child(job_path, out_path):
     tris, tf, face_body = [], [], []
     allv_tag = dict(tags)
     for _d, f in gmsh.model.getEntities(2):
-        tag = OUTER_TAG if f == outer[0] else (f if f in ref else None)
-        if tag is None:
-            continue
         adj, _ = gmsh.model.getAdjacencies(2, f)
+        if f in outer:
+            tag = OUTER_TAG
+        elif f in symf:
+            tag = SYM_TAG + symf[f]
+        elif f in ref or (sym and any(v in allv_tag and allv_tag[v] != AIR_TAG for v in adj)):
+            tag = f                                    # a CAD face (with symmetry: any face of a body)
+        else:
+            continue
         et, _, en = gmsh.model.mesh.getElements(2, f)
         for t_, e_ in zip(et, en):
             if t_ == 9:
@@ -165,13 +238,13 @@ def _child(job_path, out_path):
                         tris=tris, tri_face=tf, face_body=np.array(sorted(set(face_body)), np.int64).reshape(-1, 2),
                         bodies=np.array(bodies, np.int64), body_names=np.array(bnames),
                         interfaces=np.zeros((0, 3), np.int64), center=np.asarray(center, float),
-                        radius=float(radius))
+                        radius=float(radius), symmetry=json.dumps(sym))
 
 
 def run(geometry, out_dir, h=0.0, h_body=None, air_factor=4.0, circle=24, grow=0.25, far_div=6.0, center=None,
-        log=None):
+        log=None, symmetry=None):
     """Mesh the study (child process, through core.runctl: Stop ends it). Returns core.mesher.MeshData plus .center /
-    .radius of the air sphere."""
+    .radius of the air sphere and .symmetry (the planes, their positions resolved; [] = the whole model)."""
     from ...core import runctl
     from ...core.mesher import MeshData
     os.makedirs(out_dir, exist_ok=True)
@@ -180,7 +253,8 @@ def run(geometry, out_dir, h=0.0, h_body=None, air_factor=4.0, circle=24, grow=0
     with open(job, "w", encoding="utf-8") as fh:
         json.dump({"geometry": geometry, "h": float(h), "h_body": {str(k): float(v) for k, v in (h_body or {}).items()},
                    "air_factor": float(air_factor), "circle": int(circle), "grow": float(grow),
-                   "far_div": float(far_div), "center": None if center is None else [float(c) for c in center]}, fh)
+                   "far_div": float(far_div), "center": None if center is None else [float(c) for c in center],
+                   "symmetry": list(symmetry or [])}, fh)
     if os.path.exists(out):
         os.remove(out)
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
@@ -196,6 +270,7 @@ def run(geometry, out_dir, h=0.0, h_body=None, air_factor=4.0, circle=24, grow=0
     m = MeshData(out)
     with np.load(out) as z:
         m.center, m.radius = np.asarray(z["center"], float), float(z["radius"])
+        m.symmetry = json.loads(str(z["symmetry"])) if "symmetry" in z.files else []
     return m
 
 
