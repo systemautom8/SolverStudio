@@ -88,7 +88,8 @@ PARAMS = [("board_L", "Board length (x)", 100.0, "mm"), ("board_W", "Board width
           ("tim_t", "Interface pad thickness", 100.0, "µm"), ("tim_k", "Interface pad conductivity", 5.2, "W/(m·K)"),
           ("mesh_h", "Largest cell size along the board", 2.0, "mm"),
           ("mesh_hz", "Largest cell size across the board (height)", 1.0, "mm"),
-          ("board_cells", "Cells through the board's thickness (orthotropic board)", 2, ""),
+          ("board_cells", "Cells through the board's thickness (orthotropic board; the conjugate option uses at "
+                          "least 8)", 2, ""),
           ("comp_cells", "Least cells across a component", 4, "")]
 
 DOMAIN = {

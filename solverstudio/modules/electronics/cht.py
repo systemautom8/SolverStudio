@@ -124,9 +124,13 @@ SOLID_SCHEMES = _dict({"ddtSchemes": {"default": "steadyState"}, "gradSchemes": 
 
 
 def fluid_solution(tol, relax_u=0.3, relax_h=0.5, relax_p=0.7):
+    # p_rgh maxIter: near the steady state GAMG stalls at the round-off floor of the absolute pressure (~1e5 Pa
+    # carrying sub-pascal buoyancy differences, final residual ~4e-8) and would spend its default 1000 iterations on
+    # every step without changing the answer - E8 2026-12-14: 2134 of 4000 steps, 97 % of a 54 min run
     return _dict({"solvers": {'"(rho|rhoFinal)"': {"solver": "PCG", "preconditioner": "DIC", "tolerance": "1e-9",
                                                     "relTol": "0"},
-                              "p_rgh": {"solver": "GAMG", "smoother": "DIC", "tolerance": "1e-10", "relTol": "0.01"},
+                              "p_rgh": {"solver": "GAMG", "smoother": "DIC", "tolerance": "1e-10", "relTol": "0.01",
+                                        "maxIter": "50"},
                               '"(U|h)"': {"solver": "PBiCGStab", "preconditioner": "DILU", "tolerance": "1e-10",
                                           "relTol": "0.05"}},
                   "SIMPLE": {"momentumPredictor": "yes", "nNonOrthogonalCorrectors": "0", "pRefCell": "0",
@@ -529,15 +533,26 @@ def air_box(p):
     return Box(AIR_BODY, (lo[0] - m, lo[1] - m, lo[2] - m), (hi[0] + m, hi[1] + m, hi[2] + up), "air"), (lo, hi)
 
 
+CONJ_Z_CELLS = 8     # least cells through the board and through every package in the conjugate grid
+
+
 def study_grid(p):
+    """The conjugate grid: the air box and the parts. At least CONJ_Z_CELLS cells through the board and through every
+    package: OpenFOAM keeps one temperature per cell, Elmer one per node, and with a few cells through the thin,
+    strongly anisotropic board (k 20.9 in plane / 0.44 through) the two spread a package's heat into the board
+    differently. Measured 2026-12-14 on the E8 solids (1 W 10 x 10 x 1.5 mm package on a 40 x 30 mm board, a film
+    coefficient on every face; cell-centred finite volumes vs trilinear finite elements on the same grid): 2 cells
+    through the board and the package - the package's junction / case rises 6.0 / 7.5 % apart (E8 itself: OpenFOAM vs
+    Elmer 7.1 / 8.7 %); 2 through the board, 8 through the package 4.9 / 6.2 %; 8 and 2 2.0 / 2.8 %; 8 and 8
+    0.9 / 1.6 %, both converging to the same answer (research_electronics_thermal.md section 15)."""
     from . import model as M
     ab, (lo, hi) = air_box(p)
     bx = [ab] + [b for b, _, _ in M.boxes(p)]
     hxy, hz = float(p["mesh_h"]), float(p["mesh_hz"])
-    nmin = {M.BOARD: (1, 1, max(int(p["board_cells"]), 1))}
+    nmin = {M.BOARD: (1, 1, max(int(p["board_cells"]), CONJ_Z_CELLS))}
     nc = max(int(p["comp_cells"]), 1)
     for i in range(len(p["comps"])):
-        nmin[M.COMP + i] = (nc, nc, 2)
+        nmin[M.COMP + i] = (nc, nc, CONJ_Z_CELLS)
     nmin[M.SINK] = (nc, 1, 1)
     return Grid(bx, h=(hxy, hxy, hz), nmin=nmin, near=(lo, hi), h_far=(4 * hxy, 4 * hxy, 4 * hz))
 

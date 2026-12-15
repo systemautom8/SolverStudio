@@ -24,7 +24,9 @@ the same grid, each its own assembly and solve). Sources: docs/research_electron
      steps - only a converged Elmer solution is scored: change of velocity and temperature per step < 1e-8), 2 % band
   E8 a 40 x 30 mm board with a 1 W package in a closed box of air (walls at 25 degC), the air solved: OpenFOAM and
      Elmer agree on the package, case, board and highest temperature rises (5 %); OpenFOAM's heat into the air = 1 W
-     (Elmer stops with an error, scored FAIL, when its pseudo time steps do not converge)
+     (Elmer stops with an error, scored FAIL, when its pseudo time steps do not converge). The conjugate grid has at
+     least 8 cells through the board and the package (cht.CONJ_Z_CELLS; with 2 the two codes' discretisations sat
+     7 - 9 % apart on the package, research section 15)
      (E7, E8 are heavy - run them alone: python tests/bench_electronics_thermal.py E7 E8)
 
     python tests/bench_electronics_thermal.py [E1 E2 ...]

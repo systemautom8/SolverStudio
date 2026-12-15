@@ -747,6 +747,61 @@ directionalSolidThermo", bench E8 2026-12-14).
 
 ---
 
+## 15. Conjugate grid: cells through the board and the packages (own measurement, 2026-12-14)
+
+No outside source: a numerical study of the app's own two discretisations, kept here because it sets
+`cht.CONJ_Z_CELLS`.
+
+**What failed:** bench E8 (1 W block package 10 x 10 x 1.5 mm, k 0.9, on a 40 x 30 x 1.6 mm board with the default
+stack, k 20.9 in plane / 0.44 through, in a closed box of air) on the old conjugate grid (2 cells through the board,
+2 through the package, 15,500 cells). Both solvers converged: OpenFOAM's temperatures moved < 1e-6 K over its last
+1000 iterations, and Elmer's largest change per pseudo time step was 9e-12. Rises over the air:
+OpenFOAM vs Elmer junction 80.35 / 75.02 K (+7.1 %), case 78.83 / 72.52 K (+8.7 %), board under it
+62.59 / 62.23 K (+0.6 %). OpenFOAM's heat into the air was 1.0000 W.
+
+**Why:** OpenFOAM keeps one temperature per cell, so the package's heat crosses half a board cell (0.4 mm at
+0.44 W/(m K)) before it can spread in the plane. Elmer keeps one temperature per node, so the board's in-plane
+conduction acts on the interface nodes themselves. With few cells through a thin, strongly anisotropic board, the
+two spread the heat differently.
+
+**Measured** (scratch script e8_fvfe.py, not shipped):
+- Model: the E8 solids alone, with a film coefficient of 6 W/(m^2 K) on every exposed face.
+- Discretisations: cell-centred finite volumes with harmonic-mean faces (OpenFOAM's family) vs the app's
+  scikit-fem trilinear hexahedra (Elmer's family), on the same grid.
+- Each row gives the FV minus FE difference in the rise at the junction / case / board, at a 2 mm in-plane cell.
+
+| cells through board / package | junction | case | board |
+|---|---|---|---|
+| 2 / 2 (old grid) | +6.0 % | +7.5 % | -0.1 % |
+| 2 / 8 | +4.9 % | +6.2 % | -0.1 % |
+| 8 / 2 | +2.0 % | +2.8 % | +0.8 % |
+| 4 / 4 | +2.0 % | +3.0 % | +0.4 % |
+| 6 / 6 | +1.2 % | +2.0 % | +0.7 % |
+| **8 / 8 (new minimum)** | **+0.9 %** | **+1.6 %** | **+0.8 %** |
+| 16 / 16 | +0.7 % | +1.2 % | +1.0 % |
+| 8 / 8, 1 mm in plane | +0.6 % | +1.0 % | +0.2 % |
+
+- Both families converge to the same answer.
+- The FE result moves less: at 2 / 2 its junction rise is 2 % low, against about 4 % high for FV.
+- The board's resolution through its thickness matters most.
+- At 2 / 2 the surrogate shows the same gap pattern as E8 itself.
+
+**What the app takes:**
+- `cht.study_grid` puts at least `CONJ_Z_CELLS` = 8 cells through the board and through every package.
+- The E8 grid becomes 24,800 cells.
+- The default 100 x 80 mm board with its finned heat sink goes from 224,250 to 291,525 cells.
+- The air box keeps its cells: the grid is rectilinear, so the added planes also run through the air.
+
+**OpenFOAM pressure solver:**
+- In the same E8 run, GAMG for p_rgh stopped at its iteration limit, `No Iterations 1000`, on 2134 of 4000 steps.
+- Those steps sat at a final residual of about 4e-8 against a tolerance of 1e-10.
+- The cause is round-off: the absolute pressure is about 1e5 Pa and carries sub-pascal buoyancy differences.
+- Those steps took 97 % of the 54-minute run.
+- `cht.fluid_solution` now sets `maxIter 50` for p_rgh. The converged answer does not change, because those
+  iterations reduced nothing.
+
+---
+
 ## What was not found
 
 | Item | Missing piece | What was tried |
@@ -785,3 +840,5 @@ directionalSolidThermo", bench E8 2026-12-14).
 * Section 11: defaults 6063-T5 201 W/(m K) (NIST fit at 295 K, evaluated by the app), mold compound 0.9 W/(m K)
   (TI SPRA953D model input), pad 5.2 W/(m K) (Infineon TIM2.0).
 * Sections 13, 14: the OpenFOAM and Elmer keywords of modules/electronics/cht.py.
+* Section 15 (own measurement, 2026-12-14): `cht.CONJ_Z_CELLS` = 8 (least cells through the board and every package
+  in the conjugate grid) and p_rgh `maxIter 50`.

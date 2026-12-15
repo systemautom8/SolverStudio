@@ -279,7 +279,8 @@ CASES = [
      "series), two-resistor package network, correlation loop, the study's verdict - scikit-fem, CalculiX, Elmer "
      "(E1-E6)", "tests/bench_electronics_thermal.py", ["E1", "E2", "E3", "E4", "E5", "E6"], ROOT, 3600),
     ("Electronic thermals, conjugate air: de Vahl Davis square cavity Ra 1e3-1e6 on OpenFOAM chtMultiRegionSimpleFoam "
-     "and Elmer, and a board in air (E7-E8)", "tests/bench_electronics_thermal.py", ["E7", "E8"], ROOT, 7200),
+     "and Elmer, and a board in air (E7-E8)", "tests/bench_electronics_thermal.py", ["E7", "E8"], ROOT, 18000),
+    # (2026-12-14: E7 + E8 took 12,414 s on a busy PC - Elmer's pseudo time steps at Ra 1e5 / 1e6 most of it)
     ("GUI: Electronics cooling (board, components, heat sink, cooling, mesh panels; refusals; runs VERIFIED)",
      "tests/gui_smoke_electronics.py", [], ROOT, 3600),
     ("Illumination with polarisation: s and p followed through glass (Stokes / Mueller) on the own tracer and the "

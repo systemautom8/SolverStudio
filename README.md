@@ -1683,10 +1683,19 @@ moves the exact values with them):
   VERIFIED, solvers 1e-7 apart, energy balance and the two-resistor identity P = (Tj - Tc)/Rjc + (Tj - Tb)/Rjb at
   every solver's answer.
 * E7 (conjugate) de Vahl Davis square cavity, Ra 1e3 - 1e6, mean Nusselt number 1.118 / 2.243 / 4.519 / 8.800, 2 %
-  band, OpenFOAM and Elmer. Checked by hand at Ra 1e4 on a 40 x 40 grid: OpenFOAM 2.2456, Elmer 2.2433. **The full
-  sweep and E8 (a board in a box of air, OpenFOAM vs Elmer) were not run yet**: both are heavy and the shared
-  heavy-run lock was held for 3+ hours by the main test campaign with < 2 GB free. Run them alone:
-  `python tests/bench_electronics_thermal.py E7 E8` (separate run_all row).
+  band, OpenFOAM and Elmer (64 x 64 cells; Elmer's steady state by pseudo time steps, scored only when the change per
+  step is < 1e-8). Run of 2026-12-14: **VERIFIED at all four Ra**. OpenFOAM is -0.18 / +0.02 / +0.07 / +0.54 % off
+  de Vahl Davis and Elmer -0.04 / +0.07 / +0.02 / +0.19 %; the two codes are 0.05 - 0.35 % apart.
+* E8 (conjugate) a 1 W package on a 40 x 30 mm board in a closed box of air, OpenFOAM vs Elmer, 5 % band. Run of
+  2026-12-14 on the first conjugate grid: both converged and agreed on the board (+0.6 %), but were 7.1 / 8.7 % apart
+  on the junction / case.
+  - **Cause:** the grid had 2 cells through the board and the package. OpenFOAM keeps a temperature per cell and Elmer
+    one per node, so on that grid they spread the package's heat into the thin anisotropic board differently. A
+    finite-volume vs finite-element solve of the same solids showed the same 6 - 8 % gap.
+  - **Fix:** the conjugate grid now has at least 8 cells through the board and every package (`cht.CONJ_Z_CELLS`,
+    research section 15). That cuts the gap to about 1 %.
+  - **Re-run** of E8 on the new grid: queued.
+  - Run E7 and E8 alone: `python tests/bench_electronics_thermal.py E7 E8` (a separate run_all row).
 `tests/gui_smoke_electronics.py` G1-G11 ALL PASS: every panel opened, changed and applied (layer table, component
 editor, heat sink, cooling with only the applicable values shown, mesh), refusals (component off the board, heat sink
 hitting another component, conjugate with a two-resistor package), default and changed studies run VERIFIED on three
