@@ -67,7 +67,7 @@ Every result is cross-checked by independent solvers: the banner says VERIFIED o
 | Structural | Adaptive meshing, mesh convergence check | | Done | |
 | Electromagnetics | Electric conduction, piezo, EM cavity, full-wave on CAD (S-parameters) | scikit-fem, FEniCSx, Elmer | Done | full-wave (C7) merged; open-region re-runs queued (chain s19) |
 | Acoustics | Acoustic modes / harmonic, coupled to structure | scikit-fem, FEniCSx | Done | vibro-acoustics (C9) merged |
-| Coupled | Flow -> structure, two-way FSI | OpenFOAM + structural solvers | Done | flutter (B14) open |
+| Coupled | Flow -> structure, two-way FSI; flutter (2-D transient FSI) | OpenFOAM + structural solvers; FEniCSx + Elmer (flutter) | Done | Done (flutter B14 merged 2026-12-14: Turek-Hron FSI1 / FSI2 VERIFIED on FEniCSx + Elmer; long runs queued) |
 | Coupled | Two-way multiphysics (properties that depend on temperature: rho(T), E(T), alpha(T)) | scikit-fem, Elmer | Done | C4 |
 | Manufacturing | Casting, welding (moving heat source, residual stress), additive (layer by layer), sheet bending springback | scikit-fem, FEniCSx, CalculiX | Done | C5: casting vs a measured time -29 % (sand heat capacity not published) |
 | Electronics | Board cooling: PCB layers, components, heat sinks; conduction or the surrounding air solved (conjugate) | scikit-fem, CalculiX, Elmer; OpenFOAM + Elmer (air) | Done | C8; conjugate re-run queued |
