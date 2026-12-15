@@ -239,7 +239,7 @@ Precedents for exactly this discretisation:
 
 ### 5.2 Elmer 26.1 (CSC, native Windows build): partitioned, Elmer's own solvers and coupling loop
 FlowSolve (Navier-Stokes in ALE form, stabilised equal-order P2 elements, BDF2), ElasticSolve (finite elasticity,
-Bossak with alpha 0 = Newmark's average acceleration), MeshSolve (linear-elastic mesh motion, a fictional stiffness
+Bossak with Elmer's default alpha -0.05; see 9.4 for why not alpha 0), MeshSolve (linear-elastic mesh motion, a fictional stiffness
 higher near the flap: 100 within one flap thickness of it, 10 within three, 1 beyond - zones of the fluid mesh, each
 its own body) iterated inside every time step by Elmer's coupled-system loop. How the flap is loaded and what is
 relaxed (measured 2026-12-14, FSI1, mesh level 1):
@@ -288,6 +288,24 @@ ElmerSolver Manual (https://www.nic.funet.fi/pub/sci/physics/elmer/doc/ElmerSolv
   > order equations as equivalent systems of first order equations." ; "Bossak Alpha  Real [-0.05]"
 Elmer's own FSI tests use these keywords together (https://github.com/ElmerCSC/elmerfem, fem/tests/fsi_box/box.sif):
 > `Fsi BC = Logical True` / `Mesh Update 1 = Equals Displacement 1` / `Velocity 1 = Equals Mesh Velocity 1`
+
+**MeshSolve's second-order mesh velocity is two thirds of the true one** (found 2026-12-14, the cause of the FSI2
+error in 9.4). Elmer source, https://github.com/ElmerCSC/elmerfem/blob/devel/fem/src/modules/MeshSolve.F90 (devel
+branch, read 2026-12-14), "Compute Mesh Velocity Order" 2:
+> `MeshVelocity(l-m) = ( &`
+> `     MeshUpdate(j-m) - (4.0d0/3.0d0)*Solver % Variable % PrevValues(j-m,1) &`
+> `     + (1.0d0/3.0d0)*Solver % Variable % PrevValues(j-m,2) ) / dt`
+that is (x(n+1) - 4/3 x(n) + 1/3 x(n-1)) / dt, while the BDF2 derivative is (3 x(n+1) - 4 x(n) + x(n-1)) / (2 dt) =
+3/2 of it (for x = c t the formula gives 2/3 c); order 3 likewise gives 6/11 of BDF3. Measured in the stopped FSI2
+run: the fluid velocity at A (Velocity = Equals Mesh Velocity) over the BDF2 derivative of A's displacement, median
+over t = 5 - 7.5 s: 0.6667 (x) and 0.6668 (y) - the flap pushed the fluid at 2/3 of its own speed, and FlowSolve's
+ALE convection used the same 2/3 mesh velocity. Steady runs (no mesh velocity), the rigid flap (CFD3) and the flap
+alone (CSM3) never see it, which is why each of them verified. The fix uses Elmer's own keyword "Timestep Scale"
+(https://github.com/ElmerCSC/elmerfem/blob/devel/fem/src/MainUtils.F90:
+`DTScal = ListGetConstReal( Params, 'Timestep Scale', Found )` ... `Solver % dt = DtScal * dt`; listed in Elmer's
+SOLVER.KEYWORDS as `Solver:Real: 'Timestep Scale'`): MeshSolve gets 2/3 dt (dt appears in MeshSolve only in the
+mesh-velocity formula), so the formula returns the BDF2 derivative - measured on a 0.3 s run: mesh velocity / BDF2
+derivative 1.0000 in both directions.
 
 ### 5.3 Independence
 Different programs (DOLFINx forms compiled by FFCx vs Elmer's Fortran solvers), different fluid discretisations
@@ -359,7 +377,7 @@ diagonals: 17 s -> 1.3 s a factorisation).
 | CFD1 | 1 | steady | drag 14.2881 (-0.03 %), lift 1.12343 (+0.39 %) | 7 s |
 | FSI1 | 1 (harmonic mesh motion) | steady | ux 2.2617e-5 (-0.39 %), uy 8.2636e-4 (+0.67 %), drag 14.28923 (-0.04 %), lift 0.76759 (+0.50 %) | 11 s |
 | FSI2 | 1: 45,942 unknowns (biharmonic) | 0.01 s, 15 s | uy amplitude 8.3265e-2 (+2.04 %), frequency 1.9231 Hz (-0.36 %), ux mean -1.5487e-2 (+4.29 %), ux amplitude 1.3425e-2 (+5.71 %), drag mean 218.08 (+1.40 %), drag amplitude 76.83 (-1.06 %), lift amplitude 233.36 (-1.87 %); not scored: uy mean 1.295e-3 (published 1.30e-3), lift mean 1.40 (0.61), drag frequency 3.853 Hz (3.86) | 36 min |
-
+| FSI2 | 1 | 0.02 s | Newton diverged at t = 9.4 s, as the oscillation neared its full amplitude (the flap's tip moves ~2 cm a step): the time-shifted Crank-Nicolson scheme needs dt <= 0.01 for FSI2, as Wick's step-fsi.cc states for its own (section 5.1) | 11 min |
 | CSM1 | 2: 7,981 (flap 980) | steady | ux -7.17394e-3 (-0.19 %), uy -6.60304e-2 (-0.11 %) | (bench) |
 | CFD1 | 2 | steady | drag 14.2907 (-0.02 %), lift 1.12182 (+0.25 %) | (bench) |
 | FSI1 | 2 (harmonic) | steady | ux 2.26461e-5 (-0.26 %), uy 8.26036e-4 (+0.63 %), drag 14.2918 (-0.02 %), lift 0.765696 (+0.26 %) | (bench) |
@@ -377,30 +395,55 @@ diagonals: 17 s -> 1.3 s a factorisation).
 | FSI1 | 2 | steady | ux 2.26867e-5 (-0.08 %), uy 8.28050e-4 (+0.87 %), drag 14.2968 (+0.02 %), lift 0.765571 (+0.24 %) | (bench, both solvers 303 s) |
 | CSM3 | 1 | 0.005 s, 10 s | uy mean -6.35085e-2 (-0.15 %), uy amplitude 6.50352e-2 (-0.19 %), ux mean / amplitude -1.42633e-2 / 1.42633e-2 (-0.29 %), frequency 1.0951 Hz (-0.40 %) | ~2 min |
 | CFD3 | 1 | 0.005 s, 8 s | drag mean 440.92 (+0.34 %), drag amplitude 6.511 (+15.9 %), lift amplitude 429.45 (-1.91 %), frequency 4.4030 Hz (+0.17 %) | 17 min |
-| FSI2 | 1 (FSI BC, flow relaxed 0.5, coupled tolerance 1e-5) | 0.01 s | the flap's oscillation grew faster than FEniCSx's (uy +-2.7e-3 at t = 4 s, +-2.6e-2 at 5 s) and settled near +-0.118 m at t = 6.5 - 7.5 s - 45 % above the published 8.16e-2; run stopped at t = 7.56 s (2 s a step, ~4 coupled iterations a step) | 31 min to 7.56 s |
+| FSI2, first run | 1 (FSI BC, flow relaxed 0.5, coupled tolerance 1e-5) | 0.01 s | mesh velocity 2/3 of the true one (9.4): on the record to t = 7.67 s uy amplitude 0.1173 (+43.8 %), frequency 2.078 Hz (+7.7 %), drag mean 317 (+47 %), lift amplitude 601 (+153 %); stopped | 31 min to 7.6 s |
+| FSI2, second run | 1, mesh velocity fixed, Bossak alpha 0 | 0.01 s | to t = 12 s within every tolerance (uy amplitude -1.66 %, frequency -0.10 %, drag mean -1.86 %, lift amplitude -3.98 %); a step-to-step zigzag then grew and the coupled loop diverged at t = 13.28 s (9.4) | 70 min to 13.3 s |
+| FSI2 | 1, mesh velocity fixed, Bossak alpha -0.05 | 0.01 s, 15 s | uy amplitude 8.0330e-2 (-1.56 %), frequency 1.9276 Hz (-0.12 %), ux mean -1.4837e-2 (-0.09 %), ux amplitude 1.2546e-2 (-1.21 %), drag mean 208.31 (-3.14 %), drag amplitude 69.20 (-10.89 %), lift amplitude 229.05 (-3.68 %); not scored: uy mean 1.305e-3 (published 1.30e-3), lift mean 1.25 (0.61), drag frequency 3.862 Hz (3.86); 8,572 coupled iterations (5.7 a step, at most 12), mesh velocity / flap velocity 1.0000 | 65 min |
 
 ### 9.3 The two solvers against each other
-FSI1 level 2: largest difference / tolerance 0.08 (VERIFIED); CSM1 identical; CFD1 0.05; CSM3 0.44; CFD3 0.51
-(VERIFIED). FSI1 at level 1:
+**FSI2 (level 1, dt 0.01; FEniCSx's run and Elmer's final run, the same mesh and step), each output's difference
+over its tolerance: uy amplitude 0.72, frequency 0.08, ux mean 0.44, ux amplitude 0.69, drag mean 0.91, drag
+amplitude 0.66, lift amplitude 0.18 - they agree on every scored output and each matches every published value:
+VERIFIED** (flutter.compare: "FEniCSx and Elmer agree on every scored output; FEniCSx, Elmer also match the published
+FSI2 values"). FSI1 level 2: largest difference / tolerance 0.08 (VERIFIED); CSM1 identical; CFD1 0.05; CSM3 0.44;
+CFD3 0.51 (VERIFIED). FSI1 at level 1:
 ux 2.2617e-5 / 2.2708e-5 (0.40 % apart), uy 8.2636e-4 / 8.2003e-4 (0.77 %), drag 14.2892 / 14.2982 (0.06 %), lift
 0.76759 / 0.76644 (0.15 %): within the tolerances of section 4 - VERIFIED.
 
-### 9.4 Elmer and FSI2: what is known
-Each half of Elmer's model is right on its own over time - the flap swinging under gravity (CSM3, within 0.4 % of
-every published value) and the flow around the rigid flap shedding vortices (CFD3, lift amplitude -1.9 %, frequency
-+0.17 %) - and the steady coupled case is right (FSI1, within 0.9 % at level 2). Coupled over time it is not: the
-flap's oscillation grows faster than in FEniCSx and settles near +-0.118 m, 45 % above the published amplitude. So
-the error is in the partitioned coupling over time. Its two inexact pieces: the fluid's wall velocity is the mesh
-velocity (MeshSolve's BDF2 difference of the mesh displacement), not the flap's own Newmark velocity, and the flap is
-loaded by "FSI BC" (the traction from the flow element's nodal values: in FSI1 it gave uy +1.3 % where the consistent
-nodal loads gave -0.1 %). Both are small per step, but a flutter limit cycle is a balance of a small net aerodynamic
-work against a large reactive (added-mass) exchange per cycle, so small inconsistencies in that exchange move the
-amplitude a lot. Elmer's keywords offer no way to impose the flap's Newmark velocity on the fluid ("Calculate Velocity"
-is also a first-order difference, ElmerSolver Manual: "Calculate the simple first order time differential"), and the
-consistent nodal loads cannot be under-relaxed (they are computed inside FlowSolve before the coupled loop relaxes
-anything), while an unrelaxed loop diverges for FSI2's heavy added mass. What remains to try - each a long run: a
-smaller time step (both inconsistencies shrink with dt^2), and the "Steady State Aitken Relaxation" of the flow
-(ComputeChange, SolverBasics.F90 - present in the devel source, undocumented in the manuals) for fewer coupled
-iterations. Until one of them brings Elmer within the tolerances, FSI2 is verified by FEniCSx alone against the
-published values (the owner's rule: one solver matching every scored published value), and the study shows the two
-solvers' disagreement.
+### 9.4 Elmer and FSI2: the error found and fixed
+First run (2026-12-14 afternoon, before the fix): each half of Elmer's model was right on its own over time - the
+flap swinging under gravity (CSM3, within 0.4 % of every published value) and the flow around the rigid flap shedding
+vortices (CFD3, lift amplitude -1.9 %, frequency +0.17 %) - and the steady coupled case was right (FSI1, within 0.9 %
+at level 2). Coupled over time it was not: from the same start (uy +-2.7e-4 / +-3.0e-4 m at t = 2 - 2.5 s) the
+flap's oscillation grew at 1.6 per second against FEniCSx's 1.0 per second and settled near +-0.117 m (evaluated
+on the record to t = 7.67 s: uy amplitude +43.8 %, frequency 2.078 Hz +7.7 %, drag mean +47 %, lift amplitude
++153 %). Partitioned-coupling inconsistencies (wall velocity vs the flap's Newmark velocity, FSI BC traction) were the
+first suspects; the cause was simpler: MeshSolve's order-2 mesh velocity is 2/3 of the true one (section 5.2, the
+formula quoted) - the flap pushed the fluid at 2/3 of its own speed (measured ratio 0.6667), and the fluid's ALE
+convection used the same 2/3. Steady runs have no mesh velocity, CFD3 no moving mesh and CSM3 no fluid, which is why
+all of them verified. With MeshSolve given 2/3 dt ("Timestep Scale", the ratio measured 1.0000) the growth follows
+FEniCSx's: half-range of uy over t = 3 - 3.5 / 3.5 - 4 / 4 - 4.5 / 4.5 - 5 s 4.80e-4 / 8.07e-4 / 1.367e-3 /
+2.258e-3 m against FEniCSx's 4.89e-4 / 8.22e-4 / 1.394e-3 / 2.290e-3 (the first run: 9.6e-4 / 2.1e-3 / 4.9e-3 /
+1.1e-2).
+flutter_elmer.py checks the ratio on every run over time (after 30 steps and at the end; more than 2 % off stops the
+run with a message): a later Elmer whose MeshSolve returns the true velocity would otherwise be scaled to 1.5.
+
+Second run (with the fix, Bossak alpha 0 as before): the flap settled at the published amplitude - the record up to
+t = 12 s evaluated over its last full period: uy amplitude 8.0248e-2 (-1.66 %), frequency 1.9281 Hz (-0.10 %), ux mean
+-1.4765e-2 (-0.57 %), ux amplitude 1.2576e-2 (-0.98 %), drag mean 211.06 (-1.86 %), drag amplitude 73.71 (-5.07 %),
+lift amplitude 228.33 (-3.98 %): every one within its tolerance, and within FEniCSx's by 0.09 - 0.74 of the
+tolerance. But at t = 13.11 s the wall velocity at A jumped in one step (0.74 -> 1.62 m/s), began to alternate from
+step to step and the coupled loop diverged at t = 13.28 s (ElementMetric: degenerate elements). Its step-to-step
+zigzag, v(n) - (v(n-1) + v(n+1))/2 at A, had grown with the flutter all along (1e-5 m/s at t = 1 s, 4e-4 at t = 4 s,
+1.5e-2 at t = 8 - 11 s, 8e-2 at t = 12 s): Newmark's average-acceleration rule (Bossak alpha 0) does not damp
+step-to-step oscillations at all, so the coupling kept feeding one until it broke loose. Elmer's default alpha -0.05
+damps them (spectral radius of the scheme 0.95 at omega dt = pi, 0.91 as omega dt -> infinity) while the flutter mode
+(omega dt = 0.12) gets a damping ratio of 1.2e-5 and CSM3's swing (omega dt = 0.035) 2.8e-7 (amplification matrix of
+the Bossak scheme, gamma = 1/2 - alpha, beta = (1 - alpha)^2 / 4, computed 2026-12-14) - so the runs over time now
+use -0.05.
+
+Third run (fix + alpha -0.05): the zigzag (4th difference / 16 of the wall velocity at A, largest per second) was
+half the second run's while the flutter grew (t = 5 - 7 s: 7.3e-5 / 2.1e-4 / 6.1e-4 against 1.4e-4 / 6.6e-4 /
+1.1e-3 m/s), about the same once it had settled (5e-4 at t = 8 - 11 s), and stayed there where the second run's grew
+(t = 11 - 15 s: 5.1e-4 / 5.0e-4 / 5.0e-4 / 5.3e-4 against 3.0e-3 / 4.1e-2 / blow-up); the flutter itself was unchanged
+(uy half-range over t = 6 - 7 s 1.460e-2 in both runs). The run reached t = 15 s: every scored output within its tolerance
+(9.2), within FEniCSx's by 0.08 - 0.91 of the tolerance (9.3).
