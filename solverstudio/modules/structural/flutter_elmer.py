@@ -4,7 +4,10 @@ Elmer's own solvers (CSC, ElmerSolver 26.1 native Windows build) - written as an
 * FlowSolve: incompressible Navier-Stokes, stabilised equal-order elements, ALE (the convection uses the velocity
   relative to the mesh velocity, Elmer Models Manual 2.2.3); BDF2 in time; "Calculate Loads" gives the nodal forces.
 * ElasticSolve: finite elasticity, Elmer's default law Sigma = lambda/2 tr(C - I) I + mu (C - I) (St. Venant-
-  Kirchhoff, Models Manual (7.2)), plane strain; Bossak in time; loaded by the flow - over time with "FSI BC = True"
+  Kirchhoff, Models Manual (7.2)), plane strain; Bossak in time with Elmer's default alpha -0.05 (alpha 0, Newmark's
+  average acceleration, keeps a step-to-step zigzag of the flap undamped: in FSI2 it grew with the flutter and blew
+  the run up at t = 13.1 s; -0.05 damps it by ~5-10 % a step and the 1.9 Hz flutter mode by 1e-5 of critical, CSM3's
+  1.1 Hz swing by 3e-7); loaded by the flow - over time with "FSI BC = True"
   (the flow solution's stress on the deformed surface), in a steady run with the flow's consistent nodal loads
   ("Displacement i Load = Opposes Flow Solution Loads i", Elmer's fsi_beam_nodalforce test).
 * MeshSolve: the fluid mesh follows the flap (Mesh Update = Equals Displacement on the interface), linear-elastic
@@ -305,6 +308,41 @@ def read_scalars(path):
     return names, np.asarray(rows, float)
 
 
+MV_TOL = 0.02     # the mesh velocity at A must be the BDF2 derivative of A's displacement within 2 %
+
+
+def mesh_velocity_ratio(workdir, node, dt, first=3):
+    """Median over the recorded steps of (Elmer's mesh velocity at the node) / (BDF2 derivative of the node's
+    displacement), in the direction the node moves most; None while there is too little motion to tell. Guards the
+    2/3 correction of MeshSolve's formula (module docstring): a later Elmer with the formula fixed would show 1.5."""
+    try:
+        names, D = read_scalars(os.path.join(workdir, "out", "points.dat"))
+    except (OSError, ValueError):
+        return None
+    D = np.atleast_2d(D)
+    if len(D) < first + 3:
+        return None
+    col = {nm.lower(): i for i, nm in enumerate(names)}
+
+    def c(word):
+        key = next((k for k in col if k.endswith(f"{word} at node {node}")), None)
+        return None if key is None else D[:, col[key]]
+    best = None
+    for comp in (1, 2):
+        u, mv = c(f"displacement {comp}"), c(f"mesh velocity {comp}")
+        if u is None or mv is None:
+            return None
+        u, mv = u[first - 1:], mv[first - 1:]
+        bdf2 = (3 * u[2:] - 4 * u[1:-1] + u[:-2]) / (2 * dt)
+        if best is None or np.abs(bdf2).max() > np.abs(best[0]).max():
+            best = (bdf2, mv[2:])
+    bdf2, mv = best
+    s = np.abs(bdf2) > 1e-3 * np.abs(bdf2).max()
+    if s.sum() < 5 or np.abs(bdf2).max() <= 0:
+        return None
+    return float(np.median(mv[s] / bdf2[s]))
+
+
 def run(p, mesh_path, workdir, log=None, frames=60, f_guess=None, relax=None, flow_nl=None, ss_max=None,
         ss_tol=None, bossak=None, stiffen=True, load=None, flow_ls="direct", aitken=False, mv_fix=True):
     from . import flutter as F
@@ -333,7 +371,7 @@ def run(p, mesh_path, workdir, log=None, frames=60, f_guess=None, relax=None, fl
         relax = 1.0 if steady else 0.5
     opts = dict(relax=float(relax), flow_nl=int(flow_nl or (8 if steady else 1)),
                 ss_max=ss_max or (300 if steady else 60), ss_tol=ss_tol or (1e-7 if steady else 1e-5),
-                bossak=bossak if bossak is not None else 0.0, stiffen=stiffen, load=str(load), flow_ls=str(flow_ls),
+                bossak=bossak if bossak is not None else -0.05, stiffen=stiffen, load=str(load), flow_ls=str(flow_ls),
                 zones=zones, aitken=bool(aitken), mv_fix=bool(mv_fix))
     if not steady:
         dt, t_end = float(p["dt"]), float(p["t_end"])
@@ -354,6 +392,20 @@ def run(p, mesh_path, workdir, log=None, frames=60, f_guess=None, relax=None, fl
     t0 = _time.time()
     state = {"steps": 0, "ss": 0, "ss_step": 0, "max_ss": 0, "last": _time.time()}
     n_total = opts.get("n_steps", 1)
+    mv_guard = mode == "fsi" and not steady and opts.get("mv_fix", True)
+    node_A = int(m["A"]) + 1
+
+    def mv_check():
+        """the fluid's wall velocity must be the flap's (BDF2) velocity - checked after 30 steps and at the end"""
+        r = mesh_velocity_ratio(workdir, node_A, float(p["dt"]))
+        if r is None:
+            return None
+        state["mv_ratio"] = r
+        if abs(r - 1.0) > MV_TOL:
+            raise RuntimeError(f"Elmer's mesh velocity is {r:.3f} times the flap's velocity (it must be 1): this "
+                               f"Elmer's MeshSolve does not need the 2/3 time-step correction of flutter_elmer.py "
+                               f"(mv_fix) - the run was stopped")
+        return r
 
     def watch(line):
         if "ComputeChange: SS" in line and "navier-stokes" in line.lower() or \
@@ -367,6 +419,8 @@ def run(p, mesh_path, workdir, log=None, frames=60, f_guess=None, relax=None, fl
                 state["max_ss"] = max(state["max_ss"], state["ss_step"])
             state["steps"] = k
             state["ss_step"] = 0
+            if mv_guard and "mv_ratio" not in state and k > 30:
+                mv_check()
             if log is not None and (k % max(1, n_total // 200) == 0 or k == n_total):
                 el = _time.time() - t0
                 log(f"t={float(mm.group(3)):.5g} s ({k}/{mm.group(2)}) coupled iterations so far {state['ss']} "
@@ -422,6 +476,8 @@ def run(p, mesh_path, workdir, log=None, frames=60, f_guess=None, relax=None, fl
         # minus that is the fluid's force on the body
         drag = -Fr[:, sx].sum(axis=1)
         lift = -Fr[:, sy].sum(axis=1)
+    if mv_guard:
+        mv_check()
     fr = read_frames(m, workdir, t, steady, p, opts.get("every", 1))
     # frames back on the full mesh's nodes (nodes outside the part: zero displacement, zero speed)
     keep = node_map >= 0
@@ -434,9 +490,12 @@ def run(p, mesh_path, workdir, log=None, frames=60, f_guess=None, relax=None, fl
     info = dict(cells=int(len(m["tri"])), nodes=int(len(m["X"])), steps=int(len(t)), wall_s=wall,
                 coupled_iterations=int(state["ss"]), max_coupled_per_step=int(max(state["max_ss"], state["ss_step"])),
                 relax=opts["relax"], flow_nl=opts["flow_nl"], bossak=opts["bossak"])
+    if "mv_ratio" in state:
+        info["mesh_velocity_ratio"] = round(state["mv_ratio"], 5)
     info["summary"] = (f"{info['cells']} triangles, {info['nodes']} nodes, {info['steps']} records, "
                        f"{info['coupled_iterations']} coupled iterations (at most {info['max_coupled_per_step']} in a "
-                       f"step), {wall:.0f} s")
+                       f"step), {wall:.0f} s" + (f", mesh velocity / flap velocity {info['mesh_velocity_ratio']:.4f}"
+                                                 if "mesh_velocity_ratio" in info else ""))
     frames_path = os.path.join(workdir, "elmer_frames.npz")
     np.savez_compressed(frames_path, **fr)
     return dict(t=t.tolist(), ux=ux.tolist(), uy=uy.tolist(), drag=drag.tolist(), lift=lift.tolist(), info=info,

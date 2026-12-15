@@ -104,6 +104,13 @@ def run_case(case, solvers, level, dt=None, t_end=None, quick=False, outdir=None
     res = F.solve(p, wd, solvers=solvers, level=level, log=lambda s: print("   " + s, flush=True))
     print(f"   wall time {time.time() - t0:.0f} s", flush=True)
     rows = {k: (ref, tol) for k, _l, _u, ref, tol in F.SCORED[case]}
+    for r in res["results"]:                       # each solver's history, for comparisons across separate runs
+        raw = r.get("raw") or {}
+        if "error" not in r and raw.get("t") is not None:
+            keys = [k for k in ("t", "ux", "uy", "drag", "lift") if raw.get(k) is not None]
+            np.savetxt(os.path.join(wd, f"{r.get('key', r['name']).lower()}_series.csv"),
+                       np.column_stack([np.asarray(raw[k], float) for k in keys]), delimiter=",",
+                       header=",".join(keys), comments="", fmt="%.10g")
     for r in res["results"]:
         if "error" in r:
             check(f"{case} {r['name']} ran", False, r["error"][-400:])
