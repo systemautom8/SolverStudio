@@ -28,7 +28,7 @@ Studies whose second solver is not in the single file (CalculiX, FEniCSx, OpenFO
 show it as *not installed* and say so in their banner - nothing is ever shown VERIFIED without two solvers. The full
 set comes from the **Windows solver pack**: in the program, **Help > Install the Windows solver pack** (no
 administrator rights; each solver downloaded from its official source into `%LOCALAPPDATA%\SolverStudio\native`,
-about 5 GB; needs [7-Zip](https://www.7-zip.org/)). From a source checkout the same builder runs as
+about 7 GB with the battery study's BattMo (Julia); needs [7-Zip](https://www.7-zip.org/)). From a source checkout the same builder runs as
 `.venv\Scripts\python packaging\build_windows_pack.py <folder>`. **Help > Solvers and verification status** lists
 what each study has.
 
