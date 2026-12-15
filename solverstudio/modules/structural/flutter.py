@@ -452,7 +452,7 @@ def compare(results, p):
     rows_def, case = scored(p)
     ok = [r for r in results if "error" not in r]
     rows, notes = [], []
-    if p.get("kind") == "transient" and ok and any(r["out"].get("uy_amp") is None for r in ok):
+    if p.get("kind") == "transient" and ok and any(r["out"].get(k) is None for r in ok for k, *_x in rows_def):
         # no periodic state in (some) records: compare the histories' end values instead
         rows, agree = compare_end(ok, p)
         notes.append("No settled periodic vibration in the record (too short, or the flap comes to rest): the "

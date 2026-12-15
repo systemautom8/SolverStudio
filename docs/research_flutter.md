@@ -360,13 +360,47 @@ diagonals: 17 s -> 1.3 s a factorisation).
 | FSI1 | 1 (harmonic mesh motion) | steady | ux 2.2617e-5 (-0.39 %), uy 8.2636e-4 (+0.67 %), drag 14.28923 (-0.04 %), lift 0.76759 (+0.50 %) | 11 s |
 | FSI2 | 1: 45,942 unknowns (biharmonic) | 0.01 s, 15 s | uy amplitude 8.3265e-2 (+2.04 %), frequency 1.9231 Hz (-0.36 %), ux mean -1.5487e-2 (+4.29 %), ux amplitude 1.3425e-2 (+5.71 %), drag mean 218.08 (+1.40 %), drag amplitude 76.83 (-1.06 %), lift amplitude 233.36 (-1.87 %); not scored: uy mean 1.295e-3 (published 1.30e-3), lift mean 1.40 (0.61), drag frequency 3.853 Hz (3.86) | 36 min |
 
+| CSM1 | 2: 7,981 (flap 980) | steady | ux -7.17394e-3 (-0.19 %), uy -6.60304e-2 (-0.11 %) | (bench) |
+| CFD1 | 2 | steady | drag 14.2907 (-0.02 %), lift 1.12182 (+0.25 %) | (bench) |
+| FSI1 | 2 (harmonic) | steady | ux 2.26461e-5 (-0.26 %), uy 8.26036e-4 (+0.63 %), drag 14.2918 (-0.02 %), lift 0.765696 (+0.26 %) | (bench) |
+| CSM3 | 1 | 0.005 s, 10 s | uy mean -6.3669e-2 (+0.10 %), uy amplitude 6.4174e-2 (-1.51 %), ux mean -1.4077e-2 (-1.60 %), ux amplitude 1.4075e-2 (-1.61 %), frequency 1.0952 Hz (-0.39 %) - theta = 1/2 + dt damps the free swing a little | ~2 min |
+| CFD3 | 1 | 0.005 s, 8 s | drag mean 439.82 (+0.08 %), drag amplitude 6.710 (+19.4 %), lift amplitude 451.9 (+3.2 %), frequency 4.3951 Hz (-0.01 %) | 5 min |
+
 ### 9.2 Elmer
 | case | mesh | dt | output: value (vs reference) | wall |
 |---|---|---|---|---|
 | CSM1 | 1 (the flap's 438 triangles) | steady | ux -7.16080e-3 (-0.37 %), uy -6.59618e-2 (-0.21 %) - FEniCSx's numbers to 6 digits (same mesh, same element, same law) | 1 s |
 | CFD1 | 1 (the fluid's 3,150 triangles) | steady | drag 14.29705 (+0.03 %), lift 1.12225 (+0.29 %) | 5 s |
 | FSI1 | 1 (nodal loads, nothing relaxed) | steady | ux 2.27079e-5 (+0.01 %), uy 8.20030e-4 (-0.10 %), drag 14.29815 (+0.03 %), lift 0.76644 (+0.35 %); 155 coupled iterations | 90 s |
+| CSM1 | 2 | steady | the same as FEniCSx to 6 digits (-0.19 %, -0.11 %) | (bench) |
+| CFD1 | 2 | steady | drag 14.2957 (+0.02 %), lift 1.1245 (+0.49 %) | (bench) |
+| FSI1 | 2 | steady | ux 2.26867e-5 (-0.08 %), uy 8.28050e-4 (+0.87 %), drag 14.2968 (+0.02 %), lift 0.765571 (+0.24 %) | (bench, both solvers 303 s) |
+| CSM3 | 1 | 0.005 s, 10 s | uy mean -6.35085e-2 (-0.15 %), uy amplitude 6.50352e-2 (-0.19 %), ux mean / amplitude -1.42633e-2 / 1.42633e-2 (-0.29 %), frequency 1.0951 Hz (-0.40 %) | ~2 min |
+| CFD3 | 1 | 0.005 s, 8 s | drag mean 440.92 (+0.34 %), drag amplitude 6.511 (+15.9 %), lift amplitude 429.45 (-1.91 %), frequency 4.4030 Hz (+0.17 %) | 17 min |
+| FSI2 | 1 (FSI BC, flow relaxed 0.5, coupled tolerance 1e-5) | 0.01 s | the flap's oscillation grew faster than FEniCSx's (uy +-2.7e-3 at t = 4 s, +-2.6e-2 at 5 s) and settled near +-0.118 m at t = 6.5 - 7.5 s - 45 % above the published 8.16e-2; run stopped at t = 7.56 s (2 s a step, ~4 coupled iterations a step) | 31 min to 7.56 s |
 
-### 9.3 The two solvers against each other (FSI1, level 1)
+### 9.3 The two solvers against each other
+FSI1 level 2: largest difference / tolerance 0.08 (VERIFIED); CSM1 identical; CFD1 0.05; CSM3 0.44; CFD3 0.51
+(VERIFIED). FSI1 at level 1:
 ux 2.2617e-5 / 2.2708e-5 (0.40 % apart), uy 8.2636e-4 / 8.2003e-4 (0.77 %), drag 14.2892 / 14.2982 (0.06 %), lift
 0.76759 / 0.76644 (0.15 %): within the tolerances of section 4 - VERIFIED.
+
+### 9.4 Elmer and FSI2: what is known
+Each half of Elmer's model is right on its own over time - the flap swinging under gravity (CSM3, within 0.4 % of
+every published value) and the flow around the rigid flap shedding vortices (CFD3, lift amplitude -1.9 %, frequency
++0.17 %) - and the steady coupled case is right (FSI1, within 0.9 % at level 2). Coupled over time it is not: the
+flap's oscillation grows faster than in FEniCSx and settles near +-0.118 m, 45 % above the published amplitude. So
+the error is in the partitioned coupling over time. Its two inexact pieces: the fluid's wall velocity is the mesh
+velocity (MeshSolve's BDF2 difference of the mesh displacement), not the flap's own Newmark velocity, and the flap is
+loaded by "FSI BC" (the traction from the flow element's nodal values: in FSI1 it gave uy +1.3 % where the consistent
+nodal loads gave -0.1 %). Both are small per step, but a flutter limit cycle is a balance of a small net aerodynamic
+work against a large reactive (added-mass) exchange per cycle, so small inconsistencies in that exchange move the
+amplitude a lot. Elmer's keywords offer no way to impose the flap's Newmark velocity on the fluid ("Calculate Velocity"
+is also a first-order difference, ElmerSolver Manual: "Calculate the simple first order time differential"), and the
+consistent nodal loads cannot be under-relaxed (they are computed inside FlowSolve before the coupled loop relaxes
+anything), while an unrelaxed loop diverges for FSI2's heavy added mass. What remains to try - each a long run: a
+smaller time step (both inconsistencies shrink with dt^2), and the "Steady State Aitken Relaxation" of the flow
+(ComputeChange, SolverBasics.F90 - present in the devel source, undocumented in the manuals) for fewer coupled
+iterations. Until one of them brings Elmer within the tolerances, FSI2 is verified by FEniCSx alone against the
+published values (the owner's rule: one solver matching every scored published value), and the study shows the two
+solvers' disagreement.

@@ -2389,13 +2389,51 @@ verified otherwise.
 ### Benchmark `tests/bench_flutter.py` (in run_all: P0, CSM1, CFD1, FSI1 on both solvers; FSI2 / FSI3 by name)
 Published values: FeatFlow pages of TU Dortmund (the benchmark's authors), the finest level with the smallest time
 step (docs/research_flutter.md section 3, quoted). Tolerances fixed before the first solver run (commit 2965d9c).
-«TABLE»
+Each solver against the published value (deviation; tolerance in brackets):
+| Case (mesh level, step) | FEniCSx | Elmer | Study |
+|---|---|---|---|
+| P0 the evaluation on the authors' own FSI2 / FSI3 histories | uy amplitude 0.081656 (table 0.0816), lift amplitude 237.20 (237.8), frequency 1.9306 (1.93), drag mean 215.01 (215.06); FSI3 uy 0.034916 (0.03499), f 5.4735 (5.46) - 12 of 12 within 0.5 % / 1 % | - | PASS |
+| CSM1 flap under gravity (2, steady) | ux -0.19 %, uy -0.11 % (3 %) | the same to 6 digits | VERIFIED |
+| CFD1 rigid flap, Re 20 (2, steady) | drag -0.02 % (3 %), lift +0.25 % (5 %) | drag +0.02 %, lift +0.49 % | VERIFIED |
+| FSI1 steady coupled, Re 20 (2, steady) | ux -0.26 % (5 %), uy +0.63 % (3 %), drag -0.02 % (3 %), lift +0.26 % (5 %) | ux -0.08 %, uy +0.87 %, drag +0.02 %, lift +0.24 % | VERIFIED (difference / tolerance 0.08) |
+| CSM3 flap swinging, gravity (1, dt 0.005, 10 s) | uy mean +0.10 %, amplitude -1.51 % (3 %), ux -1.6 % (5 %), f -0.39 % (2 %) | uy mean -0.15 %, amplitude -0.19 %, ux -0.29 %, f -0.40 % | VERIFIED |
+| CFD3 rigid flap, Re 200 (1, dt 0.005, 8 s) | drag mean +0.08 % (5 %), drag amplitude +19 % (30 %), lift amplitude +3.2 % (10 %), f -0.01 % (3 %) | drag +0.34 %, +16 %, lift -1.9 %, f +0.17 % | VERIFIED |
+| FSI2 flutter, Re 100 (1, dt 0.01, 15 s) | uy amplitude +2.04 % (5 %), f 1.9231 Hz -0.36 % (3 %), ux mean +4.29 % / amplitude +5.71 % (10 %), drag mean +1.40 % (5 %), drag amplitude -1.06 % (15 %), lift amplitude -1.87 % (10 %) - 36 min | **uy amplitude ~0.118 m, +45 %** (run stopped at t = 7.56 s) | VERIFIED by FEniCSx alone (it matches every published value); the solvers disagree |
+Default set (run_all: P0, CSM1, CFD1, FSI1 at level 2): ALL PASS in ~6 min. Mesh study: FSI1 at levels 1 / 2 -
+FEniCSx uy +0.67 / +0.63 %, drag -0.04 / -0.02 %; Elmer uy -0.10 / +0.87 %, drag +0.03 / +0.02 %. **Elmer and FSI2**:
+each half of Elmer is right over time (CSM3, CFD3) and the steady coupling is right (FSI1), so the excess comes from
+the partitioned coupling over time - the fluid's wall velocity is MeshSolve's BDF2 mesh velocity, not the flap's
+Newmark velocity, and "FSI BC" transfers the traction less exactly than the nodal loads (which cannot be relaxed, and
+an unrelaxed loop diverges for FSI2's added mass); a flutter limit cycle balances a small net work against a large
+added-mass exchange, so small inconsistencies there move the amplitude a lot (docs/research_flutter.md 9.4).
 
 ### GUI smoke `tests/gui_smoke_flutter.py` (in run_all)
-«GUI»
+G1 New Study > Fluid Flow > Flutter opens with its tree; G2 File > Examples loads FSI1 / FSI2 / FSI3; G3 every panel
+opens and applies (a flap thicker than the cylinder is refused); G4 the Solvers panel; G5 FSI1 on the coarse mesh on
+both solvers: VERIFIED in 108 s, the banner and a column per solver; G6 a 0.3 s run over time: the no-periodic-state
+note, both histories in the graphs, 30 animation frames that play; G7 FEniCSx alone on FSI1: "VERIFIED: FEniCSx
+matches the published ... value of every scored output (the other solver did not run)"; G8 Stop ends the run and its
+solver processes; G9 Run All: VERIFIED row, no pop-ups; G10 HTML report and CSV written; no unhandled exception -
+**ALL PASS**. The real program's start-up path (`gui.main.main`: crash hook, recovery off) opened the study, applied all
+seven panels and loaded the three examples with no error report.
 
 ### Limits (B14)
-«LIMITS»
+* 2-D channel / cylinder / flap family only (every dimension editable, not arbitrary CAD); laminar, Newtonian,
+  incompressible fluid; St. Venant-Kirchhoff flap in plane strain.
+* **Elmer's FSI2 is 45 % off in amplitude** (above); FSI2 is verified by FEniCSx alone against the published values.
+  Elmer FSI3 not attempted: density ratio 1 makes the partitioned loop's added-mass problem far stronger than FSI2's.
+* Run time: FSI2 on the coarse mesh takes FEniCSx ~36 min and Elmer ~1 h (15 s of flow, 1,500 steps); the study
+  shows the progress and can be stopped; finer meshes are long runs (below). The FEniCSx Newton matrix leaves out the
+  fluid's mesh-shape derivatives (~8 Newton iterations a step instead of ~4; the exact matrix factorises 4 x slower).
+* FEniCSx over time uses theta = 1/2 + dt: it damps a free oscillation slightly (CSM3 amplitude -1.5 % over 10 s).
+* Mesh motion: FEniCSx biharmonic over time; Elmer linear-elastic by zones - for deflections much larger than FSI2's
+  the fluid cells at the flap's tip corners may fold (FEniCSx reports the smallest det F in its progress).
 
 ### Runs owed (each longer than 30 min on this PC; commands for the test chain)
-«OWED»
+| Run | Command (from the repository folder) | Expected time on this PC |
+|---|---|---|
+| FSI2, both solvers, level 1 (the benchmark's FSI2 row) | `python tests/bench_flutter.py FSI2 --level=1` | ~1.6 h (FEniCSx 36 min + Elmer ~1 h); Elmer expected to FAIL the amplitude (above) |
+| FSI2 time step: Elmer dt 0.005 | `python tests/bench_flutter.py FSI2 --level=1 --dt=0.005 --solvers=elmer` | ~2 h |
+| FSI2 mesh: FEniCSx level 2 | `python tests/bench_flutter.py FSI2 --level=2 --solvers=fenicsx` | ~2.5 h |
+| FSI3, FEniCSx (dt 0.002, 10 s) | `python tests/bench_flutter.py FSI3 --level=1 --solvers=fenicsx` | ~2 h |
+| Development setting (not scored) | `python tests/bench_flutter.py FSI2 --quick` | ~10 min |
