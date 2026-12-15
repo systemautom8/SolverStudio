@@ -43,7 +43,53 @@ SolverStudio.bat
 
 Third-party software and its licences: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and `packaging/licenses/`.
 
-## Status (2026-12-05)
+## What it does (status 2026-12-14)
+
+Every result is cross-checked by independent solvers: the banner says VERIFIED only when they agree (or one solver matches an exact answer for every output). The full status, the open items and the decisions still to make: [docs/STATUS_2026-12-13.md](docs/STATUS_2026-12-13.md).
+
+| Area | Study type | Solvers (independent cross-check) | Status | Notes / limits |
+|---|---|---|---|---|
+| Structural | Static (linear, multi-body, bonded/contact/free interfaces) | Kratos, scikit-fem, CalculiX, FEniCSx, Elmer | Done | |
+| Structural | Frequency (modes), with pre-stress | Kratos, scikit-fem, CalculiX, FEniCSx, Elmer | Done | |
+| Structural | Buckling | scikit-fem, FEniCSx | Done | |
+| Structural | Thermal (steady / transient, convection, radiation, contact resistance) | scikit-fem, CalculiX, FEniCSx, Elmer | Done | transient heat capacity bug fixed today |
+| Structural | Thermal stress, Joule (electric -> heat -> stress, one-way) | scikit-fem, CalculiX, FEniCSx | Done | one-way only - two-way is C4 |
+| Structural | Dynamic (time history) | scikit-fem, CalculiX, FEniCSx | Done | |
+| Structural | Harmonic, random vibration (PSD) | scikit-fem, CalculiX, FEniCSx | Done | |
+| Structural | Response spectrum / shock | scikit-fem, CalculiX, FEniCSx | Done | |
+| Structural | Nonlinear (plasticity, large deflection) | Kratos, CalculiX, FEniCSx | Done | B4 merged: plasticity + large deflection cross-checked (CalculiX + FEniCSx) |
+| Structural | Contact between parts | Kratos, CalculiX | Done | |
+| Structural | Creep | scikit-fem, CalculiX | Done | |
+| Structural | Fatigue (S-N on the static result) | from the static solvers | Done | |
+| Structural | Fracture: K, crack growth, mixed mode, curved fronts, crack path | several | Done | |
+| Structural | Composites / laminates, progressive damage | scikit-fem, CalculiX, FEniCSx | Done | domes (B16) and damage (C6) merged; open-hole tension within 15 % of the tests at d 2-6 mm, +22-31 % at d 8-10 |
+| Structural | Hex (27-node) meshes | CalculiX, FEniCSx | Done | folded-element check added today |
+| Structural | Adaptive meshing, mesh convergence check | | Done | |
+| Electromagnetics | Electric conduction, piezo, EM cavity, full-wave on CAD (S-parameters) | scikit-fem, FEniCSx, Elmer | Done | full-wave (C7) merged; open-region re-runs queued (chain s19) |
+| Acoustics | Acoustic modes / harmonic, coupled to structure | scikit-fem, FEniCSx | Done | vibro-acoustics (C9) merged |
+| Coupled | Flow -> structure, two-way FSI | OpenFOAM + structural solvers | Done | flutter (B14) open |
+| Coupled | Two-way multiphysics (properties that depend on temperature: rho(T), E(T), alpha(T)) | scikit-fem, Elmer | Done | C4 |
+| Manufacturing | Casting, welding (moving heat source, residual stress), additive (layer by layer), sheet bending springback | scikit-fem, FEniCSx, CalculiX | Done | C5: casting vs a measured time -29 % (sand heat capacity not published) |
+| Electronics | Board cooling: PCB layers, components, heat sinks; conduction or the surrounding air solved (conjugate) | scikit-fem, CalculiX, Elmer; OpenFOAM + Elmer (air) | Done | C8; conjugate re-run queued |
+| Flow (FlowStudio) | Incompressible laminar / turbulent, non-Newtonian, heat | OpenFOAM v2412, SU2 | Done | B3 closed 2026-12-14: the pipe example is VERIFIED at its default mesh (0.24 % apart) |
+| Flow | Compressible gas | OpenFOAM, SU2 | Partial | inviscid gas verified; viscous wall friction: SU2 passes the laminar plate, OpenFOAM does not (B2); turbulent gas switched off (B1) |
+| Impact (ImpactStudio) | Drop test, impact, Johnson-Cook, erosion, brittle | OpenRadioss + own explicit check | Done | B5 merged: the check solver covers fixtures, loads, contact, erosion |
+| Granular | DEM | LAMMPS, Kratos DEM (Windows); LIGGGHTS, Yade (WSL) | Done | |
+| Free surface | SPH | SPlisHSPlasH, own SPH | Done | |
+| Light | Illumination (lumens, mirrors, lenses, IES, colour, polarisation) | own tracer, Mitsuba (GPU) | Done | |
+| Light | Optics (lens design) | Optiland + own | Done | |
+| Systems | Rotor dynamics | own FE, ROSS | Done | |
+| Systems | Combustion | Cantera, NASA CEA | Done | |
+| Systems | Battery | PyBaMM DFN, BattMo (SPMe for reference) | Done | B7 merged: two independent DFN codes, Chen 2020, VERIFIED C/20-2C |
+| Systems | Mechanism / multibody | own, Exudyn | Done | |
+| Systems | Optimisation | | Done | |
+| Systems | Antennas (dipole, monopole, loop, Yagi) | NEC-2, Meep, own MoM (openEMS reference) | Done | window freeze fixed (solvers at below-normal priority; worst pause 0.48 s) |
+| Systems | RF wall loss | openEMS, own FDTD | Done | |
+| Systems | Radiation shielding (gamma, neutron) | Geant4, OpenMC, own photon MC | Done | neutrons need WSL (OpenMC) |
+| Systems | Magnetics (coil, magnet), 3-D on CAD | FEniCSx, scikit-fem, Elmer (GetDP in WSL) | Done | 3-D (B10) merged; TEAM 13 vs measurements still to run on a lighter model |
+| Systems | Corrosion | standard formulas | Done | "standard", not cross-checked by design |
+
+## Status history (2026-12-05)
 
 | Study type | Solvers (cross-check) | Benchmarks | Status |
 |---|---|---|---|
