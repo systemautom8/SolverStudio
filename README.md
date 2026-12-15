@@ -2402,11 +2402,15 @@ Each solver against the published value (deviation; tolerance in brackets):
 | CSM1 flap under gravity (2, steady) | ux -0.19 %, uy -0.11 % (3 %) | the same to 6 digits | VERIFIED |
 | CFD1 rigid flap, Re 20 (2, steady) | drag -0.02 % (3 %), lift +0.25 % (5 %) | drag +0.02 %, lift +0.49 % | VERIFIED |
 | FSI1 steady coupled, Re 20 (2, steady) | ux -0.26 % (5 %), uy +0.63 % (3 %), drag -0.02 % (3 %), lift +0.26 % (5 %) | ux -0.08 %, uy +0.87 %, drag +0.02 %, lift +0.24 % | VERIFIED (difference / tolerance 0.08) |
-| CSM3 flap swinging, gravity (1, dt 0.005, 10 s) | uy mean +0.10 %, amplitude -1.51 % (3 %), ux -1.6 % (5 %), f -0.39 % (2 %) | uy mean -0.15 %, amplitude -0.19 %, ux -0.29 %, f -0.40 % | VERIFIED |
+| CSM3 flap swinging, gravity (1, dt 0.005, 10 s) | uy mean +0.10 %, amplitude -1.51 % (3 %), ux -1.6 % (5 %), f -0.39 % (2 %) | uy mean -0.30 %, amplitude -0.33 %, ux -0.82 %, f -0.41 % | VERIFIED |
 | CFD3 rigid flap, Re 200 (1, dt 0.005, 8 s) | drag mean +0.08 % (5 %), drag amplitude +19 % (30 %), lift amplitude +3.2 % (10 %), f -0.01 % (3 %) | drag +0.34 %, +16 %, lift -1.9 %, f +0.17 % | VERIFIED |
 | FSI2 flutter, Re 100 (1, dt 0.01, 15 s) | uy amplitude +2.04 % (5 %), f 1.9231 Hz -0.36 % (3 %), ux mean +4.29 % / amplitude +5.71 % (10 %), drag mean +1.40 % (5 %), drag amplitude -1.06 % (15 %), lift amplitude -1.87 % (10 %) - 36 min | uy amplitude -1.56 %, f 1.9276 Hz -0.12 %, ux mean -0.09 % / amplitude -1.21 %, drag mean -3.14 %, drag amplitude -10.89 %, lift amplitude -3.68 % - 65 min | VERIFIED: the solvers agree on every output (largest difference / tolerance 0.91, drag mean) and both match every published value |
-Default set (run_all: P0, CSM1, CFD1, FSI1 at level 2): ALL PASS in ~6 min. Mesh study: FSI1 at levels 1 / 2 -
-FEniCSx uy +0.67 / +0.63 %, drag -0.04 / -0.02 %; Elmer uy -0.10 / +0.87 %, drag +0.03 / +0.02 %. **Elmer and FSI2**: the first Elmer run settled
+Default set (run_all: P0, CSM1, CFD1, FSI1 at level 2): ALL PASS in ~6 min. Mesh study: FSI1 at levels 1 / 2 / 3 -
+FEniCSx uy +0.67 / +0.63 % / (level 3: its first factorisation passed 2.4 GB, over this PC's ~2 GB per run; stopped),
+drag -0.04 / -0.02 %; Elmer uy -0.10 / +0.87 / -1.41 %, drag +0.03 / +0.02 / +0.01 %, lift +0.35 / +0.24 / +0.11 %.
+Time-step study: CSM3 at dt 0.0025 (uy amplitude FEniCSx -0.69 %, Elmer -0.42 %; f -0.37 % both; VERIFIED, 0.09 of
+the tolerance apart), CFD3 at dt 0.01 (lift amplitude +1.16 / -0.89 %, f -0.49 / -1.10 %; VERIFIED), FSI2 at dt 0.02
+on FEniCSx: Newton diverged at t = 9.4 s (the scheme needs dt <= 0.01 for FSI2, as Wick's code notes for its own). **Elmer and FSI2**: the first Elmer run settled
 43.8 % too high in amplitude (frequency +7.7 %, lift amplitude +153 %) while each half of Elmer verified over time
 (CSM3, CFD3) and the steady coupling verified (FSI1); the cause was MeshSolve's mesh velocity (above). With it
 fixed the flutter grew exactly as in FEniCSx (half-range of uy at t = 4.5 - 5 s 2.258e-3 against 2.290e-3) and settled
@@ -2416,12 +2420,15 @@ t = 13.3 s; with alpha -0.05 it ran to the end and verified (table) (docs/resear
 ### GUI smoke `tests/gui_smoke_flutter.py` (in run_all)
 G1 New Study > Fluid Flow > Flutter opens with its tree; G2 File > Examples loads FSI1 / FSI2 / FSI3; G3 every panel
 opens and applies (a flap thicker than the cylinder is refused); G4 the Solvers panel; G5 FSI1 on the coarse mesh on
-both solvers: VERIFIED in 108 s, the banner and a column per solver; G6 a 0.3 s run over time: the no-periodic-state
-note, both histories in the graphs, 30 animation frames that play; G7 FEniCSx alone on FSI1: "VERIFIED: FEniCSx
+both solvers: VERIFIED in 108 - 168 s (the PC's load), the banner and a column per solver; G6 a 0.3 s run over time:
+"VERIFIED: FEniCSx and Elmer agree on the state at the end time (no periodic state to score yet)", the
+no-periodic-state note, both histories in the graphs (the published FSI2 history is drawn only once a run reaches its
+time span), 30 animation frames that play; G7 FEniCSx alone on FSI1: "VERIFIED: FEniCSx
 matches the published ... value of every scored output (the other solver did not run)"; G8 Stop ends the run and its
 solver processes; G9 Run All: VERIFIED row, no pop-ups; G10 HTML report and CSV written; no unhandled exception -
-**ALL PASS**. The real program's start-up path (`gui.main.main`: crash hook, recovery off) opened the study, applied all
-seven panels and loaded the three examples with no error report.
+**ALL PASS** (last run 2026-12-14 22:00, after the final Elmer and caption changes). The real program's start-up path
+(`gui.main.main`: crash hook, recovery off) opened the study, applied all seven panels and loaded the three examples
+with no error report.
 
 ### Limits (B14)
 * 2-D channel / cylinder / flap family only (every dimension editable, not arbitrary CAD); laminar, Newtonian,

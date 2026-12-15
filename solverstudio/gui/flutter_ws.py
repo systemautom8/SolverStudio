@@ -230,7 +230,9 @@ class FlutterSpec(Spec):
                         solid("flap", so, STEEL, cap=None, smooth=False, show_edges=False)]
             cap = (f"Computed by {run['name']}: the flow speed on the moving mesh and the flap (grey) at the time "
                    f"shown - displacements true to scale. "
-                   + ("The last part of the run (its periodic state), " + f"{n} frames." if n > 1 else "Rest position."))
+                   + ((("The last part of the run (its periodic state), " if any(
+                       (run.get("out") or {}).get(k) is not None for k in ("uy_amp", "lift_amp"))
+                       else "The last part of the run, ") + f"{n} frames.") if n > 1 else "Rest position."))
             vs.append(View(f"Flap and flow ({run['name']})", shapes, frames=n, start=n - 1 if n > 1 else 0,
                            frame_text=lambda k, fr=fr: f"t = {float(fr['t'][min(int(k), len(fr['t']) - 1)]):.4f} s",
                            caption=cap))

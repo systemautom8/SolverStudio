@@ -383,6 +383,9 @@ diagonals: 17 s -> 1.3 s a factorisation).
 | FSI1 | 2 (harmonic) | steady | ux 2.26461e-5 (-0.26 %), uy 8.26036e-4 (+0.63 %), drag 14.2918 (-0.02 %), lift 0.765696 (+0.26 %) | (bench) |
 | CSM3 | 1 | 0.005 s, 10 s | uy mean -6.3669e-2 (+0.10 %), uy amplitude 6.4174e-2 (-1.51 %), ux mean -1.4077e-2 (-1.60 %), ux amplitude 1.4075e-2 (-1.61 %), frequency 1.0952 Hz (-0.39 %) - theta = 1/2 + dt damps the free swing a little | ~2 min |
 | CFD3 | 1 | 0.005 s, 8 s | drag mean 439.82 (+0.08 %), drag amplitude 6.710 (+19.4 %), lift amplitude 451.9 (+3.2 %), frequency 4.3951 Hz (-0.01 %) | 5 min |
+| CSM3 | 1 | 0.0025 s, 10 s | uy mean -6.4271e-2 (+1.04 %), uy amplitude 6.4708e-2 (-0.69 %), ux mean / amplitude -1.4446e-2 / 1.4446e-2 (+0.99 %), frequency 1.0954 Hz (-0.37 %) | ~4 min |
+| CFD3 | 1 | 0.01 s, 8 s | drag mean 439.71 (+0.06 %), drag amplitude 6.380 (+13.6 %), lift amplitude 442.88 (+1.16 %), frequency 4.3742 Hz (-0.49 %) | ~3 min |
+| FSI1 | 3: 13,834 triangles (flap 1,522), 119,092 unknowns | steady | not run to the end: the first factorisation passed 2.4 GB (the per-run limit on this shared PC is ~2 GB) and the run was stopped | - |
 
 ### 9.2 Elmer
 | case | mesh | dt | output: value (vs reference) | wall |
@@ -393,8 +396,12 @@ diagonals: 17 s -> 1.3 s a factorisation).
 | CSM1 | 2 | steady | the same as FEniCSx to 6 digits (-0.19 %, -0.11 %) | (bench) |
 | CFD1 | 2 | steady | drag 14.2957 (+0.02 %), lift 1.1245 (+0.49 %) | (bench) |
 | FSI1 | 2 | steady | ux 2.26867e-5 (-0.08 %), uy 8.28050e-4 (+0.87 %), drag 14.2968 (+0.02 %), lift 0.765571 (+0.24 %) | (bench, both solvers 303 s) |
-| CSM3 | 1 | 0.005 s, 10 s | uy mean -6.35085e-2 (-0.15 %), uy amplitude 6.50352e-2 (-0.19 %), ux mean / amplitude -1.42633e-2 / 1.42633e-2 (-0.29 %), frequency 1.0951 Hz (-0.40 %) | ~2 min |
+| CSM3 | 1, Bossak alpha 0 | 0.005 s, 10 s | uy mean -6.35085e-2 (-0.15 %), uy amplitude 6.50352e-2 (-0.19 %), ux mean / amplitude -1.42633e-2 / 1.42633e-2 (-0.29 %), frequency 1.0951 Hz (-0.40 %) | ~2 min |
+| CSM3 | 1, Bossak alpha -0.05 (the setting now) | 0.005 s, 10 s | uy mean -6.34166e-2 (-0.30 %), uy amplitude 6.49459e-2 (-0.33 %), ux mean / amplitude -1.41875e-2 / 1.41870e-2 (-0.82 %), frequency 1.0950 Hz (-0.41 %) - alpha damps the flap's higher bending modes, which the last-period max / min picks up | 3 min |
 | CFD3 | 1 | 0.005 s, 8 s | drag mean 440.92 (+0.34 %), drag amplitude 6.511 (+15.9 %), lift amplitude 429.45 (-1.91 %), frequency 4.4030 Hz (+0.17 %) | 17 min |
+| FSI1 | 3: 13,834 triangles | steady | ux 2.27316e-5 (+0.12 %), uy 8.09290e-4 (-1.41 %), drag 14.2960 (+0.01 %), lift 0.764553 (+0.11 %); 153 coupled iterations, 308 MB | 9 min |
+| CFD3 | 1 | 0.01 s, 8 s | drag mean 441.26 (+0.41 %), drag amplitude 6.471 (+15.2 %), lift amplitude 433.91 (-0.89 %), frequency 4.3471 Hz (-1.10 %) | 16 min |
+| CSM3 | 1, Bossak alpha -0.05 | 0.0025 s, 10 s | uy mean -6.4242e-2 (+1.00 %), uy amplitude 6.4886e-2 (-0.42 %), ux mean / amplitude -1.4495e-2 / 1.4495e-2 (+1.33 %), frequency 1.0954 Hz (-0.37 %) | ~3 min |
 | FSI2, first run | 1 (FSI BC, flow relaxed 0.5, coupled tolerance 1e-5) | 0.01 s | mesh velocity 2/3 of the true one (9.4): on the record to t = 7.67 s uy amplitude 0.1173 (+43.8 %), frequency 2.078 Hz (+7.7 %), drag mean 317 (+47 %), lift amplitude 601 (+153 %); stopped | 31 min to 7.6 s |
 | FSI2, second run | 1, mesh velocity fixed, Bossak alpha 0 | 0.01 s | to t = 12 s within every tolerance (uy amplitude -1.66 %, frequency -0.10 %, drag mean -1.86 %, lift amplitude -3.98 %); a step-to-step zigzag then grew and the coupled loop diverged at t = 13.28 s (9.4) | 70 min to 13.3 s |
 | FSI2 | 1, mesh velocity fixed, Bossak alpha -0.05 | 0.01 s, 15 s | uy amplitude 8.0330e-2 (-1.56 %), frequency 1.9276 Hz (-0.12 %), ux mean -1.4837e-2 (-0.09 %), ux amplitude 1.2546e-2 (-1.21 %), drag mean 208.31 (-3.14 %), drag amplitude 69.20 (-10.89 %), lift amplitude 229.05 (-3.68 %); not scored: uy mean 1.305e-3 (published 1.30e-3), lift mean 1.25 (0.61), drag frequency 3.862 Hz (3.86); 8,572 coupled iterations (5.7 a step, at most 12), mesh velocity / flap velocity 1.0000 | 65 min |
@@ -404,10 +411,28 @@ diagonals: 17 s -> 1.3 s a factorisation).
 over its tolerance: uy amplitude 0.72, frequency 0.08, ux mean 0.44, ux amplitude 0.69, drag mean 0.91, drag
 amplitude 0.66, lift amplitude 0.18 - they agree on every scored output and each matches every published value:
 VERIFIED** (flutter.compare: "FEniCSx and Elmer agree on every scored output; FEniCSx, Elmer also match the published
-FSI2 values"). FSI1 level 2: largest difference / tolerance 0.08 (VERIFIED); CSM1 identical; CFD1 0.05; CSM3 0.44;
-CFD3 0.51 (VERIFIED). FSI1 at level 1:
+FSI2 values"). FSI1 level 2: largest difference / tolerance 0.08 (VERIFIED); CSM1 identical; CFD1 0.05; CSM3 at
+dt 0.005 0.40 (Elmer alpha -0.05; 0.44 with alpha 0) and at dt 0.0025 0.09; CFD3 at dt 0.005 0.51 and at dt 0.01 0.21
+(all VERIFIED). FSI1 at level 1:
 ux 2.2617e-5 / 2.2708e-5 (0.40 % apart), uy 8.2636e-4 / 8.2003e-4 (0.77 %), drag 14.2892 / 14.2982 (0.06 %), lift
 0.76759 / 0.76644 (0.15 %): within the tolerances of section 4 - VERIFIED.
+
+### 9.3a Mesh and time-step studies (deviation from the published value, %)
+| case, output | FEniCSx | Elmer |
+|---|---|---|
+| FSI1 uy, levels 1 / 2 / 3 | +0.67 / +0.63 / (level 3 over the memory limit) | -0.10 / +0.87 / -1.41 |
+| FSI1 drag, levels 1 / 2 / 3 | -0.04 / -0.02 / - | +0.03 / +0.02 / +0.01 |
+| FSI1 lift, levels 1 / 2 / 3 | +0.50 / +0.26 / - | +0.35 / +0.24 / +0.11 |
+| CSM1 uy, levels 1 / 2 | -0.21 / -0.11 | -0.21 / -0.11 |
+| CFD1 drag / lift, levels 1 / 2 | -0.03 / +0.39, -0.02 / +0.25 | +0.03 / +0.29, +0.02 / +0.49 |
+| CSM3 uy amplitude / frequency, dt 0.005 / 0.0025 | -1.51 / -0.39, -0.69 / -0.37 | -0.33 / -0.41, -0.42 / -0.37 |
+| CFD3 lift amplitude / frequency, dt 0.01 / 0.005 | +1.16 / -0.49, +3.2 / -0.01 | -0.89 / -1.10, -1.91 / +0.17 |
+| FSI2, dt 0.02 / 0.01 | Newton diverged at t = 9.4 s / every output within tolerance | - / every output within tolerance |
+Elmer's FSI1 uy scatters by +-1.4 % between levels while its drag and lift converge (+0.03 -> +0.01 %, +0.35 ->
++0.11 %); uy (0.82 mm) is the bending of the flap under a lift that is mostly the small difference of the pressures
+on its two faces. The cause of the scatter was not isolated; all three levels are inside the 3 % tolerance. The
+published FSI2 table itself changes by 3 % in uy amplitude from its level 2 (992 elements) to level 4 (7.93e-2 ->
+8.17e-2 at dt 0.01), the size of the differences seen here.
 
 ### 9.4 Elmer and FSI2: the error found and fixed
 First run (2026-12-14 afternoon, before the fix): each half of Elmer's model was right on its own over time - the
@@ -432,10 +457,11 @@ t = 12 s evaluated over its last full period: uy amplitude 8.0248e-2 (-1.66 %), 
 -1.4765e-2 (-0.57 %), ux amplitude 1.2576e-2 (-0.98 %), drag mean 211.06 (-1.86 %), drag amplitude 73.71 (-5.07 %),
 lift amplitude 228.33 (-3.98 %): every one within its tolerance, and within FEniCSx's by 0.09 - 0.74 of the
 tolerance. But at t = 13.11 s the wall velocity at A jumped in one step (0.74 -> 1.62 m/s), began to alternate from
-step to step and the coupled loop diverged at t = 13.28 s (ElementMetric: degenerate elements). Its step-to-step
-zigzag, v(n) - (v(n-1) + v(n+1))/2 at A, had grown with the flutter all along (1e-5 m/s at t = 1 s, 4e-4 at t = 4 s,
-1.5e-2 at t = 8 - 11 s, 8e-2 at t = 12 s): Newmark's average-acceleration rule (Bossak alpha 0) does not damp
-step-to-step oscillations at all, so the coupling kept feeding one until it broke loose. Elmer's default alpha -0.05
+step to step and the coupled loop diverged at t = 13.28 s (ElementMetric: degenerate elements - of the flap, once
+its displacement had run away). The step-to-step zigzag of the wall velocity at A (4th difference / 16, largest per
+second) had grown with the flutter (8e-7 m/s at t = 1 s, 9e-5 at 4 s, 1.1e-3 at 7 s), held near 5e-4 from t = 8 to
+10 s, then grew again (3.0e-3 at 11 s, 4.1e-2 at 12 s) until it broke loose. Newmark's average-acceleration rule
+(Bossak alpha 0) does not damp step-to-step oscillations at all (spectral radius 1 at every omega dt). Elmer's default alpha -0.05
 damps them (spectral radius of the scheme 0.95 at omega dt = pi, 0.91 as omega dt -> infinity) while the flutter mode
 (omega dt = 0.12) gets a damping ratio of 1.2e-5 and CSM3's swing (omega dt = 0.035) 2.8e-7 (amplification matrix of
 the Bossak scheme, gamma = 1/2 - alpha, beta = (1 - alpha)^2 / 4, computed 2026-12-14) - so the runs over time now
