@@ -141,6 +141,12 @@ CASES = [
      "tests/bench_fsi.py", [], ROOT, 5400),
     ("GUI: two-way coupling (Flow Pressure panel, iterations, banner, verdict)", "tests/gui_smoke_fsi.py", [], ROOT,
      7200),
+    ("Flutter (B14): Turek-Hron FSI benchmark - the evaluation reproduces the authors' FSI2 / FSI3 tables (P0); CSM1 "
+     "(flap alone), CFD1 (rigid flap), FSI1 (steady coupled) on FEniCSx (monolithic ALE) and Elmer (partitioned) "
+     "against the published values; FSI2 / FSI3 (flutter, hours) are run by name", "tests/bench_flutter.py", [], ROOT,
+     5400),
+    ("GUI: flutter - New Study, File > Examples, every panel, FSI1 run VERIFIED, a short run over time with the flap "
+     "animated, one solver, Stop, Run All, report", "tests/gui_smoke_flutter.py", [], ROOT, 5400),
     ("Support reactions equal the applied load in every solver (loaded face touching a fixed face)",
      "tests/bench_reaction.py", [], ROOT, 3600),
     ("GUI: every panel in every structural study type", "tests/gui_smoke_panels.py", [], ROOT, 3600),

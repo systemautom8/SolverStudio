@@ -33,6 +33,8 @@ CATALOG = [
     ("Structural", "electronics", "Electronics cooling (boards, components, heat sinks)", "settings", None),
     ("Impact / Explicit", "impact", "Drop Test / Impact / Crush", "drop", None),
     ("Fluid Flow", "flow", "Flow Simulation (internal / external)", "velocity", None),
+    ("Fluid Flow", "flutter", "Flutter: an elastic flap vibrating in the flow (2-D transient fluid-structure "
+     "interaction)", "velocity", None),
     ("Manufacturing", "manufacturing", "Manufacturing: casting solidification, welding, additive (layer by layer), "
      "sheet-forming springback", "graph", None),
     ("Nonlinear", "nonlinear", "Nonlinear (plasticity, large deflection)", "contact", None),
@@ -373,7 +375,7 @@ class MainWindow(QMainWindow):
             elif k == "illumination":
                 self._new_illum()
             elif k in ("rotor", "combustion", "battery", "multibody", "optimise", "antenna", "radiation", "magnetics",
-                       "optics", "sph", "magnet", "rf_wall", "corrosion", "electronics"):
+                       "optics", "sph", "magnet", "rf_wall", "corrosion", "electronics", "flutter"):
                 self._new_param(k)
         except Exception:  # noqa: BLE001 - reported in plain words, the traceback goes into the report
             crash.report_exception("New Study")
@@ -395,6 +397,9 @@ class MainWindow(QMainWindow):
         elif k == "optics":
             from .optics_ws import OpticsWorkspace
             ws = OpticsWorkspace(workdir=wd, name=name)
+        elif k == "flutter":                       # transient fluid-structure interaction (B14)
+            from .flutter_ws import FlutterWorkspace
+            ws = FlutterWorkspace(workdir=wd, name=name)
         else:
             from .systems_ws import SystemsWorkspace
             ws = SystemsWorkspace(k, workdir=wd, name=name)
