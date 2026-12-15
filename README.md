@@ -1703,12 +1703,14 @@ moves the exact values with them):
     finite-volume vs finite-element solve of the same solids showed the same 6 - 8 % gap.
   - **Fix:** the conjugate grid now has at least 8 cells through the board and every package (`cht.CONJ_Z_CELLS`,
     research section 15). That cuts the gap to about 1 %.
-  - **Re-run** of E8 on the new grid: queued.
+  - **Re-run 2026-12-15 on the new grid (24,800 cells): PASS.** OpenFOAM vs Elmer: junction +1.29 %, case
+    +2.11 %, board +1.12 %, Tmax +1.29 %. OpenFOAM's heat into the air was 0.9984 W, and its part took 4 min
+    (54 before).
   - Run E7 and E8 alone: `python tests/bench_electronics_thermal.py E7 E8` (a separate run_all row).
 `tests/gui_smoke_electronics.py` G1-G11 ALL PASS: every panel opened, changed and applied (layer table, component
 editor, heat sink, cooling with only the applicable values shown, mesh), refusals (component off the board, heat sink
 hitting another component, conjugate with a two-resistor package), default and changed studies run VERIFIED on three
-solvers with every view, graph, CSV and report (49 s / 55 s, longest pause of the window 0.27 s), reset.
+solvers with every view, graph, CSV and report (103 s / 37 s on the 2026-12-15 run with 6 cells through the board, longest pause of the window 0.17 s), reset.
 `tests/gui_abuse_param.py electronics`: 21 interactions, 0 crashes.
 
 ### Limits
