@@ -792,3 +792,32 @@ laminate; the residual stress (no net effect at d 2 mm); the LaRC04 matrix-tensi
 ("φ2+ = √((1 − g) σ̃22/YT + g (σ̃22/YT)² + (σ̃12/SL)²) if σ̃22 ≥ 0 ... where g is the fracture toughness ratio
 defined as: g = G2+/G6", PDF p.14) in place of Hashin's: 636.4 / 489.9 MPa at d 2 / 6 mm against 644.7 / 488.5
 (1.0 mm, coarse elements keeping their strength; not kept in the app); the viscosity below 1e-3 (12e).
+
+### 12h. What controls the open-hole peak (2026-12-15, scikit-fem, d 6 mm, one change at a time; DERIVED)
+
+**Scale check without the damage model.** Finite fracture mechanics (mean stress over a length l and the energy over l
+both reached; laminate E 64.5 GPa) gives, for an unnotched strength of 890.6 MPa and a laminate toughness of
+61.1 N/mm (three quarters of G1+), 641 / 555 / 499 / 461 / 434 MPa at d 2 / 4 / 6 / 8 / 10 mm: the app's level up to
+d 6. With 845.1 MPa and 40 N/mm it gives 573 / 485 / 434 / 402 / 380 MPa: close to the paper's model and the tests.
+
+**Hypothesis tried and refuted.** A crack across the laminate cuts only |cos| of a ply's fibres per unit length, so the
++-45 deg plies might dissipate 1/sqrt(2) of G1+ (fibre modes with the length Lc / |cos|, at most 45 deg, after [TM06]
+eq. 30). The strength went from 495.5 to 502.4 MPa, not down. Not kept.
+
+| change from the benchmark | strength (MPa) |
+|---|---|
+| none | 495.5 |
+| G1+ x 0.5 | 405.9 |
+| XT x 0.9 | 498.5 |
+| G2+ x 5 / G2- x 5 | 484.8 / 496.2 |
+| YT x 0.6 / SL x 0.6 / both x 0.6 | 477.7 / 489.4 / 440.9 |
+| in-situ strengths of a thin OUTER ply in every ply (101.4 / 107.0) | 470.1 |
+| unidirectional strengths in every ply (62.3 / 92.3) | 467.7 |
+
+Reading: the fibre fracture energy controls the peak and the fibre strength does not (the cohesive zone is long
+against the hole). Weaker matrix strengths lower it by 1-11 %, but not monotonically: the unidirectional YT is far
+below 0.6 x the in-situ one and gives a HIGHER strength than "both x 0.6", so single runs carry a path scatter of
+several per cent (12e found +-2-3 %) and 440.9 must not be read as a fit to the test's 438.7. Even the unidirectional
+strengths, which are not right for embedded thin plies, stay +6.6 % above the test and +8.8 % above the paper's model.
+No sourced input change closes the gap, so nothing was changed and D6S keeps failing at d 8 / 10. What is left is the
+paper's model itself (LaRC04 activation with threshold coupling, d6 with G6).
