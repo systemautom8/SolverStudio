@@ -67,12 +67,12 @@ Every result is cross-checked by independent solvers: the banner says VERIFIED o
 | Structural | Composites / laminates, progressive damage | scikit-fem, CalculiX, FEniCSx | Done | domes (B16) and damage (C6) merged; open-hole tension within 15 % of the tests at d 2-6 mm, +22-31 % at d 8-10 |
 | Structural | Hex (27-node) meshes | CalculiX, FEniCSx | Done | folded-element check added today |
 | Structural | Adaptive meshing, mesh convergence check | | Done | |
-| Electromagnetics | Electric conduction, piezo, EM cavity, full-wave on CAD (S-parameters) | scikit-fem, FEniCSx, Elmer | Done | full-wave (C7) merged; open-region re-runs queued (chain s19) |
+| Electromagnetics | Electric conduction, piezo, EM cavity, full-wave on CAD (S-parameters) | scikit-fem, FEniCSx, Elmer | Done | full-wave (C7): scattering S1 / S2 VERIFIED vs Mie (+3.6 / +2.8 %); the full-wave monopole A1 runs on FEniCSx only (Elmer's iterative solvers stall on its thin-wire mesh) |
 | Acoustics | Acoustic modes / harmonic, coupled to structure | scikit-fem, FEniCSx | Done | vibro-acoustics (C9) merged |
 | Coupled | Flow -> structure, two-way FSI; flutter (2-D transient FSI) | OpenFOAM + structural solvers; FEniCSx + Elmer (flutter) | Done | Done (flutter B14 merged 2026-12-14: Turek-Hron FSI1 / FSI2 VERIFIED on FEniCSx + Elmer; long runs queued) |
 | Coupled | Two-way multiphysics (properties that depend on temperature: rho(T), E(T), alpha(T)) | scikit-fem, Elmer | Done | C4 |
 | Manufacturing | Casting, welding (moving heat source, residual stress), additive (layer by layer), sheet bending springback | scikit-fem, FEniCSx, CalculiX | Done | C5: casting vs a measured time -29 % (sand heat capacity not published) |
-| Electronics | Board cooling: PCB layers, components, heat sinks; conduction or the surrounding air solved (conjugate) | scikit-fem, CalculiX, Elmer; OpenFOAM + Elmer (air) | Done | C8; conjugate re-run queued |
+| Electronics | Board cooling: PCB layers, components, heat sinks; conduction or the surrounding air solved (conjugate) | scikit-fem, CalculiX, Elmer; OpenFOAM + Elmer (air) | Done | C8; conjugate: E7 VERIFIED (de Vahl Davis Ra 1e3-1e6, both within 0.6 %), E8 PASS on the finer grid (OpenFOAM vs Elmer within 2.3 %); default grid 6 cells through the board (2 left a small package 6 % cool) |
 | Flow (FlowStudio) | Incompressible laminar / turbulent, non-Newtonian, heat | OpenFOAM v2412, SU2 | Done | B3 closed 2026-12-14: the pipe example is VERIFIED at its default mesh (0.24 % apart) |
 | Flow | Compressible gas | OpenFOAM, SU2 | Partial | inviscid gas verified; viscous wall friction: SU2 passes the laminar plate, OpenFOAM does not (B2); turbulent gas switched off (B1) |
 | Impact (ImpactStudio) | Drop test, impact, Johnson-Cook, erosion, brittle | OpenRadioss + own explicit check | Done | B5 merged: the check solver covers fixtures, loads, contact, erosion |
