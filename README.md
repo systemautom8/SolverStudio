@@ -11,12 +11,14 @@ SolverStudio.bat      or      .venv\Scripts\python -m solverstudio
 
 ## Install (Windows 10 / 11, 64-bit)
 
-**[⬇ Download SolverStudio-AllInOne.exe](https://github.com/systemautom8/SolverStudio/releases/latest/download/SolverStudio-AllInOne.exe)** (one file, about 1.5 GB) - or see all versions on the
+**[⬇ Download SolverStudio-AllInOne.zip](https://github.com/systemautom8/SolverStudio/releases/latest/download/SolverStudio-AllInOne.zip)** (about 1.5 GB) - or see all versions on the
 [Releases page](https://github.com/systemautom8/SolverStudio/releases/latest).
 
-1. Download the file and double-click it. Nothing else to install: it carries its own Python, every package and the
+1. Download the ZIP, right-click it > **Extract All...**, then double-click **SolverStudio-AllInOne.exe** in the
+   extracted folder. Nothing else to install: the one program file carries its own Python, every package and the
    Windows solvers SU2, OpenRadioss (OpenCourant) and Elmer, plus scikit-fem, Kratos, Gmsh and SolverStudio's own
-   solvers.
+   solvers. (The ZIP also holds the third-party notices and a short read-me; `SHA256SUMS.txt` on the release page
+   has the checksums of the ZIP and of the program file.)
 2. Windows SmartScreen may say *"Windows protected your PC"* (the file is not code-signed): click **More info ->
    Run anyway**.
 3. The first start unpacks the program to `%LOCALAPPDATA%\SolverStudio\pkg\` (a few minutes - 7 on a laptop with an SSD; later starts are

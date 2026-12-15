@@ -138,7 +138,8 @@ CASES = [
     ("Viscous gas: Mach 2 laminar flat plate vs the boundary-layer similarity solution (OpenFOAM v2412 + SU2)",
      "tests/verify_flow_plate.py", [], ROOT, 21600),
     ("Two-way fluid-structure coupling: flow through an elastic tube vs the analytic compliant-tube result",
-     "tests/bench_fsi.py", [], ROOT, 5400),
+     "tests/bench_fsi.py", [], ROOT, 10800),
+    # (2026-12-14: 4859 s - SU2's cross-check on its 0.40 x mesh took 4267 s of it, 1256 s on the old 0.55 x mesh)
     ("GUI: two-way coupling (Flow Pressure panel, iterations, banner, verdict)", "tests/gui_smoke_fsi.py", [], ROOT,
      7200),
     ("Flutter (B14): Turek-Hron FSI benchmark - the evaluation reproduces the authors' FSI2 / FSI3 tables (P0); CSM1 "
