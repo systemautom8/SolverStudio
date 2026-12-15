@@ -8,7 +8,9 @@ cubic spline and Newton iteration); the magnets' Magnetization (Body Force, M = 
 coils' Current Density as Lua expressions of the coordinates ('Fix Input Current Density' makes it divergence-free -
 Elmer's own Helmholtz projection); the outer sphere's tangential A (AV {e} j: zero, or B0 x r / 2 for an applied
 field). MagnetoDynamicsCalcFields gives B element by element ('elemental' fields: discontinuous across material
-faces); the result file is read back as text (no VTK in a worker thread).
+faces), written as each element's own values ('Average Within Materials = False' in the result output - its default
+averages them over the elements around each node within a body); the result file is read back as text (no VTK in a
+worker thread).
 """
 from __future__ import annotations
 
@@ -23,6 +25,11 @@ import numpy as np
 from .bh import BHCurve, MU0
 
 NOWIN = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+# Elmer's linear solver for the AV system (symmetric positive semi-definite and consistent; the Newton tangent of an
+# H-B curve too): conjugate gradients with the diagonal (Jacobi) preconditioner - on the coarse TEAM 13 about as fast
+# per solve as the unpreconditioned BiCGStab(4) used before (22 against 24.7 s), ILU0 several times slower
+LINSYS = [("Linear System Iterative Method", "CG"), ("Linear System Preconditioning", "Diagonal"),
+          ("Linear System Convergence Tolerance", "1.0e-9")]
 
 
 def _num(x):
@@ -93,26 +100,29 @@ def _sif(prob, mesh, name, quad=True):
           '  Variable = "AV"', '  Fix Input Current Density = True', '  Use Piola Transform = True']
     if quad:
         L += ['  Quadratic Approximation = True']
-    L += ['  Linear System Symmetric = True', '  Linear System Solver = Iterative',
-          '  Linear System Iterative Method = BiCGStabl', '  BiCGStabl Polynomial Degree = 4',
-          '  Linear System Preconditioning = None', '  Linear System Max Iterations = 20000',
-          '  Linear System Convergence Tolerance = 1.0e-11', '  Linear System Residual Output = 200',
+    L += ['  Linear System Symmetric = True', '  Linear System Solver = Iterative'] + [f'  {k} = {v}' for k, v in LINSYS] + \
+         ['  Linear System Max Iterations = 20000', '  Linear System Residual Output = 200',
           '  Linear System Abort Not Converged = False',
           '  Steady State Convergence Tolerance = 1e-9', '  Solver Timing = True']
     if nonl:
+        # Newton with Elmer's line search: without it the TEAM 13 iteration stalled at a change of 1e-4 - 4e-4 and
+        # never converged (30 iterations); with it, 10 iterations to 4e-10 (coarse half model, 2026-12-14)
         L += ['  Nonlinear System Max Iterations = 60', '  Nonlinear System Convergence Tolerance = 1.0e-8',
               '  Nonlinear System Newton After Iterations = 1', '  Nonlinear System Newton After Tolerance = 1.0e-3',
-              '  Nonlinear System Relaxation Factor = 1']
+              '  Nonlinear System Relaxation Factor = 1', '  Nonlinear System Linesearch = True']
     L += ['End', '',
           'Solver 2', '  Equation = "CalcFields"', '  Procedure = "MagnetoDynamics" "MagnetoDynamicsCalcFields"',
           '  Potential Variable = String "AV"', '  Calculate Nodal Fields = False',
-          '  Calculate Elemental Fields = True', '  Calculate Magnetic Field Strength = False',
-          '  Linear System Solver = Iterative', '  Linear System Iterative Method = CG',
+          '  Calculate Elemental Fields = True', '  Calculate Magnetic Field Strength = False']
+    L += ['  Linear System Solver = Iterative', '  Linear System Iterative Method = CG',
           '  Linear System Preconditioning = Diagonal', '  Linear System Max Iterations = 5000',
           '  Linear System Convergence Tolerance = 1.0e-12', '  Steady State Convergence Tolerance = 1', 'End', '',
           'Solver 3', '  Equation = "result output"', '  Procedure = "ResultOutputSolve" "ResultOutputSolver"',
           '  Output File Name = case', '  Vtu Format = True', '  Ascii Output = True', '  Save Geometry Ids = True',
-          '  Discontinuous Galerkin = True', 'End', '']
+          # each element's own field: with Discontinuous Galerkin the VTU writer AVERAGES the elemental fields over
+          # the elements sharing a node within a body unless told not to (VtuOutputSolver.F90: "IF(.NOT. GotIt)
+          # DoAve = .TRUE."; found 2026-12-14 - the averaged B was 19 % low at TEAM 13's channel corners)
+          '  Discontinuous Galerkin = True', '  Average Within Materials = False', 'End', '']
     B0 = np.asarray(prob.get("B0", [0, 0, 0]), float)
     L += ['Boundary Condition 1', '  Target Boundaries(1) = 1']
     if np.linalg.norm(B0) > 0:
@@ -142,7 +152,7 @@ def _run(exe, sif_name, wd, log=None):
     if p.returncode != 0 or bad:
         raise RuntimeError("ElmerSolver (MagnetoDynamics) failed: " + " | ".join((bad or txt.splitlines())[-4:]))
     if log:
-        it = re.findall(r"ComputeChange: NS \(ITER=\s*(\d+)\)", txt)
+        it = re.findall(r"(?:ComputeChange|CheckStepSize): NS \(ITER=\s*(\d+)\)", txt)
         log(f"  Elmer: solved{(' (' + it[-1] + ' nonlinear iterations)') if it else ''}")
     return txt
 
@@ -193,14 +203,17 @@ def solve(prob, mesh, wd, log=None):
         import copy as _copy
         em = _copy.copy(mesh)
         em.tets = mesh.tets[:, :4]
-    write_mesh(None, em, [[OUTER_TAG]], os.path.join(wd, "mesh"), single=False)
+    # held boundary (n x A given): the outer sphere and the 'tangential' symmetry planes; the 'normal' planes get no
+    # boundary elements - Elmer's natural condition there is H x n = 0 (B normal to the plane)
+    held = [OUTER_TAG] + [int(s["tag"]) for s in (prob.get("symmetry") or []) if s.get("field") == "tangential"]
+    write_mesh(None, em, [held], os.path.join(wd, "mesh"), single=False)
     name = "m3"
     with open(os.path.join(wd, name + ".sif"), "w") as fh:
         fh.write(_sif(prob, mesh, name, quad=quad))
     for f in glob.glob(os.path.join(wd, name, "*.vtu")):
         os.remove(f)
     txt = _run(exe, name + ".sif", wd, log)
-    it = re.findall(r"ComputeChange: NS \(ITER=\s*(\d+)\)", txt)
+    it = re.findall(r"(?:ComputeChange|CheckStepSize): NS \(ITER=\s*(\d+)\)", txt)
     B = _read_dg(em, os.path.join(wd, name))
     if not quad:                                   # (E, 4, 3) -> the 10 nodes (edge mid-points: the mean)
         from ...core.mesher import TET10_EDGES

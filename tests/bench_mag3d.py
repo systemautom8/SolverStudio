@@ -9,10 +9,13 @@ the exact answer of the problem solved; the R -> infinity textbook value is prin
   C1 thick solenoid (coil by its ampere-turns): B at the centre (exact, Biot-Savart integral + outer-sphere image)
   F1 two magnet spheres on one axis: the force between them (exact: their outside fields are dipole fields)
   T22 TEAM Workshop Problem 22 (SMES, two coils, 3-parameter optimum): stored energy vs the published 180.0277 MJ
+  Y1 symmetry planes: C1 on a quarter model (z: B normal, x: B along the plane) - B at the centre, exact
+  Y2 symmetry planes: F1 on a half model (x: B along the plane) - the force between the magnets, exact
+  Y3 symmetry planes: T22 on a quarter model - the stored energy (whole model) vs the published 180.0277 MJ
   T13 TEAM Workshop Problem 13 (coil, nonlinear steel channels and plate, 1000 AT): mean flux densities in the steel
-      vs the published measurements - HEAVY (about 100 k second-order elements); run it on its own:
+      vs the published measurements, on the half model (z = 0: B normal - the coil's mid-plane); run it on its own:
           python tests/bench_mag3d.py T13
-      (not in the default list; run_all runs it as its own entry)
+      (not in the default list; run_all runs it as its own entry). T13F: the finer mesh of the convergence check.
 
 Every case also needs the two solvers to agree (the study's verdict: VERIFIED).
 
@@ -162,20 +165,60 @@ def _tube_step(path, coils):
     gmsh.finalize()
 
 
-def t22():
+def t22(tag="T22", symmetry=None):
     # TEAM 22, 3-parameter discrete case, the published best result: R1 2.0 m, h1/2 0.8 m, d1 0.27 m (fixed),
     # R2 3.08 m, h2/2 0.239 m, d2 0.394 m, J1 = 22.5, J2 = -22.5 A/mm^2 -> Energy 180.0277 MJ (problem statement 5.1)
-    os.makedirs(os.path.join(OUT, "T22"), exist_ok=True)
-    path = os.path.join(OUT, "T22", "team22.step")
+    os.makedirs(os.path.join(OUT, tag), exist_ok=True)
+    path = os.path.join(OUT, tag, "team22.step")
     _tube_step(path, [(2000.0, 270.0, 800.0), (3080.0, 394.0, 239.0)])
     st = study(bodies={"1": {"kind": "coil", "mode": "J", "J": 22.5, "axis": [0, 0, 1]},
                        "2": {"kind": "coil", "mode": "J", "J": -22.5, "axis": [0, 0, 1]}},
-               h=250.0, circle=24, air_factor=3.0, grow=0.3)
-    m, res = solve("T22", st, {"kind": "file", "path": path, "dims": {}})
+               h=250.0, circle=24, air_factor=3.0, grow=0.3, symmetry=symmetry or [])
+    m, res = solve(tag, st, {"kind": "file", "path": path, "dims": {}})
     for s, r in res.items():
         w = r.mag["energy"] / 1e6
-        report("T22", abs(rel(w, 180.0277)) < 0.01,
-               f"{s}: stored energy {w:.4f} MJ vs published 180.0277 MJ ({rel(w, 180.0277) * 100:+.3f} %) [band 1 %]")
+        report(tag, abs(rel(w, 180.0277)) < 0.01,
+               f"{s}: stored energy {w:.4f} MJ (whole model{', from a quarter' if symmetry else ''}) vs published "
+               f"180.0277 MJ ({rel(w, 180.0277) * 100:+.3f} %) [band 1 %]")
+
+
+def y1():
+    """C1 on a quarter model: z = 20 (the coil's mid-plane: B normal) and x = 0 (through the axis: B along it)."""
+    a1, a2, L, NI = 20.0, 30.0, 40.0, 1000.0
+    st = study(bodies={"1": {"kind": "coil", "mode": "NI", "NI": NI, "axis": [0, 0, 1]}}, h=6.0, circle=32,
+               air_factor=4.0, grow=0.15, probes=[[0, 0, L / 2]],
+               symmetry=[{"axis": "z", "field": "normal"}, {"axis": "x", "at": 0.0, "field": "tangential"}])
+    m, res = solve("Y1", st, {"kind": "tube", "dims": {"ro": a2, "ri": a1, "h": L}})
+    J = NI / ((a2 - a1) * L * 1e-6)
+    Bex = ex.thick_coil_center(J, a1 * 1e-3, a2 * 1e-3, L * 1e-3, m.radius * 1e-3)
+    for s, r in res.items():
+        bc = float(np.linalg.norm(r.mag["probe_B"][0]))
+        report("Y1", abs(rel(bc, Bex)) < 0.01,
+               f"{s}: quarter model ({len(m.tets):,} elements), B at the centre {bc * 1e3:.4f} mT vs exact "
+               f"{Bex * 1e3:.4f} mT ({rel(bc, Bex) * 100:+.2f} %) [band 1 %]")
+
+
+def y2():
+    """F1 on a half model: x = 0 through both magnets (magnetised along z: B along the plane); the whole-body forces
+    are F + sigma F of the halves."""
+    a, d, Br = 5.0, 15.0, 1.2
+    parts = [{"kind": "sphere", "c": [0, 0, 0], "r": a, "name": "magnet A"},
+             {"kind": "sphere", "c": [0, 0, d], "r": a, "name": "magnet B"}]
+    st = study(bodies={"1": {"kind": "magnet", "Br": Br, "mu_r": 1.0, "dir": [0, 0, 1]},
+                       "2": {"kind": "magnet", "Br": Br, "mu_r": 1.0, "dir": [0, 0, 1]}},
+               h=1.2, circle=48, air_factor=6.0, symmetry=[{"axis": "x", "at": 0.0, "field": "tangential"}])
+    m, res = solve("Y2", st, {"kind": "parts", "dims": {"parts": parts}})
+    Fex = ex.magnet_spheres_force(Br, a * 1e-3, d * 1e-3)
+    for s, r in res.items():
+        fa = r.mag["forces"][1][0]
+        fb = r.mag["forces"][2][0]
+        report("Y2", abs(rel(fa[2], Fex)) < 0.03 and abs(rel(-fb[2], Fex)) < 0.03,
+               f"{s}: half model ({len(m.tets):,} elements), Fz on A {fa[2]:.4f} N, on B {fb[2]:.4f} N vs exact "
+               f"+/-{Fex:.4f} N ({rel(fa[2], Fex) * 100:+.2f} %, {rel(-fb[2], Fex) * 100:+.2f} %) [band 3 %]")
+
+
+def y3():
+    t22("Y3", [{"axis": "z", "field": "normal"}, {"axis": "x", "at": 0.0, "field": "tangential"}])
 
 
 # TEAM 13 measured mean |B| (T) in the steel, 1000 AT (problem statement, measured table, gaps G = 0.52 / 0.47 mm)
@@ -211,53 +254,70 @@ def team13_step(path):
 
 def t13_sections(m, B):
     """Mean |B| (flux / area) over the search-coil sections of Table 1 (the coil body numbers: 2 = the channel at
-    x > 0, 4 = the centre plate)."""
+    x > 0, 4 = the centre plate). The sections at z = 0 lie on the half model's symmetry plane: taken 0.05 mm inside
+    (as those at the ends of the steel, x = 2.1 / 122.1 and z = 60)."""
     out = {}
     for i, z in enumerate([0, 10, 20, 30, 40, 50, 60]):
-        f, a = M.section_flux(m, B, [0, 0, z], [0, 0, 1], body=4)
+        zz = 0.05 if z == 0 else z
+        f, a = M.section_flux(m, B, [0, 0, zz], [0, 0, 1], body=4)
         out[1 + i] = abs(f) / (a * 1e-6)
     for i, x in enumerate([2.1, 10, 20, 30, 40, 50, 60, 80, 100, 110, 122.1]):
         xx = x + (0.05 if x == 2.1 else (-0.05 if x == 122.1 else 0))
         f, a = M.section_flux(m, B, [xx, 0, 0], [1, 0, 0], body=2, keep=lambda c: c[:, 2] > 0)
         out[8 + i] = abs(f) / (a * 1e-6)
     for i, z in enumerate([60, 50, 40, 30, 20, 10, 0]):
-        zz = z - (0.05 if z == 60 else 0)
+        zz = z - 0.05 if z == 60 else (0.05 if z == 0 else z)
         f, a = M.section_flux(m, B, [0, 0, zz], [0, 0, 1], body=2, keep=lambda c: c[:, 0] > 100)
         out[19 + i] = abs(f) / (a * 1e-6)
     return out
 
 
-def t13():
-    os.makedirs(os.path.join(OUT, "T13"), exist_ok=True)
-    path = os.path.join(OUT, "T13", "team13.step")
+# TEAM 13 meshes: the scored run and the finer one of the convergence check (half model, z = 0: B normal)
+T13_MESH = {"T13": dict(h=3.2, hc=10.0, circle=16, grow=0.4), "T13F": dict(h=2.4, hc=10.0, circle=16, grow=0.4)}
+
+
+def t13(tag="T13"):
+    os.makedirs(os.path.join(OUT, tag), exist_ok=True)
+    path = os.path.join(OUT, tag, "team13.step")
     team13_step(path)
     steel = {"kind": "nonlinear", "bh": "TEAM 13 steel (Nakata)"}
-    st = study(bodies={"1": {"kind": "coil", "mode": "NI", "NI": 1000.0, "axis": [0, 0, 1], "h": 10.0},
+    mp = T13_MESH[tag]
+    st = study(bodies={"1": {"kind": "coil", "mode": "NI", "NI": 1000.0, "axis": [0, 0, 1], "h": mp["hc"]},
                        "2": dict(steel), "3": dict(steel), "4": dict(steel)},
-               h=3.2, circle=16, air_factor=2.0, grow=0.4, order=2, forces=[])
-    m, res = solve("T13", st, {"kind": "file", "path": path, "dims": {}})
+               h=mp["h"], circle=mp["circle"], air_factor=2.0, grow=mp["grow"], order=2, forces=[],
+               symmetry=[{"axis": "z", "at": 0.0, "field": "normal"}])
+    m, res = solve(tag, st, {"kind": "file", "path": path, "dims": {}})
     names = dict(zip(m.bodies, m.body_names))
     bb = {b: (m.nodes[m.tets[m.tet_body == b][:, :4]].reshape(-1, 3).min(0)) for b in m.bodies if b < 900000}
     if not (bb[2][0] > 2 and bb[4][0] < -1 and bb[1][0] < -99):
-        report("T13", False, f"body numbering not as expected: {names}, {bb}")
+        report(tag, False, f"body numbering not as expected: {names}, {bb}")
         return
+    secs = {}
     for s, r in res.items():
-        sec = t13_sections(m, np.asarray(r.mag["B_el"], float))
+        sec = secs[s] = t13_sections(m, np.asarray(r.mag["B_el"], float))
         errs = {}
         for k, (g52, g47) in T13_MEAS.items():
             lo, hi = min(g52, g47), max(g52, g47)
             v = sec[k]
             errs[k] = 0.0 if lo <= v <= hi else (v / hi - 1 if v > hi else v / lo - 1)
-            print(f"    T13 {s} No. {k:2d}: {v:.4f} T (measured {g52:.3f} / {g47:.3f}) {errs[k] * 100:+.1f} %"
+            print(f"    {tag} {s} No. {k:2d}: {v:.4f} T (measured {g52:.3f} / {g47:.3f}) {errs[k] * 100:+.1f} %"
                   f"{'  (not scored)' if k in T13_EDGE else ''}", flush=True)
         scored = [abs(e) for k, e in errs.items() if k not in T13_EDGE]
-        report("T13", max(scored) < 0.10,
+        report(tag, max(scored) < 0.10,
                f"{s}: mean flux density in the steel at {len(scored)} search coils within {max(scored) * 100:.1f} % "
                f"of the measured range (mean {np.mean(scored) * 100:.1f} %; Newton {r.mag['newton']}) [band 10 %]")
+    if len(secs) >= 2:
+        # the two solvers on the search coils themselves (the study's verdict compares the bodies' means)
+        a, b = list(secs.values())[:2]
+        d = max(abs(a[k] - b[k]) / max(abs(a[k]), abs(b[k])) for k in T13_MEAS if k not in T13_EDGE)
+        report(tag, d < 0.03, f"search coils, FEniCSx vs Elmer: largest difference {d * 100:.2f} % [3 %]")
+    np.savez_compressed(os.path.join(OUT, tag, "sections.npz"),
+                        **{s.split()[0]: np.array([v[k] for k in sorted(v)]) for s, v in secs.items()})
 
 
-CASES = {"S1": s1, "S2": s2, "S3": s3, "C1": c1, "F1": f1, "T22": t22, "T13": t13}
-DEFAULT = ["S1", "S2", "S3", "C1", "F1", "T22"]
+CASES = {"S1": s1, "S2": s2, "S3": s3, "C1": c1, "F1": f1, "T22": t22, "Y1": y1, "Y2": y2, "Y3": y3, "T13": t13,
+         "T13F": lambda: t13("T13F")}
+DEFAULT = ["S1", "S2", "S3", "C1", "F1", "T22", "Y1", "Y2", "Y3"]
 
 
 def main(args):
