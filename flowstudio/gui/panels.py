@@ -525,11 +525,14 @@ class FluidDialog(QDialog):
                        "low. Turbulent gas (k-ω SST with wall functions) is built but not available yet: it failed "
                        "its Mach 2 flat-plate benchmark (wall friction 28 % low). The viscosity is constant, and the "
                        "mesh must resolve the laminar layer (about 20 cells across). Solved by OpenFOAM v2412 (rhoCentralFoam) and "
-                       "cross-checked with SU2. Viscous gas: SU2 does not confirm wall friction (even on OpenFOAM's "
-                       "own cells its friction came out 12 % higher), so friction forces will usually come out "
-                       "UNVERIFIED - OpenFOAM's wall shear, wall "
-                       "temperature and layer thickness are checked against boundary-layer theory in the Mach 2 "
-                       "flat-plate benchmark (within 12 %, 2 % and 10 %)."))
+                       "cross-checked with SU2. Wall friction of viscous gas, from the Mach 2 laminar flat-plate "
+                       "benchmark:<br>"
+                       "- SU2 matches boundary-layer theory: friction within 2.4 %, wall temperature within 0.1 %.<br>"
+                       "- OpenFOAM's central scheme does not resolve the compressible laminar layer. Its friction "
+                       "comes out 15-18 % high, even fully converged, and a finer wall grid makes it worse. Its wall "
+                       "temperature is within 1 %.<br>"
+                       "So friction forces come out UNVERIFIED, because the two disagree. SU2's wall friction is the "
+                       "one that matched the theory."))
         right.addWidget(self.gas_box)
         right.addStretch(1)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
