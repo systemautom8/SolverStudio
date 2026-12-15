@@ -537,15 +537,18 @@ def fenicsx_available():
     return native.has("fenicsx") and native.has("gcc") and native.python() is not None
 
 
-def run_fenicsx(p, mesh_path, workdir, log=None, frames=60, theta=None, f_guess=None):
+def run_fenicsx(p, mesh_path, workdir, log=None, frames=60, theta=None, f_guess=None, restart=False,
+                checkpoint_every=100, **job_opts):
     """FEniCSx (flutter_fenicsx.py with the solver pack's Python). Returns the raw result dict (t, ux, uy, drag, lift,
-    info, frames)."""
+    info, frames). restart: go on from the run folder's last checkpoint (written every checkpoint_every steps)."""
     from ...core import native
     if not fenicsx_available():
         raise RuntimeError("FEniCSx is not installed (Windows solver pack: Help > Install the Windows solver pack)")
     ensure_dir(workdir)
     job = dict(params={k: v for k, v in p.items() if isinstance(v, (int, float, str, bool))}, mesh=os.path.abspath(mesh_path),
-               out=os.path.join(os.path.abspath(workdir), "fenicsx_out.json"), mode=mode_of(p), frames=int(frames))
+               out=os.path.join(os.path.abspath(workdir), "fenicsx_out.json"), mode=mode_of(p), frames=int(frames),
+               restart=bool(restart), checkpoint_every=int(checkpoint_every))
+    job.update(job_opts)                      # solver options (e.g. ext / ext_chi: the mesh motion)
     if theta is not None:
         job["theta"] = float(theta)
     if f_guess:

@@ -270,3 +270,45 @@ nodal loads). They share only the geometry and the mesh generator (Gmsh); the me
   modulus lambda + mu = 2.5e6 Pa) shortens it by 27 / (2 x 2.5e6) x 0.351 m = 1.9e-6 m, 8 % of ux(A) = 2.27e-5 m.
 </content>
 </invoke>
+
+## 7. Sources dropped
+- The 2006 proposal itself is in a Springer book (LNCSE 53); no open copy at its authors' site: the TU Dortmund
+  paper links https://wwwold.mathematik.tu-dortmund.de/lsiii/cms/papers/TurekHronRazzaqWobker2009.pdf and
+  .../papers/TurekHronMadlikRazzaqWobkerAcker2010.pdf answered "404 Not Found"; a copy on typeset.io (a third-party
+  aggregator) was not used.
+- Wick's paper (Archive of Numerical Software 1 (2013), journals.ub.uni-heidelberg.de) answered with an anti-bot
+  challenge page ("Making sure you're not a bot!") and its core.ac.uk copy with "Enable JavaScript and cookies to
+  continue": both refuse automated reading, so only his open code repository (GitHub) is quoted.
+- The JOSS landing page holds metadata only; the paper's PDF (theoj.org, CC BY 4.0) was read instead.
+
+## 8. FEniCSx solver: what the mesh motion and the linear algebra needed (measured 2026-12-14, mesh level 1)
+
+**Mesh motion.** FSI2 swings the flap's tip by +-8 cm. The fluid mesh follows it by an extension of the flap's
+displacement; its health is watched as the smallest det F of the fluid cells (at their corners and centre):
+| extension | result |
+|---|---|
+| harmonic, stiffened by 1/J (Wick's step-fsi.cc) | a cell folds at t = 8.12 s (min det F -0.004 at (0.599, 0.214), the fluid cell at the flap tip's upper corner); the matrices then go bad: the run stalled at t = 8.59 s with 2.7 GB |
+| harmonic, stiffened by the reference cell size (largest / own area)^1 | folds at t = 8.56 s (-0.299, same corner) |
+| harmonic, 1/J^3 | Newton diverged (restart from the t = 8 s state) |
+| neo-Hookean pseudo-solid (mu = lambda, energy unbounded as J -> 0) | min det F -0.056 at (0.602, 0.207) at t = 8.40 s (the tip face's upper corner) |
+| biharmonic (mixed: eta = -Laplace u, du/dn = 0 on every fluid boundary) | see below |
+Why: the flap's tip corners are re-entrant 270 degree corners of the fluid, where any second-order extension
+(Laplace, elasticity) has a singular gradient (r^-1/3 for Laplace); stiffening changes its size, not its order. The
+fourth-order (biharmonic) extension has a bounded gradient there - the reason turtleFSI calls the Laplace lifting
+"most suitable for small deformations" and the bi-harmonic one able to "handle larger mesh deformations" (JOSS paper,
+section 5.1). FSI1 (tip deflection 0.8 mm) is unaffected: harmonic and biharmonic give the same outputs to 0.35 %
+(uy 8.2636e-4 vs 8.2351e-4; drag 14.28923 vs 14.28924).
+
+**Linear algebra** (SciPy's SuperLU; the pack has no PETSc). Fill and time of one factorisation:
+| matrix | setting | time | factor entries |
+|---|---|---|---|
+| FSI2, t = 0 (31,254 unknowns) | symmetric mode (MMD on A + A^T, diagonal pivots, threshold 1e-3) | 14 s | 29 M |
+| same | + structure's kinematic rows scaled by 2 theta (lambda + 2 mu) / their diagonal | 0.4 s | 5.8 M |
+| FSI2, t = 8.55 s | the same scaled setting | 0.6 s | 9.1 M - but threshold 1e-2: 60 s, 65 M |
+| same | COLAMD, partial pivoting | 1.4 s | 20.6 M |
+| FSI1 steady, biharmonic (45,942 unknowns), later Newton step | COLAMD partial pivoting / symmetric mode | 11.8 s / 30.6 s | 47.6 M / 47.2 M |
+| same, Jacobian without the fluid's shape derivatives | COLAMD partial pivoting | 1.2 s | 11.7 M |
+The symmetric-mode trick (from the vibro-acoustics solver) is fragile here; COLAMD with partial pivoting is the
+default now. Held dofs get their columns zeroed as well (an identity row under a full column invited off-diagonal
+pivots: diagonal / column maximum 6e-7). In a steady run the structure's v- and u-rows are swapped (both had zero
+diagonals: 17 s -> 1.3 s a factorisation).

@@ -287,7 +287,8 @@ def run(p, mesh_path, workdir, log=None, frames=60, f_guess=None, relax=None, fl
         n_last = max(1, min(n - 1, int(round(span / dt))))
         opts.update(n_steps=n, n_last=n_last, every=max(1, int(round(n_last / max(frames, 1)))))
     for f in glob.glob(os.path.join(workdir, "out", "*")) + glob.glob(os.path.join(workdir, "*.dat*")):
-        os.remove(f)
+        if os.path.isfile(f):
+            os.remove(f)
     with open(os.path.join(workdir, "case.sif"), "w") as fh:
         fh.write(sif(p, m, mode, opts))
     with open(os.path.join(workdir, "ELMERSOLVER_STARTINFO"), "w") as fh:
@@ -318,12 +319,20 @@ def run(p, mesh_path, workdir, log=None, frames=60, f_guess=None, relax=None, fl
 
     rc, lines = _stream_watch([exe, "case.sif"], workdir, env, watch)
     with open(os.path.join(workdir, "elmer.log"), "w", encoding="utf-8") as fh:
-        fh.write("\n".join(lines))
-    bad = [l for l in lines if re.search(r"\bERROR\b|Fatal|NaN", l, re.I) and "ERROR CODE: 0" not in l.upper()]
+        fh.write("\n".join(lines[:300] + ["...", "(middle of the log left out)", "..."] + lines[-20000:]
+                           if len(lines) > 20300 else lines))
+    bad = [l for l in lines if (re.search(r"\bERROR\b|\bFatal\b", l, re.I) or re.search(r"\bNaN\b", l))
+           and "ERROR CODE: 0" not in l.upper()]
     if rc != 0 or bad:
         raise RuntimeError("ElmerSolver failed: " + " | ".join((bad or lines)[-4:])[-900:])
     wall = _time.time() - t0
-    names, P_ = read_scalars(os.path.join(workdir, "points.dat"))
+
+    def where(name):
+        for d in (workdir, os.path.join(workdir, "out")):
+            if os.path.isfile(os.path.join(d, name)):
+                return os.path.join(d, name)
+        raise RuntimeError(f"Elmer wrote no {name}: " + " | ".join(lines[-4:])[-600:])
+    names, P_ = read_scalars(where("points.dat"))
     if not len(P_):
         raise RuntimeError("Elmer wrote no results (points.dat is empty)")
     P_ = np.atleast_2d(P_)
@@ -344,7 +353,7 @@ def run(p, mesh_path, workdir, log=None, frames=60, f_guess=None, relax=None, fl
     drag = np.zeros(len(t))
     lift = np.zeros(len(t))
     if mode != "csm":
-        fn, Fr = read_scalars(os.path.join(workdir, "forces.dat"))
+        fn, Fr = read_scalars(where("forces.dat"))
         Fr = np.atleast_2d(Fr)
         fcol = [(nm.lower(), i) for i, nm in enumerate(fn)]
         sx = [i for nm, i in fcol if "loads 1" in nm and "sum" in nm]
