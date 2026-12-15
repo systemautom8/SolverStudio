@@ -136,8 +136,12 @@ def run_case(case, solvers, level, dt=None, t_end=None, quick=False, outdir=None
                 worst = float("inf")
                 continue
             worst = max(worst, abs(va - vb) / abs(ref) / tol)
-        print(f"   {case}: {a['name']} vs {b['name']}: largest difference / tolerance {worst:.3g} -> "
-              f"{'agree' if worst <= 1 else 'differ'}", flush=True)
+        if worst == float("inf"):
+            print(f"   {case}: {a['name']} vs {b['name']}: no periodic state in every scored output - the study "
+                  f"compares the end states instead (verdict below)", flush=True)
+        else:
+            print(f"   {case}: {a['name']} vs {b['name']}: largest difference / tolerance {worst:.3g} -> "
+                  f"{'agree' if worst <= 1 else 'differ'}", flush=True)
     print(f"   {case} study verdict: {res['status'].upper()}" + (f" - {res['headline']}" if res.get("headline") else ""),
           flush=True)
     return res

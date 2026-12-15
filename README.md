@@ -2451,4 +2451,4 @@ with no error report.
 | FSI2 time step: dt 0.005 (FEniCSx at dt 0.02 diverged at t = 9.4 s, see the research file) | `python tests/bench_flutter.py FSI2 --level=1 --dt=0.005` | FEniCSx ~1.2 h + Elmer ~2.2 h |
 | FSI2 mesh: level 2 | `python tests/bench_flutter.py FSI2 --level=2` | FEniCSx ~2.5 h + Elmer ~3 h |
 | FSI3 (dt 0.002, 10 s), FEniCSx; Elmer's partitioned loop at density ratio 1 not tried | `python tests/bench_flutter.py FSI3 --level=1 --solvers=fenicsx` | ~2 h |
-| Development setting (not scored) | `python tests/bench_flutter.py FSI2 --quick` | ~10 min |
+| Development setting (not scored; run 2026-12-14: FEniCSx and Elmer agree at the end, uy amplitude 5.72e-4 / 5.68e-4 m, f 1.947 / 1.942 Hz) | `python tests/bench_flutter.py FSI2 --quick` (mesh level 1, dt 0.02, 4 s) | 16 min (FEniCSx 2 min, Elmer 14 min) |
