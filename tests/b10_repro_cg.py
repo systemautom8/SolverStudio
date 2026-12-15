@@ -73,11 +73,14 @@ def main():
     # R1: the old way - one projection pass, Jacobi CG, the Newton CG target forced to 1e-13 of the load
     rc, log, _out, sec = run(m, st, "R1", {"linear_solver": "jacobi", "proj_passes": 1, "newton_cg_rtol": 1e-13,
                                            "newton_max": 1, "cg_max": 8000})
-    rise = [float(x) for x in re.findall(r"Newton 1: CG .*true residual rose to ([0-9.e+-]+) x its best", log)]
-    report("R1", rise and rise[0] > 100.0,
-           f"one projection pass, Jacobi CG, target below the gradient floor: the true residual rose to "
-           f"{rise[0] if rise else float('nan'):.1e} x its best (diverged; the new CG keeps its best iterate) "
-           f"[> 100 x]")
+    rise = [float(x) for x in re.findall(r"Newton 1: CG .*true residual rose to ([0-9.e+-]+|nan|inf) x its best", log)]
+    # (information, not scored: whether this one run's Jacobi CG drifts depends on round-off - on 2026-12-14 it once
+    # drifted to 7.9e3 and once stopped at 1.2e-10 - while the cause, a gradient part above CG's target, is shown
+    # deterministically by the load check G^T f in fx_mag3d's log; R2 is the scored check)
+    drifted = bool(rise) and (not np.isfinite(rise[0]) or rise[0] > 100.0)
+    print(f"R1 (information) one projection pass, Jacobi CG, target below the gradient floor: "
+          + (f"the true residual rose to {rise[0]:.1e} x its best (drifted; the new CG keeps its best iterate)"
+             if drifted else "this run's CG did not drift (round-off dependent)"), flush=True)
     # R2: the solver as shipped
     rc, log, out, sec = run(m, st, "R2", {})
     its = [int(x) for x in re.findall(r"Newton \d+: CG .*?: (\d+) iterations", log)]
