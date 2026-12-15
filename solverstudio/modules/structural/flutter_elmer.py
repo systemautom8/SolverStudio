@@ -9,7 +9,13 @@ Elmer's own solvers (CSC, ElmerSolver 26.1 native Windows build) - written as an
   ("Displacement i Load = Opposes Flow Solution Loads i", Elmer's fsi_beam_nodalforce test).
 * MeshSolve: the fluid mesh follows the flap (Mesh Update = Equals Displacement on the interface), linear-elastic
   mesh motion; it gives the Mesh Velocity, which is the fluid's wall velocity on the interface (Velocity =
-  Equals Mesh Velocity).
+  Equals Mesh Velocity) and the mesh velocity of FlowSolve's ALE convection. Its second-order formula
+  ("Compute Mesh Velocity Order = 2", MeshSolve.F90) is (x(n+1) - 4/3 x(n) + 1/3 x(n-1)) / dt - two thirds of the
+  BDF2 derivative (3 x(n+1) - 4 x(n) + x(n-1)) / (2 dt): the wall moved the fluid at 2/3 of the flap's speed (found
+  2026-12-14 in the stopped FSI2 run: fluid velocity at A / BDF2 derivative of A's displacement = 0.6668 over
+  t = 5 - 7.5 s; the flutter grew 1.6 times as fast as in FEniCSx and settled 45 % too high). MeshSolve is given
+  the time step 2/3 dt ("Timestep Scale", MainUtils.F90 - dt appears in MeshSolve only in that formula), so the
+  formula returns the BDF2 derivative.
 The three are iterated inside every time step by Elmer's coupled-system loop ("Steady State Max Iterations") until
 each changes by less than its tolerance; over time the FLOW is under-relaxed between those iterations ("Steady State
 Relaxation Factor" of FlowSolve - the flap reads the relaxed flow). The flap's displacement is never relaxed: Elmer's
@@ -192,7 +198,9 @@ def sif(p, m, mode, opts):
         L += [f'Solver {num["mesh"]}', '  Equation = Mesh Update', '  Procedure = "MeshSolve" "MeshSolver"',
               '  Linear System Refactorize = Logical False',
               f'  Steady State Convergence Tolerance = {_num(opts["ss_tol"])}'] + \
-             ([] if steady else ['  Compute Mesh Velocity Order = Integer 2']) + direct + ['End', '']
+             ([] if steady else ['  Compute Mesh Velocity Order = Integer 2'] +
+              (['  Timestep Scale = Real 0.6666666666666666'] if opts.get("mv_fix", True) else [])) + \
+             direct + ['End', '']
     when = "After All" if steady else "After Timestep"
     # the values at point A's node (displacement over time)
     L += [f'Solver {num["points"]}', f'  Exec Solver = {when}', '  Equation = "SaveA"',
@@ -298,7 +306,7 @@ def read_scalars(path):
 
 
 def run(p, mesh_path, workdir, log=None, frames=60, f_guess=None, relax=None, flow_nl=None, ss_max=None,
-        ss_tol=None, bossak=None, stiffen=True, load=None, flow_ls="direct", aitken=False):
+        ss_tol=None, bossak=None, stiffen=True, load=None, flow_ls="direct", aitken=False, mv_fix=True):
     from . import flutter as F
     exe = find_elmer()
     if not exe:
@@ -326,7 +334,7 @@ def run(p, mesh_path, workdir, log=None, frames=60, f_guess=None, relax=None, fl
     opts = dict(relax=float(relax), flow_nl=int(flow_nl or (8 if steady else 1)),
                 ss_max=ss_max or (300 if steady else 60), ss_tol=ss_tol or (1e-7 if steady else 1e-5),
                 bossak=bossak if bossak is not None else 0.0, stiffen=stiffen, load=str(load), flow_ls=str(flow_ls),
-                zones=zones, aitken=bool(aitken))
+                zones=zones, aitken=bool(aitken), mv_fix=bool(mv_fix))
     if not steady:
         dt, t_end = float(p["dt"]), float(p["t_end"])
         n = int(round(t_end / dt))
