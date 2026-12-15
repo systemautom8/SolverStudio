@@ -249,6 +249,11 @@ class FlutterSpec(Spec):
     def graphs(self, p, out):
         runs = out.get("runs", [])
         ref = self._ref_history(out)
+        # the published history (FSI2: t = 10 - 14.6 s, FSI3: 5 - 6.4 s) only when the run reaches it - on a short run
+        # it would squeeze the run's own curves into the left edge
+        t_run = max([max((r.get("raw") or {}).get("t", [0.0]) or [0.0]) for r in runs] or [0.0])
+        if ref is not None and t_run < float(ref["t"][0]):
+            ref = None
         gs = []
         steady = p["kind"] == "steady" or all(len((r.get("raw") or {}).get("t", [])) <= 1 for r in runs)
         labels = {"uy": ("y-displacement of A", "m"), "ux": ("x-displacement of A", "m"), "drag": ("Drag", "N/m"),

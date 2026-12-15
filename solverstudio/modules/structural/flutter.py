@@ -418,22 +418,27 @@ def scored(p):
 
 END_ROWS = [("ux_end", "x-displacement of A at the end", "m"), ("uy_end", "y-displacement of A at the end", "m"),
             ("drag_end", "drag at the end", "N/m"), ("lift_end", "lift at the end", "N/m")]
-TOL_END = 0.05            # short runs: the end values agree within 5 % of the signal's range over the run
+TOL_END = 0.05            # short runs: the end values agree within 5 % of the run's scale (below)
 
 
 def compare_end(ok, p):
-    """A run over time too short for a periodic state: the solvers' histories compared at the end time (the spread
-    relative to the larger range the signal swept over the run - a value passing through zero stays comparable)."""
+    """A run over time too short for a periodic state: the solvers' states compared at the end time. Each spread is
+    taken relative to the scale of its kind over the run - the largest force (drag or lift) for the forces, the
+    largest displacement of A (at least 1 % of the flap's thickness) for the displacements - so a lateral force or
+    displacement still near zero at the start of a run is not judged on its own tiny value."""
+    def biggest(keys):
+        return max([max(abs(r["out"].get(k + "_max", 0.0)), abs(r["out"].get(k + "_min", 0.0))) for r in ok
+                    for k in keys] or [0.0])
+    f_scale = biggest(("drag", "lift"))
+    u_scale = max(biggest(("ux", "uy")), 0.01 * float(p.get("flap_h", 0.0)))
     rows, agree = [], True
     for key, lab, unit in END_ROWS:
         vals = [r["out"].get(key) for r in ok]
         have = [v for v in vals if v is not None]
         sp = None
         if len(have) >= 2:
-            base = key[:-4]
-            rng = max(max(abs(r["out"].get(base + "_max", 0.0)), abs(r["out"].get(base + "_min", 0.0)),
-                          r["out"].get(base + "_max", 0.0) - r["out"].get(base + "_min", 0.0)) for r in ok)
-            sp = (max(have) - min(have)) / max(rng, 1e-300)
+            scale = f_scale if key.startswith(("drag", "lift")) else u_scale
+            sp = (max(have) - min(have)) / max(scale, 1e-300)
             agree &= sp <= TOL_END
         else:
             agree = False
