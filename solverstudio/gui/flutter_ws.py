@@ -43,7 +43,9 @@ def from_preset(name):
     out["E_s"] = 2.0 * float(q["mu_s"]) * (1.0 + float(q["nu_s"]))
     out["t_end"] = float(q["t_end"]) if q["kind"] == "transient" else 15.0
     out["dt"] = float(q["dt"]) if q["kind"] == "transient" else 0.01
-    out["level"] = 2
+    # coarse mesh over time (FSI2 on it: FEniCSx ~35 min on this PC, every scored output within its tolerance),
+    # normal for the steady case (seconds)
+    out["level"] = 1 if q["kind"] == "transient" else 2
     return out
 
 
@@ -316,7 +318,6 @@ class FlutterWorkspace(ParamWorkspace):
         if self._job is not None:
             return False
         self.p = from_preset(case)
-        self.p["level"] = 1 if case != "FSI1" else 2
         self._changed()
         self.statusBar().showMessage(f"Turek-Hron {case} loaded - every value can be changed; Run to solve.")
         return True

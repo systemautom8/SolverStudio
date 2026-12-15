@@ -312,3 +312,13 @@ The symmetric-mode trick (from the vibro-acoustics solver) is fragile here; COLA
 default now. Held dofs get their columns zeroed as well (an identity row under a full column invited off-diagonal
 pivots: diagonal / column maximum 6e-7). In a steady run the structure's v- and u-rows are swapped (both had zero
 diagonals: 17 s -> 1.3 s a factorisation).
+
+## 9. Results (each solver against the published values; tolerances of section 4)
+
+### 9.1 FEniCSx
+| case | mesh (level: triangles, unknowns) | dt | output: value (vs reference) | wall |
+|---|---|---|---|---|
+| CSM1 | 1: 3,588 (flap 438), 31,254 | steady | ux -7.1608e-3 (-0.37 %), uy -6.5962e-2 (-0.21 %) | 4 s |
+| CFD1 | 1 | steady | drag 14.2881 (-0.03 %), lift 1.12343 (+0.39 %) | 7 s |
+| FSI1 | 1 (harmonic mesh motion) | steady | ux 2.2617e-5 (-0.39 %), uy 8.2636e-4 (+0.67 %), drag 14.28923 (-0.04 %), lift 0.76759 (+0.50 %) | 11 s |
+| FSI2 | 1: 45,942 unknowns (biharmonic) | 0.01 s, 15 s | uy amplitude 8.3265e-2 (+2.04 %), frequency 1.9231 Hz (-0.36 %), ux mean -1.5487e-2 (+4.29 %), ux amplitude 1.3425e-2 (+5.71 %), drag mean 218.08 (+1.40 %), drag amplitude 76.83 (-1.06 %), lift amplitude 233.36 (-1.87 %); not scored: uy mean 1.295e-3 (published 1.30e-3), lift mean 1.40 (0.61), drag frequency 3.853 Hz (3.86) | 36 min |

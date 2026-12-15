@@ -4,19 +4,22 @@ Elmer's own solvers (CSC, ElmerSolver 26.1 native Windows build) - written as an
 * FlowSolve: incompressible Navier-Stokes, stabilised equal-order elements, ALE (the convection uses the velocity
   relative to the mesh velocity, Elmer Models Manual 2.2.3); BDF2 in time; "Calculate Loads" gives the nodal forces.
 * ElasticSolve: finite elasticity, Elmer's default law Sigma = lambda/2 tr(C - I) I + mu (C - I) (St. Venant-
-  Kirchhoff, Models Manual (7.2)), plane strain; Bossak in time; the flow's traction on its wetted boundary
-  ("FSI BC = True": the flow solution's stress on the deformed surface).
+  Kirchhoff, Models Manual (7.2)), plane strain; Bossak in time; loaded by the flow - over time with "FSI BC = True"
+  (the flow solution's stress on the deformed surface), in a steady run with the flow's consistent nodal loads
+  ("Displacement i Load = Opposes Flow Solution Loads i", Elmer's fsi_beam_nodalforce test).
 * MeshSolve: the fluid mesh follows the flap (Mesh Update = Equals Displacement on the interface), linear-elastic
   mesh motion; it gives the Mesh Velocity, which is the fluid's wall velocity on the interface (Velocity =
   Equals Mesh Velocity).
 The three are iterated inside every time step by Elmer's coupled-system loop ("Steady State Max Iterations") until
-each changes by less than its tolerance, the flap's displacement under-relaxed ("Steady State Relaxation Factor").
+each changes by less than its tolerance; over time the FLOW is under-relaxed between those iterations ("Steady State
+Relaxation Factor" of FlowSolve - the flap reads the relaxed flow). The flap's displacement is never relaxed: Elmer's
+solvers move the mesh by their unrelaxed solution and undo the move with the relaxed one, so the difference stays in
+the mesh (FSI1 with the displacement relaxed 0.5: uy -18 %; nothing relaxed: -0.1 %).
 Steady cases (FSI1, CFD1, CSM1): Elmer's steady coupled loop the same way.
 
-Outputs: SaveScalars after every step - the displacement at point A's node, the nodal flow loads summed over the
-cylinder and over the flap's wetted boundary (the force of the walls on the fluid; the force on the body is minus
-that; the two nodes where flap and cylinder meet belong to both boundaries and are counted once); VTU files for the
-animation frames.
+Outputs: SaveScalars after every step - the displacement at point A's node, the nodal flow loads summed once over
+every node of the cylinder and the flap's wetted boundary (SaveScalars' "boundary sum ... over bc save scalars": the
+force of the walls on the fluid; the force on the body is minus that); VTU files for the animation frames.
 """
 from __future__ import annotations
 
@@ -52,6 +55,8 @@ def submesh(m, mode):
     new = -np.ones(len(X), np.int64)
     new[used] = np.arange(len(used))
     A = int(m["A"])
+    if mode == "csm":
+        tt = np.ones_like(tt)                    # the flap alone: body 1 (Elmer numbers its sections from 1)
     out = dict(X=X[used], tri=new[tri], tri_tag=tt, edges=new[E], edge_tag=et,
                A=int(new[A]) if new[A] >= 0 else -1,
                corners=np.array([new[c] for c in np.asarray(m["corners"]) if new[c] >= 0], np.int64))
@@ -132,27 +137,35 @@ def sif(p, m, mode, opts):
         if on:
             num[name] = k
             k += 1
+    zones = opts.get("zones", []) if mode == "fsi" else []
     if fluid:
         L += ['Body 1', '  Name = "fluid"', '  Equation = 1', '  Material = 1', '  Initial Condition = 1', 'End', '']
+        for k, _E in enumerate(zones):
+            L += [f'Body {3 + k}', f'  Name = "fluid near the flap {k + 1}"', '  Equation = 1', f'  Material = {3 + k}',
+                  '  Initial Condition = 1', 'End', '']
+    sb = 2 if fluid else 1                      # the flap's Body / Equation / Material number
     if solid:
-        L += ['Body 2', '  Name = "flap"', '  Equation = 2', '  Material = 2', '  Initial Condition = 1'] + \
+        L += [f'Body {sb}', '  Name = "flap"', f'  Equation = {sb}', f'  Material = {sb}', '  Initial Condition = 1'] + \
              (['  Body Force = 1'] if g else []) + ['End', '']
     L += ['Initial Condition 1', '  Velocity 1 = 0.0', '  Velocity 2 = 0.0', '  Pressure = 0.0',
           '  Displacement 1 = 0.0', '  Displacement 2 = 0.0', 'End', '']
     if fluid:
         L += ['Material 1', '  Name = "fluid"', f'  Density = {_num(rho_f)}', f'  Viscosity = {_num(mu_f)}',
               '  ! Youngs Modulus / Poisson Ratio: the mesh motion only (MeshSolve) - fictional, stiffer near the flap']
-        L += mesh_stiffness(p, opts) + ['  Poisson Ratio = 0.3', 'End', '']
+        L += ['  Youngs Modulus = 1.0', '  Poisson Ratio = 0.3', 'End', '']
     if solid:
-        L += ['Material 2', '  Name = "flap"', f'  Density = {_num(rho_s)}', f'  Youngs Modulus = {_num(E_s)}',
+        L += [f'Material {sb}', '  Name = "flap"', f'  Density = {_num(rho_s)}', f'  Youngs Modulus = {_num(E_s)}',
               f'  Poisson Ratio = {_num(nu_s)}', 'End', '']
+    for k, E_k in enumerate(zones):
+        L += [f'Material {3 + k}', f'  Name = "fluid, mesh stiffness {E_k:g}"', f'  Density = {_num(rho_f)}',
+              f'  Viscosity = {_num(mu_f)}', f'  Youngs Modulus = {_num(E_k)}', '  Poisson Ratio = 0.3', 'End', '']
     if solid and g:
-        L += ['Body Force 1', f'  Inertial Bodyforce 2 = {_num(-g)}', 'End', '']
+        L += ['Body Force 1', f'  Inertial Bodyforce 2 = Real {_num(-g)}', 'End', '']
     if fluid:
         act = [num["flow"]] + ([num["mesh"]] if "mesh" in num else [])
         L += ['Equation 1', f'  Active Solvers({len(act)}) = ' + " ".join(map(str, act)), 'End', '']
     if solid:
-        L += ['Equation 2', f'  Active Solvers(1) = {num["flap"]}', '  Plane Stress = False', 'End', '']
+        L += [f'Equation {sb}', f'  Active Solvers(1) = {num["flap"]}', '  Plane Stress = False', 'End', '']
     direct = ['  Linear System Solver = Direct', '  Linear System Direct Method = UMFPack']
     if fluid:
         L += [f'Solver {num["flow"]}', '  Equation = Navier-Stokes', '  Procedure = "FlowSolve" "FlowSolver"',
@@ -161,7 +174,12 @@ def sif(p, m, mode, opts):
               '  Nonlinear System Convergence Tolerance = 1.0e-8',
               '  Nonlinear System Newton After Iterations = 1', '  Nonlinear System Newton After Tolerance = 1.0e-1',
               f'  Steady State Convergence Tolerance = {_num(opts["ss_tol"])}', '  Calculate Loads = True'] + \
-             direct + ['End', '']
+             ([f'  Steady State Relaxation Factor = {_num(opts["relax"])}'] if mode == "fsi" and opts["relax"] < 1
+              else []) + (direct if opts.get("flow_ls", "direct") == "direct" else
+                          ['  Linear System Solver = Iterative', '  Linear System Iterative Method = BiCGStabl',
+                           '  BiCGStabl Polynomial Degree = 4', '  Linear System Preconditioning = ILU1',
+                           '  Linear System Max Iterations = 500', '  Linear System Convergence Tolerance = 1.0e-10',
+                           '  Linear System Abort Not Converged = False']) + ['End', '']
     if solid:
         L += [f'Solver {num["flap"]}', '  Equation = "Nonlinear elasticity"',
               '  Procedure = "ElasticSolve" "ElasticSolver"', '  Variable = -dofs 2 Displacement'] + \
@@ -169,18 +187,18 @@ def sif(p, m, mode, opts):
              ['  Nonlinear System Max Iterations = 30', '  Nonlinear System Convergence Tolerance = 1.0e-9',
               '  Nonlinear System Newton After Iterations = 1', '  Nonlinear System Newton After Tolerance = 1.0',
               f'  Steady State Convergence Tolerance = {_num(opts["ss_tol"])}'] + \
-             ([f'  Steady State Relaxation Factor = {_num(opts["relax"])}'] if mode == "fsi" else []) + direct + \
-             ['End', '']
+             direct + ['End', '']
     if mode == "fsi":
         L += [f'Solver {num["mesh"]}', '  Equation = Mesh Update', '  Procedure = "MeshSolve" "MeshSolver"',
+              '  Linear System Refactorize = Logical False',
               f'  Steady State Convergence Tolerance = {_num(opts["ss_tol"])}'] + \
-             ([] if steady else ['  Compute Mesh Velocity Order = 2']) + direct + ['End', '']
+             ([] if steady else ['  Compute Mesh Velocity Order = Integer 2']) + direct + ['End', '']
     when = "After All" if steady else "After Timestep"
-    # point A + the two corner nodes (their loads are in both wetted boundaries' sums)
+    # the values at point A's node (displacement over time)
     L += [f'Solver {num["points"]}', f'  Exec Solver = {when}', '  Equation = "SaveA"',
           '  Procedure = "SaveData" "SaveScalars"', '  Filename = "points.dat"', '  Variable 1 = Time']
     kk = 2
-    pts = ([A] if A > 0 else []) + corners
+    pts = [A] if A > 0 else corners[:1]                 # point A (on the flap's surface: in every part's mesh)
     if solid:
         L += [f'  Variable {kk} = Displacement 1', f'  Variable {kk + 1} = Displacement 2']
         kk += 2
@@ -211,8 +229,15 @@ def sif(p, m, mode, opts):
                     '  Velocity 2 = 0.0'] + (['  Mesh Update 1 = 0.0', '  Mesh Update 2 = 0.0'] if mode == "fsi" else []) +
                    ['  Save Scalars = True'])
     if mode == "fsi":
-        bcs.append(['  Name = "interface"', f'  Target Boundaries(1) = {TAGS["interface"]}', '  FSI BC = True',
-                    '  Mesh Update 1 = Equals Displacement 1', '  Mesh Update 2 = Equals Displacement 2'] +
+        if opts.get("load", "nodal") == "nodal":
+            # the flow's consistent nodal forces on the wetted nodes, handed to the flap with the opposite sign
+            # (Elmer's fem/tests/fsi_beam_nodalforce: "This does the same thing as "Fsi BC" except on a discrete level")
+            load = ['  Displacement 1 Load = Opposes "Flow Solution Loads 1"',
+                    '  Displacement 2 Load = Opposes "Flow Solution Loads 2"', '  FSI BC = Logical False']
+        else:
+            load = ['  FSI BC = True']
+        bcs.append(['  Name = "interface"', f'  Target Boundaries(1) = {TAGS["interface"]}'] + load +
+                   ['  Mesh Update 1 = Equals Displacement 1', '  Mesh Update 2 = Equals Displacement 2'] +
                    (['  Velocity 1 = 0.0', '  Velocity 2 = 0.0'] if steady else
                     ['  Velocity 1 = Equals Mesh Velocity 1', '  Velocity 2 = Equals Mesh Velocity 2']) +
                    ['  Save Scalars = True'])
@@ -227,21 +252,28 @@ def sif(p, m, mode, opts):
     return "\n".join(L) + "\n"
 
 
-def mesh_stiffness(p, opts):
-    """MeshSolve's (fictional) Young's modulus in the fluid: 1 far away, growing as (h / d)^2 towards the flap and the
-    cylinder (d = distance to the flap's centre line / the cylinder's surface), so the cells next to the moving flap
-    keep their shape and the far cells take the strain (the role of 1/J in the FEniCSx solver)."""
-    if not opts.get("stiffen", True):
-        return ['  Youngs Modulus = 1.0']
-    cx, cy, r = float(p["cx"]), float(p["cy"]), float(p["r"])
+# MeshSolve's (fictional) Young's modulus in the fluid, by zone: the cells near the flap are stiffer, so they keep
+# their shape and the far cells take the strain. Zones are separate fluid bodies of the mesh (3, 4, ...), each with a
+# constant modulus: a MATC expression of the coordinates gave the same kind of field but is evaluated at every
+# assembly - 1.5 s a coupled iteration on the coarse FSI2 mesh.
+ZONES = ((1.0, 100.0), (3.0, 10.0))           # (distance to the flap in flap thicknesses, modulus); beyond: 1.0
+
+
+def zone_of(m, p):
+    """Body id of every triangle: 2 flap, 1 far fluid, 3, 4, ... the fluid zones of ZONES (nearest first)."""
+    X, tri, tt = np.asarray(m["X"]), np.asarray(m["tri"]), np.asarray(m["tri_tag"])
+    c = X[tri[:, :3]].mean(axis=1)
+    cx, cy, r, h = (float(p[k]) for k in ("cx", "cy", "r", "flap_h"))
     xa = cx + r + float(p["flap_l"])
-    h = float(p["flap_h"])
-    # distance to the segment (cx, cy) - (xa, cy) and to the circle; MATC: tx(0) = x, tx(1) = y
-    dseg = (f"sqrt((tx(0)-{_num(xa)})*(tx(0)>{_num(xa)})*(tx(0)-{_num(xa)})+"
-            f"(tx(1)-{_num(cy)})*(tx(1)-{_num(cy)}))")
-    dcyl = f"abs(sqrt((tx(0)-{_num(cx)})*(tx(0)-{_num(cx)})+(tx(1)-{_num(cy)})*(tx(1)-{_num(cy)}))-{_num(r)})"
-    return ['  Youngs Modulus = Variable Coordinate 1, Coordinate 2',
-            f'    Real MATC "1+({_num(4 * h)}/({dseg}+{_num(0.25 * h)}))^2+({_num(4 * h)}/({dcyl}+{_num(0.25 * h)}))^2"']
+    # distance to the flap's rectangle (x0 .. xa, cy - h/2 .. cy + h/2)
+    x0 = cx
+    dx = np.maximum.reduce([x0 - c[:, 0], np.zeros(len(c)), c[:, 0] - xa])
+    dy = np.maximum(np.abs(c[:, 1] - cy) - h / 2, 0.0)
+    d = np.hypot(dx, dy)
+    body = np.where(tt == 2, 2, 1)
+    for k, (dist, _E) in reversed(list(enumerate(ZONES))):
+        body = np.where((tt == 1) & (d < dist * h), 3 + k, body)
+    return body
 
 
 def read_scalars(path):
@@ -266,7 +298,7 @@ def read_scalars(path):
 
 
 def run(p, mesh_path, workdir, log=None, frames=60, f_guess=None, relax=None, flow_nl=None, ss_max=None,
-        ss_tol=None, bossak=None, stiffen=True):
+        ss_tol=None, bossak=None, stiffen=True, load=None, flow_ls="direct"):
     from . import flutter as F
     exe = find_elmer()
     if not exe:
@@ -276,10 +308,25 @@ def run(p, mesh_path, workdir, log=None, frames=60, f_guess=None, relax=None, fl
     mode = F.mode_of(p)
     steady = p["kind"] == "steady"
     m, node_map = submesh(full, mode)                # the part this mode solves, in its own node numbering
+    zones = []
+    if mode == "fsi" and stiffen:
+        m = dict(m)
+        m["tri_tag"] = zone_of(m, p)
+        zones = [E for _d, E in ZONES]
     write_mesh(m, os.path.join(workdir, "mesh"))
-    opts = dict(relax=relax if relax is not None else 0.5, flow_nl=flow_nl or (8 if steady else 3),
-                ss_max=ss_max or (300 if steady else 60), ss_tol=ss_tol or (1e-7 if steady else 1e-6),
-                bossak=bossak if bossak is not None else 0.0, stiffen=stiffen)
+    # steady: the flow's consistent nodal loads on the flap, no relaxation (FSI1 within 0.35 % of every published
+    # value); over time: "FSI BC" (the flap reads the flow's stress) with the FLOW under-relaxed between the coupled
+    # iterations - the flap's own displacement must not be relaxed: Elmer's solvers move the mesh by their unrelaxed
+    # solution and undo it with the relaxed one, so the difference stays in the mesh (found 2026-12-14: FSI1 with the
+    # displacement relaxed 0.5 gave uy -18 % / -28 %, with nothing relaxed -0.1 %)
+    if load is None:
+        load = "nodal" if steady else "bc"
+    if relax is None:
+        relax = 1.0 if steady else 0.5
+    opts = dict(relax=float(relax), flow_nl=int(flow_nl or (8 if steady else 1)),
+                ss_max=ss_max or (300 if steady else 60), ss_tol=ss_tol or (1e-7 if steady else 1e-5),
+                bossak=bossak if bossak is not None else 0.0, stiffen=stiffen, load=str(load), flow_ls=str(flow_ls),
+                zones=zones)
     if not steady:
         dt, t_end = float(p["dt"]), float(p["t_end"])
         n = int(round(t_end / dt))
@@ -305,7 +352,7 @@ def run(p, mesh_path, workdir, log=None, frames=60, f_guess=None, relax=None, fl
                 (mode == "csm" and "ComputeChange: SS" in line):
             state["ss"] += 1
             state["ss_step"] += 1
-        mm = re.search(r"MAIN: Time:\s*(\d+)/(\d+)\s+([0-9.Ee+-]+)", line)
+        mm = re.search(r"MAIN: Time:\s*(\d+)/(\d+):?\s+([0-9.Ee+-]+)", line)
         if mm:
             k = int(mm.group(1))
             if state["steps"]:
@@ -339,11 +386,13 @@ def run(p, mesh_path, workdir, log=None, frames=60, f_guess=None, relax=None, fl
     col = {nm.lower(): i for i, nm in enumerate(names)}
 
     def pick(word, node):
-        key = next((k for k in col if word in k and f"node {node}" in k.replace("  ", " ")), None)
-        if key is None:
-            key = next((k for k in col if word in k and k.endswith(f" {node}")), None)
+        """the column "value: <word> at node <node>" (SaveScalars' Save Points saves every variable there)"""
+        key = next((k for k in col if k.endswith(f"{word} at node {node}")), None)
         return P_[:, col[key]] if key is not None else None
-    t = P_[:, col[next(k for k in col if k.startswith("time") or k.endswith("time"))]]
+    tkey = next((k for k in col if "time" in k.split(":")[-1].split()[:1]), None)
+    if tkey is None:
+        raise RuntimeError("Elmer: no time column in points.dat: " + "; ".join(names))
+    t = P_[:, col[tkey]]
     A = int(m["A"]) + 1
     ux = pick("displacement 1", A)
     uy = pick("displacement 2", A)
@@ -360,11 +409,11 @@ def run(p, mesh_path, workdir, log=None, frames=60, f_guess=None, relax=None, fl
         sy = [i for nm, i in fcol if "loads 2" in nm and "sum" in nm]
         if not sx or not sy:
             raise RuntimeError("Elmer: no boundary sums of the flow loads in forces.dat: " + "; ".join(fn))
-        corr_x = sum(pick("loads 1", int(c) + 1) for c in np.asarray(m["corners"]))
-        corr_y = sum(pick("loads 2", int(c) + 1) for c in np.asarray(m["corners"]))
-        # the walls' force on the fluid, summed over the cylinder and the flap; minus = the fluid's force on the body
-        drag = -(Fr[:, sx].sum(axis=1) - corr_x)
-        lift = -(Fr[:, sy].sum(axis=1) - corr_y)
+        # "boundary sum ... over bc save scalars": the nodal loads summed once over every node of the flagged
+        # boundaries (cylinder + flap; the two nodes they share count once) = the walls' force on the fluid;
+        # minus that is the fluid's force on the body
+        drag = -Fr[:, sx].sum(axis=1)
+        lift = -Fr[:, sy].sum(axis=1)
     fr = read_frames(m, workdir, t, steady, p, opts.get("every", 1))
     # frames back on the full mesh's nodes (nodes outside the part: zero displacement, zero speed)
     keep = node_map >= 0
@@ -387,16 +436,21 @@ def run(p, mesh_path, workdir, log=None, frames=60, f_guess=None, relax=None, fl
 
 
 def _stream_watch(args, cwd, env, sink):
-    """ElmerSolver through core.runctl, every output line to sink (progress); returns (rc, lines)."""
+    """ElmerSolver through core.runctl, every output line to sink (progress); returns (rc, lines). The time-step and
+    coupled-iteration lines also go to elmer_live.log as they come (a long run can be watched)."""
     import subprocess
     from ...core import runctl
     p = runctl.popen(args, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                      stdin=subprocess.DEVNULL)
     lines = []
+    live = open(os.path.join(cwd, "elmer_live.log"), "w", encoding="utf-8")
     try:
         for raw in iter(p.stdout.readline, b""):
             line = raw.decode("utf-8", "replace").rstrip()
             lines.append(line)
+            if "MAIN:" in line or "ComputeChange: SS" in line or "ERROR" in line or "WARNING" in line:
+                live.write(line + "\n")
+                live.flush()
             if len(lines) > 400000:                     # keep the log bounded on long runs
                 del lines[:200000]
             runctl.touch()
@@ -408,6 +462,7 @@ def _stream_watch(args, cwd, env, sink):
             runctl._kill_tree(p, runctl.current())
         raise
     finally:
+        live.close()
         try:
             p.stdout.close()
         except OSError:
