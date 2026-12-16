@@ -131,6 +131,8 @@ CASES = [
      ROOT, 3600),
     ("GUI: mesh convergence check (button, dialog, report section)", "tests/gui_smoke_convergence.py", [], ROOT, 3600),
     ("GUI: flow (pipe + blood examples on OpenFOAM v2412, plots, probe, report)", "tests/gui_smoke_flow.py", [], ROOT, 3600),
+    ("GUI: flow run ended by its iteration limit is marked NOT SETTLED (panel, report, reopened)",
+     "tests/gui_smoke_unsettled.py", [], ROOT, 1800),
     ("Fatigue crack growth (Paris law): K_I at every crack length and cycles vs the handbook K integrated",
      "tests/bench_crack_growth.py", [], ROOT, 3600),
     ("Laminates wound on a cylinder vs the exact layered thick-tube solution; angle-ply and frequency cross-check",

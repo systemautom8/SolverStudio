@@ -248,6 +248,7 @@ def plate_study(work, name, L, H, W, x_up, mach, p, T=288.15, mu=1.81e-5, Pr=0.7
     st.geometry = model.Geometry(kind="file", path=step)
     st.gas = model.GasSettings(enabled=True, temperature=T, pressure=p, viscous=True, mu=mu, Pr=Pr)
     st.gas.turbulence, st.gas.turb_intensity = turbulence, intensity
+    st.wall_resolved = True                            # gas.MAX_CO_WALL_RESOLVED
     a = gas.state(st)["a"]
     st.mesh.cell_size_mm = H / 8.0                     # only sizes the (unused) background block of the case files
     st.solve.max_iterations = int(iters)

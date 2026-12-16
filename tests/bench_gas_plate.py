@@ -50,12 +50,14 @@ STATIONS = (0.5, 0.6, 0.7, 0.8, 0.9)
 # OpenFOAM's wall pressure +5 %, on the coarse grid +-20 %, friction +40..+180 %; SU2's characteristic outlet
 # absorbs it). The reflection returns at x ~ 2 H / tan(beta) - past the plate's end for H = 8 mm (laminar); the
 # turbulent plate is 50 mm long: H = 25 mm. The first wall spacing and the cell count are unchanged.
+# OpenFOAM iterations: 40000 / 60000 until 2026-12-15, at local Courant number 0.3; these wall-resolved grids now
+# run at 0.1 (gas.MAX_CO_WALL_RESOLVED), so about three times as many are needed to settle.
 CASES = {
     # L, H, W, run-up (mm); cells: run-up, plate, wall-normal; first spacing at the leading edge and at the wall (mm)
     "laminar": dict(L=20.0, H=8.0, W=0.1, x_up=2.0, n_up=16, nx=160, ny=80, dx_le=0.01, y1=0.002, re_l=1e5,
-                    turbulence="laminar", of_iters=40000, su2_iters=20000, tol=5.0),
+                    turbulence="laminar", of_iters=160000, su2_iters=20000, tol=5.0),
     "turbulent": dict(L=50.0, H=25.0, W=0.1, x_up=2.0, n_up=16, nx=200, ny=110, dx_le=0.005, y1=1e-4, re_l=1e7,
-                      turbulence="kOmegaSST", of_iters=60000, su2_iters=30000, tol=10.0),
+                      turbulence="kOmegaSST", of_iters=180000, su2_iters=30000, tol=10.0),
 }
 
 

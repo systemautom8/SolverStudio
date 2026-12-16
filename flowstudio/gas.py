@@ -29,6 +29,13 @@ import numpy as np
 
 R_UNIVERSAL = 8314.462618            # J/(kmol K)
 MAX_CO = 0.3
+# Wall-resolved grids of viscous gas (study.wall_resolved, set by plate2d): at 0.3 such a grid never became steady in
+# the layer, and refining it made the wall colder and the friction worse. Mach 2 laminar plate, first cell 4 -> 2 um,
+# 40 -> 80 cells across, at 0.1 (2026-12-15): c_f +17 -> +4 % of the similarity solution, wall temperature -0.4 ->
+# -0.03 % (at 0.3 on the finer grid: 36-45 K cold, c_f +40 % and more). NOT for the meshes of ordinary studies (first
+# cell ~10 um and more): there both steps settle at the same friction (tests/verify_flow_plate.py continued to 22,000
+# iterations, 2026-12-16: +5.2 % at 0.3, +5.0 % at 0.1), and 0.1 needs three times the iterations.
+MAX_CO_WALL_RESOLVED = 0.1
 MAX_CO_EXTERNAL = 0.15               # external flow: see the note at fluxScheme in write_esi_case
 MIN_FLOW_THROUGHS = 3.0              # no "converged" stop before about this many flow-through times
 START_VACUUM = 0.01                  # far-field pressure of a supersonic outlet / reservoir pressure
@@ -299,6 +306,8 @@ mixture
     # cone (two meshes): Kurganov fails at Courant 0.3, 0.2 and 0.1 (either limiter); Tadmor fails at 0.3 on one of
     # the meshes (step 184) and runs at 0.2 and 0.1 -> Tadmor at MAX_CO_EXTERNAL = 0.15.
     co = MAX_CO_EXTERNAL if ext else MAX_CO
+    if visc and getattr(study, "wall_resolved", False):
+        co = min(co, MAX_CO_WALL_RESOLVED)
     if visc and PIMPLE_VISCOUS:
         # 2026-12-09 the turbulent runs were moved to rhoPimpleFoam after rhoCentralFoam diverged on step 2 of a
         # snappyHexMesh layer mesh. Found 2026-12-14 on the structured plate grid (flowstudio/plate2d.py): ESI's

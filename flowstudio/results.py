@@ -60,6 +60,8 @@ class Results:
     def __init__(self, workdir: str, study):
         import pyvista as pv
         self.workdir, self.study = workdir, study
+        note = os.path.join(workdir, "unsettled.txt")          # foam.UNSETTLED: the run ended at its iteration limit
+        self.unsettled = open(note, encoding="utf-8").read().strip() if os.path.exists(note) else ""
         self.rho = study.fluid_obj().density
         self.gas = None
         if getattr(study, "gas", None) is not None and study.gas.enabled:

@@ -1030,7 +1030,7 @@ td,th{{border:1px solid #ccd;padding:4px 8px}}th{{background:#eef1f5}}.warn{{col
 <h2>Boundary conditions</h2><table><tr><th>Name</th><th>Type</th><th>Value</th><th>Faces</th></tr>{bcs}</table>
 <p>{walls_line}</p>
 <h2>Mesh and solution</h2><p>{r.n_cells:,} cells (level {st.mesh.level}, cell size {pl.get('cell_mm', 0):.3g} mm),
-{r.iterations} iterations.</p>
+{r.iterations} iterations.</p>{f"<p class='warn'><b>{html.escape(r.unsettled)}</b></p>" if r.unsettled else ""}
 <h2>Goals</h2><table><tr><th>Goal</th><th>Value</th><th>Unit</th></tr>{goals}</table>
 {cross_html}
 {"<h2>Convergence</h2><img src='convergence.png' style='width:100%;max-width:1000px'>" if conv else ""}

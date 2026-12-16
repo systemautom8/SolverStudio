@@ -356,6 +356,9 @@ class GoalMonitor:
         return s is not None and s < self.tol
 
 
+UNSETTLED = "unsettled.txt"         # in the study's folder while its last run ended before the goals settled
+
+
 class Job:
     """Mesh + solve + convert. Callbacks run in a worker thread."""
 
@@ -733,7 +736,16 @@ echo "##DONE"
                 elif failed:
                     msg += f" ({failed[len('##FAILED '):]})"
                 return self.on_done(False, msg)
-            self.on_done(True, f"Finished ({self.cells or '?'} cells, {it} iterations)" if not self.mesh_only
+            if not self.mesh_only:
+                note = os.path.join(self.workdir, UNSETTLED)       # kept with the results: results panel, report
+                why = self.unsettled(it)
+                if why:
+                    with open(note, "w", encoding="utf-8") as fh:
+                        fh.write(why)
+                elif os.path.exists(note):
+                    os.remove(note)
+                why = f". {why}" if why else ""
+            self.on_done(True, f"Finished ({self.cells or '?'} cells, {it} iterations){why}" if not self.mesh_only
                          else f"Mesh created ({self.cells or '?'} cells)")
         except Exception as e:  # noqa: BLE001
             self.on_done(False, f"{type(e).__name__}: {e}")
@@ -741,6 +753,18 @@ echo "##DONE"
             if type(e).__name__ != "Stopped":
                 raise
             self.on_done(False, "Stopped by user")
+
+    def unsettled(self, it) -> str:
+        """Empty when the goals had settled; else the warning that the iteration limit ended the run first (a gas plate
+        stopped at its limit showed 32 % too much friction with nothing said about it, 2026-12-16)."""
+        if self.stopped_on_goals or not self.monitor.hist:
+            return ""
+        sp = self.monitor.spread(it)
+        if sp is not None and sp < self.monitor.tol:
+            return ""
+        how = f"the results were still changing by {sp * 100:.2g} %" if sp is not None else "the flow had not settled"
+        return (f"NOT SETTLED: the iteration limit was reached while {how} - raise Maximum iterations and run again "
+                "before relying on these values")
 
     def _label(self, step):
         if self.native and step == "copy":
