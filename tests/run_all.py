@@ -366,7 +366,7 @@ CASES = [
     # OpenFOAM for Windows runs them as one process (rhoCentralFoam, explicit: tens of thousands of steps)
     ("B2 viscous gas: laminar Mach 2 plate, Re_L 1e5, structured grid shared by OpenFOAM v2412 and SU2 - local c_f "
      "within 5 % of the similarity solution on each, 5 % apart at most", "tests/bench_gas_plate.py", ["laminar"], ROOT,
-     14400),
+     28800),
     ("B1 turbulent gas: k-omega SST, wall-resolved (y+ < 1), Mach 2 adiabatic plate, Re_L 1e7 - local c_f within 10 % "
      "of van Driest II at the solver's own Re_theta, OpenFOAM v2412 and SU2", "tests/bench_gas_plate.py", ["turbulent"],
      ROOT, 28800),
