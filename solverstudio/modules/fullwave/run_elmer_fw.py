@@ -64,12 +64,16 @@ def choose_linear(prob, nd, log=None):
     """The linear solver of the driven solves. Open studies (an absorbing sphere): iterative - BiCGStab(l) with the
     damped ILU1 preconditioner solved a ka = 1 sphere of 37,256 unknowns in 41 iterations / 13 s where UMFPack took
     308 s, and UMFPack ran out of memory on 51,908 (bench S1, 2026-12-14); closed guides and cavities: UMFPack (the
-    ILU iterations were slow there, see _sif). Iterative runs are checked against the free memory first (a
+    ILU iterations were slow there, see _sif). Open studies with a port (antennas: thin wires, where the iterations
+    stall and UMFPack is too small): "outside", Elmer's equations solved by elmer_direct.py. Iterative runs are checked against the free memory first (a
     RuntimeError in plain words instead of a crash)."""
     spec = os.environ.get("ELMER_FW_LINEAR", "auto")
     if spec == "auto":
         spec = "iter" if prob.get("open") else "direct"
-    if spec != "direct":
+        if spec == "iter" and prob.get("ports"):
+            from ...core import native
+            spec = "outside" if native.python() else "iter"
+    if spec not in ("direct", "outside"):
         need = memory_need(nd)
         have = free_memory()
         if have is not None and need > have:
@@ -77,8 +81,8 @@ def choose_linear(prob, nd, log=None):
                                f"memory, but only {have / 1e9:.1f} GB is free - close other programs or use fewer "
                                "elements per wavelength (Elmer was not started).")
     if log:
-        log(f"  Elmer: {nd:,} unknowns, " + ("direct (UMFPack)" if spec == "direct" else
-                                              "iterative (BiCGStab(l), damped ILU1)"))
+        log(f"  Elmer: {nd:,} unknowns, " + ({"direct": "direct (UMFPack)", "outside": "direct (Elmer's equations, SuperLU)"}
+                                             .get(spec, "iterative (BiCGStab(l), damped ILU1)")))
     return spec
 
 
@@ -126,7 +130,10 @@ def _sif(prob, mesh, i_f, exc, eigen, groups, roles, name, quad=True, k_at=None,
     if J:
         bodyJ = {bi + 1: (list(J), ["0"] * 3) for bi in range(len(mesh.bodies))}
     L = ['Header', '  Mesh DB "." "mesh"', f'  Results Directory "{name}"', 'End', '',
-         'Simulation', '  Max Output Level = 5', '  Coordinate System = Cartesian 3D',
+         'Simulation'] + {
+        "export": [f'  Output File = "{name}_x.result"', '  Output Intervals = 1'],
+        "restart": [f'  Restart File = "{name}_in.result"', '  Restart Position = 0']}.get(linear, []) + [
+         '  Max Output Level = 5', '  Coordinate System = Cartesian 3D',
          '  Simulation Type = Steady State', '  Steady State Max Iterations = 1', 'End', '',
          'Constants', '  Permeability of Vacuum = Real 1.0', '  Permittivity of Vacuum = Real 1.0', 'End', '']
     for bi, b in enumerate(mesh.bodies):
@@ -181,10 +188,20 @@ def _sif(prob, mesh, i_f, exc, eigen, groups, roles, name, quad=True, k_at=None,
         # solves in under 3 s, and ILU1 had not converged after 3 minutes on 1,867 elements (2026-12-13)
         L += ['  Linear System Symmetric = False',
               '  Linear System Solver = Direct', '  Linear System Direct Method = UMFPack']
+    elif linear == "export":
+        # elmer_direct.py solves the system: Elmer writes it, with one token iteration of its own
+        L += ['  Variable Output = Logical True', '  Linear System Save = Logical True',
+              f'  Linear System Save Prefix = String "{name}_sys"',
+              '  Linear System Solver = Iterative', '  Linear System Iterative Method = BiCGStab',
+              '  Linear System Preconditioning = Diagonal', '  Linear System Max Iterations = 1',
+              '  Linear System Convergence Tolerance = 1.0e-9', '  Linear System Abort Not Converged = False']
+    elif linear == "restart":
+        L += ['  Variable Output = Logical True', '  Exec Solver = Never']
     else:
         L += _iter_lines(linear)
     L += ['  Steady State Convergence Tolerance = 1e-9', '  Solver Timing = True', 'End', '',
           'Solver 2', '  Equation = "calcfields"', '  Procedure = "VectorHelmholtz" "VectorHelmholtzCalcFields"',
+          *(['  Exec Solver = Never'] if linear == "export" else []),
           '  Calculate Elemental Fields = False', '  Calculate Nodal Fields = True',
           '  Calculate Electric field = True',
           # (eigen: H = curl E / (i omega) with omega = sqrt of each eigenvalue - NaN for the null space; H of the
@@ -198,6 +215,7 @@ def _sif(prob, mesh, i_f, exc, eigen, groups, roles, name, quad=True, k_at=None,
            '  Linear System Convergence Tolerance = 1.0e-12', '  Linear System Abort Not Converged = True'])
     L += ['  Steady State Convergence Tolerance = 1', '  Solver Timing = True', 'End', '',
           'Solver 3', '  Equation = "result output"', '  Procedure = "ResultOutputSolve" "ResultOutputSolver"',
+          *(['  Exec Solver = Never'] if linear == "export" else []),
           '  Output File Name = case', '  Vtu Format = True', '  Ascii Output = True', '  Save Geometry Ids = True']
     if eigen:
         L += ['  Eigen Analysis = True']
@@ -257,6 +275,24 @@ def _run(exe, sif_name, wd, log=None):
                                "(no result from Elmer: the study is not cross-checked) - " + " | ".join(bad[-2:]))
         raise RuntimeError("ElmerSolver (VectorHelmholtz) failed: " + " | ".join((bad or txt.splitlines())[-4:]))
     return txt
+
+
+def _solve_outside(wd, name, log=None):
+    """elmer_direct.py on the system Elmer wrote, in the FEniCSx environment's Python (it has SciPy)."""
+    from ...core import native
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "elmer_direct.py")
+    r = native.run_python(script, [wd, name], cwd=wd, extra_env={"OMP_NUM_THREADS": "4"})
+    txt = (r.stdout or "") + "\n" + (r.stderr or "")
+    with open(os.path.join(wd, name + "_direct.log"), "w", encoding="utf-8") as fh:
+        fh.write(txt)
+    for f in glob.glob(os.path.join(wd, name + "_sys_*.dat")):           # hundreds of MB
+        os.remove(f)
+    if r.returncode != 0:
+        why = [l for l in txt.splitlines() if l.startswith("ERROR")] or txt.strip().splitlines()[-2:]
+        raise RuntimeError("Elmer: its equations could not be solved directly - " + " | ".join(why))
+    if log:
+        for l in (r.stdout or "").splitlines():
+            log("  Elmer: " + l)
 
 
 def read_vtu_ascii(path):
@@ -437,11 +473,21 @@ def solve(prob, mesh, wd, log=None):
             for j, ex in enumerate(excs):
                 name = f"f{i}_e{j}"
                 sif = name + ".sif"
-                with open(os.path.join(wd, sif), "w") as fh:
-                    fh.write(_sif(prob, mesh, i, ex, None, groups, roles, name, linear=linear))
                 for f in glob.glob(os.path.join(wd, name, "*.vtu")):
                     os.remove(f)
-                _run(exe, sif, wd, log)
+
+                def run_one(lin, sif_name=sif):
+                    with open(os.path.join(wd, sif_name), "w") as fh:
+                        fh.write(_sif(prob, mesh, i, ex, None, groups, roles, name, linear=lin))
+                    _run(exe, sif_name, wd, log)
+                if linear == "outside":
+                    run_one("export", name + "_export.sif")
+                    _solve_outside(wd, name, log)
+                    run_one("restart")
+                    for f in glob.glob(os.path.join(wd, "mesh", name + "_*.result")):
+                        os.remove(f)
+                else:
+                    run_one(linear)
                 (e, h), = _read(mesh, os.path.join(wd, name))[-1:]
                 if ex["kind"] == "plane":                 # total field = scattered + incident
                     ei, hi = core.plane_wave(ex["pw"], mesh.nodes, k0s[i])

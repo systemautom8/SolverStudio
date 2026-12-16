@@ -487,6 +487,23 @@ def tri6(mesh, faces):
 
 
 
+def _air_shell(mesh, P, c):
+    """core.ShellFarField on the air between the structure and the absorbing boundary (None: 4-node mesh or hardly any
+    air there). The structure's radius: every face that is not one of the two spheres."""
+    if mesh.tets.shape[1] != 10:
+        return None
+    r = np.linalg.norm(P - c, axis=1)
+    own = [int(f) for f in np.unique(mesh.tri_face) if int(f) not in (OUTER_TAG, HUYGENS_TAG)]
+    r0 = float(r[np.unique(mesh.face_tris(own))].max()) if own else 0.0
+    Q = P[mesh.face_tris([OUTER_TAG])[:, :3]]
+    n = np.cross(Q[:, 1] - Q[:, 0], Q[:, 2] - Q[:, 0])
+    n /= np.linalg.norm(n, axis=1)[:, None]
+    r1 = float(np.abs(np.einsum("ij,ij->i", Q[:, 0] - c, n)).min())        # inside the flat facets
+    if r1 - r0 < 0.1 * r1:
+        return None
+    return core.ShellFarField(P, mesh.tets, c, r0, r1)
+
+
 def evaluate(prob, mesh, sol):
     """Everything shown and compared, from a solver's nodal fields (the same code for every solver):
     S-parameters (engineering exp(+j omega t) convention: the conjugate), eigen frequencies and Q, far field / gain /
@@ -520,6 +537,12 @@ def evaluate(prob, mesh, sol):
             sgn = np.sign(np.einsum("ij,ij->i", nrm, P[T].mean(1) - c))
             nrm = nrm * sgn[:, None]                    # outward from the centre
             th, ph, R = core.sphere_dirs(37, 72)
+            shell = _air_shell(mesh, P, c)
+
+            def far(Ei, Hi, k, dirs, grid=False):
+                if shell is None:                       # no air between the structure and the boundary: E and H on T
+                    return core.far_field(P, T, nrm, Ei, Hi, k, dirs)
+                return shell.grid(Ei, k, dirs) if grid else shell.direct(Ei, k, dirs)
             for j, ex in enumerate(prob["exc"]):
                 pat = []
                 for i in range(nf):
@@ -527,7 +550,7 @@ def evaluate(prob, mesh, sol):
                     if ex["kind"] == "plane":
                         Einc, Hinc = core.plane_wave(ex["pw"], P, k0[i])
                         Ei, Hi = Ei - Einc, Hi - Hinc          # scattered field
-                    Et, Ep = core.far_field(P, T, nrm, Ei, Hi, k0[i], R)
+                    Et, Ep = far(Ei, Hi, k0[i], R, grid=True)
                     pat.append((Et, Ep))
                 if ex["kind"] == "plane":
                     kh = np.asarray(ex["pw"]["dir"], float)
@@ -535,9 +558,9 @@ def evaluate(prob, mesh, sol):
                     back = -kh[None, :]
                     mono, fwd = [], []
                     for i in range(nf):
-                        Et, Ep = core.far_field(P, T, nrm, E[i, j].astype(complex) - core.plane_wave(ex["pw"], P, k0[i])[0],
-                                                H[i, j].astype(complex) - core.plane_wave(ex["pw"], P, k0[i])[1],
-                                                k0[i], np.vstack([back, kh[None, :]]))
+                        Et, Ep = far(E[i, j].astype(complex) - core.plane_wave(ex["pw"], P, k0[i])[0],
+                                     H[i, j].astype(complex) - core.plane_wave(ex["pw"], P, k0[i])[1],
+                                     k0[i], np.vstack([back, kh[None, :]]))
                         s = core.rcs(Et, Ep, ex["pw"].get("E0", 1.0))
                         mono.append(float(s[0]))
                         fwd.append(float(s[1]))
@@ -556,8 +579,8 @@ def evaluate(prob, mesh, sol):
                         vals = []
                         for i in range(nf):
                             Einc, Hinc = core.plane_wave(ex["pw"], P, k0[i])
-                            Et, Ep = core.far_field(P, T, nrm, E[i, j].astype(complex) - Einc,
-                                                    H[i, j].astype(complex) - Hinc, k0[i], dirs)
+                            Et, Ep = far(E[i, j].astype(complex) - Einc, H[i, j].astype(complex) - Hinc, k0[i],
+                                         dirs)
                             vals.append(core.rcs(Et, Ep, ex["pw"].get("E0", 1.0)))
                         cuts[nm] = np.array(vals)
                     out["rcs_angles"] = np.degrees(ang)       # angle from the forward (propagation) direction
@@ -579,6 +602,9 @@ def evaluate(prob, mesh, sol):
                         eff.append(float(prad / max(pacc, 1e-300)))
                         grids.append(4 * np.pi * U / max(pacc, 1e-300))
                     out["gain"], out["directivity"], out["rad_eff"] = np.array(G), np.array(D), np.array(eff)
+                    out["lossless"] = (not any(g["kind"] == "metal" for g in prob["robin"])
+                                       and not any(float(q.get("tan_d", 0.0)) > 0 for q in prob["regions"].values())
+                                       and npt == 1)
                     out["gain_grid"] = np.array(grids)
                     out["ff_theta"], out["ff_phi"] = np.degrees(th), np.degrees(ph)
         # fields shown: at the view frequency (the middle of the sweep), each excitation
@@ -656,6 +682,29 @@ def key_outputs(st, r) -> dict:
             out[f"directivity at {f[i] / 1e9:.4g} GHz (dBi)"] = 10 * np.log10(max(float(res["directivity"][i]),
                                                                                   1e-30))
     return out
+
+
+POWER_TOL = 0.03
+
+
+def power_check(results):
+    """An antenna radiates no more power than its port accepts, and exactly that much without losses. Checked for every
+    solver at every frequency: unlike the cross-check it also shows an error the solvers share (one mesh, one
+    boundary, the same far-field code; found that way 2026-12-16). Returns (good, text) or None (no antenna)."""
+    r = [(x.solver.split(" ")[0], np.asarray(x.fw["rad_eff"], float), bool(x.fw.get("lossless"))) for x in results
+         if (getattr(x, "fw", None) or {}).get("rad_eff") is not None]
+    if not r:
+        return None
+    lossless = all(q[2] for q in r)
+    hi, lo = max(float(q[1].max()) for q in r), min(float(q[1].min()) for q in r)
+    good = np.isfinite(hi + lo) and hi <= 1 + POWER_TOL and (lo >= 1 - POWER_TOL or not lossless)
+    rng = f"{lo * 100:.1f} - {hi * 100:.1f} % of the power the port accepts is radiated"
+    if good:
+        return True, f"Power balance: {rng}" + (" (no losses: 100 % expected, within 3 %)." if lossless else ".")
+    return False, (f"POWER BALANCE OFF: {rng}; " + ("without losses it must be 100 % (within 3 %)" if lossless else
+                                                    "it cannot be more than 100 %")
+                   + ". The mesh is too coarse for this antenna: raise the elements per wavelength before relying on "
+                   "the gain - the solvers agreeing does not show this error, they share the mesh.")
 
 
 def tol_of(key):

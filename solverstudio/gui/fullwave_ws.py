@@ -693,6 +693,13 @@ class FullwaveResultsPanel(QWidget):
         self.banner.setWordWrap(True)
         self.banner.setStyleSheet(f"color:white;background:{col};padding:8px;border-radius:4px;")
         lay.addWidget(self.banner)
+        pw = fwm.power_check(ws.results)
+        self.power = QLabel(pw[1] if pw else "")
+        self.power.setWordWrap(True)
+        self.power.setStyleSheet("color:#546e7a;" if not pw or pw[0] else
+                                 "color:white;background:#c62828;padding:8px;border-radius:4px;font-weight:bold;")
+        self.power.setVisible(pw is not None)
+        lay.addWidget(self.power)
         tbl = QTableWidget(len(rows), len(names) + 2)
         tbl.setMinimumHeight(min(60 + 30 * len(rows), 240))
         tbl.setHorizontalHeaderLabels(["Result"] + [n.split(" ")[0] for n in names] + ["Diff. (tol.)"])

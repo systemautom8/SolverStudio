@@ -289,6 +289,13 @@ def a1():
                f"radiated / accepted power {eff.round(4).tolist()} (lossless: 1), |S11| {s11.round(3).tolist()}, "
                f"peak gain {g.round(2).tolist()} dBi")
     report("A1 verdict", v[0] == "verified", v[0])
+    pc = fwm.power_check(res)
+    report("A1 power check shown to the user", pc is not None and pc[0], pc[1] if pc else "none")
+    from types import SimpleNamespace as NS
+    bad = [fwm.power_check([NS(solver="x", fw={"rad_eff": np.array(e), "lossless": ll})])[0]
+           for e, ll in (([1.0, 1.05], True), ([0.95], True), ([1.05], False), ([0.6], False), ([1.02], True))]
+    report("A1 power check rules", bad == [False, False, False, True, True], "too much power always flagged, too "
+           f"little only without losses: {bad}")
 
 
 CASES = {"M0": m0, "F0": f0, "C1": c1, "C2": c2, "C3": c3, "W1": w1, "W2": w2, "W3": w3, "S1": s1, "S2": s2, "A1": a1}

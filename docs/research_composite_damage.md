@@ -821,3 +821,20 @@ several per cent (12e found +-2-3 %) and 440.9 must not be read as a fit to the 
 strengths, which are not right for embedded thin plies, stay +6.6 % above the test and +8.8 % above the paper's model.
 No sourced input change closes the gap, so nothing was changed and D6S keeps failing at d 8 / 10. What is left is the
 paper's model itself (LaRC04 activation with threshold coupling, d6 with G6).
+
+### 12i. The paper's own damage law tried and refuted (2026-12-16, scikit-fem, trial outside the app; DERIVED)
+
+The last untried difference of 12a / 12h: [TM06] eq. 33 for d1+, d2+ and the separate shear damage d6(r2+) regularised
+by G6 and SL (eq. 39), one threshold r2+ for transverse and shear damage, the LaRC04 activation phi2+ with g = G2+/G6,
+the lowered strengths of eq. 41 per mode. Checked on one point first: strengths exact, G2+ and G6 recovered within
+0.1 %. Same coupon, mesh, residual stress and viscosity as D6 / D6S:
+
+| d (mm) | test | [C07] model | app | app with the paper's law |
+|---|---|---|---|---|
+| 6 | 438.7 | 430.0 | 495.5 | 505.9 (+15.3 %) |
+| 8 | 375.7 | 415.0 | 487.1 | 501.2 (+33.4 %) |
+
+It goes the wrong way (shear now spends G6, 2.8 x G2+), so the gap of about 70 MPa to the paper's model is NOT the
+damage law. Not built in. What differs still: the paper's S4 elements and mesh, the crack-band width, the measured
+thickness (not tabulated), and an effective laminate toughness near 40 N/mm (12h) against three quarters of G1+ = 61.
+Do not retry laws or strengths; a next step would have to reproduce the paper's mesh and element.

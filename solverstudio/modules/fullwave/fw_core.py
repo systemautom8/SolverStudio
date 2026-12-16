@@ -206,6 +206,104 @@ def far_field(P, T, normals, E, Hn, k0, rhat):
     return Et.reshape(sh), Ep.reshape(sh)
 
 
+def _tet_rule(n=3):
+    """n^3 Gauss points on the tetrahedron (collapsed cube): barycentric coordinates (Q, 4), weights (sum 1)."""
+    g, w = np.polynomial.legendre.leggauss(n)
+    g, w = 0.5 * (g + 1), 0.5 * w
+    a, b, c = (q.ravel() for q in np.meshgrid(g, g, g, indexing="ij"))
+    wa, wb, wc = (q.ravel() for q in np.meshgrid(w, w, w, indexing="ij"))
+    y, z = (1 - a) * b, (1 - a) * (1 - b) * c
+    return np.stack([1 - a - y - z, a, y, z], 1), 6 * wa * wb * wc * (1 - a) ** 2 * (1 - b)
+
+
+def _theta_phi(R):
+    th, ph = np.arccos(np.clip(R[:, 2], -1, 1)), np.arctan2(R[:, 1], R[:, 0])
+    return (np.stack([np.cos(th) * np.cos(ph), np.cos(th) * np.sin(ph), -np.sin(th)], axis=1),
+            np.stack([-np.sin(ph), np.cos(ph), np.zeros_like(ph)], axis=1))
+
+
+class ShellFarField:
+    """Far field from the ELECTRIC field in the air shell r0 < |x - c| < r1 around the structure, exp(-i omega t).
+
+    With a smooth step eta(r) (0 at r0, 1 at r1) the field eta E is an exact radiating field of free space whose
+    source f = curl curl (eta E) - k^2 eta E lies in the shell, so the far field is the plain source integral
+        r E . p exp(-ikr) -> (1 / 4 pi) int f . p exp(-i k rhat . x) dV      (p perpendicular to rhat);
+    all derivatives are then moved from E to eta and the exponential by parts:
+        = (1 / 4 pi) int exp(-i k rhat.x) p . [ (lap eta - 2 i k rhat.g) E - Hess(eta) E + i k (rhat.E) g ] dV,
+    g = grad eta. Neither H nor any derivative of the finite-element field enters, and the integral averages the
+    local error out. far_field() (E and H on one sphere) is first order in that error: on the same solutions the
+    monopole of tests/bench_fullwave.py A1 radiated 3.5-7.3 % more power than it accepted, here 0.2-1.3 %; a metal
+    sphere's RCS (ka 1) was 3.6 % off Mie, here 1.6 % (2026-12-16)."""
+
+    def __init__(self, P, T10, center, r0, r1):
+        c = np.asarray(center, float)
+        r = np.linalg.norm(P[T10[:, :4]] - c, axis=2)
+        self.T = T10[(r.max(1) > r0) & (r.min(1) < r1)]
+        X = P[self.T[:, :4]]
+        vol = np.abs(np.linalg.det(X[:, 1:] - X[:, :1])) / 6.0
+        self.pts, self.r1 = [], float(r1)
+        h = r1 - r0
+        for l, w in zip(*_tet_rule()):
+            N = np.r_[l * (2 * l - 1), [4 * l[a] * l[b] for a, b in _T10_EDGES]]
+            x = np.einsum("i,eij->ej", l, X)
+            rr = np.linalg.norm(x - c, axis=1)
+            k = np.nonzero((rr > r0) & (rr < r1))[0]
+            s = (rr[k] - r0) / h                                   # eta = 10 s^3 - 15 s^4 + 6 s^5
+            d1, d2 = 30 * s ** 2 * (1 - s) ** 2 / h, 60 * s * (1 - s) * (1 - 2 * s) / h ** 2
+            self.pts.append((k, N, x[k], (x[k] - c) / rr[k][:, None], rr[k], w * vol[k], d1, d2))
+        self.c = c
+
+    def direct(self, E, k0, rhat):
+        """(r E_theta, r E_phi) at the unit directions rhat (..., 3)."""
+        R = np.asarray(rhat, float).reshape(-1, 3)
+        V = np.zeros((len(R), 3), complex)
+        for k, N, x, u, r, w, d1, d2 in self.pts:
+            e = np.einsum("i,eij->ej", N, E[self.T[k]])
+            er = np.einsum("ij,ij->i", u, e)[:, None] * u
+            # (lap eta - Hess eta) E, lap = d2 + 2 d1 / r, Hess = d2 uu + d1 / r (1 - uu)
+            s0 = (w * d2)[:, None] * (e - er) + (w * d1 / r)[:, None] * (e + er)
+            g = w * d1
+            for a in range(0, len(R), 256):
+                q = R[a:a + 256]
+                ph = np.exp(-1j * k0 * (q @ x.T))
+                V[a:a + 256] += ph @ s0 + 1j * k0 * (((ph * (q @ e.T)) * g) @ u - 2 * (((ph * (q @ u.T)) * g) @ e))
+        V /= 4 * np.pi
+        et, ep = _theta_phi(R)
+        sh = np.shape(rhat)[:-1]
+        return (V * et).sum(1).reshape(sh), (V * ep).sum(1).reshape(sh)
+
+    def grid(self, E, k0, rhat):
+        """The same on many directions: the far-field vector is band-limited on the sphere (degree ~ k r), so it is
+        computed on a small Gauss grid, expanded in spherical harmonics and evaluated at rhat."""
+        from scipy.special import lpmv, gammaln
+        kr = k0 * (self.r1 + float(np.linalg.norm(self.c)))        # (phases are taken from the origin)
+        L = int(np.ceil(kr + 6.0 * max(kr, 1.0) ** (1.0 / 3.0))) + 2
+        R = np.asarray(rhat, float).reshape(-1, 3)
+        if (L + 1) * (2 * L + 2) >= len(R):
+            return self.direct(E, k0, rhat)
+        z, wz = np.polynomial.legendre.leggauss(L + 1)
+        f = 2 * np.pi * np.arange(2 * L + 2) / (2 * L + 2)
+        Z, F = np.meshgrid(z, f, indexing="ij")
+        s = np.sqrt(1 - Z ** 2)
+        D = np.stack([s * np.cos(F), s * np.sin(F), Z], -1)
+        Et, Ep = self.direct(E, k0, D)
+        et, ep = _theta_phi(D.reshape(-1, 3))
+        V = (Et.ravel()[:, None] * et + Ep.ravel()[:, None] * ep).reshape(L + 1, 2 * L + 2, 3)
+        Fm = np.fft.fft(V, axis=1) / (2 * L + 2)                   # exp(+i m phi) coefficients
+        ph = np.arctan2(R[:, 1], R[:, 0])
+        ct, inv = np.unique(np.round(np.clip(R[:, 2], -1, 1), 12), return_inverse=True)
+        out = np.zeros((len(R), 3), complex)
+        for m in range(L + 1):
+            l = np.arange(m, L + 1)
+            nrm = np.exp(0.5 * (np.log((2 * l + 1) / 2.0) + gammaln(l - m + 1) - gammaln(l + m + 1)))[:, None]
+            A, B = nrm * lpmv(m, l[:, None], z[None, :]), nrm * lpmv(m, l[:, None], ct[None, :])
+            for mm in ((m, -m) if m else (0,)):
+                out += ((B.T @ ((A * wz) @ Fm[:, mm]))[inv]) * np.exp(1j * mm * ph)[:, None]
+        et, ep = _theta_phi(R)
+        sh = np.shape(rhat)[:-1]
+        return (out * et).sum(1).reshape(sh), (out * ep).sum(1).reshape(sh)
+
+
 def rcs(Et, Ep, E0=1.0):
     """Radar cross-section sigma = 4 pi r^2 |Es|^2 / |Einc|^2 (mm^2) from the far field r E (V)."""
     return 4 * np.pi * (np.abs(Et) ** 2 + np.abs(Ep) ** 2) / abs(E0) ** 2
