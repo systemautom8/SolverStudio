@@ -2,6 +2,7 @@
 result contours, and the section view (the same tool in every study type)."""
 from __future__ import annotations
 
+import contextlib
 import warnings
 
 import os
@@ -101,6 +102,17 @@ class Viewer(QtInteractor):
         if self._sec_plane is not None and actor is not None:
             self._clip_actor(actor, kwargs.get("name") or "")
         return actor
+
+    @contextlib.contextmanager
+    def _one_render(self):
+        """Many actors added as one drawing: pyvista otherwise renders the scene again after every add_mesh (a
+        board's 47 shapes: 47 renders per drawing, a window pause of seconds). The caller renders at the end."""
+        before = self.suppress_rendering
+        self.suppress_rendering = True
+        try:
+            yield
+        finally:
+            self.suppress_rendering = before
 
     # ------------------------------------------------------------------ geometry
     def show_surface(self, nodes, tris, tri_face, edges=False, reset=True, face_body=None):
@@ -441,7 +453,8 @@ class Viewer(QtInteractor):
         self.cap_error = ""
         if pl is not None:
             try:
-                self._add_cap(*pl)
+                with self._one_render():
+                    self._add_cap(*pl)
             except Exception as e:  # noqa: BLE001 - no cut face: the section still cuts the model
                 self.cap_error = f"{type(e).__name__}: {e}"
         self._sync_section_ui()
@@ -615,6 +628,11 @@ class Viewer(QtInteractor):
         a volume), style (add_mesh keywords), cap ("solid": the section fills it with cap_color or its colour;
         "field": the mesh is a volume and the section shows its field; None: not filled), in_bounds (default
         True: counts for the section's position range)."""
+        with self._one_render():
+            self._draw_shapes(shapes, reset, camera)
+        self.render()
+
+    def _draw_shapes(self, shapes, reset, camera):
         cam = None if reset else self.camera_position
         self.clear_all()
         self._ensure_studio([dict(shp.get("style", {})) for shp in shapes])
@@ -651,7 +669,6 @@ class Viewer(QtInteractor):
             self.reset_camera()
         if self.section is not None:
             self._apply_section(render=False)
-        self.render()
 
     # ------------------------------------------------------------------ section view: controls
     def make_pane(self):

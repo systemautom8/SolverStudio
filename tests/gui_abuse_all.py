@@ -176,6 +176,9 @@ def main():
                                 ("QMessageBox", QMessageBox, TMessageBox)):
             if getattr(mod, name, None) is orig:
                 setattr(mod, name, sub)
+    # fullwave_ws and mag3d_ws import QMenu inside _menu functions: without this a real menu opens and waits for a click
+    import PySide6.QtWidgets
+    PySide6.QtWidgets.QMenu = TMenu
 
     w = gm.MainWindow()
     w.resize(1500, 900)
@@ -211,6 +214,18 @@ def main():
         if gap > 2.0:
             beat["pauses"].append((gap, state.get("step", "?")))
             print(f"!! the window paused {gap:.2f} s during {state.get('step', '?')}", flush=True)
+    # Python's garbage collection stops the window's thread too: long ones are named (a pause's stack cannot show it)
+    import gc
+    gc_t = {"t": 0.0}
+
+    def gc_note(phase, info):
+        if phase == "start":
+            gc_t["t"] = time.perf_counter()
+        elif time.perf_counter() - gc_t["t"] > 0.3:
+            print(f"   garbage collection {time.perf_counter() - gc_t['t']:.2f} s (generation {info['generation']}, "
+                  f"{info['collected']} collected, {len(gc.get_objects())} objects) during {state.get('step', '?')}",
+                  flush=True)
+    gc.callbacks.append(gc_note)
     hb = QTimer()
     hb.setInterval(50)
     hb.timeout.connect(tick)

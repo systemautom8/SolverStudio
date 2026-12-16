@@ -113,6 +113,10 @@ class ParamPanel(Panel):
         self.msg.setStyleSheet("color:#c62828;")
         self.body.addWidget(self.msg)
         self._form = f if group.params else None
+        self._draw_timer = QTimer(self)                 # several values changed at once: one drawing, not one each
+        self._draw_timer.setSingleShot(True)
+        self._draw_timer.setInterval(30)
+        self._draw_timer.timeout.connect(self._draw_preview)
         self._built = True
         self._show_applicable()
 
@@ -160,7 +164,19 @@ class ParamPanel(Panel):
             self._note.setText(self.g.note(p))
         issues = self.ws.spec.validate(p)
         self.msg.setText("<br>".join(issues))
-        if not issues:
+        if issues:
+            self._draw_timer.stop()
+        else:
+            self._draw_timer.start()
+
+    def _draw_preview(self):
+        if self.ws.panel is not self:                   # closed meanwhile: the window shows the study's own values
+            return
+        try:
+            p = self._trial()
+        except ValueError:
+            return
+        if not self.ws.spec.validate(p):
             self.ws.redraw(p=p)
 
     def apply(self):
