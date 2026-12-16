@@ -345,8 +345,8 @@ CASES = [
     ("GUI: composite damage (Composite + Damage panels, coupon = CLT, displacement control, continuum damage past the "
      "peak, dome layup options, exponential softening + residual thermal stress = CLT)",
      "tests/gui_smoke_composite_damage.py", [], ROOT, 3600),
-    ("Laminates on ellipsoidal / torispherical domes (B16): equilibrium, three-solver agreement, membrane values "
-     "(light case; the thin case, membrane theory scored: bench_laminate_dome.py thin)", "tests/bench_laminate_dome.py",
+    ("Laminates on ellipsoidal / torispherical domes (B16): equilibrium, three-solver agreement, shell theory "
+     "(light case; the thin case, shell theory with bending scored: bench_laminate_dome.py thin)", "tests/bench_laminate_dome.py",
      [], ROOT, 3600),
     ("3-D magnetostatics on CAD with air (B10): soft / nonlinear / magnet spheres exact, thick solenoid exact, force "
      "between two magnets exact, TEAM 22 stored energy; symmetry planes (quarter solenoid, half magnet pair, quarter "
