@@ -147,17 +147,45 @@ def solve(job):
         dpl = N * np.sqrt(1.5) * dep                         # plastic strain increment (3/2) dep s / q
         return sig, dep, dpl, theta, tbar, N, G, Kb
 
-    out_u, n_newton, n_fact, lu_prev = [np.zeros((len(P), 3))], 0, 0, None
+    # Linear solves: conjugate gradients on the consistent tangent (symmetric, positive definite: associated J2 with
+    # hardening >= 0), preconditioned by the last factorisation made; a new one only when CG needs too many passes.
+    # One factorisation costs as much as some 300 passes (77,583 unknowns: 79 s against 0.24 s), and the tangent only
+    # changes where the material yields. The equilibrium test of the Newton iteration is the same, so is the answer.
+    CG_MAX = 120
+    lu, n_fact, n_cg = None, 0, 0
+
+    def factor(Kii):
+        nonlocal n_fact
+        n_fact += 1
+        return spla.splu(Kii.tocsc(), permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.0,
+                         options=dict(SymmetricMode=True))
+
+    def lin_solve(Kii, rhs, eta):
+        """Kii x = rhs to the relative residual eta."""
+        nonlocal lu, n_cg
+        if lu is not None:
+            cnt = [0]
+
+            def count(_x):
+                cnt[0] += 1
+            x, info = spla.cg(Kii, rhs, rtol=eta, atol=0.0, maxiter=CG_MAX, callback=count,
+                              M=spla.LinearOperator(Kii.shape, matvec=lu.solve, dtype=float))
+            n_cg += cnt[0]
+            if info == 0 and np.all(np.isfinite(x)):
+                return x
+            lu = None                                     # (the old factors are freed before the new ones are made)
+        lu = factor(Kii)
+        return lu.solve(rhs)
+
+    out_u, n_newton = [np.zeros((len(P), 3))], 0
     N_SUB = 4                      # each load step in 4 equal increments, the temperature ramped linearly (as CalculiX)
     steps = [(k, j) for k in range(1, len(times)) for j in range(1, N_SUB + 1)]
     for k, j in steps:
         Tq = scal(frames[k - 1] + (frames[k] - frames[k - 1]) * (j / N_SUB))
-        born = np.zeros_like(alive)
         stiff = np.where(alive, 1.0, 1e-6)[:, None] * np.ones((1, nq))
         u_it = u.copy()
         ok = False
         ref = None
-        lu = lu_prev if (lu_prev is not None and not born.any()) else None    # elastic steps: 1 solve
         for it in range(60):
             sig, dep, dpl, th, tb, N, G, Kb = local(strain(u_it), Tq, stiff)
             r = -fint_assemble(sig)
@@ -169,11 +197,9 @@ def solve(job):
             if rn <= 1e-9 * ref or rn < 1e-10:
                 ok = True
                 break
-            if lu is None or it >= 1:                     # full Newton (consistent tangent every iteration)
-                Kt = tangent_assemble(Kb, G, th, tb, N)
-                lu = spla.splu(Kt[I][:, I].tocsc())
-                n_fact += 1
-            du = lu.solve(r[I])
+            # full Newton (consistent tangent every iteration); the linear solve is as exact as this iteration can use
+            Kt = tangent_assemble(Kb, G, th, tb, N)
+            du = lin_solve(Kt[I][:, I], r[I], max(min(1e-3, rn / ref), 1e-10 * ref / rn))
             # backtracking line search on the residual norm (large thermal increments at the weld: plain Newton
             # can cycle between elastic and plastic states)
             a_ = 1.0
@@ -192,7 +218,6 @@ def solve(job):
                 break
         if not ok:
             raise SystemExit(f"scikit-fem plasticity: no convergence in load step {k} (residual {rn:.3e})")
-        lu_prev = lu
         u = u_it
         ep = ep + dpl
         eq = eq + dep
@@ -212,11 +237,11 @@ def solve(job):
             e_birth[:, :, born] = strain(u)[:, :, born]
             T_birth[born] = Tq[born]
             alive |= born
-            lu_prev = None
+            lu = None
         out_u.append(to_nodes(u))
         if k % max(len(times) // 10, 1) == 0:
-            print(f"  step {k} / {len(times) - 1}: {n_newton} Newton iterations, {time.time() - t_start:.1f} s",
-                  flush=True)
+            print(f"  step {k} / {len(times) - 1}: {n_newton} Newton iterations, {n_fact} factorisations, {n_cg} "
+                  f"CG passes, {time.time() - t_start:.1f} s", flush=True)
 
     # nodal values: the 4 quadrature-point values of each element extrapolated linearly to its corners, a mid-side
     # node the mean of its two corners, every node the mean over the elements around it (the usual C3D10 recovery)
@@ -248,7 +273,7 @@ def solve(job):
     del dev
     note = (f"scikit-fem J2 thermo-plastic (P2): {len(times) - 1} load steps x {N_SUB} increments, "
             f"{n_newton} Newton iterations, "
-            f"{n_fact} factorisations")
+            f"{n_fact} factorisations, {n_cg} CG passes")
     print(note, flush=True)
     np.savez_compressed(job["out"], solver="scikit-fem", disp=out_u[-1], frames=np.array(out_u), vm=vm,
                         peeq=pe, stress=sn, notes=np.array([note]), seconds=time.time() - t_start)

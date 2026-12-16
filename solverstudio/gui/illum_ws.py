@@ -60,6 +60,8 @@ class NewIllumDialog(QDialog):
         lay.addRow("Model", self.src)
         row = QHBoxLayout()
         self.path = QLineEdit()
+        # typing or pasting a path chooses the file; a source chosen after that stays chosen
+        self.path.textEdited.connect(lambda t: self.src.setCurrentIndex(self.src.findData("file")) if t.strip() else None)
         b = QPushButton("Browse...")
         b.clicked.connect(self._browse)
         row.addWidget(self.path, 1)
@@ -87,8 +89,6 @@ class NewIllumDialog(QDialog):
             self.src.setCurrentIndex(1)
 
     def _ok(self):
-        if self.path.text().strip() and self.src.currentData() != "file":
-            self.src.setCurrentIndex(1)       # a typed / pasted file path means the file (found 2026-12-13: ignored)
         if self.src.currentData() == "file":
             cad = self.path.text()
             if not os.path.isfile(cad):

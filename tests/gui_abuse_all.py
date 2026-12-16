@@ -51,7 +51,8 @@ STRUCT = {"static": "static", "frequency": "frequency", "dynamic": "dynamic", "h
           "creep": "creep", "composite": "static", "electric": "electric", "em_cavity": "em_cavity", "piezo": "piezo",
           "acoustic": "acoustic", "acoustic_harm": "acoustic_harm", "thermal_stress": "thermal_stress",
           "prestress_frequency": "frequency", "vibroacoustic": "vibroacoustic",
-          "composite_damage": "composite_damage"}
+          "composite_damage": "composite_damage",
+          "manufacturing": "manufacturing", "fullwave": "fullwave", "mag3d": "mag3d"}
 EXTRA = ["thermal_stress", "prestress_frequency"]          # the coupled chains of the New Study dialog
 
 
@@ -567,6 +568,23 @@ def main():
         st.crack, st.ortho, st.hyper, st.fsi = {}, {}, {}, {}
         st.mesh_size, st.element, st.adaptive, st.quadratic = 0.0, "tet", False, True
         typ = st.type
+        if typ in ("manufacturing", "fullwave", "mag3d"):       # their own solver lists: both solvers run
+            if typ == "manufacturing":                          # the bar cast in one piece, cooled by the air around it
+                al = materials.get("Aluminum 6061-T6").to_dict()
+                st.material, st.conductivity, st.cp = al, float(al["k_wmk"]), float(al["cp"])
+                st.mfg = {"process": "casting", "t_pour": 700.0, "t_mould": 20.0,
+                          "cast_bodies": [int(b_) for b_ in t.bodies]}
+                st.transient, st.t_end, st.n_steps, st.t_init = True, 5.0, 10, 20.0
+                st.loads = [sm.Load("convection", [top, bot], 1000.0, value2=20.0)]
+            elif typ == "fullwave":                             # the box as a closed cavity: its first resonance
+                st.fw = {"mode": "interior", "eigen": True, "n_modes": 1, "f_start": 15e9, "f_end": 16e9,
+                         "n_freq": 1, "epw": 6}
+            else:                                               # the box as a magnet along z
+                st.mag3d = {"bodies": {str(int(b_)): {"kind": "magnet", "Br": 1.2, "mu_r": 1.05, "dir": [0, 0, 1]}
+                                       for b_ in t.bodies}, "order": 1}
+            ws.disabled = set()
+            ws._changed()
+            return
         if typ in ("static", "buckling", "nonlinear", "fatigue", "creep", "dynamic", "harmonic", "piezo",
                    "thermal_stress", "frequency", "shock"):
             st.fixtures = [sm.Fixture("fixed", [bot])]

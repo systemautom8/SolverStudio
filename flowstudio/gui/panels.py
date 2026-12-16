@@ -1,6 +1,7 @@
 """PropertyManager-style panels and dialogs (SOLIDWORKS Flow Simulation layout)."""
 from __future__ import annotations
 
+import math
 import os
 
 from PySide6.QtCore import Qt, Signal
@@ -24,8 +25,14 @@ BC_ICON = {"inlet_velocity": "inlet", "inlet_volume_flow": "inlet", "inlet_mass_
 
 def dspin(val=0.0, lo=-1e9, hi=1e9, dec=3, suffix="", step=1.0):
     s = QDoubleSpinBox()
-    s.setRange(lo, hi)
+    if lo > 0 and round(lo, dec) <= 0:
+        # "must be positive", but the minimum rounds to 0 at these decimals and the box would accept 0: the minimum
+        # becomes the smallest number it can show; a smaller value it is opened with gets the decimals it needs
+        if 0 < val < 10.0 ** -dec:
+            dec = min(int(math.ceil(-math.log10(val))) + 2, 15)
+        lo = max(lo, 10.0 ** -dec)
     s.setDecimals(dec)
+    s.setRange(lo, hi)
     s.setValue(val)
     s.setSingleStep(step)
     if suffix:

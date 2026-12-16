@@ -2891,6 +2891,8 @@ class NewStructDialog(QDialog):
         lay.addRow("Geometry", self.src)
         row = QHBoxLayout()
         self.path = QLineEdit()
+        # typing or pasting a path chooses the file; a source chosen after that stays chosen
+        self.path.textEdited.connect(lambda t: self.src.setCurrentIndex(self.src.findData("file")) if t.strip() else None)
         b = QPushButton("Browse...")
         b.clicked.connect(self._browse)
         row.addWidget(self.path, 1)

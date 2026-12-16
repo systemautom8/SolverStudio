@@ -262,7 +262,7 @@ class FwFrequencyPanel(Panel):
 
     def __init__(self, ws):
         super().__init__("Frequency and Mesh", "graph", ws)
-        fw = fwm.settings(ws.study)
+        fw = {**fwm.DEFAULTS, **fw_of(ws)}              # not settings(): a range it refuses must be repairable here
         g = self.group("Frequency sweep")
         self.f0 = dspin(fw["f_start"] / GHZ, 1e-6, 1e5, 4, "GHz")
         self.f1 = dspin(fw["f_end"] / GHZ, 1e-6, 1e5, 4, "GHz")
