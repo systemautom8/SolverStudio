@@ -635,3 +635,37 @@ direction of the arc) at the outer / inner faces averaged over the half of the s
 verdict compares the two solvers; after a bend that hardly yields the angle after release, R_i / R_f and the residual
 stresses are near zero and are judged on the springback angle, 1 - R_i / R_f and a tenth of the yield stress (bench
 S3).
+
+### D3. Air bending with a die: measured angles (found 2026-12-16; not yet used)
+
+Source: Mandic, Delic, Adamovic, Arsic, Ratkovic, Ivkovic, Ilic, "An Experimental-Numerical Framework for Springback
+Prediction and Angle Compensation in Air Bending with Additively Manufactured Polymer Tools", J. Manuf. Mater. Process.
+2026, 10, 30, https://doi.org/10.3390/jmmp10010030 (read as PDF from scidar.kg.ac.rs; figures looked at).
+
+| quantity | value | where |
+|---|---|---|
+| sheet | DC04, 35 x 60 mm, t 0.8 mm | 2.3.1 |
+| Rp 0 / 45 / 90 deg | 151 / 158 / 153 MPa | Table 1 |
+| Rm | 301 / 311 / 290 MPa | Table 1 |
+| flow curve | 542.66 phi^0.2259 MPa (R2 0.996) | eq. 1 |
+| anisotropy used in their model | r = 1.54 (Hill) | 2.4 |
+| metal tools | punch radius 3.2 mm, 89 deg; die radius 4 mm, 90 deg | 3.1.1 |
+| friction in their model | 0.1 (a library value, not measured) | 2.4 |
+
+| load (N) | angle after release, scanner | goniometer | their model |
+|---|---|---|---|
+| 600 | 95.89 | 96 | 96.33 |
+| 1000 | 93.64 | 93.5 | 94.66 |
+| 1500 | 93.18 | 93.2 | 94.42 |
+| 2000 | 92.51 | 92.5 | 93.46 |
+
+Force - stroke (Fig. 11, read from the graph): a plateau of about 550-600 N, then a steep rise at a stroke of 4.9 mm.
+**Missing: the die opening, E and nu, repeats / scatter. CONTRADICTION (DERIVED):** Fig. 17 (dies of the later
+compensation study, 84-86 deg) draws a V 7.9 mm deep with a 4 mm root. For a 90 deg V that is an opening of about
+19.1 mm and the punch bottoms at a stroke of 7.9 mm, not 4.9. A stroke of 4.9 mm fits an opening of about 13.1 mm. So
+the opening has to be inferred from the stroke; the angles and the plateau force are then still independent checks, but
+a comparison must say so and must not be called a clean validation.
+
+Others: U. Porto UCB test (DP780, HSLA420, AA5754, 10.24840/2183-6493_010-001_001279): the site refuses automated
+downloads (403), not read. Doungmarda and Thipprakmas, Metals 2023, 13, 587: V-die forces; angles only in a graph.
+Yaman and Tekiner (AISI 1030, 10.21278/TOF.503085425) and Stachowicz 2003: text extracted, not yet evaluated.
