@@ -367,10 +367,14 @@ def run(p, mesh_path, workdir, log=None, frames=60, f_guess=None, relax=None, fl
     # displacement relaxed 0.5 gave uy -18 % / -28 %, with nothing relaxed -0.1 %)
     if load is None:
         load = "nodal" if steady else "bc"
+    # A flap about as light as the fluid moves so much fluid with it that every exchange overshoots the last one unless
+    # the flow is relaxed strongly. FSI3 (density ratio 1), first steps, 2026-12-16: 0.5 and 0.2 (with or without
+    # Aitken) diverge within 5 steps; 0.1 and 0.05 converge, 0.1 in half the iterations. FSI2 (ratio 10): 0.5.
+    light = not steady and float(p["rho_s"]) < 5.0 * float(p["rho_f"])
     if relax is None:
-        relax = 1.0 if steady else 0.5
+        relax = 1.0 if steady else (0.1 if light else 0.5)
     opts = dict(relax=float(relax), flow_nl=int(flow_nl or (8 if steady else 1)),
-                ss_max=ss_max or (300 if steady else 60), ss_tol=ss_tol or (1e-7 if steady else 1e-5),
+                ss_max=ss_max or (300 if steady else 150 if light else 60), ss_tol=ss_tol or (1e-7 if steady else 1e-5),
                 bossak=bossak if bossak is not None else -0.05, stiffen=stiffen, load=str(load), flow_ls=str(flow_ls),
                 zones=zones, aitken=bool(aitken), mv_fix=bool(mv_fix))
     if not steady:
