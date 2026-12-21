@@ -71,7 +71,7 @@ Every result is cross-checked by independent solvers: the banner says VERIFIED o
 | Acoustics | Acoustic modes / harmonic, coupled to structure | scikit-fem, FEniCSx | Done | vibro-acoustics (C9) merged |
 | Coupled | Flow -> structure, two-way FSI; flutter (2-D transient FSI) | OpenFOAM + structural solvers; FEniCSx + Elmer (flutter) | Done | Done (flutter B14 merged 2026-12-14: Turek-Hron FSI1 / FSI2 VERIFIED on FEniCSx + Elmer; long runs queued) |
 | Coupled | Two-way multiphysics (properties that depend on temperature: rho(T), E(T), alpha(T)) | scikit-fem, Elmer | Done | C4 |
-| Manufacturing | Casting, welding (moving heat source, residual stress), additive (layer by layer), sheet bending springback | scikit-fem, FEniCSx, CalculiX | Done | C5: casting vs a measured time -29 % (sand heat capacity not published) |
+| Manufacturing | Casting, welding (moving heat source, residual stress), additive (layer by layer), sheet bending springback | scikit-fem, FEniCSx, CalculiX | Done | C5: casting vs a measured time -12.9 % (limit 15 %; sand data as measured in the paper) |
 | Electronics | Board cooling: PCB layers, components, heat sinks; conduction or the surrounding air solved (conjugate) | scikit-fem, CalculiX, Elmer; OpenFOAM + Elmer (air) | Done | C8; conjugate: E7 VERIFIED (de Vahl Davis Ra 1e3-1e6, both within 0.6 %), E8 PASS on the finer grid (OpenFOAM vs Elmer within 2.3 %); default grid 6 cells through the board (2 left a small package 6 % cool) |
 | Flow (FlowStudio) | Incompressible laminar / turbulent, non-Newtonian, heat | OpenFOAM v2412, SU2 | Done | B3 closed 2026-12-14: the pipe example is VERIFIED at its default mesh (0.24 % apart) |
 | Flow | Compressible gas | OpenFOAM, SU2 | Partial | inviscid gas verified; viscous wall friction: both pass the laminar plate on a wall-resolved grid (2026-12-16), but disagree on the meshes of ordinary studies (B2); turbulent gas switched off (B1) |
@@ -2166,10 +2166,10 @@ The verdict compares every output of the two chains (3 %). Sources and derivatio
 | C2 | poured at 1050 degC into a MOULD body (k 5, rho c 2.4e6), perfect contact | shell 3.308 / 4.621 / 6.573 mm (-0.37 / -0.11 / -0.03 %); contact T 947.44 (+0.01 % of Tp - T0) | shell 3.259 / 4.572 / 6.524 mm (-1.8 / -1.2 / -0.8 %); 947.44 | three-region similarity solution: 3.320 / 4.626 / 6.575 mm, Tc 947.37 |
 | C3 | interface coefficient h 1000 W/m2K, 10 mm casting on a chill held at 20 degC | 19.829 s (+1.17 %, Biot 0.01); interface drop 975.2 K (-0.49 %) | 19.829 s; 975.2 K | superheat 1.742 s + rho L (V/A) / (h dT) = 19.599 s; drop Tm - T0 = 980 K |
 | C4 | Chvorinov: pure Al half-plate 6 mm in silica sand, pour 700 degC | 99.01 s (+0.75 %) | 99.01 s | B (V/A)^2 = 2.73 s/mm2 x 36 = 98.28 s (sanity band 10 %) |
-| C5 | published: Krajewski et al. 2014, pure Al plate 160 x 160 x 15.8 mm in green sand, 1/8 model in 40 mm of sand | diagnosis runs: 128.1 / 128.2 s at 12 / 9 mm elements (25 mm of sand), 124.2 s with 40 mm of sand; full bench run owed | full run owed | measured 186 s at the plate centre; their Nova Flow model 202.3 s at lambda 0.7; their formula (1) at the same data 126 s - see "C5 casting" below |
+| C5 | published: Krajewski et al. 2014, pure Al plate 160 x 160 x 15.8 mm in green sand, 1/8 model in 40 mm of sand; sand conductivity as measured in the paper (Fig. 4), specific heat of quartz (NIST) | 162.1 s (-12.9 % of the measurement; +1.0 % of formula (1)) | 162.1 s | measured 186 s at the plate centre (limit 15 %); the paper's formula (1) at the same data 160.5 s |
 | W1 | moving Goldak (Gaussian) source on a thick block, 5 points at 4 s | within 1.18 % of the largest rise (Galerkin source, 2026-12-14; was 1.42 %) | re-run owed (was 1.05 %) | exact transient (Gaussian heat kernel); its 0.05 mm limit = Rosenthal point source within 0.009 % |
 | W2 | thin plate, source through the thickness | within 0.28 % (Galerkin source, 2026-12-14) | re-run owed (was 0.28 %) | exact; = Rosenthal line source within 0.008 % |
-| W3 | bead on a 316 plate, heat + residual stress through the study path | same temperatures: J2 vs CalculiX *PLASTIC within 0.001 % | full chains: re-run owed with the Galerkin source and the 0.7 mm path mesh (the 2026-12-14 04:02 run, before the fix: 'disagree' 8.5 %, peak 1833 / 1760 degC, fusion depth 1.27 / 1.16 mm) | cross-check (study verdict) |
+| W3 | bead on a 316 plate, heat + residual stress through the study path | same temperatures: J2 vs CalculiX *PLASTIC within 0.001 % | full chains VERIFIED (2026-12-17): 0.00 % over 16 outputs | cross-check (study verdict) |
 | W4 | mesh convergence at the moving source (W3 plate and source, 6 mm path), both solvers | peak 1706.5 / 1756.3 / 1756.3 degC, fusion depth 0.9955 / 1.0740 / 1.0567 mm, width 2.0894 / 2.0493 / 2.0507 mm at 1.0 / 0.7 / 0.5 mm elements | identical to 5 digits at every mesh | the two finest meshes within 1.6 % (converged band 2.5 %); with the old source loads the solvers differed by 5.6 / 3.2 / 1.7 % (peak) and 19 / 3 / 3.2 % (depth) |
 | A1 | 4 layers of 1 mm laid at 1000 degC every 2 s on an insulated bar | mean T 300.000 degC (exact energy 300.000); profile within 0.06 % at 12 s, 0.78 % at 6.5 s | same | 1-D cosine series on the growing bar |
 | M1 | bar held at both ends, heated 500 K and cooled (E 200 GPa, sy 250, H 2000) | residual 266.15 MPa | CalculiX 266.15 MPa | exact uniaxial elastic-plastic 266.15 MPa |
@@ -2177,24 +2177,16 @@ The verdict compares every output of the two chains (3 %). Sources and derivatio
 | A4 | element birth against OLD material: bar A heated free to 820 degC, bar B born against its moved end (shared nodes), both cooled held | 266.53 MPa at x -7, -1, 0, +1, +5 mm | CalculiX 266.53 MPa everywhere (before the fix: 270.9 / 265.9 / 247.2 / 388.9 / 270.4) | exact 266.53 MPa everywhere |
 | A3 | wall built in 4 layers on a plate, heat + residual stress | diagnosis run (3 mm mesh, 80 heat steps, 20 load steps): VERIFIED, largest difference 0.00007 % over 14 outputs (u P1 0.047734 mm both, von Mises P1 101.63 MPa both); before the fix 52 % (u P1 0.0089 / 0.047) | | cross-check (study verdict); the full bench run is owed |
 
-### C5 casting: the published plate (what was wrong, what is left)
-Both solvers gave 70.1 s against the measured 186 s. The cause was not the paper's data but the start temperature of
-the nodes the casting shares with the mould: they started at the mean of the pour and mould temperatures, so their
-share of the metal (a quarter of every metal element around them) started solid - its latent heat and superheat lost
-at t = 0. On the 6 mm C5 mesh that is a large part of a 7.9 mm half-plate. They now start at the temperature whose
-lumped enthalpy holds exactly the metal (at the pour temperature, liquid) plus the mould (at its temperature) around
-them (docs/research_manufacturing.md F8). Effect: a 1-D bar with the Krajewski data 144 -> 182 s at 3 mm elements and
-177 -> 182 s at 0.5 mm (Chvorinov 180.6 s); C2 +2.7 % -> -0.4 %; C5 3-D 70.1 -> 128 s, mesh-independent (128.1 /
-128.2 s at 12 / 9 mm). Checked against the paper (re-read): latent heat 398 kJ/kg, liquid cp 1086, solid density 2660,
-crystallisation 656.27 degC (a pure metal: the enthalpy method's 1 K interval), 40 K superheat, mould 1372 kg/m3 at
-32 degC, lambda 0.7 - as used; perfect contact (the paper gives no interface coefficient); the solidification time is
-the end of solidification at the plate centre (thermocouple TC.C; the program's last point to freeze is the centre).
-The paper's own formula (1) with the same data gives 126 s (the 1/8 plate's modulus 6.60 mm); the solvers give
-124-128 s. What is left: the sand heat capacity is not published ("heat capacity ... taken invariable", no value);
-with the assumed 1000 J/(kg K) the result is about 33 % below the measured 186 s and 38 % below their Nova Flow 202.3 s.
-The time scales about as 1 / (lambda rho c) of the sand: about 670 J/(kg K) would give 186 s - a fitted number, not
-used. The bench therefore scores C5 against formula (1) (sanity band 10 %) and reports the measurement as FAIL
-until a sand cp is published or measured.
+### C5 casting: the published plate (two input errors, both fixed)
+1. 2026-12-14, in the program: the nodes the casting shares with the mould started at the mean of the pour and mould
+   temperatures, so part of the metal started solid (70 s instead of 128 s). They now start at the temperature whose lumped
+   enthalpy holds exactly the hot metal plus the cold mould (docs/research_manufacturing.md F8).
+2. 2026-12-21, in the benchmark: the sand conductivity was 0.7 W/m K, one row of the paper's parameter sweep, with an
+   assumed specific heat: 132 s, -29 %. With the conductivity the paper measured on this sand (Fig. 4) and the specific heat
+   of quartz (NIST), turned into the constant pair of equal heat uptake, both solvers give 162.1 s against 186 s measured:
+   -12.9 %, inside the unchanged 15 % limit. Nothing was fitted. Not modelled: evaporating water, the casting-mould gap.
+   A copper plate from a second paper misses the other way (+22 % by formula, sand data very scattered), so expect
+   15-25 % on sand castings; sources in docs/research_manufacturing.md.
 
 ### GUI smoke `tests/gui_smoke_manufacturing.py`
 G1 offered (catalogue, dialog, toolbar Process / Thermal Loads, Solvers panel scikit-fem + FEniCSx), G2 casting panel

@@ -647,22 +647,66 @@ def a3(solvers):
            f"outputs ({', '.join(names)})")
 
 
+# Conductivity (W/m K) of Krajewski's own green sand against temperature (degC), read off Fig. 4 of the 2014 paper
+# (their casting method; 1.6 ... 0.7 while the water evaporates, then "linearly decreases to about 0.55"); held at the
+# last value above 450 degC, where the figure ends
+KRAJEWSKI_K = ([32, 35, 40, 60, 80, 95, 110, 130, 200, 300, 450],
+               [1.62, 1.20, 1.05, 0.92, 0.80, 0.67, 0.63, 0.585, 0.575, 0.56, 0.53])
+
+
+def quartz_cp(T):
+    """Specific heat of quartz (J/kg K) at T (degC): Shomate equation of the NIST WebBook (Chase 1998), 60.0843 g/mol."""
+    t = (np.asarray(T, float) + 273.15) / 1000.0
+    lo = -6.076591 + 251.6755 * t - 324.7964 * t ** 2 + 168.5604 * t ** 3 + 0.002548 / t ** 2          # to 847 K
+    hi = 58.75340 + 10.27925 * t - 0.131384 * t ** 2 + 0.025210 * t ** 3 + 0.025601 / t ** 2
+    return np.where(t <= 0.847, lo, hi) / 60.0843e-3
+
+
+def equivalent_b(k, rho, cp, T_wall, T0):
+    """Constant heat accumulation coefficient b (W s^0.5 / m2 K) that takes the same heat from a wall held at T_wall
+    as sand whose k(T), cp(T) vary: the half space in the similarity variable e = x / (2 sqrt(t)), (k T')' =
+    -2 e rho cp T', by fixed-point iteration. (Constant k, cp: returns sqrt(k rho cp).)"""
+    from scipy.integrate import cumulative_trapezoid
+    e = np.linspace(0.0, 6.0 * np.sqrt(1.7 / (rho * 700.0)), 40001)
+    T = T0 + (T_wall - T0) * np.exp(-3.0 * e / e[-1])
+    for _ in range(2000):
+        g = np.exp(-cumulative_trapezoid(2 * e * rho * cp(T) / k(T), e, initial=0))
+        w = cumulative_trapezoid(g / k(T), e, initial=0)
+        q0 = (T0 - T_wall) / w[-1]
+        new = T_wall + q0 * w
+        d = float(np.abs(new - T).max())
+        T = 0.5 * (T + new)
+        if d < 1e-7:
+            return float(-q0 / 2 * np.sqrt(np.pi) / (T_wall - T0))
+    raise RuntimeError("equivalent_b did not converge")
+
+
 def c5(solvers):
     """Published: Krajewski et al. 2014 (Arch. Metall. Mater. 59, 1405): pure Al plate 160 x 160 x 15.8 mm cast into
     wet green sand, 40 K superheat, mould at 32 degC; measured solidification time 186 s at the plate centre
-    (thermocouple TC.C; their Nova Flow & Solid model: 202.3 s at a mould conductivity of 0.7 W/m K, 180.3 s at 0.8).
-    An eighth of the plate (symmetry planes insulated) in 40 mm of sand (more than 2 sqrt(a_M t) = 20 mm at 200 s),
-    perfect contact (the paper gives no interface coefficient); metal from their Table 1 (solid density 2660, L 398
-    kJ/kg, crystallisation 656.27 degC, liquid cp 1086, k 150 = mid of 125-165); sand: measured density 1372, lambda 0.7
-    (Table 2 row), cp 1000 J/kg K - NOT given in the paper ('heat capacity ... taken invariable', value not printed;
-    the MDPI 2024 virgin-sand fit runs 750 at 20 degC to 1250 at 580 degC). Checks: the two solvers agree; the result
-    against the paper's own formula (1) at the same data (Chvorinov with the casting's modulus, sanity band 10 %);
-    the result against the measurement (15 %). The solidification time scales about as 1 / (lambda rho c) of the sand,
-    so the unpublished sand cp decides the last check. HEAVY: about 6,000 nodes, a few minutes per solver."""
+    (thermocouple TC.C). An eighth of the plate (symmetry planes insulated) in 40 mm of sand (more than 2 sqrt(a_M t)
+    = 20 mm at 200 s), perfect contact (the paper gives no interface coefficient); metal from their Table 1 (solid
+    density 2660, L 398 kJ/kg, crystallisation 656.27 degC, liquid cp 1086, k 150 = mid of 125-165).
+    Sand: measured density 1372 (Table 1); conductivity against temperature MEASURED on this sand (their Fig. 4);
+    specific heat of quartz (NIST) - the paper does not print the one it used. The study takes constant sand
+    properties, so it gets the constant pair with the same heat uptake (equivalent_b), the specific heat being the
+    quartz mean from the mould's to the freezing temperature. Until 2026-12-21 this case used 0.7 W/m K, one row of
+    the paper's parameter sweep (Table 2) and not a measured value, with an assumed cp of 1000: 132 s, -29 %.
+    Left out: the water's evaporation (shortens the time), the casting-mould gap (lengthens it). Checks (limits as
+    before): the two solvers agree; the result against the paper's formula (1) at the same data (sanity band 10 %);
+    the result against the measurement (15 %). HEAVY: about 6,000 nodes, a few minutes per solver."""
     TP, T0, TM = 656.27 + 40.0, 32.0, 656.27
     al = metal("Pure Al (Krajewski 2014)", 2660.0, 150.0, 1086.0, 398e3, TM)
-    sd = dict(process.MOULDS["Silica sand mould"], name="Green sand (Krajewski 2014)", density=1372.0, k_wmk=0.7,
-              cp=1000.0)
+    b_same = equivalent_b(lambda T: np.full_like(T, 0.7), 1372.0, lambda T: np.full_like(T, 1000.0), TM, T0)
+    report("C5", abs(b_same / np.sqrt(0.7 * 1372 * 1000) - 1) < 1e-3, f"equivalent sand: constant properties return "
+           f"sqrt(k rho cp) ({b_same:.2f}, exact {np.sqrt(0.7 * 1372 * 1000):.2f}) [band 0.1 %]")
+    b_eq = equivalent_b(lambda T: np.interp(T, *KRAJEWSKI_K), 1372.0, quartz_cp, TM, T0)
+    grid = np.linspace(T0, TM, 2001)
+    cp_mean = float(np.trapezoid(quartz_cp(grid), grid) / (TM - T0))
+    sd = dict(process.MOULDS["Silica sand mould"], name="Green sand (Krajewski 2014)", density=1372.0,
+              k_wmk=b_eq ** 2 / (1372.0 * cp_mean), cp=cp_mean)
+    print(f"  C5 sand: b {b_eq:.1f} W s^0.5/m2 K from the measured k(T) and quartz cp(T); constant pair cp "
+          f"{cp_mean:.0f} J/kg K, k {sd['k_wmk']:.3f} W/m K", flush=True)
     S = 40.0
     parts = [{"kind": "box", "p0": [0, 0, 0], "size": [80, 80, 7.9], "name": "Casting"},
              {"kind": "box", "p0": [80, 0, 0], "size": [S, 80 + S, 7.9 + S], "name": "Mould"},
@@ -693,9 +737,8 @@ def c5(solvers):
                f"corners), last to freeze at ({', '.join(f'{v:.1f}' for v in last)}) mm (the plate centre is "
                "(0, 0, 0), where TC.C measured) [sanity band 10 %]")
         report("C5", abs(t_num / 186.0 - 1) < 0.15,
-               f"{n}: solidification time {t_num:.1f} s vs measured 186 s ({(t_num / 186 - 1) * 100:+.1f} %; the "
-               "paper's own Nova Flow & Solid model 202.3 s at the same sand conductivity; the sand cp is not "
-               f"published - cp {sd['cp']:g} J/kg K assumed, the time scales about as 1 / cp) [band 15 %]")
+               f"{n}: solidification time {t_num:.1f} s vs measured 186 s ({(t_num / 186 - 1) * 100:+.1f} %; sand "
+               "conductivity as measured in the paper's Fig. 4, specific heat of quartz) [band 15 %]")
     agree("C5", tt, 0.03, "the solidification time")
 
 

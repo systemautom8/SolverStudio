@@ -669,3 +669,28 @@ a comparison must say so and must not be called a clean validation.
 Others: U. Porto UCB test (DP780, HSLA420, AA5754, 10.24840/2183-6493_010-001_001279): the site refuses automated
 downloads (403), not read. Doungmarda and Thipprakmas, Metals 2023, 13, 587: V-die forces; angles only in a graph.
 Yaman and Tekiner (AISI 1030, 10.21278/TOF.503085425) and Stachowicz 2003: text extracted, not yet evaluated.
+
+## C5 casting: where the -29 % came from (2026-12-21)
+
+The PDF of the 2014 paper was read again, figures included. **The program was not at fault; the benchmark's sand data were.**
+* The 0.7 W/m K used until now is one row of the paper's parameter sweep (Table 2), not a measured value. The conductivity
+  measured on this sand is Fig. 4: "the coefficient of thermal conductivity takes value from the range 1.6-0.7 W/(mK)
+  during the first period of the mould heating ... Then its value stabilizes and linearly decreases to about 0.55 W/(mK)."
+  Read off the figure: 0.63 at 110 degC, 0.585 at 130, 0.575 at 200, 0.56 at 300, 0.53 at 450 (where it ends).
+* The specific heat is not printed. Quartz (NIST WebBook, Shomate equation of Chase 1998,
+  https://webbook.nist.gov/cgi/cbook.cgi?ID=C14808607&Type=JANAFS&Plot=on) has a mean of 1052 J/kg K from 32 to 656 degC,
+  so the assumed 1000 was close. Support: calorimetry of a quartz moulding sand, about 750 (room temperature) to 1025
+  J/(kg K) at 300 degC (Piwowarski et al. 2026, Arch. Foundry Eng. 26(2) 106-112, doi 10.24425/afe.2026.157995).
+* The study takes constant properties. The benchmark now computes the constant pair with the same heat uptake as the
+  temperature-dependent sand (equivalent_b: heat accumulation 868 W s^0.5/m2 K; it was 980).
+* Result, no value fitted: **162.1 s on both solvers against 186 s measured, -12.9 %** (limit 15 %, unchanged); the paper's
+  formula (1) at the same data gives 160.5 s.
+* Limits of this comparison: the paper derived its conductivity with a specific heat it does not print; the water's
+  evaporation (shortens the time) and the casting-mould gap (lengthens it) are left out; the figure ends at 450 degC.
+
+Second check, not scored: the 2026 paper's copper plate (150 x 150 x 15 mm, sand 1644.58 kg/m3, mean b 906.86, measured
+solidification time 92 s). The same formula with their mean b gives 112 s with the density of copper near its melting
+point (about 8350 kg/m3), i.e. +22 %. It misses in the OTHER direction, so there is no common bias. Their seven
+thermocouples give conductivities from about 0.2 to 0.7 W/m K at 200 degC (read off Fig. 7), so the published mean is too
+uncertain to judge a solver by; the pour temperature is not printed either. Sand castings of this kind test a solver to
+about 15-25 %; the exact cases C1-C4 test it to about 1 %.
