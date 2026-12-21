@@ -58,6 +58,30 @@ def body_text(k):
 
 
 # ------------------------------------------------------------------------------------------------- panels
+def parse_bh(text):
+    """A B-H table as typed, one 'H B' pair per line (comma, semicolon, tab or space between them). Empty lines are
+    skipped, and so is one line of column names at the top; any other line that is not two numbers is refused."""
+    pts, seen = [], False
+    for i, line in enumerate(text.splitlines(), 1):
+        s = line.replace(",", " ").replace(";", " ").split()
+        if not s:
+            continue
+        try:
+            h, b = (float(x) for x in s[:2])
+            if len(s) != 2 or not (np.isfinite(h) and np.isfinite(b)):
+                raise ValueError
+        except ValueError:
+            if not seen and not any(ch.isdigit() for ch in line):
+                seen = True
+                continue
+            raise ValueError(f"B-H table, line {i} ('{line.strip()[:40]}'): give two numbers, H (A/m) and B (T).") from None
+        seen = True
+        pts.append([h, b])
+    if len(pts) < 2:
+        raise ValueError("B-H table: give at least two points, one 'H B' pair per line.")
+    return pts
+
+
 class M3MaterialsPanel(Panel):
     """What each body is: air, magnetic material, soft iron (B-H curve), permanent magnet or coil."""
 
@@ -173,16 +197,15 @@ class M3MaterialsPanel(Panel):
         k = self.data[self.tags[r]]
         kind = self.table.cellWidget(r, 1).currentData()
         k["kind"] = kind
+        k.pop("bh_text", None)
         if kind == "linear":
             k["mu_r"] = self.mu.value()
         elif kind == "nonlinear":
             if self.curve.currentData() == "custom":
-                pts = []
-                for line in self.table_txt.toPlainText().splitlines():
-                    s = line.replace(",", " ").split()
-                    if len(s) >= 2:
-                        pts.append([float(s[0]), float(s[1])])
-                k["bh"] = pts
+                # the text as typed is kept: a table with a mistake is shown again and refused on OK (found
+                # 2026-12-21: it was dropped and the study solved with the TEAM 13 steel)
+                k["bh_text"], k["bh"] = self.table_txt.toPlainText(), []
+                k["bh"] = parse_bh(k["bh_text"])
             else:
                 k["bh"] = self.curve.currentData()
         elif kind == "magnet":
@@ -213,7 +236,8 @@ class M3MaterialsPanel(Panel):
                 self.table_txt.setPlainText("")
             else:
                 self.curve.setCurrentIndex(self.curve.findData("custom"))
-                self.table_txt.setPlainText("\n".join(f"{h:g} {b:g}" for h, b in src))
+                self.table_txt.setPlainText(k["bh_text"] if "bh_text" in k else
+                                            "\n".join(f"{h:g} {b:g}" for h, b in src))
             self.table_txt.setVisible(self.curve.currentData() == "custom")
         elif kind == "magnet":
             self.br.setValue(float(k.get("Br", 1.2)))
@@ -232,9 +256,15 @@ class M3MaterialsPanel(Panel):
         for r, tag in enumerate(self.tags):
             k = dict(self.data[tag])
             k["kind"] = self.table.cellWidget(r, 1).currentData()
+            txt = k.pop("bh_text", None)
             if k["kind"] == "nonlinear":
-                k.setdefault("bh", "TEAM 13 steel (Nakata)")
-                m3.bh_points(k)
+                try:
+                    if txt is not None:
+                        k["bh"] = parse_bh(txt)
+                    k.setdefault("bh", "TEAM 13 steel (Nakata)")
+                    m3.bh_points(k)
+                except ValueError as e:
+                    raise ValueError(f"{self.table.item(r, 0).text()}: {e}") from None
             if k["kind"] == "coil":
                 if np.linalg.norm(k.get("axis", [0, 0, 1])) == 0:
                     raise ValueError("Give the coil's winding axis.")
@@ -391,7 +421,8 @@ class M3SolverPanel(Panel):
         self.body.addWidget(lab)
 
     def apply(self):
-        self.main.disabled = {n for n, c in self.checks.items() if not c.isChecked()}
+        from .structural_ws import switched_off
+        self.main.disabled = switched_off(self.checks)
 
 
 # ------------------------------------------------------------------------------------------------- workspace
@@ -561,11 +592,11 @@ class Mag3dWorkspace(StructuralWorkspace):
         return issues, names
 
     def run(self):
-        if self.tess is None:
-            return
         if self.is_running():
             if not getattr(self, "_quiet", False):
                 QMessageBox.information(self, "SolverStudio", "The study is already running.")
+            return
+        if self._no_geometry() or not self.apply_open_panel():
             return
         issues, names = self.preflight()
         if issues:
@@ -610,12 +641,13 @@ class Mag3dWorkspace(StructuralWorkspace):
             log(f"Meshing: air sphere {m['air_factor']:g} x the bodies' bounding radius")
             mesh = m3.mesh_study(snap, geo, wd, log=log)
             log(mesh.summary())
-            res = []
-            for n in names:
+            def one(n):
                 log(f"Solving with {n}...")
                 r = m3.run(n, snap, mesh, wd, log=log)
                 log(f"  {n}: done in {r.seconds:.1f} s")
-                res.append(r)
+                return r
+            from ..core import sidebyside
+            res = sidebyside.run_all(names, one, 0, log=log, max_parallel=1)
             return (mesh, res, {})
         g.start(work)
         if not getattr(self, "_quiet", False):
@@ -665,10 +697,10 @@ def verdict_text(status, names, worst):
                         f"largest difference is {worst * 100:.0f} % of its tolerance)",
             "disagree": f"UNVERIFIED: the solvers disagree (the largest difference is {worst:.2g} x its tolerance). "
                         "Do not use these numbers until the cause is found.",
-            "single": ("NOT CROSS-CHECKED: only one solver ran." if len(names) < 2 else
+            "single": ("NOT CROSS-CHECKED: only one solver gave a result." if len(names) < 2 else
                        "NOT CROSS-CHECKED: the solvers gave no result in common to compare."),
             "partial": "PARTLY CROSS-CHECKED: the solvers agree where both gave a value; some results came from one "
-                       "solver only (see the table)."}[status]
+                       "solver only or could not be computed (see below)."}[status]
 
 
 def summary_text(res):
@@ -688,6 +720,8 @@ def summary_text(res):
         if len(fv) > 3 and fv[3] < 2.0:
             L.append(f"<span style='color:#b26a00'>The air shell around {names.get(int(b), b)} is only "
                      f"{fv[3]:.1f} elements thick: the force needs a finer mesh in the gap (Mesh: element size).</span>")
+    for b, why in (res.get("force_errors") or {}).items():
+        L.append(f"<span style='color:#c62828'><b>Force on {names.get(int(b), b)}: not computed</b> - {why}</span>")
     pb = res.get("probe_B")
     if pb is not None:
         for i, (p, B) in enumerate(zip(res["probe_pts"], pb)):
@@ -723,6 +757,10 @@ class Mag3dResultsPanel(QWidget):
         self.banner.setWordWrap(True)
         self.banner.setStyleSheet(f"color:white;background:{col};padding:8px;border-radius:4px;")
         lay.addWidget(self.banner)
+        from .structural_ws import solver_notes
+        nt = solver_notes(ws)
+        if nt is not None:
+            lay.addWidget(nt)
         tbl = QTableWidget(len(rows), len(names) + 2)
         tbl.setMinimumHeight(min(60 + 30 * len(rows), 260))
         tbl.setHorizontalHeaderLabels(["Result"] + [n.split(" ")[0] for n in names] + ["Diff. (tol.)"])

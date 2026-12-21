@@ -5,6 +5,7 @@ deck.py converts to solver units (kg, mm, ms).
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 from dataclasses import dataclass, field, asdict
@@ -38,6 +39,28 @@ TIME_CURVES = {
     "ramp_hold": "Ramp up over rise time, then hold",
     "half_sine": "Half-sine pulse (duration = rise time)",
 }
+
+
+
+def _known(cls, d):
+    """cls(**d) without the fields this version does not know (a file saved by a later version opens; found
+    2026-12-21: it was refused with a Python error)."""
+    names = {f.name for f in dataclasses.fields(cls)}
+    return cls(**{k: v for k, v in d.items() if k in names})
+
+
+def _write_json(path, obj):
+    """The project file is replaced only by a complete one: a full disk or a power cut never empties the only copy."""
+    part = path + ".part"
+    try:
+        with open(part, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(part, path)
+    finally:
+        if os.path.exists(part):
+            os.remove(part)
 
 
 @dataclass
@@ -141,19 +164,18 @@ class Study:
         s = Study()
         s.name = d.get("name", s.name)
         s.type = d.get("type", s.type)
-        s.geometry = Geometry(**d.get("geometry", {}))
-        s.bodies = [BodySetup(**b) for b in d.get("bodies", [])]
-        s.fixtures = [Fixture(**f) for f in d.get("fixtures", [])]
-        s.loads = [Load(**l) for l in d.get("loads", [])]
-        s.drop = DropSetup(**d.get("drop", {}))
-        s.floor = Floor(**d.get("floor", {}))
-        s.mesh = MeshSettings(**d.get("mesh", {}))
-        s.run = RunSettings(**d.get("run", {}))
+        s.geometry = _known(Geometry, d.get("geometry", {}))
+        s.bodies = [_known(BodySetup, b) for b in d.get("bodies", [])]
+        s.fixtures = [_known(Fixture, f) for f in d.get("fixtures", [])]
+        s.loads = [_known(Load, l) for l in d.get("loads", [])]
+        s.drop = _known(DropSetup, d.get("drop", {}))
+        s.floor = _known(Floor, d.get("floor", {}))
+        s.mesh = _known(MeshSettings, d.get("mesh", {}))
+        s.run = _known(RunSettings, d.get("run", {}))
         return s
 
     def save(self, path: str):
-        with open(path, "w", encoding="utf-8") as fh:
-            json.dump({"impactstudio": 1, "study": self.to_dict()}, fh, indent=2)
+        _write_json(path, {"impactstudio": 1, "study": self.to_dict()})
 
     @staticmethod
     def load(path: str) -> "Study":

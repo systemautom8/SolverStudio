@@ -199,8 +199,11 @@ def text(ws) -> str:
         dtxt = ", ".join(f"{i + 1}: fibre {max(d[0], d[1]):.2f} / matrix {max(d[2], d[3]):.2f}"
                          for i, d in enumerate(dmg))
         lines.append(f"<b>{r.solver.split(' ')[0]}</b>: first-ply failure {v['P_fpf']:.5g} {pu} ({where}, "
-                     f"{'Hashin' if crit == 'hashin' else 'Puck'}); ultimate {v['P_ult']:.5g} {pu} at "
-                     f"{v['U_ult']:.5g} {du}" + (f"; largest damage per ply at the ultimate - {dtxt}" if dtxt else ""))
+                     f"{'Hashin' if crit == 'hashin' else 'Puck'}"
+                     + ("" if v["fpf_reached"] else "; predicted - beyond the end of the load") + "); "
+                     + (f"ultimate {v['P_ult']:.5g} {pu} at {v['U_ult']:.5g} {du}" if v["reached"] else
+                        f"<b>ultimate load not reached</b>: still carrying {v['P_ult']:.5g} {pu} at the end of the "
+                        "load - raise 'End of the load' to find it") + (f"; largest damage per ply at the ultimate - {dtxt}" if dtxt else ""))
     c = cd.settings(st)
     meth = cd.METHODS.get(c["method"], "")
     if c["method"] == "cdm":

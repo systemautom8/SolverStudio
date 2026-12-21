@@ -519,6 +519,9 @@ def check_study(p):
     if any(c["model"] == "2R" for c in p["comps"]):
         out.append("Conjugate cooling takes block packages only: the flow solvers have no network nodes for the "
                    "two-resistor model (set the packages to 'block', or use natural / forced convection).")
+    if any(int(c.get("vias", 0) or 0) > 0 for c in p["comps"]):
+        out.append("Conjugate cooling does not model thermal vias (the board has one conductivity there): set the vias "
+                   "to 0, or use natural / forced convection, which includes them.")
     if p.get("board_model") == "layers":
         out.append("Conjugate cooling takes the orthotropic board (every layer meshed would give 35 µm cells in the "
                    "air solve).")
@@ -612,10 +615,10 @@ def output_list(p):
     out = {}
     for i, c in enumerate(p["comps"]):
         n = str(c["name"])
-        out[f"c{i}_Tj"] = (f"{n} junction (hottest cell of the package)", "°C", 0.03)
-        out[f"c{i}_Tc"] = (f"{n} case (top cell layer, mean)", "°C", 0.03)
-        out[f"c{i}_Tb"] = (f"{n} board under it (top cell layer, mean)", "°C", 0.03)
-    out["Tmax"] = ("Highest temperature (cells of the parts)", "°C", 0.03)
+        out[f"c{i}_Tj"] = (f"{n} junction (hottest cell of the package)", "°C", 0.05)
+        out[f"c{i}_Tc"] = (f"{n} case (top cell layer, mean)", "°C", 0.05)
+        out[f"c{i}_Tb"] = (f"{n} board under it (top cell layer, mean)", "°C", 0.05)
+    out["Tmax"] = ("Highest temperature (cells of the parts)", "°C", 0.05)
     out["Q_board"] = ("Heat to the air from the board (OpenFOAM only - information)", "W", None)
     out["Q_components"] = ("Heat to the air from the components (OpenFOAM only - information)", "W", None)
     out["Q_sink"] = ("Heat to the air from the heat sink (OpenFOAM only - information)", "W", None)

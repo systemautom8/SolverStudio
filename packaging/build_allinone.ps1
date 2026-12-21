@@ -33,7 +33,8 @@ function Copy-Tree($src, $dst, $xd, $xf) {
 # 1. Python itself (without its own site-packages, tests and documentation)
 Copy-Tree $pyhome "$stage\python" @("__pycache__", "site-packages", "test", "tests", "Doc", "idlelib", "turtledemo", "Scripts") @("*.pyc")
 # 2. every package of the program's environment
-Copy-Tree "$repo\.venv\Lib\site-packages" "$stage\python\Lib\site-packages" @("__pycache__", "pip", "debugpy") @("*.pyc")
+# (left out: pip, debugpy, and the PyMuPDF family - AGPL, only a development tool, nothing in the program imports it)
+Copy-Tree "$repo\.venv\Lib\site-packages" "$stage\python\Lib\site-packages" @("__pycache__", "pip", "debugpy", "fitz", "pymupdf*") @("*.pyc")
 # 3. the program
 New-Item -ItemType Directory -Force "$stage\app" | Out-Null
 foreach ($p in "solverstudio", "flowstudio", "impactstudio") { Copy-Tree "$repo\$p" "$stage\app\$p" @("__pycache__") @("*.pyc") }
@@ -50,6 +51,11 @@ if (Test-Path "$oc\exec\starter_win64.exe") { Copy-Tree $oc "$stage\solvers\Open
 $elmer = Get-ChildItem "$env:USERPROFILE\ElmerFEM" -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path "$($_.FullName)\bin\ElmerSolver.exe" } | Select-Object -First 1
 if ($elmer) { Copy-Tree $elmer.FullName "$stage\solvers\Elmer" @("stripped_gfortran") @() }
 else { throw "Elmer not found under $env:USERPROFILE\ElmerFEM" }
+
+# the ENDF/B-VIII.0 subset (public domain) for the radiation study: the solver pack's installer copies it from here
+$nuc = Join-Path $env:LOCALAPPDATA "SolverStudio\native\nucdata\endfb-viii.0-hdf5"
+if (-not (Test-Path (Join-Path $nuc "cross_sections.xml"))) { throw "ENDF subset not found: $nuc" }
+Copy-Tree $nuc "$stage\solvers\nucdata\endfb-viii.0-hdf5" @() @()
 
 # paths must stay short enough for Windows after unpacking under %LOCALAPPDATA%\SolverStudio\pkg\<id>\
 $long = Get-ChildItem $stage -Recurse -File | Where-Object { ($_.FullName.Length - $stage.Length) -gt 190 } | Select-Object -First 3

@@ -81,6 +81,8 @@ def _layer_table(ws, panel):
                     t = float(self.tbl.item(r, 1).text())
                 except (AttributeError, ValueError):
                     raise ValueError(f"Layer {r + 1}: the thickness must be a number (µm).")
+                if not 0 < t < 1e6:                       # (nan and inf are numbers to float())
+                    raise ValueError(f"Layer {r + 1}: the thickness must be above 0 and below 1,000,000 µm.")
                 L = {"kind": kind, "t_um": t}
                 if kind == "copper":
                     try:
@@ -112,6 +114,9 @@ def _comp_editor(ws, panel):
             super().__init__()
             self.comps = copy.deepcopy(ws.p["comps"])
             self.cur = 0
+            # the component under the heat sink, by its place in the list: a new name is followed, a removed one takes
+            # the sink's seat with it (found 2026-12-21: both were refused until the sink was set to none elsewhere)
+            self.sink = next((c for c in self.comps if str(c["name"]) == str(ws.p.get("sink_on", "none"))), None)
             lay = QVBoxLayout(self)
             lay.setContentsMargins(0, 0, 0, 0)
             row = QHBoxLayout()
@@ -237,7 +242,9 @@ def _comp_editor(ws, panel):
             panel._preview()
 
         def values(self):
-            return {"comps": copy.deepcopy(self.comps)}
+            on = next((str(c["name"]) for c in self.comps if c is self.sink), "none")
+            return {"comps": copy.deepcopy(self.comps), "sink_on": on if self.sink is not None else
+                    ws.p.get("sink_on", "none")}
     return _W()
 
 

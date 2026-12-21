@@ -28,9 +28,26 @@ def _dispatch(argv):
     return False
 
 
+def _start_log():
+    """The windowed program has no console: whatever goes wrong before the window exists (a missing or quarantined file)
+    is written to start.log, which the starter shows (packaging/allinone.cs)."""
+    if sys.stderr is not None:
+        return
+    import os
+    try:
+        d = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "SolverStudio")
+        os.makedirs(d, exist_ok=True)
+        sys.stderr = open(os.path.join(d, "start.log"), "w", encoding="utf-8", buffering=1)
+        if sys.stdout is None:
+            sys.stdout = sys.stderr
+    except OSError:
+        pass
+
+
 def run():
     if _dispatch(sys.argv[1:]):
         sys.exit(0)
+    _start_log()
     from solverstudio.gui.main import main
     main()
 

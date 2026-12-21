@@ -644,7 +644,10 @@ def main(job_path):
     k0 = int(np.argmin(lam0.min(axis=1)))
     x_fpf = float(lam0.min())
     log(f"first failure at driver {x_fpf:.6g}")
-    x_max = float(job.get("x_max", 0) or 0) or (np.inf if method == "discount" else 20 * x_fpf)
+    user_max = float(job.get("x_max", 0) or 0)
+    x_mech = float(lam_of(ply_e(u1, thermal=False) if heat else ply_e(u1), which0).min())   # without the curing stress
+    x_max = user_max or (np.inf if method == "discount" else 20 * (x_fpf if x_fpf > 1e-3 * x_mech else x_mech))
+    lost = True                                             # load control: equilibrium lost, not the ramp's end
     curve = [(0.0, 0.0, 0.0, 0.0)]
     events = []
     best, u_pk, d_pk = -np.inf, uT.copy(), d4.copy()
@@ -774,13 +777,17 @@ def main(job_path):
         if load_ctrl:
             # the first point: where the first mode initiates (crack band: possibly below the full strength)
             x = x_fpf
-            h = x_fpf / max(steps, 1)
+            x_ref = x_fpf if x_fpf > 1e-3 * x_mech else x_mech      # (curing alone can fail a ply: x_fpf = 0)
+            h = x_ref / max(steps, 1)
             grow_cap, halved = 8 * h, False
+            top = user_max if user_max else 1e4 * x_mech            # 0 = until failure (until 2026-12-21: 20 x x_fpf)
             u = uT + u1 * x
             curve.append((x,) + point(u, x, 0.0, qT + q1 * x) + (0.0,))
             best, u_pk, d_pk = curve[-1][1], u.copy(), hist["dv"].copy()
-            while x < x_max and h > 1e-3 * x_fpf:
-                ok, un, rn, qn = settle(x + h, uT + (u - uT) * (x + h) / x, dt=h / span)
+            while x < top and h > 1e-3 * x_ref:
+                if user_max:
+                    h = min(h, top - x)
+                ok, un, rn, qn = settle(x + h, uT + (u - uT) * (x + h) / x if x > 0 else u + u1 * h, dt=h / span)
                 if ok:
                     x += h
                     u = un
@@ -788,10 +795,11 @@ def main(job_path):
                     curve.append((x,) + point(u, x, rn, qn) + (float((hist["dv"] > 0).sum()),))
                     best, u_pk, d_pk = curve[-1][1], u.copy(), hist["dv"].copy()
                     if not halved:
-                        h = min(h * 2, grow_cap)
+                        h = min(h * 2, max(grow_cap, 0.02 * x if x > 20 * x_ref else 0.0))
                 else:
                     h *= 0.5
                     halved = True
+            lost = h <= 1e-3 * x_ref
             u_end = u
         else:
             # driven displacement / strain: full steps of x_max / steps; a step that does not converge is retried
@@ -857,7 +865,7 @@ def main(job_path):
         return np.stack([u[blk * dim + c_] for c_ in range(dim)], axis=1)
     np.savez(job["out"], solver="FEniCSx", curve=cv, x_fpf=x_fpf, fpf_ply=(k0 % npl) if dim == 2 else -1,
              fpf_elem=k0 // npl, fpf_mode=int(np.argmin(lam0[k0])), peak=cv[ip], d_end=d4.reshape(M, npl, 4),
-             d_peak=d_pk.reshape(M, npl, 4), u_peak=nodal(u_pk), u_end=nodal(u_end), P1=P1, U1=U1,
+             d_peak=d_pk.reshape(M, npl, 4), u_peak=nodal(u_pk), u_end=nodal(u_end), P1=P1, U1=U1, reached=lost,
              events=np.array(events, float).reshape(-1, 4), converged=ok_all, bad=np.array(bad, float), lc=Lc,
              big=too_big.reshape(M, npl, 4), snap=(hist["drop"] if method == "cdm" else
                                                     np.zeros((M * npl, 4), bool)).reshape(M, npl, 4),

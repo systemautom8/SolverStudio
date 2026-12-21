@@ -55,13 +55,15 @@ import tempfile
 import urllib.request
 import zipfile
 
-MICROMAMBA_URL = "https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-win-64"
+MICROMAMBA_URL = "https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-0/micromamba-win-64.exe"
+MICROMAMBA_SHA256 = "f8b4284bd4eb1134122eaf93b3ea6c7be567e596de5829e1a6f478e34e41974a"      # GitHub's asset digest
 CONDA_SPECS = ["python=3.13", "fenics-dolfinx=0.11.0", "calculix=2.24", "scipy", "numpy", "h5py", "setuptools", "pip",
                "libblas=*=*openblas", "gcc"]
 PIP_WHEELS = ["PyNEC==2.4.1", "geant4_pybind==0.1.3", "KratosMultiphysics==10.4.4", "KratosDEMApplication==10.4.4",
               "pysplishsplash==3.0.0"]
 OPENEMS_URL = ("https://github.com/thliebig/openEMS-Project/releases/download/v0.37.0/"
                "openEMS_x64_v0.37.0_msvc.zip")
+OPENEMS_SHA256 = "e4f14fd6e9be7d0c1fd9c244768c21c1c2b62b8aa81f08253ebf6e06040cda5a"        # GitHub's asset digest
 G4_URL = "https://cern.ch/geant4-data/datasets"
 # geant4_pybind 0.1.3's own list (name, version, file, environment variable, md5 of the .tar.gz)
 G4_DATASETS = [
@@ -81,6 +83,8 @@ G4_DATASETS = [
 # not needed by any SolverStudio study (optical surfaces, crystal channeling): left out to save disk, still declared
 G4_SKIP = ("RealSurface", "G4CHANNELING")
 OPENFOAM_URL = "https://dl.openfoam.com/source/v2412/OpenFOAM-v2412-windows-mingw.exe"
+# computed 2026-12-21 from the official download (328,718,568 bytes); OpenCFD publishes no checksum
+OPENFOAM_SHA256 = "7c31c0526786307465cd34b4ac820530fbd52c31225d9b03713903a8f84a7028"
 # official LAMMPS Windows build (serial, GRANULAR + GRANSURF); its manifest is asInvoker, but it is never run: 7-Zip
 # unpacks bin\* from the installer (7-Zip is needed on the build machine only). SHA-256 from the published SHA256SUMS.
 LAMMPS_URL = ("https://download.lammps.org/packages/windows/2026-09-30_update1/"
@@ -120,14 +124,28 @@ def say(*a):
     print(*(str(x).encode(enc, "replace").decode(enc, "replace") for x in a), flush=True)
 
 
-def download(url, dest):
+def download(url, dest, sha=None):
     """To dest + '.part', renamed only when complete: a broken download is never taken for a good file on the next
-    build (found 2026-12-13)."""
+    build (found 2026-12-13). Complete = the length the server announced (a connection that closes early raises nothing
+    by itself, found 2026-12-21) and, where the publisher's SHA-256 is known, that file. Tried three times."""
     say("download", url)
     part = dest + ".part"
     try:
-        with urllib.request.urlopen(url, timeout=600) as r, open(part, "wb") as fh:
-            shutil.copyfileobj(r, fh, 1 << 20)
+        for attempt in (1, 2, 3):
+            try:
+                with urllib.request.urlopen(url, timeout=600) as r, open(part, "wb") as fh:
+                    want = r.headers.get("Content-Length")
+                    shutil.copyfileobj(r, fh, 1 << 20)
+                got = os.path.getsize(part)
+                if want and want.isdigit() and got != int(want):
+                    raise OSError(f"the download was cut off ({got:,} of {int(want):,} bytes)")
+                if sha and sha256(part) != sha:
+                    raise OSError("the file does not match its published SHA-256")
+                break
+            except OSError as e:                          # (URLError is one)
+                if attempt == 3:
+                    raise SystemExit(f"Could not download {url}: {e}") from None
+                say(f"  {e} - trying again")
         os.replace(part, dest)
     finally:
         if os.path.exists(part):
@@ -155,12 +173,20 @@ def make_env(pack):
     mm = os.path.join(pack, "bin", "micromamba.exe")
     if not os.path.isfile(mm):
         os.makedirs(os.path.dirname(mm), exist_ok=True)
-        download(MICROMAMBA_URL, mm)
+        download(MICROMAMBA_URL, mm, MICROMAMBA_SHA256)
     envd = os.path.join(pack, "env")
     e = dict(os.environ, MAMBA_ROOT_PREFIX=os.path.join(pack, "mamba"))
+    # a finished step leaves its mark; a half-made environment (stopped, disk full) is made again (found 2026-12-21: it
+    # was taken for a complete one, and solvers were silently missing)
+    done = os.path.join(pack, "env.done")
+    if os.path.isdir(envd) and not os.path.isfile(done):
+        say("removing the unfinished environment of an earlier try")
+        shutil.rmtree(envd, ignore_errors=True)
     if not os.path.isfile(os.path.join(envd, "python.exe")):
         subprocess.run([mm, "create", "-y", "-q", "-p", envd, "-c", "conda-forge", "--override-channels", *CONDA_SPECS],
                        env=e, check=True)
+    with open(done, "w") as fh:
+        fh.write("complete\n")
     subprocess.run([mm, "clean", "-a", "-y", "-q"], env=e, check=False)
     return envd
 
@@ -189,7 +215,7 @@ def get_openems(pack, src):
         return dst
     tmp = tempfile.mkdtemp(prefix="oems_", dir=pack)
     try:                                               # (the temp folder goes even when a step fails; 2026-12-13)
-        z = download(OPENEMS_URL, os.path.join(tmp, "openems.zip"))
+        z = download(OPENEMS_URL, os.path.join(tmp, "openems.zip"), OPENEMS_SHA256)
         with zipfile.ZipFile(z) as zf:
             zf.extractall(tmp)
         os.remove(z)
@@ -202,6 +228,14 @@ def get_openems(pack, src):
     return dst
 
 
+def _whole(make, dst):
+    """make(folder) into dst + '.part', renamed when it is complete."""
+    part = dst + ".part"
+    shutil.rmtree(part, ignore_errors=True)
+    make(part)
+    os.replace(part, dst)
+
+
 def get_geant4_data(pack, src):
     dst = os.path.join(pack, "geant4-data")
     os.makedirs(dst, exist_ok=True)
@@ -211,14 +245,20 @@ def get_geant4_data(pack, src):
             continue
         if src and os.path.isdir(os.path.join(src, sub)):
             say("copy", sub)
-            shutil.copytree(os.path.join(src, sub), os.path.join(dst, sub))
+            _whole(lambda t, s_=os.path.join(src, sub): shutil.copytree(s_, t), os.path.join(dst, sub))
             continue
         tgz = download(f"{G4_URL}/{fname}.{ver}.tar.gz", os.path.join(dst, f"{fname}.{ver}.tar.gz"))
         if md5(tgz) != md5sum:
             os.remove(tgz)
             raise SystemExit(f"MD5 check failed for {fname}.{ver}.tar.gz")
-        with tarfile.open(tgz) as tf:
-            tf.extractall(dst, filter="data")
+        tmp = tempfile.mkdtemp(prefix="g4_", dir=dst)       # unpacked aside, moved when complete
+        try:
+            with tarfile.open(tgz) as tf:
+                tf.extractall(tmp, filter="data")
+            for d in os.listdir(tmp):
+                os.replace(os.path.join(tmp, d), os.path.join(dst, d))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
         os.remove(tgz)
     return dst
 
@@ -246,7 +286,7 @@ def get_openfoam(pack):
 
 
 def _unpack_openfoam(tmp, dst):
-    exe = download(OPENFOAM_URL, os.path.join(tmp, "OpenFOAM-v2412-windows-mingw.exe"))
+    exe = download(OPENFOAM_URL, os.path.join(tmp, "OpenFOAM-v2412-windows-mingw.exe"), OPENFOAM_SHA256)
     subprocess.run([SEVEN_ZIP, "x", "-y", f"-o{tmp}", exe, "msys64.7z", "README.txt", r"licenses\License.txt",
                     "setEnvVariables-v2412.bat"], check=True, stdout=subprocess.DEVNULL)
     os.remove(exe)
@@ -283,8 +323,8 @@ def get_lammps(pack):
     if h.hexdigest() != LAMMPS_SHA256:
         os.remove(exe)
         raise SystemExit("LAMMPS installer: SHA-256 does not match the published SHA256SUMS")
-    subprocess.run([SEVEN_ZIP, "x", "-y", f"-o{dst}", exe, "bin\\*", "LICENSE.txt", "README.txt"], check=True,
-                   creationflags=NOWIN)
+    _whole(lambda t: subprocess.run([SEVEN_ZIP, "x", "-y", f"-o{t}", exe, "bin\\*", "LICENSE.txt", "README.txt"],
+                                    check=True, creationflags=NOWIN), dst)
     ff = os.path.join(dst, "bin", "ffmpeg.exe")
     if os.path.isfile(ff):
         os.remove(ff)
@@ -398,6 +438,17 @@ def _pip_version(envd, dist):
     return ""
 
 
+def bundled_nucdata():
+    """The ENDF/B-VIII.0 subset (public domain, 35 MB) that ships in the program, or None (a source checkout)."""
+    b = os.environ.get("SOLVERSTUDIO_BUNDLE", "")
+    d = os.path.join(b, "solvers", "nucdata", "endfb-viii.0-hdf5") if b else ""
+    return d if d and os.path.isfile(os.path.join(d, "cross_sections.xml")) else None
+
+
+EXPECTED = ("python", "fenicsx", "calculix", "gcc", "pynec", "kratos_dem", "splishsplash", "geant4", "lammps", "openems")
+NEED_GB = 14                 # free disk for a whole pack: about 8 GB kept, the rest while unpacking
+
+
 def write_manifest(pack):
     envd = os.path.join(pack, "env")
     comp = {}
@@ -462,6 +513,35 @@ def write_manifest(pack):
     return man
 
 
+def swap_in(new, dest, wait_s=60.0):
+    """new -> dest; the pack that was there is deleted only once the new one is in place, and put back when it cannot be
+    (a virus scanner or the indexer holding a file: tried for wait_s)."""
+    import time
+
+    def move(a, b):
+        t0 = time.time()
+        while True:
+            try:
+                return os.replace(a, b)
+            except OSError:
+                if time.time() - t0 > wait_s:
+                    raise
+                time.sleep(1.0)
+    old = dest + ".old"
+    if os.path.isdir(dest):
+        if os.path.isdir(old):
+            shutil.rmtree(old, ignore_errors=True)
+        move(dest, old)
+    try:
+        move(new, dest)
+    except OSError as e:
+        if os.path.isdir(old) and not os.path.isdir(dest):
+            os.replace(old, dest)
+        raise RuntimeError(f"The new solver pack is complete but could not be put in place ({e}). Close programs that use "
+                           "the old one and start the installation again: nothing is downloaded twice.") from None
+    shutil.rmtree(old, ignore_errors=True)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("pack")
@@ -507,7 +587,20 @@ def main(argv=None):
     if not a.manifest_only and not find_7zip():
         raise SystemExit(NO_7ZIP)                  # checked before any download
     os.makedirs(pack, exist_ok=True)
+    lock = open(os.path.join(pack, "build.lock"), "a+")             # one builder per folder (two program windows)
+    if sys.platform == "win32":
+        import msvcrt
+        try:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            raise SystemExit("The solver pack is being installed already (by another SolverStudio window).") from None
     if not a.manifest_only:
+        have = sum(os.path.getsize(os.path.join(r_, x)) for r_, _d, fs in os.walk(pack) for x in fs)
+        free = shutil.disk_usage(pack).free
+        if free + have < NEED_GB * 1e9:
+            raise SystemExit(f"The solver pack needs about {NEED_GB} GB of free disk space while it is built (8 GB "
+                             f"afterwards); {free / 1e9:.1f} GB is free on {os.path.splitdrive(pack)[0] or pack}.")
         envd = make_env(pack)
         oe = get_openems(pack, a.openems_from)
         pip_wheels(envd, oe)
@@ -520,7 +613,17 @@ def main(argv=None):
         if a.endf_from:
             from solverstudio.modules.radiation import endf_subset
             endf_subset.main(a.endf_from, os.path.join(pack, "nucdata", "endfb-viii.0-hdf5"))
-    write_manifest(pack)
+        elif bundled_nucdata() and not os.path.isdir(os.path.join(pack, "nucdata", "endfb-viii.0-hdf5")):
+            say("copy the ENDF/B-VIII.0 data")
+            os.makedirs(os.path.join(pack, "nucdata"), exist_ok=True)
+            _whole(lambda t: shutil.copytree(bundled_nucdata(), t), os.path.join(pack, "nucdata", "endfb-viii.0-hdf5"))
+    comp = write_manifest(pack)["components"]
+    if not a.manifest_only:
+        want = [k for k in EXPECTED] + ([] if a.no_openfoam else ["openfoam"]) + ([] if a.no_battmo else ["battmo"])
+        lost = [k for k in want if k not in comp]
+        if lost:                     # never "installed" with a solver missing
+            raise SystemExit("The solver pack is incomplete, missing: " + ", ".join(lost) + ". Start the installation "
+                             "again: the finished parts are kept.")
 
 
 if __name__ == "__main__":

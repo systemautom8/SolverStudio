@@ -491,7 +491,10 @@ def main(job_path):
     x_fpf = float(fac0.min())
     fpf_pt = (k0 % npl, int(np.argmin(fac0[k0])), k0 // npl)
     log(f"first failure at driver {x_fpf:.6g} (point {k0}, mode {clt.MODES[fpf_pt[1]]})")
-    x_max = float(job.get("x_max", 0) or 0) or (np.inf if method == "discount" else 20.0 * x_fpf)
+    x_user = float(job.get("x_max", 0) or 0)
+    x_mech = float(clt.factors(e1 @ Q.T, p, crit0).min())        # first failure without the curing stress
+    x_max = x_user or (np.inf if method == "discount" else 20.0 * (x_fpf if x_fpf > 1e-3 * x_mech else x_mech))
+    reached = True                             # load control: equilibrium was lost, not the end of the ramp
     curve.append((0.0, 0.0, 0.0, 0.0))
     u_peak, d_peak, best = u_th.copy(), d4.copy(), -np.inf
     converged = True
@@ -604,14 +607,19 @@ def main(job_path):
         if load_ctrl:
             # steps of x_fpf / steps, doubled after each converged one (at most 8 x) until the first step that does not
             # converge; from then on halved at each failure down to 1e-3 x_fpf: the last converged load is the peak
-            x, h = x_fpf, x_fpf / max(steps, 1)
+            # (curing alone can fail a ply: x_fpf = 0. The load scale is then that of the laminate without it)
+            x_ref = x_fpf if x_fpf > 1e-3 * x_mech else x_mech
+            x, h = x_fpf, x_ref / max(steps, 1)
             h0, halved = h, False
+            x_lim = x_max if x_user else 1e4 * x_mech        # 0 = until failure: no early end (2026-12-21: 20 x x_fpf)
             u = u_th + u1 * x_fpf
             P, U = measure(u, x, 0.0, q_th + q1 * x)
             curve.append((x, P, U, 0.0))
             best, u_peak, d_peak = P, u.copy(), st.dv.copy()
-            while x < x_max and h > 1e-3 * x_fpf:
-                ok, un, rn, qn, d = equilibrium(x + h, u_th + (u - u_th) * (x + h) / x, dt=h / t_ref)
+            while x < x_lim and h > 1e-3 * x_ref:
+                h = min(h, x_lim - x) if x_user else h
+                ok, un, rn, qn, d = equilibrium(x + h, u_th + (u - u_th) * (x + h) / x if x > 0 else u + u1 * h,
+                                                dt=h / t_ref)
                 if ok:
                     x += h
                     u = un
@@ -620,10 +628,11 @@ def main(job_path):
                     curve.append((x, P, U, float((st.dv > 0).sum())))
                     best, u_peak, d_peak = P, u.copy(), st.dv.copy()
                     if not halved:
-                        h = min(2.0 * h, 8.0 * h0)
+                        h = min(2.0 * h, max(8.0 * h0, 0.02 * x if x > 20.0 * x_ref else 0.0))
                 else:
                     h *= 0.5
                     halved = True
+            reached = h <= 1e-3 * x_ref
             u_end = u
         else:
             # displacement / strain control: steps of x_max / steps; a step that does not converge is tried again
@@ -688,7 +697,7 @@ def main(job_path):
     out = dict(solver="scikit-fem", curve=cv, x_fpf=x_fpf, fpf_ply=fpf_pt[0] if dim == 2 else -1,
                fpf_elem=fpf_pt[2], fpf_mode=fpf_pt[1], peak=cv[ip], d_end=d4.reshape(M, npl, 4),
                d_peak=d_peak.reshape(M, npl, 4), u_peak=nodes_u(u_peak), u_end=nodes_u(u_end),
-               P1=P1, U1=U1, events=np.array(events, float).reshape(-1, 4), converged=converged, bad=np.array(bad, float),
+               reached=reached, P1=P1, U1=U1, events=np.array(events, float).reshape(-1, 4), converged=converged, bad=np.array(bad, float),
                lc=Lc, big=big.reshape(M, npl, 4), snap=st.snap.reshape(M, npl, 4) if method == "cdm" else
                np.zeros((M, npl, 4), bool), stats=np.array([stats["iterations"], stats["cutbacks"], stats["forced"]]),
                notes=np.array(notes + [f"scikit-fem: {M} elements, {model.N} dofs, {time.time() - t0:.1f} s"]))

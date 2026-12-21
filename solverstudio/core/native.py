@@ -203,11 +203,43 @@ def run_python(script, args=(), cwd=None, timeout=None, extra_env=None):
     return run([py, "-E", "-s", script, *[str(a) for a in args]], cwd=cwd, timeout=timeout, extra_env=extra_env)
 
 
+RUN_ROOT = os.path.join(os.path.expanduser("~"), ".solverstudio_runs")
+_pruned = False
+
+
+def prune_runs(days=7, root=None):
+    """Remove this program's own run folders (<study>_<8 hex>, mag_<12 hex>) not touched for `days`; once per session,
+    in the background. Anything else in the folder is left alone. Returns how many were removed."""
+    import re
+    import shutil
+    import time as _t
+    root, n = root or RUN_ROOT, 0
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return 0
+    for d in names:
+        p = os.path.join(root, d)
+        try:
+            if re.fullmatch(r"\w+_([0-9a-f]{8}|[0-9a-f]{12})", d) and os.path.isdir(p) \
+                    and _t.time() - os.path.getmtime(p) > days * 86400:
+                shutil.rmtree(p, ignore_errors=True)
+                n += 1
+        except OSError:
+            pass
+    return n
+
+
 def run_job(script, job, tag, timeout=6 * 3600, extra_env=None):
     """Native counterpart of the WSL job runner: python <script> job.json out.json in a fresh run folder under
     ~/.solverstudio_runs; returns the out dict (raises RuntimeError with the end of the log on failure)."""
     import uuid
-    wd = os.path.join(os.path.expanduser("~"), ".solverstudio_runs", f"{tag}_{uuid.uuid4().hex[:8]}")
+    global _pruned
+    if not _pruned:
+        _pruned = True
+        import threading
+        threading.Thread(target=prune_runs, daemon=True, name="old run folders").start()
+    wd = os.path.join(RUN_ROOT, f"{tag}_{uuid.uuid4().hex[:8]}")
     os.makedirs(wd, exist_ok=True)
     jp, op, lp = (os.path.join(wd, f) for f in ("job.json", "out.json", "run.log"))
     with open(jp, "w", encoding="utf-8") as fh:

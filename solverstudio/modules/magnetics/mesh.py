@@ -94,7 +94,9 @@ def build(job, outdir):
     used = np.unique(tris)
     remap = -np.ones(len(tags), np.int64)
     remap[used] = np.arange(len(used))
-    np.savez(os.path.join(outdir, "mesh.npz"), nodes=xyz[used][:, :2], tris=remap[tris], region=reg, Rout=Rout)
+    part = os.path.join(outdir, "mesh.part.npz")          # complete or not there: the folder is used again
+    np.savez(part, nodes=xyz[used][:, :2], tris=remap[tris], region=reg, Rout=Rout)
+    os.replace(part, os.path.join(outdir, "mesh.npz"))
     gmsh.finalize()
     return {"nodes": int(len(used)), "triangles": int(len(tris)), "Rout": Rout}
 

@@ -128,6 +128,8 @@ class VibroPanel(Panel):
             raise ValueError("Directivity: give an axis and a second direction that is not parallel to it.")
         fl = [self.bodies.item(i).data(Qt.UserRole) for i in range(self.bodies.count())
               if self.bodies.item(i).checkState() == Qt.Checked]
+        import copy
+        before = (copy.deepcopy(ws.geometry), copy.deepcopy(st))
         st.sound_speed, st.fluid_density = self.c.value(), self.rho.value()
         st.n_modes = int(self.n.value())
         st.f_start, st.f_end, st.n_freq = self.f0.value(), self.f1.value(), int(self.nf.value())
@@ -146,6 +148,7 @@ class VibroPanel(Panel):
         enc_new = {"radius": self.enc_r.value()} if self.enclose.isChecked() else None
         enc_old = ws.geometry.get("enclose")
         if (enc_new or None) != (enc_old or None):
+            ws._geo_back = (before[0], before[1], ws.tess)     # put back if the sphere cannot be built
             if enc_new:
                 ws.geometry["enclose"] = enc_new
             else:

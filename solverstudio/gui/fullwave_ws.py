@@ -323,7 +323,8 @@ class FwSolverPanel(Panel):
         self.body.addWidget(lab)
 
     def apply(self):
-        self.main.disabled = {n for n, c in self.checks.items() if not c.isChecked()}
+        from .structural_ws import switched_off
+        self.main.disabled = switched_off(self.checks)
 
 
 # ------------------------------------------------------------------------------------------------- workspace
@@ -539,11 +540,11 @@ class FullwaveWorkspace(StructuralWorkspace):
         return issues, names
 
     def run(self):
-        if self.tess is None:
-            return
         if self.is_running():
             if not getattr(self, "_quiet", False):
                 QMessageBox.information(self, "SolverStudio", "The study is already running.")
+            return
+        if self._no_geometry() or not self.apply_open_panel():
             return
         issues, names = self.preflight()
         if issues:
@@ -591,12 +592,13 @@ class FullwaveWorkspace(StructuralWorkspace):
                 + (f", air {fw['air_margin']:g} wavelengths around the bodies" if fw["mode"] == "open" else ""))
             m = fwm.mesh_study(snap, geo, tess, wd, log=log)
             log(m.summary())
-            res = []
-            for n in names:
+            def one(n):
                 log(f"Solving with {n}...")
                 r = fwm.run(n, snap, m, wd, log=log, tess=tess)
                 log(f"  {n}: done in {r.seconds:.1f} s")
-                res.append(r)
+                return r
+            from ..core import sidebyside
+            res = sidebyside.run_all(names, one, 0, log=log, max_parallel=1)
             return (m, res, {})
         g.start(work)
         if not getattr(self, "_quiet", False):
@@ -646,7 +648,7 @@ def verdict_text(status, names, worst):
                         f"largest difference is {worst * 100:.0f} % of its tolerance)",
             "disagree": f"UNVERIFIED: the solvers disagree (the largest difference is {worst:.2g} x its tolerance). "
                         "Do not use these numbers until the cause is found.",
-            "single": ("NOT CROSS-CHECKED: only one solver ran." if len(names) < 2 else
+            "single": ("NOT CROSS-CHECKED: only one solver gave a result." if len(names) < 2 else
                        "NOT CROSS-CHECKED: the solvers gave no result in common to compare."),
             "partial": "PARTLY CROSS-CHECKED: the solvers agree where both gave a value; some results came from one "
                        "solver only (see the table)."}[status]
@@ -693,6 +695,10 @@ class FullwaveResultsPanel(QWidget):
         self.banner.setWordWrap(True)
         self.banner.setStyleSheet(f"color:white;background:{col};padding:8px;border-radius:4px;")
         lay.addWidget(self.banner)
+        from .structural_ws import solver_notes
+        nt = solver_notes(ws)
+        if nt is not None:
+            lay.addWidget(nt)
         pw = fwm.power_check(ws.results)
         self.power = QLabel(pw[1] if pw else "")
         self.power.setWordWrap(True)
@@ -829,8 +835,16 @@ class FullwaveResultsPanel(QWidget):
         if key[0] in ("E", "H"):
             F = np.asarray(res["E_view" if key[0] == "E" else "H_view"])[key[1]]
             vals = np.linalg.norm(np.abs(F), axis=1)
-            label, unit = ("|E|", "V/m per V") if key[0] == "E" else ("|eta0 H|", "V/m per V")
-            vals = vals * 1000.0                  # V/mm -> V/m
+            exc = (res.get("exc_kinds") or [])
+            if key[1] < len(exc) and exc[key[1]] == "plane":
+                unit = "V/m"                      # solved in the wave's own E0 (V/m): no factor (2026-12-21: was x 1000)
+            else:
+                unit = "V/m per V"
+                vals = vals * 1000.0              # port excitation: V/mm -> V/m
+            label = "|E|"
+            if key[0] == "H":                     # stored as eta0 H
+                label, unit = "|H|", unit.replace("V/m", "A/m", 1)
+                vals = vals / 376.730313668
         else:
             E = np.asarray(res.get("eig_E"))[key[1]]
             vals = np.linalg.norm(np.abs(E), axis=1)

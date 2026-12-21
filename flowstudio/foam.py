@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -258,6 +259,9 @@ def find_install(refresh=False) -> dict | None:
     return best
 
 
+_NO_ESI = {}                                  # distros without OpenFOAM v2412, for this session
+
+
 def esi_env(install: dict | None, refresh=False) -> str | None:
     """Path (in WSL) of a conda environment holding OpenFOAM v2412 (ESI), or None.
 
@@ -272,8 +276,10 @@ def esi_env(install: dict | None, refresh=False) -> str | None:
     if install.get("native"):
         return install["project"]
     cfg = load_config()
-    if not refresh and "esi" in cfg:
-        return cfg["esi"] or None
+    if not refresh and cfg.get("esi"):
+        return cfg["esi"]
+    if not refresh and _NO_ESI.get(install.get("distro")):
+        return None
     env = None
     try:
         r = _wsl(install["distro"], 'for e in "$HOME"/miniconda3/envs/of2412 "$HOME"/miniforge3/envs/of2412 '
@@ -283,8 +289,11 @@ def esi_env(install: dict | None, refresh=False) -> str | None:
         env = (r.stdout.strip().splitlines() or [""])[0].strip() or None
     except (OSError, subprocess.TimeoutExpired):
         return None
-    cfg["esi"] = env or ""
-    save_config(cfg)
+    if env:                                   # only a "yes" is remembered across sessions (it may be installed later)
+        cfg["esi"] = env
+        save_config(cfg)
+    else:
+        _NO_ESI[install.get("distro")] = True
     return env
 
 
@@ -447,7 +456,7 @@ rm -rf postProcessing && cp -r esi/postProcessing . 2>/dev/null
 set -o pipefail
 source {self.install['bashrc']} || {{ echo "ERROR cannot source OpenFOAM"; exit 2; }}
 echo $$ > "{win}/run.pid"
-W="{win}"
+W={shlex.quote(win)}
 R="$HOME/.flowstudio/runs/{self.run_id}"
 step() {{ local name=$1; shift; echo "##STEP $name"; "$@" 2>&1 | tee "log.$name"; local rc=${{PIPESTATUS[0]}};
          if [ $rc -ne 0 ]; then echo "##FAILED $name rc=$rc"; cp log.* "$W/" 2>/dev/null; exit $rc; fi; }}
@@ -646,7 +655,7 @@ echo "##DONE"
                     os.remove(os.path.join(self.workdir, "run.pid"))
                 except OSError:
                     pass
-                with open(path, "w", encoding="ascii", newline="\n") as fh:
+                with open(path, "w", encoding="utf-8", newline="\n") as fh:
                     fh.write(self.script())
                 cmd = ["wsl.exe", "-d", self.install["distro"], "--exec", "setsid", "--wait", "bash", wsl_path(path)]
                 if rc_ is not None:             # tagged, recorded, refused once the run is stopped

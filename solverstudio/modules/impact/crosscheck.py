@@ -57,8 +57,8 @@ def metrics_radioss(workdir, mass_kg, v0n, job="model", window_ms=None, g_n=0.0)
     out = {"impulse": float(imp[-1]), "rebound": float(imp[-1] / mass_kg + v0n + g_n * float(t[-1]) * 1e-3),
            "peak_force": peak_force(t, imp, window_ms), "_speed": abs(v0n), "_impulse_scale": mass_kg * abs(v0n)}
     fr = Frames(workdir, job)
-    pk = fr.peak("peeq")[0] if len(fr) else 0.0
-    if pk and pk > 0:
+    pk = fr.peak("peeq")[0] if len(fr) else None
+    if pk is not None:
         out["peeq"] = float(pk)
     return out
 
@@ -84,8 +84,14 @@ def radioss_eroded(workdir, job="model", total=False):
     return (n, int(solids.sum())) if total else n
 
 
+from ...core.agree import spread as _spread  # noqa: E402
+
+PEEQ_FLOOR = 1e-4             # plastic strain below this is none. (2026-12-21: a solver with none was left out of the
+#                               table, and a yielding / not yielding pair was shown VERIFIED)
+
+
 def compare(a: dict, b: dict):
-    rows, worst = [], 0.0
+    rows, worst, lone = [], 0.0, False
     scale = max(a.get("_impulse_scale", 0.0), b.get("_impulse_scale", 0.0))
     floor_hit = not (scale > 0 and max(abs(a.get("impulse", 0.0)), abs(b.get("impulse", 0.0))) < 1e-3 * scale)
     extended = any(k.startswith("mom:") or k in ("ke", "ie", "disp") for k in a)
@@ -98,7 +104,11 @@ def compare(a: dict, b: dict):
     for k in keys:
         va, vb = a.get(k), b.get(k)
         if va is None or vb is None:
+            if k == "peeq" and max(va or 0.0, vb or 0.0) > PEEQ_FLOOR:
+                lone = True                         # plastic strain on one side only: not cross-checked
             continue
+        if k == "peeq" and max(abs(va), abs(vb)) <= PEEQ_FLOOR:
+            continue                                # neither yields
         base = k.split(":")[0]
         tol = TOL["momentum" if base == "mom" else base]
         ref = max(abs(va), abs(vb))
@@ -113,7 +123,7 @@ def compare(a: dict, b: dict):
             ref = max(ref, a.get("_e_scale", 0.0), b.get("_e_scale", 0.0))
         elif base == "eroded":
             ref = 1.0                               # a share: compared in absolute points
-        sp = abs(va - vb) / ref if ref else 0.0
+        sp = _spread([va, vb], ref) if ref else 0.0
         label = f"Momentum of {k[4:]} at the end (N s)" if base == "mom" else LABELS[k]
         if failed and base in AFTER_FAILURE:
             rows.append((label + ", after failure: not scored", va, vb, sp, None))
@@ -121,6 +131,8 @@ def compare(a: dict, b: dict):
         worst = max(worst, sp / tol)
         rows.append((label, va, vb, sp, tol))
     if not any(r_[4] is not None for r_ in rows):   # nothing both solvers computed: not cross-checked (2026-12-13)
+        return "unsupported", rows
+    if lone and worst <= 1:
         return "unsupported", rows
     return ("verified" if worst <= 1 else "disagree"), rows
 
@@ -147,8 +159,7 @@ def metrics_explicit_ext(r):
     out["ke"], out["ie"] = float(ke.max()), float(ie.max())
     out["_e_scale"] = float(np.max(ke + ie))
     out["disp"] = float(r["disp_peak"])
-    if r["peeq_max"] > 0:
-        out["peeq"] = float(r["peeq_max"])
+    out["peeq"] = float(r["peeq_max"])
     return out
 
 
@@ -192,7 +203,7 @@ def metrics_radioss_ext(workdir, r, job="model"):
     if len(fr):
         out["disp"] = float(fr.peak("disp")[0])
         pk = fr.peak("peeq")[0]
-        if pk and pk > 0:
+        if pk is not None:
             out["peeq"] = float(pk)
     return out
 

@@ -205,6 +205,20 @@ def issues(st, mesh=None) -> list:
             out.append("The heat input and the travel speed must be positive.")
         if min(c["a"], c["cf"], c["cr"]) <= 0:
             out.append("The heat source sizes (width, front and rear length) must be positive.")
+        if not out:
+            need = weld_time(c)
+            if st.t_end < need * (1 - 1e-9):
+                out.append(f"The process time ({st.t_end:g} s) ends before the weld does: the source reaches the end of "
+                           f"its path at {need:.4g} s (Process).")
+            if mesh is not None and len(getattr(mesh, "tris", [])):
+                # the source gives its full power to the part, wherever it is: off the surface it would heat the nearest
+                # elements as if it touched them
+                size = float(c["b"]) if float(c["b"]) > 0 else float(c["a"])
+                dist = surface_distance(mesh, c["path"])
+                if float(c["b"]) > 0 and dist.max() > 0.2 * size:
+                    i = int(np.argmax(dist))
+                    out.append(f"Weld path point {i + 1} is {dist[i]:.3g} mm from the part's surface: the path must lie on "
+                               "the surface (Process).")
     if c["mech"] and c["process"] in ("welding", "am") and not any(
             f.kind in ("fixed", "fix_x", "fix_y", "fix_z") for f in st.fixtures):
         out.append("Residual stress needs fixtures that hold the part (Fixtures: Fixed, Fixed X / Y / Z).")
@@ -213,6 +227,23 @@ def issues(st, mesh=None) -> list:
             out.append("The layer thickness and the time per layer must be positive.")
         if mesh is not None and not plate_bodies(st, mesh):
             out.append("Choose the build plate body (Process): the part is built on it.")
+        elif mesh is not None and not out and len(getattr(mesh, "tris", [])):
+            plate = plate_bodies(st, mesh)
+            d = np.asarray(c["build_dir"], float)
+            d = d / (np.linalg.norm(d) or 1.0)
+            rest = [b for b in mesh.bodies if b not in plate]
+            if rest:
+                h = float((_surface(mesh, rest) @ d).max() - (_surface(mesh, plate) @ d).max())
+                n_lay = max(int(np.ceil(h / float(c["layer"]) - 1e-6)), 1)
+                last = (n_lay - 1) * float(c["layer_time"])
+                if st.t_end <= last:
+                    out.append(f"The process time ({st.t_end:g} s) ends before the part is built: the last of its {n_lay} "
+                               f"layers is laid at {last:.4g} s (Process).")
+                dt = st.t_end / max(int(st.n_steps), 1)
+                if dt > float(c["layer_time"]) * (1 + 1e-9):
+                    out.append(f"The time step ({dt:.3g} s) is longer than the time per layer ({c['layer_time']:g} s): several "
+                               f"layers would be laid at once. Use at least {int(np.ceil(st.t_end / float(c['layer_time'])))} "
+                               "time steps.")
     return out
 
 
@@ -510,12 +541,6 @@ def weld_outputs(st, mesh, m):
     out["fz_nodes"] = int(fz.sum())
     P = np.asarray(c["path"], float)
     if fz.any() and len(P) >= 2:
-        d = P[-1] - P[0]
-        d = d / (np.linalg.norm(d) or 1.0)
-        n = np.asarray(c["depth_dir"], float)
-        n = n - d * (n @ d)
-        n /= (np.linalg.norm(n) or 1.0)
-        e = np.cross(n, d)
         # the fusion boundary (peak = liquidus) located on the element edges by linear interpolation of the peak
         # temperature, not at the last node inside it (that quantised the size to the element size)
         T4 = linear_parts(mesh)[0]
@@ -525,10 +550,79 @@ def weld_outputs(st, mesh, m):
         cut = (ta >= tl) != (tb_ >= tl)
         f_ = (tl - ta[cut]) / (tb_[cut] - ta[cut])
         pts = mesh.nodes[ed[cut, 0]] + f_[:, None] * (mesh.nodes[ed[cut, 1]] - mesh.nodes[ed[cut, 0]])
-        r = np.vstack([mesh.nodes[fz], pts]) - P[0]
-        out["fz_width"] = float(2 * np.abs(r @ e).max())
-        out["fz_depth"] = float((r @ n).max())
+        side, deep = path_offsets(np.vstack([mesh.nodes[fz], pts]), P, c["depth_dir"])
+        out["fz_width"] = float(2 * np.abs(side).max())
+        out["fz_depth"] = float(deep.max())
     return out
+
+
+def path_offsets(X, P, depth_dir):
+    """(sideways offset, depth) of points X from the nearest piece of the weld path P, each piece in its own frame.
+    (Found 2026-12-21: one direction, last point minus first, was used for the whole path - an L-shaped or closed path
+    gave a meaningless fusion width.)"""
+    X, P = np.asarray(X, float), np.asarray(P, float)
+    n0 = np.asarray(depth_dir, float)
+    n0 = n0 / (np.linalg.norm(n0) or 1.0)
+    best, side, deep = np.full(len(X), np.inf), np.zeros(len(X)), np.zeros(len(X))
+    m = len(P) - 1
+    for i in range(m):
+        s = P[i + 1] - P[i]
+        L = float(np.linalg.norm(s))
+        if L <= 0:
+            continue
+        d = s / L
+        n = n0 - d * (n0 @ d)
+        n = n / (np.linalg.norm(n) or 1.0)
+        r = X - P[i]
+        t = r @ d
+        over = np.where(t < 0, t, np.where(t > L, t - L, 0.0))        # past an end of the piece
+        w = r @ np.cross(n, d)
+        # past a bend the point lies beside the corner itself; past the path's own two ends only the sideways part counts
+        bend = ((t < 0) & (i > 0)) | ((t > L) & (i < m - 1))
+        w_ = np.where(bend, np.hypot(w, over), np.abs(w))
+        dist = np.linalg.norm(r - np.clip(t, 0, L)[:, None] * d, axis=1)
+        k = dist < best
+        best[k], side[k], deep[k] = dist[k], w_[k], (r @ n)[k]
+    return side, deep
+
+
+def _surface(mesh, bodies=None):
+    """Triangles (corner coordinates) of the part's outer surface (of some bodies)."""
+    fb = np.asarray(mesh.face_body)
+    cnt = {}
+    for f in fb[:, 0]:
+        cnt[int(f)] = cnt.get(int(f), 0) + 1
+    keep = [int(f) for f, b in fb if (cnt[int(f)] == 1 or bodies is not None) and (bodies is None or int(b) in bodies)]
+    t = np.asarray(mesh.tris)[np.isin(np.asarray(mesh.tri_face), keep)][:, :3]
+    return np.asarray(mesh.nodes, float)[t]
+
+
+def surface_distance(mesh, pts):
+    """Distance (mm) of each point to the part's outer surface."""
+    tri = _surface(mesh)
+    A, B, C = tri[:, 0], tri[:, 1], tri[:, 2]
+    n = np.cross(B - A, C - A)
+    n = n / np.maximum(np.linalg.norm(n, axis=1), 1e-300)[:, None]
+
+    def seg(p, a, b):
+        ab = b - a
+        t = np.clip(((p - a) * ab).sum(1) / np.maximum((ab * ab).sum(1), 1e-300), 0, 1)
+        return np.linalg.norm(p - a - t[:, None] * ab, axis=1)
+    out = []
+    for p in np.asarray(pts, float).reshape(-1, 3):
+        d = np.minimum(np.minimum(seg(p, A, B), seg(p, B, C)), seg(p, C, A))
+        h = ((p - A) * n).sum(1)
+        q = p - h[:, None] * n
+        ins = np.ones(len(tri), bool)
+        for a, b in ((A, B), (B, C), (C, A)):
+            ins &= (np.cross(b - a, q - a) * n).sum(1) >= -1e-12
+        out.append(float(np.where(ins, np.minimum(np.abs(h), d), d).min()))
+    return np.array(out)
+
+
+def weld_time(c):
+    P = np.asarray(c["path"], float).reshape(-1, 3)
+    return float(c["t_weld0"]) + float(np.linalg.norm(np.diff(P, axis=0), axis=1).sum()) / float(c["speed"])
 
 
 def key_outputs(study, r) -> dict:

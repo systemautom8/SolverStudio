@@ -1,7 +1,8 @@
 """Check (close-out C2): core/sidebyside.run_all - solvers side by side as memory allows.
 
 P1 results come back in the order of the names, and the work really overlaps (three 1 s solvers in about 1 s)
-P2 a solver's error reaches the caller after the others have ended (the first by the order of the names)
+P2 a solver that fails is left out and named in the others' notes; when all fail, the first error by the order of the
+   names reaches the caller (2026-12-21: before, one failure threw away the finished results)
 P3 Stop while solvers wait for a slot: Stopped reaches the caller, no further solver starts
 P4 a tight memory budget runs them one after another; SOLVERSTUDIO_SERIAL=1 likewise
 P5 each solver's watchdog stage is its own (the run shows both while two run, the larger hang limit applies)
@@ -46,16 +47,23 @@ def bad(n):
     return n
 
 
+class Res:
+    def __init__(self, name):
+        self.name, self.notes = name, []
+
+
 run = runctl.Run("P2", "test")
-ended = []
 with runctl.active(run):
+    kept = sidebyside.run_all(["a", "b", "c"], lambda n: Res(bad(n)), 1.0)
     try:
-        sidebyside.run_all(["a", "b", "c"], lambda n: (bad(n), ended.append(n))[0], 1.0)
+        sidebyside.run_all(["b", "c"], bad, 1.0)
         err = None
     except ValueError as e:
         err = str(e)
 run.end()
-check("P2 the first error by name order, after the others ended", err == "solver b failed" and "a" in ended, err)
+check("P2 the finished solver's result is kept, the failed ones are named in its notes",
+      [r.name for r in kept] == ["a"] and len(kept[0].notes) == 2 and "solver b failed" in kept[0].notes[0], kept[0].notes)
+check("P2 when every solver fails, the first error by name order", err == "solver b failed", err)
 
 # P3
 run = runctl.Run("P3", "test")

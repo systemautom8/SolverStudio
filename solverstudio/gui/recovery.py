@@ -164,6 +164,9 @@ def restore(window, rec):
         if key == "sph":
             from .sph_ws import SphWorkspace
             ws = SphWorkspace(wd, name=name)
+        elif key == "flutter":
+            from .flutter_ws import FlutterWorkspace
+            ws = FlutterWorkspace(workdir=wd, name=name)
         elif key == "optics":
             from .optics_ws import OpticsWorkspace
             ws = OpticsWorkspace(workdir=wd, name=name)
@@ -193,7 +196,7 @@ def restore(window, rec):
         w.project_path = rec.get("project_path")
         w.res = w.plan = None
         w.dirty = True
-        w.load_geometry(then=lambda: w._load_results(quiet=True))
+        w.load_geometry(then=getattr(w, "_load_saved_results", None) or (lambda: w._load_results(quiet=True)))
         window._add_flow_window(w)
         return w
     if kind == "impact":

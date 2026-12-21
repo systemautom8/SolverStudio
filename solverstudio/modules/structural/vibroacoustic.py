@@ -56,8 +56,10 @@ def settings(st) -> dict:
 
 
 def is_fluid_name(name: str) -> bool:
-    n = (name or "").lower()
-    return any(w in n for w in ("fluid", "air", "water", "cavity"))
+    """Whole words only: 'Air box', 'air_volume', 'FluidDomain' - not 'Fairing', 'Stair' or 'Airfoil' (2026-12-21)."""
+    import re
+    words = [w.lower() for w in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])", name or "")]
+    return any(w in ("fluid", "air", "water", "cavity", "airbox", "airvolume", "airdomain") for w in words)
 
 
 def fluid_bodies(st, mesh) -> list:

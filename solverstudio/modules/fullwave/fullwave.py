@@ -107,9 +107,19 @@ def issues(st, tess=None) -> list:
             out.append(f"Port {i + 1} has no face.")
     if tess is not None:
         fb = np.asarray(tess.face_body)
+        for f_, spec in fw["faces"].items():
+            own = [int(b) for b in fb[fb[:, 0] == int(f_), 1]]
+            if spec and spec.get("kind") in ("pec", "metal") and \
+                    sum(body_kind(fw, b) in ("vacuum", "dielectric") for b in own) > 1:
+                out.append(f"Face {f_} lies between two field bodies: a conductor inside the field region (an iris, a "
+                           "septum) cannot be a face. Cut it out of the CAD model as a gap with some thickness.")
         for i, p in enumerate(fw["ports"]):
             try:
-                detect_port(tess, p["faces"])
+                pm = detect_port(tess, p["faces"])
+                fc, _f2 = port_cutoffs(pm, port_eps(tess, p["faces"], fw))
+                if not fw["eigen"] and fc and float(fw["f_start"]) <= 1.02 * fc:
+                    out.append(f"Port {i + 1} carries no wave below its cut-off, {fc / 1e9:.4g} GHz: start the sweep "
+                               f"above {1.02 * fc / 1e9:.4g} GHz (Frequency).")
             except ValueError as e:
                 out.append(f"Port {i + 1}: {e}")
             # a port is on the boundary of the field region: its face may touch one field body only (the other side,
@@ -125,6 +135,15 @@ def issues(st, tess=None) -> list:
 
 
 # ------------------------------------------------------------------------------------------------- ports
+def port_cutoffs(pm, eps_r=1.0):
+    """(cut-off of the port's mode, cut-off of the next mode) in Hz; a coaxial line: (0, its first TE mode)."""
+    c = core.C0_MM / np.sqrt(float(eps_r) or 1.0)                  # mm/s
+    if pm["kind"] == "coax":
+        return 0.0, c / (np.pi * (pm["ri"] + pm["ro"]))
+    a, b = float(pm["a"]), float(pm["b"])
+    return c / (2 * a), min(c / a, c / (2 * b))
+
+
 def detect_port(mesh, faces):
     """The port mode of a set of flat faces, from their shape: a rectangle -> TE10 (E along the short side), an
     annulus -> coaxial TEM. Uses the mesh triangles (outward normals). Returns the fw_core port dict."""
@@ -345,6 +364,8 @@ def build_problem(st, mesh):
     if fw["eigen"]:
         L = np.sort(np.ptp(mesh.nodes, axis=0))[::-1]
         ermax = max(r["eps_r"] for r in regions.values())
+        # NOTE the shift is an estimate of the box's lowest mode. A re-entrant or coaxial cavity resonates far below it:
+        # the solvers drop only the null space (EIG_NULL), never "modes below the estimate"
         shift = float(0.7 * np.pi ** 2 * (1 / L[0] ** 2 + 1 / L[1] ** 2) / ermax)
         # losses enter the eigenproblem itself: the walls' surface impedance (Robin B at a reference wavenumber -
         # the box's lowest mode estimate - corrected per mode afterwards: Rs ~ sqrt(omega)) and the dielectrics'
@@ -399,11 +420,16 @@ def mesh_study(st, geometry, tess, workdir, log=None):
     return m
 
 
-def face_owner(tess):
-    """CAD face -> body of the picking tessellation (open studies: which conductor a face belongs to)."""
+def face_owner(tess, fw=None):
+    """CAD face -> body of the picking tessellation (open studies: which conductor a face belongs to). A face shared by
+    a conductor and a dielectric belongs to the conductor, whatever their order (found 2026-12-21: the first body was
+    taken, so a copper patch lost its losses where it lies on its substrate)."""
     out = {}
     for f, b in np.asarray(tess.face_body):
-        out.setdefault(str(int(f)), int(b))
+        f, b = str(int(f)), int(b)
+        if f not in out or (fw is not None and body_kind(fw, out[f]) not in ("metal", "pec")
+                            and body_kind(fw, b) in ("metal", "pec")):
+            out[f] = b
     return out
 
 
@@ -414,7 +440,7 @@ def run(name, st, mesh, workdir, log=None, tess=None):
     st = copy.deepcopy(st)
     fwd = dict(st.fw or {})
     if tess is not None:
-        fwd["_face_owner"] = face_owner(tess)
+        fwd["_face_owner"] = face_owner(tess, settings(st))
     st.fw = fwd
     prob = build_problem(st, mesh)
     wd = os.path.join(workdir, name.replace(" ", "_"))
@@ -610,6 +636,7 @@ def evaluate(prob, mesh, sol):
         # fields shown: at the view frequency (the middle of the sweep), each excitation
         iv = int(prob.get("view_index", nf // 2))
         out["view_index"] = iv
+        out["exc_kinds"] = [str(ex.get("kind", "")) for ex in prob["exc"]]    # the fields' unit depends on it
         out["E_view"] = E[iv].astype(np.complex64)
         out["H_view"] = H[iv].astype(np.complex64)
     if "eig_k2" in sol:
@@ -714,6 +741,9 @@ def tol_of(key):
     return 0.02, False
 
 
+from ...core.agree import clean, spread as _spread  # noqa: E402
+
+
 def verdict(st, results):
     """As structural.solvers.verdict, with each output's own tolerance: |S| on an absolute scale (it lies in
     0..1: a small |S11| is not 'different' because 0.010 and 0.012 differ by 20 %), gain in dB, frequencies 1 %,
@@ -723,12 +753,12 @@ def verdict(st, results):
     keys = list(dict.fromkeys(k for o in outs.values() for k in o))
     rows, worst, within = [], 0.0, True
     for k in keys:
-        vals = [outs[s].get(k) for s in outs]
+        vals = clean([outs[s].get(k) for s in outs])
         v = [x for x in vals if x is not None]
         spread = None
         if len(v) >= 2:
             t, ab = tol_of(k)
-            spread = (max(v) - min(v)) if ab else (max(v) - min(v)) / (max(abs(x) for x in v) or 1.0)
+            spread = _spread(v, 1.0 if ab else (max(abs(x) for x in v) or 1.0))
             worst = max(worst, spread / t)
             within = within and spread <= t
         rows.append((k, vals, spread))

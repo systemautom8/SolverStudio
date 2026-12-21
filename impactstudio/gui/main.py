@@ -298,7 +298,6 @@ class MainWindow(QMainWindow):
         t.addAction(icon("mass"), "Mass Properties...", self.mass_properties)
         t.addSeparator()
         t.addAction(icon("settings"), "Solver location...", self.choose_solver)
-        t.addAction("Run verification tests", self.run_verification)
         h = mb.addMenu("&Help")
         h.addAction("Getting started", self._welcome_dialog)
         h.addAction("About", self._about)
@@ -778,6 +777,7 @@ class MainWindow(QMainWindow):
             return
         self.close_panel(False)
         self.study = dlg.result_study()
+        self.cross = None
         self.project_path = None
         self.mesh = self.tess = self.frames = self.th = None
         self.dirty = True
@@ -790,6 +790,7 @@ class MainWindow(QMainWindow):
             return
         exdir = os.path.join(os.path.expanduser("~"), "Documents", "ImpactStudio Projects", "Examples")
         os.makedirs(exdir, exist_ok=True)
+        self.cross = None
         st = model.Study()
         al = materials.get("Aluminum 6061-T6").to_dict()
         if kind == "drop":
@@ -879,7 +880,7 @@ class MainWindow(QMainWindow):
                 except Exception:  # noqa: BLE001
                     self.mesh = None
             if not new:
-                self._load_results(quiet=True)
+                self._load_saved_results()
             self._rebuild_tree()
             self.redraw(reset=True)
             self.statusBar().showMessage(f"Geometry: {md.summary()}")
@@ -1247,7 +1248,10 @@ class MainWindow(QMainWindow):
                 return
             if ok:
                 dlg.accept()
+                self.cross = None                  # (the last run's verdict must not be saved with these results)
                 self._load_results(quiet=bool(queue_cb))              # Run All: no pop-ups (2026-12-13)
+                if self.frames is not None:
+                    self._write_setup()
                 if self.frames is not None or not queue_cb:
                     self.show_results()
                 self._start_crosscheck(wd)
@@ -1282,6 +1286,8 @@ class MainWindow(QMainWindow):
                 and self.cross[0] != "running":
             return            # a late report (the check's thread ending after the watchdog had already stopped it)
         self.cross = cross
+        if self.frames is not None and cross and cross[0] != "running":
+            self._write_setup()
         if self.results_panel is not None and hasattr(self.results_panel, "set_cross"):
             self.results_panel.set_cross(cross)
         self.log("Cross-check: " + cross[0] + (" - " + cross[2] if cross[2] else ""))
@@ -1345,6 +1351,49 @@ class MainWindow(QMainWindow):
             rc.thread(work, run, name="impact cross-check")
         else:
             threading.Thread(target=work, daemon=True).start()
+
+    # ------------------------------------------------------------------ what the results on disk belong to
+    _SETUP_FILE = "results_setup.json"
+
+    def _setup_key(self):
+        import json as _json
+        return _json.dumps(self.study.to_dict(), sort_keys=True, default=str)
+
+    def _write_setup(self):
+        """Beside the results: the set-up they were computed for and the cross-check's verdict (found 2026-12-21: a
+        project changed, saved and opened again showed the old results as those of the new set-up)."""
+        import json as _json
+        try:
+            p = os.path.join(self.workdir(), self._SETUP_FILE)
+            cross = self.cross if self.cross and self.cross[0] != "running" else None
+            with open(p + ".part", "w", encoding="utf-8") as fh:
+                _json.dump({"setup": self._setup_key(), "cross": cross}, fh, default=float)
+            os.replace(p + ".part", p)
+        except (OSError, TypeError, ValueError):
+            pass
+
+    def _load_saved_results(self):
+        """The results of a project just opened: only when they belong to its set-up."""
+        import json as _json
+        self.cross = None
+        try:
+            with open(os.path.join(self.workdir(), self._SETUP_FILE), encoding="utf-8") as fh:
+                rec = _json.load(fh)
+        except (OSError, ValueError):
+            rec = None
+        if rec is not None and rec.get("setup") != self._setup_key():
+            self.frames = self.th = None
+            self.log("The results on disk belong to a different set-up of this study: run it again.")
+            self._rebuild_tree()
+            return
+        self._load_results(quiet=True)
+        if self.frames is None:
+            return
+        if rec is None:
+            self.log("These results come from an earlier version that did not record their set-up: run the study again "
+                     "if it was changed since.")
+        elif rec.get("cross"):
+            self.cross = tuple(rec["cross"])
 
     def _load_results(self, quiet=False):
         wd = self.workdir()
@@ -1670,6 +1719,7 @@ Check that hourglass energy stays a small fraction of internal energy.</p></body
         self.close_results()
         self.close_panel(False)
         self.study, self.project_path = st, path
+        self.cross = None
         self.mesh = self.tess = self.frames = self.th = None
         self.dirty = False
         self._add_recent(path)
@@ -1702,30 +1752,6 @@ Check that hourglass energy stays a small fraction of internal energy.</p></body
         e.accept()
 
     # ================================================================== misc
-    def run_verification(self):
-        tests = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "tests")
-        dlg = RunDialog(self, "Verification")
-        dlg.show_log.setChecked(True)
-        dlg.bar.setRange(0, 0)
-        dlg.msg.setText("Running verification cases against closed-form answers (several minutes)...")
-        from PySide6.QtCore import QProcess
-        proc = QProcess(self)
-        proc.setWorkingDirectory(os.path.dirname(tests))
-        proc.setProcessChannelMode(QProcess.MergedChannels)
-        proc.readyReadStandardOutput.connect(
-            lambda: dlg.log.appendPlainText(bytes(proc.readAllStandardOutput()).decode(errors="replace").rstrip()))
-
-        def fin(code, _st):
-            dlg.bar.setRange(0, 1000)
-            dlg.bar.setValue(1000)
-            dlg.msg.setText("All verification cases PASSED" if code == 0 else "Some verification cases FAILED")
-            dlg.close_btn.setEnabled(True)
-            dlg.stop.setEnabled(False)
-        proc.finished.connect(fin)
-        dlg.stop.clicked.connect(proc.kill)
-        proc.start(sys.executable, [os.path.join(tests, "verify_all.py")])
-        dlg.show()
-
     def _welcome(self):
         if self.settings.value("welcomed", False, type=bool):
             return

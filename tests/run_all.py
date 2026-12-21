@@ -364,6 +364,10 @@ CASES = [
      "VERIFIED, fields, restore)", "tests/gui_smoke_mag3d.py", [], ROOT, 3600),
     # B1 / B2 / B3 (2026-12-14): flat plates on ONE structured wall-resolved grid for both solvers (flowstudio/plate2d.py);
     # OpenFOAM for Windows runs them as one process (rhoCentralFoam, explicit: tens of thousands of steps)
+    ("Review of 2026-12-21: regression checks of its findings (verdicts, coils, welds, damage, files, solver pack)",
+     "tests/check_review_2026_12_21.py", [], ROOT, 900),
+    ("GUI: review of 2026-12-21 (open panels applied on Run, closing asks, failed geometry, solvers switched off)",
+     "tests/gui_check_review.py", [], ROOT, 900),
     ("B2 viscous gas: laminar Mach 2 plate, Re_L 1e5, structured grid shared by OpenFOAM v2412 and SU2 - local c_f "
      "within 5 % of the similarity solution on each, 5 % apart at most", "tests/bench_gas_plate.py", ["laminar"], ROOT,
      28800),

@@ -101,6 +101,7 @@ DOMAIN = {
     "exact": exact,
     "outputs_for": M.output_list,
     "outputs": {},
+    "zero_of": lambda p, unit: float(p.get("Ta", 0.0)) if unit == "°C" else 0.0,      # differences: of the rise
 }
 
 

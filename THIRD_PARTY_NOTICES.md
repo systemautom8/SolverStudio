@@ -9,7 +9,7 @@ inside the program (unpacked to `%LOCALAPPDATA%\SolverStudio\pkg\<id>\`) and in 
 | Component | Licence | Licence text | Source |
 |---|---|---|---|
 | SU2 8.6.0 (Windows build) | GNU Lesser General Public License v2.1 | packaging/licenses/SU2_LICENSE.md (from github.com/su2code/SU2, LICENSE.md) | https://github.com/su2code/SU2 |
-| OpenCourant (continuation of OpenRadioss) | GNU Affero General Public License v3 or later (its COPYRIGHT.md) | packaging/licenses/OpenCourant_COPYRIGHT.md, packaging/licenses/OpenCourant_AGPL-3.0.txt (gnu.org); third-party library licences in solvers/OpenCourant/licenses | the OpenCourant project (see its COPYRIGHT.md) |
+| OpenCourant (continuation of OpenRadioss) | GNU Affero General Public License v3 or later (its COPYRIGHT.md) | packaging/licenses/OpenCourant_COPYRIGHT.md, packaging/licenses/OpenCourant_AGPL-3.0.txt (gnu.org); third-party library licences in solvers/OpenCourant/licenses | https://github.com/OpenCourant/OpenCourant |
 | Elmer FEM (CSC, Windows build without GUI / MPI) | GNU GPL v2 / LGPL v2.1 (the build's own license_texts) | solvers/Elmer/share/elmersolver/license_texts | https://github.com/ElmerCSC/elmerfem |
 
 ## Python 3.12.10 (Python Software Foundation License) and its packages
@@ -144,9 +144,6 @@ Licences as each package's own metadata states them.
 | Pygments | 2.21.0 | BSD-2-Clause | https://pygments.org |
 | pylife | 2.3.1 | Apache-2 | https://github.com/boschresearch/pylife/ |
 | pymoo | 0.6.2 | Apache-2.0 | https://pymoo.org |
-| pymupdf | 2.2 | Dual Licensed - GNU AFFERO GPL 3.0 or Artifex Commercial License | https://github.com/pymupdf/pymupdf |
-| pymupdf4llm | 2.2 | see the package (no licence field in its metadata) | - |
-| pymupdf_layout | 2.2 | see the package (no licence field in its metadata) | - |
 | pyparsing | 3.3.3 | MIT | https://github.com/pyparsing/pyparsing/ |
 | PySide6 | 6.12.1 | LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only | https://pyside.org |
 | PySide6_Addons | 6.12.1 | LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only | https://pyside.org |

@@ -190,6 +190,17 @@ def _read_dg(mesh, folder):
     return np.take_along_axis(B, perm[:, :, None], axis=1)
 
 
+def check_converged(txt, nonlinear):
+    """Raise when Elmer went on without a solution (it does not stop by itself: Abort Not Converged = False)."""
+    lost = [l.strip() for l in txt.splitlines() if re.search(r"(did not|not) converge|failed convergence", l, re.I)]
+    if lost:
+        raise RuntimeError("Elmer: the equations were not solved to the tolerance (" + lost[-1][-160:] + ")")
+    ch = re.findall(r"ComputeChange: NS \(ITER=\s*\d+\) \(NRM,RELC\): \(\s*\S+\s+(\S+)\s*\) :: mgdynamics", txt)
+    if nonlinear and ch and not float(ch[-1]) < 1e-5:
+        raise RuntimeError(f"Elmer: the B-H curve iteration did not settle (last change {float(ch[-1]):.2g} after "
+                           f"{len(ch)} iterations): no result from Elmer")
+
+
 def solve(prob, mesh, wd, log=None):
     from ..structural.run_elmer import find_elmer, write_mesh
     exe = find_elmer()
@@ -214,6 +225,7 @@ def solve(prob, mesh, wd, log=None):
         os.remove(f)
     txt = _run(exe, name + ".sif", wd, log)
     it = re.findall(r"(?:ComputeChange|CheckStepSize): NS \(ITER=\s*(\d+)\)", txt)
+    check_converged(txt, any(q["kind"] == "nonlinear" for q in prob["regions"].values()))
     B = _read_dg(em, os.path.join(wd, name))
     if not quad:                                   # (E, 4, 3) -> the 10 nodes (edge mid-points: the mean)
         from ...core.mesher import TET10_EDGES

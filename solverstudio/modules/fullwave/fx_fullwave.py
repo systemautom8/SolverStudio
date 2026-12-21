@@ -24,6 +24,9 @@ import time
 import numpy as np
 
 
+EIG_NULL = 1e-4               # x the shift: below it an eigenvalue k^2 is the null space (a gradient field), not a mode
+
+
 def _setup():
     here = os.path.dirname(os.path.abspath(__file__))
     for d in (here, os.path.join(os.path.dirname(here), "structural")):
@@ -74,10 +77,26 @@ class _Iter:
         return x
 
 
+def _free_bytes():
+    try:
+        import psutil
+        return float(psutil.virtual_memory().available)
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
 def _lu(A, spla):
     """Sparse LU of the (complex symmetric) system: symmetric mode - the fill-reducing order of A + A^T kept and
     pivots taken on the diagonal while they are not too small - which keeps the fill of a symmetric pattern low
     (SuperLU's default partial pivoting destroys the ordering)."""
+    # refuse what would not fit instead of paging the computer. Factors measured on antenna meshes: 84 million entries for
+    # 97,000 unknowns = 19 n^(4/3); 24 bytes each, half as much again while factorising
+    need = 20.0 * A.shape[0] ** (4 / 3) * 24.0 * 1.5
+    have = _free_bytes()
+    if have and need > 0.85 * have:
+        raise SystemExit(f"FEniCSx: this mesh ({A.shape[0]:,} unknowns) needs about {need / 1e9:.1f} GB of memory and "
+                         f"{have / 1e9:.1f} GB is free - use fewer elements per wavelength, first-order elements or a "
+                         "smaller model, or close other programs")
     return spla.splu(A, permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.01,
                      options=dict(SymmetricMode=True))
 
@@ -221,8 +240,12 @@ def main(job_path):
                 vals, vecs = spla.eigs(Kf, k=kk, M=Mf, sigma=sig, which="LM", tol=1e-10)
             else:
                 vals, vecs = spla.eigsh(Kf, k=kk, M=Mf, sigma=sig, which="LM", tol=1e-10)
-            keep = [i for i in range(len(vals)) if vals[i].real > 0.05 * sig]
-            if len(keep) >= nev or extra >= 300:
+            # the null space (gradients, k^2 = 0 to round-off) is dropped, nothing else. The values found are the nearest
+            # to the shift: every one below 2 x the shift is among them once the farthest lies at least as far as 0
+            # (found 2026-12-21: modes below 0.05 x the shift were dropped - the lowest ones of a re-entrant cavity)
+            keep = [i for i in range(len(vals)) if vals[i].real > EIG_NULL * sig]
+            complete = float(np.max(np.abs(vals - sig))) >= sig * (1 - 1e-3)
+            if (len(keep) >= nev and complete) or extra >= 300:
                 break
             extra *= 3
         keep = sorted(keep, key=lambda i: vals[i].real)[:nev]

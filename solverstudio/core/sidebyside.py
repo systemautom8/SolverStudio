@@ -36,11 +36,13 @@ def estimate_bytes(n_nodes, base=0.4e9, per_node=60e3):
 
 def run_all(names, solve_one, est_bytes, log=None, max_parallel=None):
     """solve_one(name) for every name, side by side as memory allows. Returns the results in the order of `names`.
-    An exception of any solver (a Stopped run included) is raised once every started solver has ended - the first by
-    the order of `names`."""
+    A solver that fails is left out and named in the others' notes; when none finished (or the run was stopped) the
+    first exception by the order of `names` is raised, once every started solver has ended."""
     names = list(names)
-    if len(names) <= 1 or os.environ.get("SOLVERSTUDIO_SERIAL", "") == "1":
+    if len(names) <= 1:
         return [solve_one(n) for n in names]
+    if os.environ.get("SOLVERSTUDIO_SERIAL", "") == "1" or max_parallel == 1:
+        return _serial(names, solve_one, log)
     budget = SHARE * free_bytes()
     per = float(est_bytes)
     slots = int(budget // per) if per > 0 else len(names)
@@ -50,7 +52,7 @@ def run_all(names, solve_one, est_bytes, log=None, max_parallel=None):
     if slots == 1:
         if log:
             log(f"Solvers one after another (estimated {per / 1e9:.1f} GB each, {budget / 1e9:.1f} GB to use)")
-        return [solve_one(n) for n in names]
+        return _serial(names, solve_one, log)
     if log:
         log(f"Solvers side by side: {slots} at a time (estimated {per / 1e9:.1f} GB each, {budget / 1e9:.1f} GB to use)")
     run = runctl.current()
@@ -81,9 +83,45 @@ def run_all(names, solve_one, est_bytes, log=None, max_parallel=None):
     for t in threads:
         while t.is_alive():
             t.join(0.5)
-    for e in err:
-        if e is not None:
-            raise e
     if run is not None:
         run.check()
-    return out
+    return _kept(names, out, err, log)
+
+
+def _serial(names, solve_one, log):
+    out, err = [], []
+    for n in names:
+        try:
+            out.append(solve_one(n))
+            err.append(None)
+        except Exception as e:  # noqa: BLE001 - runctl.Stopped is let through below
+            if isinstance(e, runctl.Stopped):
+                raise
+            out.append(None)
+            err.append(e)
+    return _kept(names, out, err, log)
+
+
+def _kept(names, out, err, log):
+    """The results of the solvers that finished. One that failed is named in the others' notes, and the verdict then
+    says how many solvers there were (found 2026-12-21: one solver's failure threw away the other's finished result).
+    Stopped, or nothing finished: the first error is raised."""
+    for e in err:
+        if isinstance(e, runctl.Stopped) or (e is not None and not isinstance(e, Exception)):
+            raise e
+    good = [r for r in out if r is not None]
+    if not good:
+        raise next(e for e in err if e is not None)
+    for n, e in zip(names, err):
+        if e is None:
+            continue
+        why = (str(e).strip() or type(e).__name__).splitlines()
+        msg = f"{n} did not finish: {why[0] if len(why) == 1 else why[0] + ' ' + why[-1]}"[:400]
+        if log:
+            log(msg)
+        for r in good:
+            try:
+                r.notes = list(getattr(r, "notes", None) or []) + [msg]
+            except AttributeError:
+                pass
+    return good

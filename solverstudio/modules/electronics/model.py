@@ -96,7 +96,7 @@ def check(p):
     if not p["layers"]:
         out.append("The board needs at least one layer.")
     for L in p["layers"]:
-        if float(L.get("t_um", 0)) <= 0:
+        if not 0 < float(L.get("t_um", 0)) < 1e6:              # (false for nan, too)
             out.append("Every board layer needs a thickness above 0.")
         if L.get("kind") == "copper" and not 0 <= float(L.get("coverage", 100)) <= 100:
             out.append("A copper layer's coverage is 0 to 100 %.")

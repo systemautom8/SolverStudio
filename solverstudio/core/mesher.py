@@ -1224,6 +1224,19 @@ def canonical_tet10(t, coords):
 
 
 # ---------------------------------------------------------------- parent side
+def unique_names(names):
+    """Two parts of one name (an assembly with the same magnet twice) as 'magnet', 'magnet (2)': results are listed and
+    compared by name (found 2026-12-21: the last part's values replaced the others')."""
+    out, used = [], set()
+    for n in names:
+        k, i = n, 2
+        while k in used:
+            k, i = f"{n} ({i})", i + 1
+        used.add(k)
+        out.append(k)
+    return out
+
+
 class MeshData:
     def __init__(self, path: str):
         with np.load(path, allow_pickle=False) as _npz:      # read everything, then release the file
@@ -1237,7 +1250,7 @@ class MeshData:
         self.tri_face = z["tri_face"]
         self.face_body = z["face_body"]
         self.bodies = [int(b) for b in z["bodies"]]
-        self.body_names = [str(s) for s in z["body_names"]]
+        self.body_names = unique_names([str(s) for s in z["body_names"]])
         self.path = path
         # laminate: ply index (0 = first ply of the layup) of every tetrahedron; None = no layup
         self.tet_ply = z["tet_ply"] if "tet_ply" in z else None

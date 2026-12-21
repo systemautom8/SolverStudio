@@ -429,6 +429,9 @@ def tol_text(study_type):
     return txt + (f" ({', '.join(extra)})" if extra else "")
 
 
+from ...core.agree import clean, spread as _spread  # noqa: E402
+
+
 def verdict(study, results):
     """Compare the key outputs of all solvers. Returns (status, table rows, worst spread).
 
@@ -446,7 +449,7 @@ def verdict(study, results):
     keys = sorted(set().union(*[o.keys() for o in outs.values()]), key=natural) if outs else []
     rows, worst = [], 0.0
     for k in keys:
-        vals = [outs[s].get(k) for s in outs]
+        vals = clean([outs[s].get(k) for s in outs])
         v = [x for x in vals if x is not None]
         if len(v) >= 2:
             ref = max(abs(x) for x in v) or 1.0
@@ -469,7 +472,7 @@ def verdict(study, results):
                     # zero are judged on the scale of what they are part of (springback.verdict_scale)
                     from ..manufacturing import springback as _sb
                     ref = max(ref, _sb.verdict_scale(study, k, list(outs.values())))
-            spread = (max(v) - min(v)) / ref
+            spread = _spread(v, ref)
             worst = max(worst, spread)
         else:
             spread = None

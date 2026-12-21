@@ -357,6 +357,9 @@ def crossings(t, y, level, band):
     return np.asarray(out)
 
 
+SETTLED = 0.05             # the amplitudes of the last two periods may differ by this much in a periodic state
+
+
 def periodic(t, y, n_avg=3, tail=0.4):
     """Mean, amplitude and frequency of a periodic signal as the benchmark defines them (research file section 2):
     max / min over the LAST full period; frequency 1 / T with T the mean of the last n_avg periods. The level for the
@@ -376,6 +379,10 @@ def periodic(t, y, n_avg=3, tail=0.4):
     t0, t1 = tc[-2], tc[-1]
     w = (t >= t0) & (t <= t1)
     mx, mn = float(y[w].max()), float(y[w].min())
+    before = (t >= tc[-3]) & (t <= t0)
+    amp0 = 0.5 * float(y[before].max() - y[before].min())
+    if abs(0.5 * (mx - mn) - amp0) > SETTLED * max(0.5 * (mx - mn), amp0):
+        return None                          # still growing (or dying out): no periodic state yet
     return dict(mean=0.5 * (mx + mn), amp=0.5 * (mx - mn), freq=1.0 / float(T.mean()), t0=float(t0), t1=float(t1),
                 periods=len(tc) - 1, spread=float(T.std() / T.mean()) if len(T) > 1 else 0.0)
 
@@ -464,6 +471,15 @@ def compare(results, p):
         else:
             status, headline = "single", None
         return dict(status=status, rows=rows, headline=headline, notes=notes, case=case)
+    # a lift or a sideways displacement next to zero (a flap on the channel's axis) is judged on the drag / 1 % of the
+    # flap's thickness, not on its own round-off
+    small = {"lift": max([abs(r["out"].get("drag", r["out"].get("drag_mean", 0.0)) or 0.0) for r in ok] or [0.0]),
+             "uy": 0.01 * float(p.get("flap_h", 0.0)), "ux": 0.01 * float(p.get("flap_h", 0.0))}
+    for r in ok:
+        n_bad = int((r.get("info") or {}).get("steps_at_limit", 0) or 0)
+        if n_bad:
+            notes.append(f"{r['name']}: {n_bad} time step(s) reached the limit of coupled iterations before they had "
+                         "converged - use a smaller time step before relying on this result.")
     agree_all, ref_all = True, {r["name"]: True for r in ok}
     missing = False
     for key, lab, unit, ref, tol in rows_def:
@@ -471,7 +487,8 @@ def compare(results, p):
         have = [v for v in vals if v is not None]
         spread = None
         if len(have) >= 2:
-            scale = abs(ref) if ref is not None else max(abs(v) for v in have)
+            scale = abs(ref) if ref is not None else max([abs(v) for v in have] + [small.get(key.split("_")[0], 0.0)
+                                                                                   if not key.endswith("freq") else 0.0])
             spread = (max(have) - min(have)) / max(scale, 1e-300)
             if spread > tol:
                 agree_all = False
@@ -493,12 +510,19 @@ def compare(results, p):
         headline = "VERIFIED: FEniCSx and Elmer agree on every scored output" + (
             f"; {', '.join(matched)} also match{'es' if len(matched) == 1 else ''} the published {case} values."
             if matched else ".")
-    elif matched:
+    elif matched and len(matched) == len(ok):
+        # one solver alone, or both (on opposite sides of the published value)
         status = "verified"
-        headline = (f"VERIFIED: {matched[0]} matches the published Turek-Hron {case} value of every scored output" +
+        headline = (f"VERIFIED: {' and '.join(matched)} match{'es' if len(matched) == 1 else ''} the published "
+                    f"Turek-Hron {case} value of every scored output" +
                     ("" if len(ok) >= 2 else " (the other solver did not run)") + ".")
-        if len(ok) >= 2:
-            notes.append("The two solvers differ by more than the tolerance on at least one output (see the table).")
+    elif matched:
+        # (until 2026-12-21 this was shown as VERIFIED, with the disagreement in a note only)
+        status = "disagree"
+        others = [r["name"] for r in ok if r["name"] not in matched]
+        headline = None
+        notes.append(f"{matched[0]} matches the published Turek-Hron {case} value of every scored output; "
+                     f"{' and '.join(others)} does not. Use {matched[0]}'s results only.")
     elif len(ok) >= 2:
         status = "disagree"
         headline = None

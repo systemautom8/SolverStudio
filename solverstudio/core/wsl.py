@@ -74,20 +74,27 @@ def distro_for(prog, refresh=False):
     pinned = bool(only())
     c = _MEM if pinned else _cfg()
     key = f"prog:{prog}"
-    if not refresh and key in c:
-        return c[key] or None
-    found = None
+    # only a "found" is remembered across sessions: one slow answer of a cold WSL, or a solver installed later, must
+    # not leave it "not installed" for good (found 2026-12-21)
+    if not refresh and (c.get(key) or key in _MEM):
+        return c.get(key) or _MEM.get(key) or None
+    found, sure = None, True
     for d in distros():
         try:
             r = run(d, f"command -v {prog}", timeout=60)
         except (OSError, subprocess.TimeoutExpired):
+            sure = False
             continue
         if r.returncode == 0 and r.stdout.strip():
             found = d
             break
-    c[key] = found or ""
-    if not pinned:
-        _save(c)
+    if found:
+        c[key] = found
+        _MEM.pop(key, None) if not pinned else None
+        if not pinned:
+            _save(c)
+    elif sure:
+        _MEM[key] = ""                          # this session only
     return found
 
 

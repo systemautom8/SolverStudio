@@ -323,7 +323,10 @@ class FlutterWorkspace(ParamWorkspace):
     def load_example(self, case):
         """Every value of a published case (the dimensions stay editable afterwards)."""
         if self._job is not None:
+            self.statusBar().showMessage("The study is running - stop the run before loading an example.", 15000)
             return False
+        self.close_panel()                        # (an open panel's old values would be applied over the example)
+        self.close_results()
         self.p = from_preset(case)
         self._changed()
         self.statusBar().showMessage(f"Turek-Hron {case} loaded - every value can be changed; Run to solve.")

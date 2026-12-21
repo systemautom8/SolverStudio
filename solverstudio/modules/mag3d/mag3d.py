@@ -172,6 +172,28 @@ def _symmetry_issues(m, tess):
 
 
 # ------------------------------------------------------------------------------------------------- coils
+def _winding_direction(d, a, e1):
+    """In-plane direction of a coil's straight side: that of the smallest rectangle round its outline (found 2026-12-21:
+    the global X was always taken, so a rectangular coil turned about its axis got its current turned off its legs).
+    e1 is kept when it already fits (coils along the axes, circles)."""
+    from scipy.spatial import ConvexHull
+    e2 = np.cross(a, e1)
+    q = np.stack([d @ e1, d @ e2], axis=1)
+    h = q[ConvexHull(q).vertices]
+    s = np.roll(h, -1, axis=0) - h
+    ang = np.mod(np.arctan2(s[:, 1], s[:, 0]), np.pi / 2)
+
+    def area(t):
+        c, si = np.cos(t), np.sin(t)
+        r = h @ np.array([[c, -si], [si, c]])
+        return float(np.prod(np.ptp(r, axis=0)))
+    ar = [area(t) for t in ang]
+    i = int(np.argmin(ar))
+    if ar[i] >= area(0.0) * (1 - 1e-3):               # (a faceted circle: every angle is as good)
+        return e1
+    return np.cos(ang[i]) * e1 + np.sin(ang[i]) * e2
+
+
 def coil_frame(mesh, body, k):
     """The winding of a coil body: centre, axis, in-plane directions e1 / e2 and the straight half-lengths sx / sy
     of its rounded-rectangle path (0 / 0 = circular), from the body's nodes unless given."""
@@ -189,6 +211,8 @@ def coil_frame(mesh, body, k):
     e1 = np.asarray(k.get("e1") or ([1.0, 0, 0] if abs(a[0]) < 0.9 else [0, 1.0, 0]), float)
     e1 = e1 - a * (e1 @ a)
     e1 /= np.linalg.norm(e1)
+    if not k.get("e1"):
+        e1 = _winding_direction(P - c, a, e1)
     e2 = np.cross(a, e1)
     d = P - c
     u, w = d @ e1, d @ e2
@@ -199,6 +223,15 @@ def coil_frame(mesh, body, k):
         sy = float(np.max(np.abs(w[np.abs(u) >= np.abs(u).max() - tol])))
         sx = 0.0 if sx < 1e-3 * size else sx
         sy = 0.0 if sy < 1e-3 * size else sy
+        X, Y = float(np.abs(u).max()), float(np.abs(w).max())
+        if sx > X * (1 - 1e-6) or sy > Y * (1 - 1e-6):
+            # sharp outer corners: the flat side is the whole width and says nothing about the turn. The straight
+            # lengths are the hole's: the build is the largest depth of a node below the outer rectangle
+            build = float(np.minimum(X - np.abs(u), Y - np.abs(w)).max())
+            if build >= min(X, Y) * (1 - 1e-6) or build <= 0:
+                raise ValueError(f"Coil {body}: no hole for the winding to go round was found along its axis - check "
+                                 "the winding axis, or model the coil as a ring.")
+            sx, sy = (X - build) * (1 - 1e-3), (Y - build) * (1 - 1e-3)
     else:
         sx, sy = float(k["sx"]), float(k["sy"])
     return {"center": c.tolist(), "axis": a.tolist(), "e1": e1.tolist(), "e2": e2.tolist(), "sx": sx, "sy": sy}
@@ -700,14 +733,16 @@ def evaluate(st, prob, mesh, sol):
     fb = m["forces"]
     if fb is None:
         fb = [int(b) for b in mesh.bodies if b != AIR_TAG and prob["regions"][str(b)]["kind"] != "coil"]
-    forces = {}
+    forces, bad = {}, {}
     for b in fb:
         try:
             F, sh, S = force(prob, mesh, B, int(b))
             forces[int(b)] = (F.tolist(), sh, S, float(force.last_layers))
-        except ValueError:
-            pass
+        except ValueError as e:
+            bad[int(b)] = str(e)
     out["forces"] = forces
+    out["force_errors"] = bad                   # shown; a force the user asked for keeps the verdict from 'verified'
+    out["forces_asked"] = m["forces"] is not None
     out["newton"] = int(sol.get("newton", 0) or 0)
     return out
 
@@ -769,6 +804,9 @@ def _scale(key, outs, floors=None):
     return max(vals) if vals else 1.0
 
 
+from ...core.agree import clean, spread as _spread  # noqa: E402
+
+
 def verdict(st, results):
     """(status, names, rows, worst): each output within its tolerance (energy 2 %, |B| 3 %, forces 5 %) of the
     group's scale; worst = the largest difference as a fraction of its tolerance."""
@@ -777,11 +815,11 @@ def verdict(st, results):
     keys = list(dict.fromkeys(k for o in outs.values() for k in o))
     rows, worst, within = [], 0.0, True
     for k in keys:
-        vals = [outs[s].get(k) for s in outs]
+        vals = clean([outs[s].get(k) for s in outs])
         v = [x for x in vals if x is not None]
         spread = None
         if len(v) >= 2:
-            spread = (max(v) - min(v)) / (_scale(k, outs, floors) or 1.0)
+            spread = _spread(v, _scale(k, outs, floors) or 1.0)
             worst = max(worst, spread / tol_of(k))
             within = within and spread <= tol_of(k)
         rows.append((k, vals, spread))
@@ -791,7 +829,8 @@ def verdict(st, results):
         status = "single"
     elif not within:
         status = "disagree"
-    elif lone:
+    elif lone or any((getattr(r, "mag", None) or {}).get("forces_asked") and
+                     (getattr(r, "mag", None) or {}).get("force_errors") for r in results):
         status = "partial"
     else:
         status = "verified"

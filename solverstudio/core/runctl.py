@@ -721,6 +721,10 @@ def look(r, now=None):
     if r.state != "running":
         return
     now = now or time.time()
+    looked, r._looked = getattr(r, "_looked", now), now
+    if now - looked > 120:                    # the PC slept (looks come every few seconds): that time is not silence
+        r.touch()
+        return
     cpu = r.cpu_seconds()                    # keeps the descendant snapshots fresh as well
     if cpu < r._cpu:
         # a process that had used processor time has ended (the total counts live processes only): the baseline

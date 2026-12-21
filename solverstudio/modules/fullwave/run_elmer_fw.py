@@ -27,6 +27,9 @@ from . import fw_core as core
 NOWIN = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 
+EIG_NULL = 1e-4               # x the shift: below it an eigenvalue k^2 is the null space (a gradient field), not a mode
+
+
 def _num(x):
     return f"{float(x):.15g}"
 
@@ -448,7 +451,7 @@ def solve(prob, mesh, wd, log=None):
         if len(vals) != len(fields):
             raise RuntimeError(f"Elmer eigen: {len(vals)} eigenvalues but {len(fields)} result files")
         lam = np.array(vals)
-        keep = [i for i in np.argsort(lam.real) if lam[i].real > 0.05 * prob["eigen"]["shift"]][:int(prob["eigen"]["n"])]
+        keep = [i for i in np.argsort(lam.real) if lam[i].real > EIG_NULL * prob["eigen"]["shift"]][:int(prob["eigen"]["n"])]
         out["eig_k2"] = lam[keep]
         N = len(mesh.nodes)
         out["eig_E"] = np.array([fields[i][0] if fields[i] is not None else np.zeros((N, 3)) for i in keep],

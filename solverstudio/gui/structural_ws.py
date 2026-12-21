@@ -59,6 +59,36 @@ LOAD_UNITS = {"force": "N", "pressure": "MPa", "gravity": "m/s²", "temperature"
               "convection": "W/m²K", "voltage": "V", "current": "A", "velocity": "m/s"}
 
 
+def switched_off(checks) -> set:
+    """The solvers the user switched off. One that is not installed is not 'switched off': it is used as soon as it is
+    installed (found 2026-12-21: pressing OK kept it off for good)."""
+    if any(c.isEnabled() for c in checks.values()) and not any(c.isChecked() for c in checks.values()):
+        raise ValueError("Keep at least one solver selected.")
+    return {n for n, c in checks.items() if c.isEnabled() and not c.isChecked()}
+
+
+def solver_notes(ws):
+    """The solvers' own remarks on a run (what was approximated, an element too large ...) for the results panel."""
+    import html as _html
+    notes = list(dict.fromkeys(str(n) for r in ws.results for n in (getattr(r, "notes", None) or [])))
+    if not notes:
+        return None
+    lab = QLabel("<b>Solver notes</b><br>" + "<br>".join("&bull; " + _html.escape(n) for n in notes))
+    lab.setWordWrap(True)
+    lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
+    lab.setStyleSheet("color:#455a64;background:#eceff1;padding:6px;border-radius:4px;")
+    return lab
+
+
+def file_id(path) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for b in iter(lambda: fh.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
 def coupling_text(ws) -> str:
     """The two-way coupling summary of a run: per solver converged or not, iterations, residual, its message."""
     st = ws.study
@@ -354,7 +384,7 @@ class SolverPanel(Panel):
             g.addRow("Number", self.n)
 
     def apply(self):
-        self.main.disabled = {n for n, c in self.checks.items() if not c.isChecked()}
+        self.main.disabled = switched_off(self.checks)
         if hasattr(self, "n"):
             if self.main.study.type == "frequency":
                 self.main.study.n_modes = int(self.n.value())
@@ -3513,9 +3543,37 @@ class StructuralWorkspace(QMainWindow):
             return True
         return False
 
+    def _no_geometry(self):
+        """True (and says why) while there is no geometry: still loading, or its load failed."""
+        if self.tess is not None:
+            return False
+        if not getattr(self, "_quiet", False):
+            err = getattr(self, "geo_error", None)
+            QMessageBox.information(self, "SolverStudio", f"The geometry could not be loaded:\n{err}\n\nCorrect the "
+                                    "file and create the study again." if err else
+                                    "The geometry is still loading - try again in a moment.")
+        return True
+
+    def apply_open_panel(self):
+        """Before a run: the values typed into an open panel are what the user means to run (found 2026-12-21: Run
+        closed the panel and solved the previous values). False = a value was refused (said why): do not run."""
+        if self.panel is None:
+            return True
+        try:
+            if self.panel.apply() is False:
+                return False
+        except ValueError as e:
+            if not getattr(self, "_quiet", False):
+                QMessageBox.warning(self, "Check input", str(e))
+                return False
+            self.close_panel()                      # Run All: the stored values run, the panel's are dropped
+            return True
+        self.close_panel()
+        self._changed()
+        return True
+
     def show_panel(self, p):
-        if self.tess is None:
-            QMessageBox.information(self, "SolverStudio", "The geometry is still loading.")
+        if self._no_geometry():
             p.deleteLater()
             return
         if self._busy():
@@ -3547,6 +3605,7 @@ class StructuralWorkspace(QMainWindow):
 
     def _changed(self):
         self.results, self.verdict = [], None
+        self.mesh = None                            # the tree shows the size to come, not the last run's mesh
         if self.run_status != "running":
             self.run_status = None
         self._tree()
@@ -3603,6 +3662,17 @@ class StructuralWorkspace(QMainWindow):
 
     def _tess_done(self, t, err):
         self.geo_error = None if t is not None else crash.plain(err or "unknown error")   # (Run All reports it)
+        back, self._geo_back = getattr(self, "_geo_back", None), None
+        if t is None and back is not None:
+            # a change of the geometry that cannot be built (a fluid sphere smaller than the model): the study as it was
+            # before it (found 2026-12-21: the study stayed without geometry, and every panel was refused)
+            self.geometry, self.study, self.tess = back
+            why, self.geo_error = self.geo_error, None
+            if not getattr(self, "_quiet", False):
+                QMessageBox.warning(self, "SolverStudio", f"{why}\n\nThe change was not made.")
+            self._tree()
+            self.redraw(reset=True)
+            return
         if t is None:
             if getattr(self, "_quiet", False):            # Run All: no pop-up (the run reports it)
                 self.statusBar().showMessage(f"Could not load the geometry: {crash.plain(err)}", 15000)
@@ -3863,11 +3933,14 @@ class StructuralWorkspace(QMainWindow):
         return issues, names
 
     def run(self):
-        if self.tess is None:
-            return
         if self.is_running():
             if not getattr(self, "_quiet", False):
                 QMessageBox.information(self, "SolverStudio", "The study is already running.")
+            return
+        if self._no_geometry() or not self.apply_open_panel():
+            return
+        if self.tess is None:                       # (the panel's change loads the geometry again)
+            self.statusBar().showMessage("The geometry is loading again - press Run when it is shown.", 15000)
             return
         issues, names = self.preflight()
         if issues:
@@ -4165,7 +4238,8 @@ class StructuralWorkspace(QMainWindow):
         if not key or not self.results or self.mesh is None:
             return
         try:
-            rec = {"key": key, "mesh_path": getattr(self.mesh, "path", None), "results": self.results,
+            mp = getattr(self.mesh, "path", None)
+            rec = {"key": key, "mesh_path": mp, "mesh_id": file_id(mp) if mp else None, "results": self.results,
                    "adapt": getattr(self, "adapt_info", None), "fsi": getattr(self, "fsi_info", None),
                    "st_run": getattr(self, "_st_run", None)}
             tmp = os.path.join(self.workdir, self._RESULTS_CACHE + ".part")
@@ -4187,6 +4261,8 @@ class StructuralWorkspace(QMainWindow):
                 rec = pickle.load(fh)
             if rec.get("key") != self._results_key() or not rec.get("mesh_path") or not os.path.exists(rec["mesh_path"]):
                 return False
+            if rec.get("mesh_id") != file_id(rec["mesh_path"]):
+                return False                        # the mesh file was written again since (a later, stopped run)
             from ..core.mesher import MeshData
             self.mesh = MeshData(rec["mesh_path"])
             self.results = rec["results"]
@@ -4300,12 +4376,14 @@ class StructResultsPanel(QWidget):
                            f"tolerance {tol})",
                "disagree": f"UNVERIFIED: the solvers disagree by {worst * 100:.3g} % (tolerance {tol}). "
                            f"Do not use these numbers until the cause is found.",
-               "single": ("NOT CROSS-CHECKED: only one solver is installed for this study type." if len(names) < 2 else
+               "single": ("NOT CROSS-CHECKED: only one solver gave a result." if len(names) < 2 else
                           "NOT CROSS-CHECKED: the solvers gave no result in common to compare."),
                "partial": f"PARTLY CROSS-CHECKED: the solvers agree where both gave a value (largest difference "
                           f"{worst * 100:.2g} %, tolerance {tol}); some results came from one solver only (see the "
                           "table).",
-               "unconverged": "NOT CONVERGED: the two-way coupled iteration found no solution - " + "; ".join(
+               "unconverged": ("NOT CONVERGED: the damage solution was not found at every load increment - "
+                               if st.type == "composite_damage" else
+                               "NOT CONVERGED: the two-way coupled iteration found no solution - ") + "; ".join(
                    f"{s.split(' ')[0]}: {msg}" for s, msg in multiphysics.not_converged(ws.results)) +
                           ". The fields below are the last iterate, NOT a solution: do not use them."}[status]
         col = {"verified": "#1e7d32", "disagree": "#c62828", "single": "#b26a00", "partial": "#b26a00",
@@ -4315,7 +4393,10 @@ class StructResultsPanel(QWidget):
         ban.setStyleSheet(f"color:white;background:{col};padding:8px;border-radius:4px;")
         lay.addWidget(ban)
         self.cpl_lab = self.cpl_plot = None
-        cres = [r for r in ws.results if r.coupling]
+        nt = solver_notes(ws)
+        if nt is not None:
+            lay.addWidget(nt)
+        cres = [r for r in ws.results if r.coupling and st.type != "composite_damage"]
         if cres:
             # two-way coupling: each solver's convergence history (residual per iteration, or per time step)
             self.cpl_lab = QLabel(coupling_text(ws))

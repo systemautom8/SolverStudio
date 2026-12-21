@@ -259,7 +259,7 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.setTabPosition(QTabWidget.South)
         self.tabs.setTabsClosable(True)
-        self.tabs.tabCloseRequested.connect(self.close_tab)
+        self.tabs.tabCloseRequested.connect(self.user_close_tab)
         self.tabs.currentChanged.connect(lambda _i: crash.refresh_studies())
         self.setCentralWidget(self.tabs)
         m = self.menuBar().addMenu("&File")
@@ -473,6 +473,9 @@ class MainWindow(QMainWindow):
                         if self.tabs.indexOf(w) >= 0 else None)
         if self.tabs.count() > 1 and self.tabs.tabText(0) == "Start":
             self.tabs.removeTab(0)
+        inner = getattr(widget, "inner", widget)
+        if self._session_only(inner):             # its set-up as opened: the x of the tab asks only once it was changed
+            inner._as_opened = self._set_up(inner)
 
     def _new_structural(self, k, prestress=False):
         from .structural_ws import NewStructDialog, StructuralWorkspace
@@ -657,7 +660,7 @@ class MainWindow(QMainWindow):
              "failed": "not cross-checked (second solver failed)", "error": "failed",
              "noisy": "UNVERIFIED - too few rays to check", "stopped": "stopped",
              "partial": "partly cross-checked (some results from one solver)",
-             "unconverged": "NOT CONVERGED - coupled iteration found no solution",
+             "unconverged": "NOT CONVERGED - no solution found",
              "same_package": "consistent (two models of one package)", "standard": "the standard's model"}
 
     @staticmethod
@@ -858,9 +861,12 @@ class MainWindow(QMainWindow):
             row = (name, "stopped" if getattr(ws, "run_status", None) == "stopped" else "failed", first, seconds)
         else:
             status, names, _rows, worst = ws.verdict
-            word = {"verified": "VERIFIED", "disagree": "UNVERIFIED - solvers disagree",
-                    "single": "not cross-checked (one solver)"}.get(status, status)
-            detail = f"{len(names)} solver(s)" + (f", largest difference {worst * 100:.2g} %" if len(names) > 1 else "")
+            word = self.WORDS.get(status, status)
+            if getattr(ws.study, "type", "") in ("fullwave", "mag3d"):      # worst = share of each output's tolerance
+                dif = f", largest difference {worst * 100:.2g} % of its tolerance"
+            else:
+                dif = f", largest difference {worst * 100:.2g} %"
+            detail = f"{len(names)} solver(s)" + (dif if len(names) > 1 else "")
             ad = getattr(ws, "adapt_info", None)
             if ad:
                 detail += f"; adaptive mesh: {ad['history'][-1]['error'] * 100:.2f} % estimated error" + \
@@ -883,7 +889,7 @@ class MainWindow(QMainWindow):
         t = QTableWidget(len(q["rows"]), 4)
         t.setHorizontalHeaderLabels(["Study", "Outcome", "Detail", "Time"])
         col = {"VERIFIED": "#1e7d32", "failed": "#c62828", "UNVERIFIED - solvers disagree": "#c62828",
-               "stopped": "#546e7a"}
+               "stopped": "#546e7a", self.WORDS["unconverged"]: "#c62828"}
         for i, (name, status, detail, sec) in enumerate(q["rows"]):
             items = [QTableWidgetItem(name), QTableWidgetItem(status), QTableWidgetItem(detail),
                      QTableWidgetItem(f"{sec:.0f} s" if sec else "")]
@@ -900,6 +906,40 @@ class MainWindow(QMainWindow):
         v.addWidget(t)
         self._queue_dialog = d
         d.show()
+
+    def user_close_tab(self, i):
+        """The x of a tab: a study without a project file is gone once it is closed, so work in it is asked about."""
+        w = self.tabs.widget(i)
+        inner = getattr(w, "inner", w)
+        if self._queue is None and w is not None and not self._running(inner) and self._session_only(inner) \
+                and self._has_work(inner):
+            if QMessageBox.question(self, APP, f"Close '{self.tabs.tabText(i)}'? This study has no project file: its "
+                                               "set-up and results are lost when it is closed.",
+                                    QMessageBox.Close | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Close:
+                return
+        self.close_tab(i)
+
+    @staticmethod
+    def _session_only(inner):
+        """A study that lives only in this session (no project file of its own)."""
+        return getattr(inner, "study", None) is not None and (
+            getattr(inner, "session_only", False) or not hasattr(inner, "_maybe_save"))
+
+    @staticmethod
+    def _set_up(inner):
+        """The study's set-up as text, to tell whether it was changed since it was opened ('' = cannot tell)."""
+        import json
+        from . import recovery
+        try:
+            return json.dumps(recovery.to_record(inner, ""), sort_keys=True, default=str)
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _has_work(self, inner):
+        if getattr(inner, "results", None) or getattr(inner, "out", None):
+            return True
+        was = getattr(inner, "_as_opened", None)
+        return was is None or was != self._set_up(inner)
 
     def close_tab(self, i):
         if self._queue is not None:
@@ -942,6 +982,12 @@ class MainWindow(QMainWindow):
                                                "or press Cancel in its window first.")
             ev.ignore()
             return
+        if getattr(self, "_wpack_guard", None) is not None and (ev.spontaneous() or getattr(self, "_user_exit", False)):
+            if QMessageBox.question(self, APP, "The Windows solver pack is still being installed. Exit now and stop the "
+                                               "installation? It can be started again from the Help menu.",
+                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                ev.ignore()
+                return
         # unsaved changes (found 2026-12-13: Exit discarded them without a word and then removed the autosave too):
         # Flow / Impact studies have project files - their own Save / Discard / Cancel; the other studies live only in
         # this session - they can be kept for the next start (the autosave stays and is offered back)
@@ -950,12 +996,12 @@ class MainWindow(QMainWindow):
         asked = ev.spontaneous() or getattr(self, "_user_exit", False)   # the user's close (not a close() from code)
         for i in range(self.tabs.count() if asked else 0):
             inner = getattr(self.tabs.widget(i), "inner", self.tabs.widget(i))
-            if hasattr(inner, "_maybe_save"):
+            if self._session_only(inner):          # (parametric studies too: found 2026-12-21, they were not asked about)
+                plain.append(self.tabs.tabText(i))
+            elif hasattr(inner, "_maybe_save"):
                 if not inner._maybe_save():
                     ev.ignore()
                     return
-            elif getattr(inner, "study", None) is not None:
-                plain.append(self.tabs.tabText(i))
         if plain:
             a = QMessageBox.question(
                 self, APP, f"{len(plain)} open stud{'y has' if len(plain) == 1 else 'ies have'} no project file "
@@ -1262,14 +1308,7 @@ class MainWindow(QMainWindow):
             if rc != 0:
                 raise RuntimeError("\n".join(tail) or f"the builder stopped (exit code {rc})")
             if not dry_run and only is None:
-                import shutil
-                old = dest + ".old"
-                if os.path.isdir(old):
-                    shutil.rmtree(old, ignore_errors=True)
-                if os.path.isdir(dest):
-                    os.replace(dest, old)              # the new pack replaces the old one only when it is complete
-                os.replace(tmp, dest)
-                shutil.rmtree(old, ignore_errors=True)
+                packbuild.swap_in(tmp, dest)           # the new pack replaces the old one only when it is complete
             return dest
 
         def ended(payload, status, msg):

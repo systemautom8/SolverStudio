@@ -97,6 +97,35 @@ def of_goals(study, res, plan):
     return out
 
 
+from ...core.agree import spread as _spread  # noqa: E402
+
+
+def su2_at_limit(workdir):
+    """SU2's iteration limit when the run stopped on it before reaching its residual target, else None. (Viscous gas
+    runs all its iterations on purpose: its target is out of reach, -30.)"""
+    from .su2 import history
+    try:
+        with open(os.path.join(workdir, "su2.cfg")) as fh:
+            cfg = dict(l.split("=", 1) for l in fh.read().splitlines() if "=" in l and not l.startswith("%"))
+        cfg = {k.strip(): v.strip() for k, v in cfg.items()}
+        limit, target = int(cfg["ITER"]), float(cfg.get("CONV_RESIDUAL_MINVAL", "0"))
+        _h, it = history(workdir)
+    except (OSError, KeyError, ValueError, IndexError):
+        return None
+    return limit if target > -20 and it >= limit - 1 else None
+
+
+def unfinished(of_res, su2_dir) -> str:
+    """Why the agreement of the two runs does not count ('' = it does)."""
+    why = []
+    if getattr(of_res, "unsettled", ""):
+        why.append("OpenFOAM stopped before its results had settled")
+    lim = su2_at_limit(su2_dir)
+    if lim:
+        why.append(f"SU2 stopped at its limit of {lim} iterations before it had converged")
+    return "; ".join(why)
+
+
 def compare(study, of_res, su2_dir, plan):
     a = of_goals(study, of_res, plan)
     b = su2_goals(study, su2_dir, plan)
@@ -105,11 +134,14 @@ def compare(study, of_res, su2_dir, plan):
         va, vb = a.get(k), b.get(k)
         sp = None
         if va is not None and vb is not None:
-            sp = abs(va - vb) / max(abs(va), abs(vb), 1e-300)
+            sp = _spread([va, vb], max(abs(va), abs(vb), 1e-300))
             worst = max(worst, sp)
         rows.append((k, va, vb, sp))
     # verified only on values BOTH solvers computed (found 2026-12-13: rows with one side only left worst at 0 and
     # gave 'verified' with nothing compared); none in common -> not cross-checked
     paired = [r for r in rows if r[3] is not None]
     status = ("verified" if worst <= TOL else "disagree") if paired else "unsupported"
+    if status == "verified" and unfinished(of_res, su2_dir):
+        # two runs that stopped before they settled can agree by chance (found 2026-12-21: shown as VERIFIED)
+        status = "unconverged"
     return status, rows, worst

@@ -95,7 +95,9 @@ def report_html(panel, image_paths):
             "single": "NOT CROSS-CHECKED - only one solver ran this study, or the solvers had no result in common",
             "partial": f"PARTLY CROSS-CHECKED - the solvers agree where both gave a value (largest difference "
                        f"{worst * 100:.2g} %, tolerance {tol}); some results came from one solver only",
-            "unconverged": "NOT CONVERGED - the two-way coupled iteration found no solution (" + "; ".join(
+            "unconverged": ("NOT CONVERGED - the damage solution was not found at every load increment ("
+                            if st.type == "composite_damage" else
+                            "NOT CONVERGED - the two-way coupled iteration found no solution (") + "; ".join(
                 f"{s}: {msg}" for s, msg in _unconv(ws)) + "). The fields are the last iterate, not a solution."
             }.get(status, status)
     e = html.escape
@@ -129,7 +131,8 @@ def report_html(panel, image_paths):
         if cf.has_strengths(o):
             txt += (f"; first-failure check: {cf.CRITERIA.get(o.get('criterion', 'tsai_wu'))}, Xt {o['Xt']:g}, Xc {o['Xc']:g}, "
                     f"Yt {o['Yt']:g}, Yc {o['Yc']:g}, S12 {o['S12']:g}, S23 {float(o.get('S23', 0) or 0) or o['S12']:g} MPa "
-                    f"(strengths as entered by the user; homogenised part, no progressive damage or delamination)")
+                    f"(strengths as entered by the user" + ("" if st.type == "composite_damage" else
+                                                            "; homogenised part, no progressive damage or delamination") + ")")
         if o.get("layup"):
             from ..modules.structural import laminate, ortho as _or
             n3 = _or.axes(o)[2]
@@ -137,6 +140,12 @@ def report_html(panel, image_paths):
                     f"({n3[0]:.3g}, {n3[1]:.3g}, {n3[2]:.3g}), angles about that direction from the fibre direction; "
                     "plies perfectly bonded, mesh cut at the ply interfaces, stresses evaluated ply by ply")
         setup.append(("Composite", txt))
+    if st.type == "composite_damage":
+        from . import damage_gui
+        setup.append(("Damage model", damage_gui.summary(st)))
+    if st.type == "manufacturing":
+        from . import mfg_gui
+        setup.append(("Process", mfg_gui.summary(st)))
     if st.type == "nonlinear" and st.hyper:
         c10, c01, d1 = sm.hyper_params(st)
         setup.append(("Material model", f"rubber-like, {sm.HYPER_MODELS.get(st.hyper.get('model'), '?')}: C10 {c10:g} MPa"
@@ -263,7 +272,7 @@ def report_html(panel, image_paths):
                       f"<th>Estimated error</th><th>Max von Mises (MPa)</th><th>Max displacement (mm)</th></tr>{arow}</table>"
                       f"<p style='color:#555'>Estimated error: stress error in the energy norm relative to the total "
                       f"(Zienkiewicz-Zhu). All solvers above ran on the mesh of the last pass.</p>")
-    if any(getattr(r, "coupling", None) for r in (ws.results or [])):
+    if st.type != "composite_damage" and any(getattr(r, "coupling", None) for r in (ws.results or [])):
         from .structural_ws import coupling_text            # two-way coupling: convergence per solver (C4)
         hrows = "".join(f"<tr><td>{e(r.solver)}</td><td>{e(' '.join(f'{h[1]:.2e}' for h in r.coupling['history'][-8:]))}"
                         f"</td></tr>" for r in ws.results if r.coupling and r.coupling.get("history"))
@@ -295,6 +304,12 @@ def report_html(panel, image_paths):
     if st.type == "vibroacoustic" and any(r.vibro for r in ws.results):
         from . import vibro_gui
         conv_html += "<h3>Vibro-acoustics</h3><p>" + vibro_gui.text(ws) + "</p>"
+    if st.type == "composite_damage" and any(r.cdamage for r in ws.results):
+        from . import damage_gui
+        conv_html += "<h3>Progressive damage</h3><p>" + damage_gui.text(ws) + "</p>"
+    if st.type == "manufacturing" and any(r.mfg for r in ws.results):
+        from . import mfg_gui
+        conv_html += "<h3>Manufacturing process</h3><p>" + mfg_gui.text(ws) + "</p>"
     if st.type == "shock" and any(r.shock for r in ws.results):
         from .structural_ws import shock_text, shock_mode_rows
         from ..modules.structural import spectrum as _rs
@@ -367,8 +382,11 @@ def export_report(panel, path):
     for wdg, cap in ((getattr(panel, "resp", None), "Response curve at the response point (amplitude, every solver)"),
                      (getattr(panel, "psd_plot", None), "Random vibration: response PSD at the response point"),
                      (getattr(panel, "kplot", None), "K_I along the crack front, every solver (dots: J-integral "
-                                                     "stations; dashed: exact solution, where the crack has one)")):
-        if wdg is not None:                      # the 2-D graphs of the results panel (harmonic response)
+                                                     "stations; dashed: exact solution, where the crack has one)"),
+                     *[(w_, "Load against displacement, every solver") for w_ in getattr(panel, "cd_plots", [])],
+                     *[(w_, "Process curve, every solver") for w_ in getattr(panel, "mfg_plots", [])],
+                     *[(w_, "Vibro-acoustic response, every solver") for w_ in getattr(panel, "va_plots", [])]):
+        if wdg is not None and hasattr(wdg, "save_png"):      # the 2-D graphs of the results panel (harmonic response)
             p = os.path.join(img_dir, f"graph_{len(shots) + 1}.png")
             if wdg.save_png(p):
                 shots.append((p, cap))

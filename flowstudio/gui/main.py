@@ -460,6 +460,7 @@ class MainWindow(QMainWindow):
         self.close_results()
         self.close_panel()
         self.study, self.project_path, self.res, self.plan = d.study, None, None, None
+        self.cross = None
         self.load_geometry()
         self.dirty = True
 
@@ -690,7 +691,10 @@ class MainWindow(QMainWindow):
                 dlg.msg.setText("Solver finished. " + msg)
                 self.plan = holder.get("plan")
                 quiet = getattr(self, "_queue_cb", None) is not None     # Run All: no pop-ups (2026-12-13)
+                self.cross = None                  # (the last run's verdict must not be saved with these results)
                 self._load_results(quiet=quiet)
+                if self.res is not None:
+                    self._write_setup()
                 dlg.accept()
                 self.cross = None
                 if self.res is not None or not quiet:
@@ -816,6 +820,8 @@ class MainWindow(QMainWindow):
                     status, rows, worst = crosscheck.compare(st, self.res, wd, plan)
                     if status == "unsupported":
                         msg = "no result was computed by both OpenFOAM and SU2"
+                    elif status == "unconverged":
+                        msg = crosscheck.unfinished(self.res, wd)
                     self.cross = (status, rows, worst, msg)
                 except Exception as e:  # noqa: BLE001 - the flow result stands; the comparison is reported
                     self.cross = ("failed", [], 0.0, f"SU2 comparison failed: {e}")
@@ -854,7 +860,52 @@ class MainWindow(QMainWindow):
         else:
             threading.Thread(target=work, daemon=True).start()
 
+    # ------------------------------------------------------------------ what the results on disk belong to
+    _SETUP_FILE = "results_setup.json"
+
+    def _write_setup(self):
+        """Beside the results: the set-up they were computed for and the cross-check's verdict, so a project opened
+        again never shows old results as those of a changed set-up (found 2026-12-21)."""
+        import json as _json
+        try:
+            p = os.path.join(self.workdir(), self._SETUP_FILE)
+            cross = self.cross if self.cross and self.cross[0] != "running" else None
+            with open(p + ".part", "w", encoding="utf-8") as fh:
+                _json.dump({"setup": self._setup_key(), "cross": cross}, fh, default=float)
+            os.replace(p + ".part", p)
+        except OSError:
+            pass
+
+    def _read_setup(self):
+        import json as _json
+        try:
+            with open(os.path.join(self.workdir(), self._SETUP_FILE), encoding="utf-8") as fh:
+                return _json.load(fh)
+        except (OSError, ValueError):
+            return None
+
+    def _load_saved_results(self):
+        """The results of a project just opened: only when they belong to its set-up."""
+        self.cross = None
+        rec = self._read_setup()
+        if rec is not None and rec.get("setup") != self._setup_key():
+            self.res = None
+            self.statusBar().showMessage("The results on disk belong to a different set-up of this study: run it again.",
+                                         20000)
+            self._rebuild_tree()
+            return
+        self._load_results(quiet=True)
+        if self.res is None:
+            return
+        if rec is None:
+            self.statusBar().showMessage("These results come from an earlier version that did not record their set-up: "
+                                         "run the study again if it was changed since.", 20000)
+        elif rec.get("cross"):
+            self.cross = tuple(rec["cross"])
+
     def _cross_ready(self):
+        if self.res is not None and self.cross and self.cross[0] != "running":
+            self._write_setup()
         if self.results_panel is not None and hasattr(self.results_panel, "set_cross"):
             self.results_panel.set_cross(self.cross)
         cb = getattr(self, "_queue_cb", None)
@@ -1101,12 +1152,14 @@ td,th{{border:1px solid #ccd;padding:4px 8px}}th{{background:#eef1f5}}.warn{{col
         self.close_panel()
         self.study, self.project_path, self.res, self.plan = st, path, None, None
         self.dirty = False
-        self.load_geometry(then=lambda: self._load_results(quiet=True))
+        self.cross = None
+        self.load_geometry(then=self._load_saved_results)
         self.setWindowTitle(f"{APP} - {os.path.basename(path)} - {st.name}")
 
     def load_example(self, kind):
         if self._busy() or not self._maybe_save():
             return
+        self.cross = None
         st = model.Study()
         if kind in ("pipe", "blood"):
             st.name = "Pipe flow" if kind == "pipe" else "Blood flow"

@@ -900,8 +900,9 @@ class ParamWorkspace(QMainWindow):
             self.redraw()
 
     # ------------------------------------------------------------------ tab
+    session_only = True          # no project file: the main window asks before closing it, and offers to keep it
+
     def _maybe_save(self):
-        """Parametric studies are not saved to files; nothing is lost on close but the values shown."""
         return True
 
     def closeEvent(self, e):

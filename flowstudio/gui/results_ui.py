@@ -141,11 +141,13 @@ class ResultsPanel(QWidget):
 
     def set_cross(self, cross):
         status, rows, worst, msg = cross
-        col = {"verified": "#1e7d32", "disagree": "#c62828", "running": "#546e7a", "unsupported": "#b26a00",
+        col = {"verified": "#1e7d32", "disagree": "#c62828", "unconverged": "#c62828", "running": "#546e7a", "unsupported": "#b26a00",
                "failed": "#b26a00", "stopped": "#b26a00"}.get(status, "#b26a00")
         head = {"verified": f"VERIFIED: OpenFOAM and SU2 agree within {worst * 100:.2g} % (tolerance 5 %).",
                 "disagree": f"UNVERIFIED: OpenFOAM and SU2 differ by {worst * 100:.3g} % (tolerance 5 %). "
                             "Do not use these numbers until the cause is found.",
+                "unconverged": "NOT CONFIRMED: " + msg + ". The two results are close, but at least one was still "
+                               "changing. Raise the iterations (Run settings) and run again.",
                 "running": "Cross-check running: " + msg,
                 "unsupported": "NOT CROSS-CHECKED: " + msg + " (OpenFOAM only).",
                 "stopped": "NOT CROSS-CHECKED: the SU2 cross-check was stopped (OpenFOAM only).",

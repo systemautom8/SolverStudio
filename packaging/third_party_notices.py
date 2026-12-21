@@ -15,7 +15,7 @@ SOLVERS = [
      "packaging/licenses/SU2_LICENSE.md (from github.com/su2code/SU2, LICENSE.md)", "https://github.com/su2code/SU2"),
     ("OpenCourant (continuation of OpenRadioss)", "GNU Affero General Public License v3 or later (its COPYRIGHT.md)",
      "packaging/licenses/OpenCourant_COPYRIGHT.md, packaging/licenses/OpenCourant_AGPL-3.0.txt (gnu.org); "
-     "third-party library licences in solvers/OpenCourant/licenses", "the OpenCourant project (see its COPYRIGHT.md)"),
+     "third-party library licences in solvers/OpenCourant/licenses", "https://github.com/OpenCourant/OpenCourant"),
     ("Elmer FEM (CSC, Windows build without GUI / MPI)", "GNU GPL v2 / LGPL v2.1 (the build's own license_texts)",
      "solvers/Elmer/share/elmersolver/license_texts", "https://github.com/ElmerCSC/elmerfem"),
 ]
@@ -47,7 +47,7 @@ def main(out):
     rows = []
     for d in md.distributions():
         name = d.metadata.get("Name")
-        if not name or name.lower() in ("pip", "debugpy"):            # (not bundled: build_allinone.ps1 skips them)
+        if not name or name.lower() in ("pip", "debugpy") or name.lower().startswith("pymupdf"):   # (not bundled)
             continue
         rows.append((name, d.version, lic_of(d), home_of(d)))
     rows.sort(key=lambda r: r[0].lower())

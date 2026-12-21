@@ -105,8 +105,33 @@ static class AllInOne
                 }
             }
         }
-        if (Directory.Exists(target)) Directory.Delete(target, true);
-        Directory.Move(tmp, target);
+        // complete? (every file there with its size: nothing else may have touched the folder meanwhile)
+        using (var f = new FileStream(exe, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20))
+        using (var zip = new ZipArchive(new SubStream(f, offset, length), ZipArchiveMode.Read))
+            foreach (var e in zip.Entries)
+            {
+                if (e.FullName.EndsWith("/") || e.FullName.EndsWith("\\")) continue;
+                var fi = new FileInfo(Path.Combine(tmp, e.FullName.Replace('/', Path.DirectorySeparatorChar)));
+                if (!fi.Exists || fi.Length != e.Length)
+                    throw new IOException("a file is missing or incomplete after unpacking: " + e.FullName +
+                        "\n(a virus scanner may have removed it)");
+            }
+        // a virus scanner reading the new files holds them open for a while: the rename is tried for a minute
+        for (int i = 0; ; i++)
+        {
+            try
+            {
+                if (Directory.Exists(target)) Directory.Delete(target, true);
+                Directory.Move(tmp, target);
+                break;
+            }
+            catch (Exception e)
+            {
+                if (!(e is IOException || e is UnauthorizedAccessException) || i >= 60) throw;
+                progress(1000, "finishing (waiting for other programs, e.g. a virus scanner) ...");
+                Thread.Sleep(1000);
+            }
+        }
         File.WriteAllText(Path.Combine(target, "READY"), DateTime.Now.ToString("s"));
     }
 
@@ -115,6 +140,18 @@ static class AllInOne
     // every Python process of that copy, cannot be opened for writing while it is loaded; and the folder cannot be
     // renamed while a program has its working folder inside it. Only a copy that passes both is deleted.
     static void RemoveOtherBuilds(string keep)
+    {
+        // never while another version is unpacking (it holds the gate): its half-made folder is not an old copy
+        using (var gate = new Mutex(false, "Local\\SolverStudio.AllInOne.unpack"))
+        {
+            bool mine;
+            try { mine = gate.WaitOne(0); } catch (AbandonedMutexException) { mine = true; }
+            if (!mine) return;
+            try { RemoveOtherBuildsNow(keep); } finally { gate.ReleaseMutex(); }
+        }
+    }
+
+    static void RemoveOtherBuildsNow(string keep)
     {
         string[] dirs;
         try { dirs = Directory.GetDirectories(Root()); } catch { return; }
@@ -219,7 +256,8 @@ static class AllInOne
         string app = Path.Combine(target, "app");
         if (!File.Exists(py) || !Directory.Exists(Path.Combine(app, "solverstudio")))
         {
-            MessageBox.Show("The unpacked program is damaged:\n" + target + "\n\nDelete that folder and start again.",
+            try { File.Delete(Path.Combine(target, "READY")); } catch { }
+            MessageBox.Show("The unpacked program was damaged:\n" + target + "\n\nStart SolverStudio again: it is unpacked anew.",
                 "SolverStudio", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 5;
         }
@@ -246,8 +284,18 @@ static class AllInOne
         if (p.WaitForExit(20000) && p.ExitCode != 0)
         {
             string log = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SolverStudio");
-            MessageBox.Show("SolverStudio ended right after starting (exit code " + p.ExitCode + ").\n\nLogs: " + log +
-                "\\errors.log and crash.log", "SolverStudio", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            string why = "";
+            try
+            {
+                var lines = File.ReadAllLines(Path.Combine(log, "start.log"));      // written by solverstudio/__main__.py
+                for (int i = Math.Max(0, lines.Length - 6); i < lines.Length; i++) why += lines[i] + "\n";
+            }
+            catch { }
+            if (MessageBox.Show("SolverStudio ended right after starting (exit code " + p.ExitCode + ").\n\n" + why +
+                    "\nLogs: " + log + "\\start.log and errors.log\n\nA file of the program may be damaged or removed by a virus " +
+                    "scanner. Unpack the program again at the next start? (Your studies are not touched.)",
+                    "SolverStudio", MessageBoxButtons.YesNo, MessageBoxIcon.Error) == DialogResult.Yes)
+                try { File.Delete(Path.Combine(target, "READY")); } catch { }
             return 7;
         }
         return 0;

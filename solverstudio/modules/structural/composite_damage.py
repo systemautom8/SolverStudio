@@ -340,6 +340,8 @@ def run(name, study, mesh, workdir, log=None):
     cd = {k: np.asarray(z[k]) for k in ("curve", "x_fpf", "peak", "P1", "U1", "events", "converged", "fpf_mode")}
     cd["fpf_ply"] = int(tp[int(z["fpf_elem"])])
     cd["control"] = job["control"]["kind"]
+    cd["x_max"] = float(job.get("x_max", 0) or 0)
+    cd["reached"] = bool(z["reached"]) if "reached" in z else True
     cd["coupon_ctrl"] = job["control"].get("ctrl")
     cd["method"] = job["method"]
     for tag, d in (("peak", dpk), ("end", dend)):
@@ -376,7 +378,12 @@ def numbers(r) -> dict:
     cv = np.asarray(cd["curve"], float)
     x_fpf = float(cd["x_fpf"])
     pk = np.asarray(cd["peak"], float)
-    return {"x_fpf": x_fpf, "P_fpf": x_fpf * float(cd["P1"]), "U_fpf": x_fpf * float(cd["U1"]),
+    # the largest load is the END of the load the user gave: the laminate did not fail (found 2026-12-21: that end
+    # point was reported as the ultimate load, and both solvers agree on it)
+    xm = abs(float(cd.get("x_max", 0) or 0))
+    reached = bool(cd.get("reached", True)) and not (xm > 0 and abs(float(pk[0])) >= xm * (1 - 1e-9))
+    return {"reached": reached, "fpf_reached": not (xm > 0 and abs(x_fpf) > xm * (1 + 1e-9)),
+            "x_fpf": x_fpf, "P_fpf": x_fpf * float(cd["P1"]), "U_fpf": x_fpf * float(cd["U1"]),
             "x_ult": float(pk[0]), "P_ult": float(pk[1]), "U_ult": float(pk[2]), "n": len(cv)}
 
 
@@ -401,6 +408,8 @@ def key_outputs(study, r) -> dict:
         out["first-ply failure: load factor"] = v["x_fpf"]
         out["ultimate (last-ply) failure: load factor"] = v["P_ult"]
         out["displacement at the ultimate load (mm)"] = v["U_ult"]
+    if not v["reached"]:
+        out = {k: x for k, x in out.items() if "ultimate" not in k}
     return out
 
 

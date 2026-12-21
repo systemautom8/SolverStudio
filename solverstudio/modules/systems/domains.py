@@ -1418,6 +1418,9 @@ def outputs(key, p):
 _LIMIT_REFERENCE = {"antenna", "radiation", "combustion"}
 
 
+from ...core.agree import clean, spread as _spread  # noqa: E402
+
+
 def run(key, p, skip=()):
     """Run the domain's solvers (all but those named in skip: function names) and compare them."""
     dom = DOMAINS[key]
@@ -1448,12 +1451,15 @@ def run(key, p, skip=()):
     vs_exact = []                           # one solver + an exact answer: how far it is from it (/ tolerance)
     unchecked = 0                           # scored outputs of a lone solver that have no exact answer
     for k, (lab, unit, tol) in outputs(key, p).items():
-        vals = [r.get(k) for r in res]
+        vals = clean([r.get(k) for r in res])
         ex = exact.get(k) if exact else None
         if all(x is None for x in vals) and ex is None:
             continue                        # an output of another case of this domain (e.g. a Yagi's gain)
-        v = [r.get(k) for r in res if "_advisory" not in r and r.get(k) is not None]
-        sp = (max(v) - min(v)) / (max(abs(x) for x in v) or 1) if len(v) >= 2 else None
+        v = [x for r, x in zip(res, vals) if "_advisory" not in r and x is not None]
+        # a temperature in degC is judged on its rise over the surroundings, not on the Celsius number (2026-12-21: 3 %
+        # of 105 degC in air of 85 degC allowed 16 % of the rise)
+        off = float(dom["zero_of"](p, unit)) if "zero_of" in dom else 0.0
+        sp = _spread(v, max(abs(x - off) for x in v) or 1) if len(v) >= 2 else None
         sds = [r["_sd"][k] for r in res if "_sd" in r and k in r["_sd"]]
         if tol and len(sds) >= 2 and v:      # Monte Carlo: never tighter than 3 combined standard deviations
             tol = max(tol, 3.0 * math.sqrt(sum(x * x for x in sds)) / (max(abs(x) for x in v) or 1))
@@ -1461,13 +1467,13 @@ def run(key, p, skip=()):
             worst = max(worst, sp / tol)
         if len(v) == 1 and tol:
             if ex is not None:
-                vs_exact.append(abs(v[0] - ex) / (max(abs(v[0]), abs(ex)) or 1) / tol)
+                vs_exact.append(_spread([v[0], ex], max(abs(v[0] - off), abs(ex - off)) or 1) / tol)
             else:
                 unchecked += 1
         elif len(v) >= 2 and tol and ex is not None and key not in _LIMIT_REFERENCE:
             # with an exact answer every solver is held to it too: two solvers that share a weak form can agree
             # with each other and both be wrong (found 2026-12-13: that was only looked at with one solver)
-            vs_exact.append(max(abs(x - ex) / (max(abs(x), abs(ex)) or 1) for x in v) / tol)
+            vs_exact.append(max(_spread([x, ex], max(abs(x - off), abs(ex - off)) or 1) for x in v) / tol)
         rows.append((f"{lab} [{unit}]" if unit else lab, vals, sp, tol, ex))
     if dom.get("compare") is not None:
         # a domain's own comparison of whole curves (battery: the voltage curves), as rows with an absolute

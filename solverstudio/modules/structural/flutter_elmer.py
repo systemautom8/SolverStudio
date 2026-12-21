@@ -394,7 +394,7 @@ def run(p, mesh_path, workdir, log=None, frames=60, f_guess=None, relax=None, fl
     env["PATH"] = os.path.dirname(exe) + os.pathsep + env.get("PATH", "")
     import time as _time
     t0 = _time.time()
-    state = {"steps": 0, "ss": 0, "ss_step": 0, "max_ss": 0, "last": _time.time()}
+    state = {"steps": 0, "ss": 0, "ss_step": 0, "max_ss": 0, "at_limit": 0, "last": _time.time()}
     n_total = opts.get("n_steps", 1)
     mv_guard = mode == "fsi" and not steady and opts.get("mv_fix", True)
     node_A = int(m["A"]) + 1
@@ -422,6 +422,7 @@ def run(p, mesh_path, workdir, log=None, frames=60, f_guess=None, relax=None, fl
             if state["steps"]:
                 state["max_ss"] = max(state["max_ss"], state["ss_step"])
             state["steps"] = k
+            state["at_limit"] += int(state["ss_step"] >= int(opts["ss_max"]))
             state["ss_step"] = 0
             if mv_guard and "mv_ratio" not in state and k > 30:
                 mv_check()
@@ -493,6 +494,7 @@ def run(p, mesh_path, workdir, log=None, frames=60, f_guess=None, relax=None, fl
     fr = dict(t=fr["t"], u=u_full, vmag=v_full)
     info = dict(cells=int(len(m["tri"])), nodes=int(len(m["X"])), steps=int(len(t)), wall_s=wall,
                 coupled_iterations=int(state["ss"]), max_coupled_per_step=int(max(state["max_ss"], state["ss_step"])),
+                steps_at_limit=int(state["at_limit"] + (state["ss_step"] >= int(opts["ss_max"]))),
                 relax=opts["relax"], flow_nl=opts["flow_nl"], bossak=opts["bossak"])
     if "mv_ratio" in state:
         info["mesh_velocity_ratio"] = round(state["mv_ratio"], 5)
