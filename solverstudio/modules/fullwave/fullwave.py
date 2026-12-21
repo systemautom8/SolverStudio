@@ -655,6 +655,8 @@ def evaluate(prob, mesh, sol):
             im = im * np.sqrt(eg["k_ref"] / k.real)
         with np.errstate(divide="ignore"):
             q = np.where(im > 1e-14 * k.real, k.real / (2 * np.maximum(im, 1e-300)), np.inf)
+        if not diel and not prob.get("metal_walls") and not any(g["kind"] in ("metal", "abc") for g in prob["robin"]):
+            q = np.full(len(k), np.inf)       # nothing in it loses energy: one solver's round-off is not a finite Q
         out["eig_E"] = np.asarray(sol["eig_E"])
         out["eig_fields"] = bool(sol.get("eig_fields", True))
         # H of every mode from its nodal E (quadratic), the same code for both solvers: Hn = curl E / (i k0)

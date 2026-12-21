@@ -150,6 +150,27 @@ def c3():
            extra=[(1, 9.698e9), (2, 9.698e9)], circle=48)
 
 
+def c4():
+    """Quarter-wave coaxial cavity: a closed can (radius 8, 60 mm long) with a 50 mm stub (radius 2.5) on its bottom. Its
+    lowest mode is the stub's quarter wave, far BELOW the can's own modes (the solvers' first guess is 14 GHz; until
+    2026-12-21 both dropped this mode and called the next one the first). Bounds of the exact frequency: c / 4 L with the
+    stub's own length (no field at the open end) and with the length extended by the whole gap to the wall."""
+    os.makedirs(os.path.join(OUT, "C4"), exist_ok=True)
+    step = os.path.join(OUT, "C4", "stub.step")
+    import subprocess
+    subprocess.run([sys.executable, "-c", "import gmsh, sys; gmsh.initialize(); gmsh.option.setNumber('General.Terminal', 0); "
+                    "o = gmsh.model.occ; a = o.addCylinder(0,0,0, 0,0,60, 8); b = o.addCylinder(0,0,0, 0,0,50, 2.5); "
+                    "o.cut([(3, a)], [(3, b)]); o.synchronize(); gmsh.write(sys.argv[1]); gmsh.finalize()", step], check=True)
+    hi, lo = C / (4 * 0.050), C / (4 * 0.0555)
+    res, v, _m, _t = solve("C4 stub", {"kind": "file", "path": step, "dims": {}}, lambda t: {
+        "mode": "interior", "eigen": True, "n_modes": 2, "epw": 6, "circle": 24})
+    for r in res:
+        f = np.sort(np.asarray(r.fw["eig_f"], float))
+        report(f"C4 {r.solver.split(' ')[0]}", lo <= f[0] <= hi, f"lowest mode {f[0] / 1e9:.4f} GHz (quarter wave: {lo / 1e9:.3f} "
+               f"to {hi / 1e9:.3f}), next {f[1] / 1e9:.4f} GHz (three-quarter wave: about {3 * hi / 1e9:.2f})")
+    report("C4 verdict", v[0] == "verified", v[0])
+
+
 # ----------------------------------------------------------------------------------------------------- waveguides
 def te10(f, a, er=1.0):
     k = 2 * np.pi * f / C * 1e-3
@@ -298,7 +319,7 @@ def a1():
            f"little only without losses: {bad}")
 
 
-CASES = {"M0": m0, "F0": f0, "C1": c1, "C2": c2, "C3": c3, "W1": w1, "W2": w2, "W3": w3, "S1": s1, "S2": s2, "A1": a1}
+CASES = {"M0": m0, "F0": f0, "C1": c1, "C2": c2, "C3": c3, "C4": c4, "W1": w1, "W2": w2, "W3": w3, "S1": s1, "S2": s2, "A1": a1}
 
 
 def main():
