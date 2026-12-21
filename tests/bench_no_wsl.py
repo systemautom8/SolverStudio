@@ -53,6 +53,9 @@ def struct(key, st, m, value, exact, tol, need=("CalculiX", "FEniCSx"), what="")
     res, vals = [], {}
     for n in names:
         r = solvers.run(n, st, m, os.path.join(OUT, f"{key}_{n}"))
+        if st.type == "fatigue":      # the program's own stress for every solver, as its run does before the verdict
+            from solverstudio.modules.structural import stress       # (Elmer alone returns one of its own)
+            r.vm = stress.study_stress(st, m, r.disp)[0]
         res.append(r)
         vals[n] = float(value(r))
     status = solvers.verdict(st, res)[0] if len(res) >= 2 else "single"

@@ -377,6 +377,39 @@ BAD = re.compile(r"\bFAIL\b|NOT VERIFIED|Traceback|SOME FAIL|RUN FAILED|TIMEOUT"
 KEEP = re.compile(r"PASS|FAIL|VERIFIED|verdict|agree|exact|theory|Cd |dp/dz|status|OK\b|summary|ERROR|Error")
 
 
+def kill_tree(pid):
+    """Stop a case and every process it started. Killing the case alone leaves its solvers running, and they hold its
+    output pipe open: the pass then waits for them however long they take (2026-12-17: an 8 h limit, 50 h waited)."""
+    import psutil
+    try:
+        top = psutil.Process(pid)
+        procs = top.children(recursive=True) + [top]
+    except psutil.NoSuchProcess:
+        return
+    for p in procs:
+        try:
+            p.kill()
+        except psutil.Error:
+            pass
+    psutil.wait_procs(procs, timeout=30)
+
+
+def run_case(cmd, cwd, env, tmo):
+    """(exit code, output) of one case; at the time limit its whole process tree is stopped and TIMEOUT is added."""
+    p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+                         errors="replace")
+    try:
+        so, se = p.communicate(timeout=tmo)
+        return p.returncode, so + "\n" + se
+    except subprocess.TimeoutExpired:
+        kill_tree(p.pid)
+        try:
+            so, se = p.communicate(timeout=60)
+        except subprocess.TimeoutExpired:        # a process that left the tree still holds the pipe
+            so, se = "", "(output lost: a process outside the case's tree still holds it)"
+        return -9, so + "\n" + se + "\nTIMEOUT"
+
+
 def main():
     flt = [a.lower() for a in sys.argv[1:]]
     out_dir = os.path.join(HERE, "_out")
@@ -400,13 +433,7 @@ def main():
         path = script if os.path.isabs(script) else os.path.join(ROOT, script)
         t0 = time.time()
         print(f"[{i:2d}/{len(CASES)}] {name} ...", flush=True)
-        try:
-            p = subprocess.run([PY, path] + args, cwd=cwd, capture_output=True, text=True, timeout=tmo, env=env,
-                               errors="replace")
-            rc, txt = p.returncode, p.stdout + "\n" + p.stderr
-        except subprocess.TimeoutExpired as e:
-            so = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
-            rc, txt = -9, so + "\nTIMEOUT"
+        rc, txt = run_case([PY, path] + args, cwd, env, tmo)
         dt = time.time() - t0
         lines = [l for l in txt.splitlines() if "Deregister" not in l]
         bad = [l for l in lines if BAD.search(l) and "known open item" not in l]
