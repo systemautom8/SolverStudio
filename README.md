@@ -74,7 +74,7 @@ Every result is cross-checked by independent solvers: the banner says VERIFIED o
 | Manufacturing | Casting, welding (moving heat source, residual stress), additive (layer by layer), sheet bending springback | scikit-fem, FEniCSx, CalculiX | Done | C5: casting vs a measured time -29 % (sand heat capacity not published) |
 | Electronics | Board cooling: PCB layers, components, heat sinks; conduction or the surrounding air solved (conjugate) | scikit-fem, CalculiX, Elmer; OpenFOAM + Elmer (air) | Done | C8; conjugate: E7 VERIFIED (de Vahl Davis Ra 1e3-1e6, both within 0.6 %), E8 PASS on the finer grid (OpenFOAM vs Elmer within 2.3 %); default grid 6 cells through the board (2 left a small package 6 % cool) |
 | Flow (FlowStudio) | Incompressible laminar / turbulent, non-Newtonian, heat | OpenFOAM v2412, SU2 | Done | B3 closed 2026-12-14: the pipe example is VERIFIED at its default mesh (0.24 % apart) |
-| Flow | Compressible gas | OpenFOAM, SU2 | Partial | inviscid gas verified; viscous wall friction: SU2 passes the laminar plate, OpenFOAM does not (B2); turbulent gas switched off (B1) |
+| Flow | Compressible gas | OpenFOAM, SU2 | Partial | inviscid gas verified; viscous wall friction: both pass the laminar plate on a wall-resolved grid (2026-12-16), but disagree on the meshes of ordinary studies (B2); turbulent gas switched off (B1) |
 | Impact (ImpactStudio) | Drop test, impact, Johnson-Cook, erosion, brittle | OpenRadioss + own explicit check | Done | B5 merged: the check solver covers fixtures, loads, contact, erosion |
 | Granular | DEM | LAMMPS, Kratos DEM (Windows); LIGGGHTS, Yade (WSL) | Done | |
 | Free surface | SPH | SPlisHSPlasH, own SPH | Done | |
