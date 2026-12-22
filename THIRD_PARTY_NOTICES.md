@@ -1,5 +1,8 @@
 # Third-party software in SolverStudio-AllInOne.exe
 
+SolverStudio itself is licensed under the GNU General Public License, version 3 or (at your option) any later
+version (GPL-3.0-or-later): see `LICENSE`.
+
 SolverStudio's all-in-one program bundles the components below. Each keeps its own licence; the texts ship
 inside the program (unpacked to `%LOCALAPPDATA%\SolverStudio\pkg\<id>\`) and in this repository
 (`packaging/licenses/`). Source code of each component is at the address given.

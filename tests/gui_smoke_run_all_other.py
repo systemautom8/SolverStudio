@@ -124,7 +124,7 @@ def main():
     t0 = time.time()
     w.run_all(show_summary=True)
     check("queue started", w._queue is not None)
-    pump(lambda: w._queue is None, 3000)
+    pump(lambda: w._queue is None, 7000)        # (two flow examples with SU2: 46 min on an idle PC, over 50 when busy)
     run_dem.run = real_dem
     print(f"queue took {time.time() - t0:.0f} s")
     for r in w.queue_rows:

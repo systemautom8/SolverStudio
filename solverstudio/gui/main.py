@@ -313,9 +313,14 @@ class MainWindow(QMainWindow):
         h.addAction(QAction("Install the solver pack (Linux solvers)...", self,
                             triggered=lambda: self.solver_pack(ask=True)))
         h.addAction(QAction("About", self, triggered=lambda: QMessageBox.about(
-            self, APP, f"<h3>SolverStudio {__version__}</h3>One SOLIDWORKS-Simulation-style interface over "
-                       "open-source solvers. Every study type is checked against published benchmarks, and "
-                       "results are cross-checked by independent solvers where more than one is installed.")))
+            self, APP, f"<h3>SolverStudio {__version__}</h3>One interface over open-source solvers. Every study type "
+                       "is checked against published benchmarks, and results are cross-checked by independent "
+                       "solvers where more than one is installed.<p>Free software under the GNU General Public "
+                       "License, version 3 or (at your option) any later version (GPL-3.0-or-later). It comes with "
+                       "NO WARRANTY. The licence text is in LICENSE next to the program and at "
+                       "https://www.gnu.org/licenses/gpl-3.0.html; the source code is at "
+                       "https://github.com/systemautom8/SolverStudio. Third-party components keep their own "
+                       "licences (THIRD_PARTY_NOTICES.md).")))
         self._welcome()
         self.statusBar().showMessage("Ready - File > New Study")
         import threading

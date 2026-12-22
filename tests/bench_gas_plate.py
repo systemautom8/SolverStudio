@@ -50,6 +50,10 @@ STATIONS = (0.5, 0.6, 0.7, 0.8, 0.9)
 # OpenFOAM's wall pressure +5 %, on the coarse grid +-20 %, friction +40..+180 %; SU2's characteristic outlet
 # absorbs it). The reflection returns at x ~ 2 H / tan(beta) - past the plate's end for H = 8 mm (laminar); the
 # turbulent plate is 50 mm long: H = 25 mm. The first wall spacing and the cell count are unchanged.
+# OpenFOAM's turbulent plate starts from the settled solution of the coarse grid (half the cells each way), mapped onto
+# the full one (coarse_first: its iterations) - ordinary grid sequencing. A cold start on the full grid at Courant 0.3 was
+# still 137-261 % high after 60000 iterations (2026-12-15); from the coarse solution at 0.1 it settles about 4 % below van
+# Driest II, next to SU2 (2026-12-21). The checks below are the same for either start.
 # OpenFOAM iterations: 40000 / 60000 until 2026-12-15, at local Courant number 0.3; these wall-resolved grids now
 # run at 0.1 (gas.MAX_CO_WALL_RESOLVED), so about three times as many are needed to settle.
 CASES = {
@@ -57,7 +61,7 @@ CASES = {
     "laminar": dict(L=20.0, H=8.0, W=0.1, x_up=2.0, n_up=16, nx=160, ny=80, dx_le=0.01, y1=0.002, re_l=1e5,
                     turbulence="laminar", of_iters=160000, su2_iters=20000, tol=5.0),
     "turbulent": dict(L=50.0, H=25.0, W=0.1, x_up=2.0, n_up=16, nx=200, ny=110, dx_le=0.005, y1=1e-4, re_l=1e7,
-                      turbulence="kOmegaSST", of_iters=180000, su2_iters=30000, tol=10.0),
+                      turbulence="kOmegaSST", of_iters=40000, coarse_first=100000, su2_iters=30000, tol=10.0),
 }
 
 
@@ -118,10 +122,41 @@ def run_of(kind, c, work, st, tess, names, g, log=print):
     run = json.load(open(gr))
     run["min_iter"] = int(c["of_iters"])      # no early stop: all iterations, settling judged afterwards
     json.dump(run, open(gr, "w"))
+    if c.get("coarse_first") and not work.endswith("_coarse"):
+        start_from_coarse(kind, c, work, log)
     log(f"OpenFOAM case: {run['app']}, {info['cells']:,} cells, patches {info['patches']}", flush=True)
     t = time.time()
     ok, msg, job = plate2d.run_foam(st, work, log=lambda s: log(s, flush=True))
     return ok, msg, time.time() - t, pl, surf
+
+
+def start_from_coarse(kind, c, work, log=print):
+    """Solve the coarse grid and map its last fields onto the full grid's start fields (OpenFOAM's mapFields)."""
+    import shutil
+    from flowstudio import foam
+    keep = dict(CASES[kind])
+    try:
+        CASES[kind] = dict(keep, of_iters=2 * c["coarse_first"], coarse_first=0)       # (setup halves the iterations)
+        c2, w2, st2, tess2, names2, g2, _fs = setup(kind, True)
+    finally:
+        CASES[kind] = keep
+    log(f"coarse start: {g2.describe()}, {c2['of_iters']} iterations", flush=True)
+    ok, msg, t, _pl, _surf = run_of(kind, c2, w2, st2, tess2, names2, g2, log)
+    if not ok:
+        raise RuntimeError(f"the coarse start did not finish: {msg}")
+    log(f"coarse start: {t:.0f} s", flush=True)
+    inst = foam.native_install()
+    tmp = os.path.join(work, "map")
+    shutil.rmtree(tmp, ignore_errors=True)
+    shutil.copytree(os.path.join(work, "case", "esi_case"), tmp)
+    foam.Job._native_scoped_names(tmp)
+    rc, out = foam.native_run(inst, ["mapFields", os.path.join(w2, "native", "esi"), "-consistent", "-sourceTime",
+                                     "latestTime"], tmp)
+    if rc:
+        raise RuntimeError("mapFields failed: " + out[-400:])
+    shutil.rmtree(os.path.join(work, "case", "esi_case", "0"))
+    shutil.copytree(os.path.join(tmp, "0"), os.path.join(work, "case", "esi_case", "0"))
+    shutil.rmtree(tmp, ignore_errors=True)
 
 
 def of_profiles(work, g, fs):

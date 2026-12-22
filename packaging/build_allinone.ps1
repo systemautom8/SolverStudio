@@ -39,6 +39,7 @@ Copy-Tree "$repo\.venv\Lib\site-packages" "$stage\python\Lib\site-packages" @("_
 New-Item -ItemType Directory -Force "$stage\app" | Out-Null
 foreach ($p in "solverstudio", "flowstudio", "impactstudio") { Copy-Tree "$repo\$p" "$stage\app\$p" @("__pycache__") @("*.pyc") }
 Copy-Item "$repo\README.md" "$stage\app\README.md"
+Copy-Item "$repo\LICENSE" "$stage\app\LICENSE"                 # SolverStudio: GPL-3.0-or-later
 # third-party licences: the notices (from each package's own metadata, packaging\third_party_notices.py) and the
 # licence texts of the solvers (SU2 LGPL-2.1, OpenCourant AGPL-3.0 + its COPYRIGHT; Elmer keeps its own license_texts)
 & "$repo\.venv\Scripts\python.exe" "$repo\packaging\third_party_notices.py" "$stage\app\THIRD_PARTY_NOTICES.md"
