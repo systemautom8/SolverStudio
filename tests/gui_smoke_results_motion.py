@@ -89,6 +89,7 @@ def main():
     ref = shot()
     t = time.time()
     rp.play_btn.setChecked(True)
+    playing_shows_pause = rp.play_btn.text().strip() == "Pause" and rp.play_btn.toolTip() == "Pause"
     app.processEvents()
     t_start = (time.time() - t) * 1000
     pics = []
@@ -122,12 +123,15 @@ def main():
             app.processEvents()
             rp._play_timer.stop()
             exact.append(float(np.abs(p_img - r_img).mean()))
-    check("M2 Play Animation in the window", t_start < 500 and fps > 10 and min(moving) > 0.1 and fac is not None
+    check("M2 Play Animation in the window (the button shows Pause while it plays)", playing_shows_pause and t_start < 500 and fps > 10 and min(moving) > 0.1 and fac is not None
           and exact and max(exact) == 0.0,
           f"start {t_start:.0f} ms, {fps:.1f} frames/s, frames change {[round(x, 2) for x in moving]}, "
           f"frames at full / half load vs a full redraw {exact}")
     # M3
     rp.play_btn.setChecked(False)
+    app.processEvents()
+    paused_ok = rp.play_btn.text().strip() == "Play" and rp.play_btn.toolTip() == "Play"
+    rp.stop_btn.click()
     app.processEvents()
     back = shot()
     ws.viewer.set_section(on=True, axis=2, frac=0.5)
@@ -137,7 +141,7 @@ def main():
     cut, back_c = cut[-hh:], back[-hh:]
     ws.viewer.set_section(on=False)
     app.processEvents()
-    check("M3 Stop returns to the plot; the section cuts it", rp.play_btn.text().strip() == "Play Animation" and
+    check("M3 Pause shows Play again, Stop returns to the plot; the section cuts it", paused_ok and
           float(np.abs(back - ref).mean()) == 0.0 and float(np.abs(cut - back_c).mean()) > 0.5,
           f"after stop {float(np.abs(back - ref).mean()):.3f}, section changes the view {float(np.abs(cut - back_c).mean()):.2f}")
     w.grab().save(os.path.join(OUT, "panel.png"))

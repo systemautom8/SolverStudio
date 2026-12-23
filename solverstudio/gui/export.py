@@ -57,16 +57,8 @@ def export_video(panel, path, frames=48, fps=16, progress=None):
         if timed:
             panel.time.setValue(t_was)
         panel.redraw()
-    if path.lower().endswith(".gif"):
-        imageio.mimsave(path, imgs, duration=1.0 / fps, loop=0)
-    else:
-        if not path.lower().endswith(".mp4"):
-            path += ".mp4"
-        with imageio.get_writer(path, fps=fps, codec="libx264", quality=8, macro_block_size=2,
-                                pixelformat="yuv420p") as wr:
-            for im in imgs:
-                wr.append_data(im)
-    return path
+    from impactstudio.gui.media import write
+    return write(imgs, path, fps)
 
 
 def _fmt(v):

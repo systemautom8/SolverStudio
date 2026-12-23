@@ -487,6 +487,9 @@ def _child_json(module, payload, what):
     line = next((ln for ln in r.stdout.splitlines()[::-1] if ln.startswith("{")), None)
     if r.returncode != 0 or line is None:
         tail = (r.stderr or r.stdout).strip().splitlines()[-3:]
+        if not tail:                     # (found 2026-12-22: an empty reason when the process was ended from outside)
+            tail = [f"the solver process ended without a message (exit code {r.returncode}): it was stopped from "
+                    f"outside or ran out of memory - close other programs and run again"]
         raise RuntimeError(f"{what} failed: " + " | ".join(tail))
     return json.loads(line)
 

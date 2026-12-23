@@ -1,0 +1,109 @@
+"""Shared playback and video export of every results window (2026-12-21: the Play button showed Play while playing,
+and only the structural window could save a video).
+
+    play_button(btn)                          a checkable button that shows Play / Pause for its state
+    record(viewer, n, show, path, ...)        frames 0..n-1 of a 3-D view (show(k) draws frame k) -> .mp4 / .gif
+    export_video_dialog(parent, viewer, ...)  the same with a file dialog, a progress bar and a message
+"""
+import os
+
+import numpy as np
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QAbstractButton, QStyle
+
+FPS = 16
+
+
+def _icon(w, playing):
+    return w.style().standardIcon(QStyle.SP_MediaPause if playing else QStyle.SP_MediaPlay)
+
+
+def show_state(btn: QAbstractButton, playing: bool, text=True):
+    """Play icon and words while stopped, Pause while it plays."""
+    btn.setIcon(_icon(btn, playing))
+    btn.setToolTip("Pause" if playing else "Play")
+    if text and btn.text().strip():
+        btn.setText("  Pause" if playing else "  Play")
+
+
+def play_button(btn: QAbstractButton, text=True):
+    """Make a checkable button follow its state: Play when unchecked, Pause when checked (whoever changes it)."""
+    btn.setCheckable(True)
+    show_state(btn, btn.isChecked(), text)
+    btn.toggled.connect(lambda on: show_state(btn, on, text))
+    return btn
+
+
+def write(imgs, path, fps=FPS):
+    """Frames (H x W x 3 uint8) -> an H.264 .mp4 (or a .gif when the path says so). Returns the path written."""
+    import imageio
+    if not imgs:
+        raise ValueError("there is nothing to record")
+    if path.lower().endswith(".gif"):
+        imageio.mimsave(path, imgs, duration=1.0 / fps, loop=0)
+        return path
+    if not path.lower().endswith(".mp4"):
+        path += ".mp4"
+    part = path + ".part.mp4"
+    try:
+        with imageio.get_writer(part, fps=fps, codec="libx264", quality=8, macro_block_size=2,
+                                pixelformat="yuv420p") as wr:
+            for im in imgs:
+                wr.append_data(im)
+        os.replace(part, path)                      # a cancelled or failed export leaves no broken video behind
+    finally:
+        if os.path.exists(part):
+            os.remove(part)
+    return path
+
+
+def grab(viewer):
+    img = np.asarray(viewer.screenshot(return_img=True))
+    h, w = img.shape[0] // 2 * 2, img.shape[1] // 2 * 2               # H.264 needs even sizes
+    return img[:h, :w, :3].copy()
+
+
+def record(viewer, n, show, path, fps=FPS, progress=None, cancelled=None):
+    """show(k) draws frame k into the viewer; every frame is captured and written. Returns the path written."""
+    from PySide6.QtWidgets import QApplication
+    imgs = []
+    for k in range(n):
+        if cancelled is not None and cancelled():
+            return None
+        show(k)
+        QApplication.processEvents()
+        imgs.append(grab(viewer))
+        if progress:
+            progress(k + 1, n)
+    return write(imgs, path, fps)
+
+
+def export_video_dialog(parent, viewer, n, show, restore, default_path, path=None, quiet=False):
+    """Ask where to save, record with a progress bar (Cancel works), put the view back, say where it went."""
+    from PySide6.QtWidgets import QFileDialog, QMessageBox, QProgressDialog
+    if n < 2:
+        if not quiet:
+            QMessageBox.information(parent, "Export video", "This result has a single frame: there is nothing to "
+                                                            "animate. Save Image keeps it.")
+        return None
+    if path is None:
+        path, _ = QFileDialog.getSaveFileName(parent, "Export video", default_path,
+                                              "MP4 video (*.mp4);;Animated GIF (*.gif)")
+        if not path:
+            return None
+    dlg = QProgressDialog("Recording the animation...", "Cancel", 0, n, parent)
+    dlg.setWindowTitle("Export video")
+    dlg.setWindowModality(Qt.WindowModal)
+    dlg.setMinimumDuration(0)
+    try:
+        out = record(viewer, n, show, path, progress=lambda k, _n: dlg.setValue(k), cancelled=dlg.wasCanceled)
+    except Exception as e:  # noqa: BLE001
+        if not quiet:
+            QMessageBox.warning(parent, "Export video", f"The video could not be written:\n{e}")
+        return None
+    finally:
+        dlg.close()
+        restore()
+    if out and not quiet:
+        QMessageBox.information(parent, "Export video", f"Video saved:\n{out}")
+    return out

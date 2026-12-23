@@ -577,8 +577,8 @@ class DemResultsPanel(QWidget):
         f.addRow("Engine", self.engine)
         row = QHBoxLayout()
         self.play = QToolButton()
-        self.play.setIcon(self.style().standardIcon(QStyle.SP_MediaPlay))
-        self.play.setCheckable(True)
+        from impactstudio.gui.media import play_button
+        play_button(self.play)
         self.slider = QSlider(Qt.Horizontal)
         self.slider.setRange(0, len(ws.results[0].times) - 1)
         self.slider.setValue(self.slider.maximum())
@@ -593,6 +593,10 @@ class DemResultsPanel(QWidget):
         b = QPushButton(icon("graph"), "Particles remaining vs time")
         b.clicked.connect(self.graph)
         lay.addWidget(b)
+        bv = QPushButton(icon("run"), "Export Video...")
+        bv.setToolTip("Save the particles over time as an .mp4 video (or .gif)")
+        bv.clicked.connect(lambda: self.export_video())
+        lay.addWidget(bv)
         close = QPushButton(icon("ok"), "Close results")
         close.clicked.connect(ws.close_results)
         lay.addWidget(close)
@@ -604,6 +608,16 @@ class DemResultsPanel(QWidget):
         self.engine.currentIndexChanged.connect(self.redraw)
         self.slider.valueChanged.connect(self.redraw)
         self.redraw(reset=True)
+
+    def export_video(self, path=None):
+        from impactstudio.gui.media import export_video_dialog
+        self.play.setChecked(False)
+        was = self.slider.value()
+        base = os.path.join(getattr(self.ws, "workdir", None) or os.path.expanduser("~"),
+                            "".join(c if c.isalnum() or c in " -_" else "_" for c in self.ws.study.name) + ".mp4")
+        return export_video_dialog(self, self.ws.viewer, self.slider.maximum() + 1, self.slider.setValue,
+                                   lambda: self.slider.setValue(was), base, path=path,
+                                   quiet=getattr(self.ws, "_quiet", False) or path is not None)
 
     def _tick(self):
         if self.slider.value() >= self.slider.maximum():

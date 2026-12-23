@@ -11,7 +11,7 @@ import numpy as np
 from PySide6.QtCore import Qt, Signal, QObject, QSize, QTimer
 from PySide6.QtGui import QAction, QFont
 from PySide6.QtWidgets import QApplication  # noqa: E402,F811
-from PySide6.QtWidgets import (
+from PySide6.QtWidgets import (QStyle, 
     QMainWindow, QGridLayout, QToolBar, QToolButton, QMenu, QTreeWidget, QTreeWidgetItem, QSplitter, QStackedWidget,
     QMessageBox, QDialog, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QDialogButtonBox, QFormLayout,
     QLineEdit, QPushButton, QFileDialog, QGroupBox, QCheckBox, QWidget, QTableWidget, QTableWidgetItem,
@@ -3605,7 +3605,6 @@ class StructuralWorkspace(QMainWindow):
 
     def _changed(self):
         self.results, self.verdict = [], None
-        self.mesh = None                            # the tree shows the size to come, not the last run's mesh
         if self.run_status != "running":
             self.run_status = None
         self._tree()
@@ -4749,13 +4748,20 @@ class StructResultsPanel(QWidget):
         ws.viewer.sig.section_changed.connect(self._section_follow)
         self._anim = None                       # animation factor while a video is recorded (None = final state)
         # ---- the animation in the window (the same frames as Export Video), no file needed (user 2026-12-13)
-        self.play_btn = QPushButton(icon("run"), "  Play Animation")
+        self.play_btn = QPushButton(icon("run"), "  Play")
         self.play_btn.setCheckable(True)
         self.play_btn.setMinimumHeight(36)
-        self.play_btn.setToolTip("Play the result as an animation here in the window (the load ramping up, a mode "
-                                 "swinging, a result over time); press again to stop")
+        from impactstudio.gui.media import play_button
+        play_button(self.play_btn)
         self.play_btn.toggled.connect(self._play_toggled)
-        lay.addWidget(self.play_btn)
+        self.stop_btn = QPushButton(self.style().standardIcon(QStyle.SP_MediaStop), "")
+        self.stop_btn.setMinimumHeight(36)
+        self.stop_btn.setToolTip("Stop: back to the result as plotted")
+        self.stop_btn.clicked.connect(self._play_reset)
+        prow = QHBoxLayout()
+        prow.addWidget(self.play_btn, 1)
+        prow.addWidget(self.stop_btn)
+        lay.addLayout(prow)
         self._play_timer = QTimer(self)
         self._play_timer.setInterval(62)                 # 16 frames a second, as the exported video
         self._play_timer.timeout.connect(self._play_step)
@@ -5429,8 +5435,11 @@ class StructResultsPanel(QWidget):
             except Exception:  # noqa: BLE001 - no in-place frames: each frame is redrawn (as the video export)
                 frames = None
         self._frames = frames if frames is not None else ("redraw", fac, timed)
-        self._frame_i = 0
-        self.play_btn.setText("  Stop Animation")
+        # after a Pause, Play goes on from the frame it stopped at (the same plot and frames only)
+        key = (self.field.currentData(), self.solver.currentIndex(), len(fac), timed)
+        resume = getattr(self, "_paused", None)
+        self._frame_i = resume[1] if resume is not None and resume[0] == key else 0
+        self._play_key, self._paused = key, None
         self._play_timer.start()
 
     def _play_step(self):
@@ -5495,16 +5504,23 @@ class StructResultsPanel(QWidget):
                 self.time.blockSignals(False)
 
     def _play_stop(self):
+        """Pause: the picture stays at the frame shown; Play goes on from there (Stop goes back to the plot)."""
         self._play_timer.stop()
-        was = self._frames
+        if self._frames is not None:
+            self._paused = (getattr(self, "_play_key", None), self._frame_i)
         self._frames = None
         self._anim = None
+
+    def _play_reset(self):
+        """Stop: no animation, the result as plotted."""
+        self._paused = None
+        if self.play_btn.isChecked():
+            self.play_btn.setChecked(False)
+        self._paused = None
         try:
-            self.play_btn.setText("  Play Animation")
+            self.redraw()
         except RuntimeError:                       # the panel is being closed
-            return
-        if was is not None:
-            self.redraw()                          # back to the final state as plotted
+            pass
 
     # ------------------------------------------------------------------ result tools
     def _section_toggled(self, on):

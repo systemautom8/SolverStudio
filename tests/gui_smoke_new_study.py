@@ -25,6 +25,7 @@ def main():
     w.show()
     orig = gm.NewStudyDialog
     ok = True
+    tries = [0]
 
     def drive():
         """Answer whatever set-up dialog is open the way a user would."""
@@ -32,7 +33,10 @@ def main():
             if not (isinstance(d, QDialog) and d.isVisible()):
                 continue
             if hasattr(d, "_ok") and hasattr(d, "src"):          # SolverStudio set-up dialogs: Box geometry, OK
-                d.src.setCurrentIndex(max(d.src.findData("box"), 0))
+                k = d.src.findData("box")
+                if k < 0:            # no box source (3-D free surface: CAD file or examples): its first example
+                    k = next((i for i in range(d.src.count()) if d.src.itemData(i) != "file"), 0)
+                d.src.setCurrentIndex(k)
                 if hasattr(d, "dims"):
                     d.dims.setText("20, 20, 40")
                 d._ok()
@@ -45,12 +49,18 @@ def main():
                 d._ok()
             else:                                                # anything else: close it
                 d.reject()
+            tries[0] += 1
+            if tries[0] > 40:                                    # a dialog that OK does not close: give up on it
+                errs.append("BOX a set-up dialog stayed open after 40 answers: " + d.windowTitle())
+                tries[0] = 0
+                d.reject()
 
     for cat, key, title, ic, reason in gm.CATALOG:
         if reason is not None:
             print(f"{key:14s} disabled ({reason[:60]})")
             continue
         n0, e0 = w.tabs.count(), len(errs)
+        tries[0] = 0
         names0 = [w.tabs.tabText(i) for i in range(n0)]
 
         class D(orig):

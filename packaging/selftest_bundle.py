@@ -77,6 +77,24 @@ if pack:
                                            (native.manifest().get("components") or {}).items()))
 from solverstudio.modules.structural.run_elmer import find_elmer  # noqa: E402
 check("Elmer inside the package", (find_elmer() or "").lower().startswith(pkg.lower()), str(find_elmer()))
+from solverstudio.modules.sph3d import dsph  # noqa: E402
+from solverstudio.modules.sph3d.model import Sph3dStudy  # noqa: E402
+check("DualSPHysics inside the package", (dsph.home() or "").lower().startswith(pkg.lower()), str(dsph.home()))
+_t = 50.0
+_parts = [{"kind": "box", "p0": [-_t, -_t, -_t], "size": [300, 300, _t], "name": "Floor"},
+          {"kind": "box", "p0": [-_t, -_t, 0], "size": [_t, 300, 200], "name": "W0"},
+          {"kind": "box", "p0": [200, -_t, 0], "size": [_t, 300, 200], "name": "W1"},
+          {"kind": "box", "p0": [0, -_t, 0], "size": [200, _t, 200], "name": "W2"},
+          {"kind": "box", "p0": [0, 200, 0], "size": [200, _t, 200], "name": "W3"},
+          {"kind": "box", "p0": [0, 0, 0], "size": [200, 200, 80], "name": "Water"}]
+_tess = mesher.run_mesher({"kind": "parts", "path": "", "scale_to_mm": 1.0, "fragment": False,
+                           "dims": {"parts": _parts}}, "tess", 10.0, 0.3, os.path.join(scratch, "sph3d_tess"))
+_st = Sph3dStudy(name="selftest", dp=12.0, t_end=0.1, out_dt=0.05, gpu=False)
+for _b, _n in zip(_tess.bodies, _tess.body_names):
+    _st.bodies[str(_b)] = {"role": "fluid" if _n == "Water" else "wall"}
+_r = dsph.run(_st, _tess, os.path.join(scratch, "sph3d"))
+check("3-D free surface on DualSPHysics (processor build) from the package", len(_r["t"]) >= 2 and _r["n_fluid"] > 500,
+      f"{_r['n_fluid']} particles, {len(_r['t'])} frames, {_r['seconds']:.0f} s")
 res = [solvers.run(n, st, m, os.path.join(scratch, n)) for n in names]
 status, _n, rows, worst = solvers.verdict(st, res)
 tip = [float(np.abs(r.disp[:, 1]).max()) for r in res]

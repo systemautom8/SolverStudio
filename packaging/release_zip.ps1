@@ -24,7 +24,7 @@ if ($LASTEXITCODE -ne 0) { throw "third-party notices could not be written" }
 SolverStudio - all-in-one program for Windows 10 / 11 (64-bit)
 
 1. Double-click SolverStudio-AllInOne.exe. Nothing else to install: it carries its own Python, every
-   package and the Windows solvers (SU2, OpenRadioss / OpenCourant, Elmer, scikit-fem, Kratos, Gmsh and
+   package and the Windows solvers (SU2, OpenRadioss / OpenCourant, Elmer, DualSPHysics, scikit-fem, Kratos, Gmsh and
    SolverStudio's own solvers).
 2. Windows SmartScreen may say "Windows protected your PC" (the file is not code-signed):
    click More info -> Run anyway.

@@ -117,6 +117,18 @@ def main():
                 dlg.src.setCurrentIndex(max(dlg.src.findData("box"), 0))
                 dlg.dims.setText("10, 10, 40" if name == "NewStructDialog" else "30, 30, 60")
                 dlg._ok()
+            elif name == "NewSph3dDialog":
+                dlg.src.setCurrentIndex(max(dlg.src.findData("file"), 0))
+                for bad in ("", NONSENSE):                      # no file / a file that does not exist: refused
+                    dlg.path.setText(bad)
+                    n0 = len(msgs)
+                    dlg._ok()
+                    app.processEvents()
+                    if dlg.result() != QDialog.Accepted and len(msgs) == n0:
+                        raise AssertionError(f"{name}: file '{bad}' was neither accepted nor refused with a message")
+                dlg.path.setText("")
+                dlg.src.setCurrentIndex(max(dlg.src.findData("dambreak"), 0))
+                dlg._ok()
             elif name == "NewIllumDialog":
                 dlg.src.setCurrentIndex(max(dlg.src.findData("file"), 0))
                 dlg.path.setText(NONSENSE)
@@ -700,6 +712,12 @@ def main():
             struct_ready(win, key)
         elif kind in ("param", "sph"):
             param_ready(win, key)
+        elif type(win).__name__ == "Sph3dWorkspace":          # (Run All's kind of it is "dem" too)
+            from solverstudio.gui import sph3d_ws as s3
+            win.study.bodies = {}                               # the roles the example starts with (the abuse of the
+            s3.default_roles(win.study, win.tess)               # Bodies panel left others), a short time
+            win.study.dp, win.study.t_end, win.study.out_dt = 10.0, 0.1, 0.02
+            win._panel_done(True)
         elif kind == "dem":
             from solverstudio.modules.dem import model as dm
             old = win.study
@@ -768,6 +786,8 @@ def main():
             w._add_flow_window(win)
         elif key == "dem":
             w._new_dem()
+        elif key == "sph3d":
+            w._new_sph3d()
         elif key == "illumination":
             w._new_illum()
         else:

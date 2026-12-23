@@ -46,6 +46,8 @@ CATALOG = [
      "ultimate load)", "material", None),
     ("Particles", "dem", "Granular (DEM)", "body", None),
     ("Particles", "sph", "Free surface / dam break (SPH, 2-D)", "velocity", None),
+    ("Particles", "sph3d", "Free surface 3-D on CAD (SPH, graphics card): water, moving and floating bodies",
+     "velocity", None),
     ("Electromagnetics", "magnet", "Permanent magnets (NdFeB, SmCo, ferrite, AlNiCo): field and gauss", "magnet", None),
     ("Electromagnetics", "magnetics", "Magnetics: coil / solenoid, iron core", "settings", None),
     ("Electromagnetics", "electric", "Electric current / electrostatics", "settings", None),
@@ -377,6 +379,8 @@ class MainWindow(QMainWindow):
                 self._new_flow()
             elif k == "dem":
                 self._new_dem()
+            elif k == "sph3d":
+                self._new_sph3d()
             elif k == "illumination":
                 self._new_illum()
             elif k in ("rotor", "combustion", "battery", "multibody", "optimise", "antenna", "radiation", "magnetics",
@@ -599,6 +603,15 @@ class MainWindow(QMainWindow):
         ws.setWindowFlags(Qt.Widget)
         self._add(ws, d.study.name, "body")
 
+    def _new_sph3d(self):
+        from .sph3d_ws import NewSph3dDialog, Sph3dWorkspace
+        d = NewSph3dDialog(self)
+        if d.exec() != QDialog.Accepted or d.study is None:
+            return
+        ws = Sph3dWorkspace(d.study, d.geometry, self._unique_workdir(d.study.name))
+        ws.setWindowFlags(Qt.Widget)
+        self._add(ws, d.study.name, "velocity")
+
     def _new_illum(self):
         from .illum_ws import NewIllumDialog, IllumWorkspace
         d = NewIllumDialog(self)
@@ -648,7 +661,7 @@ class MainWindow(QMainWindow):
             return "param"
         if cls in ("StructuralWorkspace", "FullwaveWorkspace", "Mag3dWorkspace"):
             return "struct"
-        if cls == "DemWorkspace":
+        if cls in ("DemWorkspace", "Sph3dWorkspace"):     # (the same run / verdict shape)
             return "dem"
         if cls == "IllumWorkspace":
             return "illum"
@@ -689,6 +702,8 @@ class MainWindow(QMainWindow):
                                                "+ SolverStudio SPH; WSL: DualSPHysics + PySPH)"]
         if getattr(ws, "study", None) is None:
             return ["no study in this tab"]
+        if kind == "dem" and hasattr(ws, "issues"):         # the 3-D free-surface study says what is missing itself
+            return list(ws.issues())
         if kind == "dem":
             from .dem_ws import engines_available
             if ws.tess is None:

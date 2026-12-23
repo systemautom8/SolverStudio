@@ -79,6 +79,9 @@ def to_record(ws, title):
     if kind == "struct":
         return {"kind": "struct", "title": title, "workdir": ws.workdir, "study": dataclasses.asdict(ws.study),
                 "geometry": ws.geometry, "disabled": sorted(getattr(ws, "disabled", set()))}
+    if kind == "dem" and type(ws).__name__ == "Sph3dWorkspace":
+        return {"kind": "sph3d", "title": title, "workdir": ws.workdir, "study": ws.study.to_dict(),
+                "geometry": ws.geometry}
     if kind == "dem":
         return {"kind": "dem", "title": title, "workdir": ws.workdir, "study": ws.study.to_dict()}
     if kind == "illum":
@@ -140,6 +143,14 @@ def restore(window, rec):
         ws.disabled = set(rec.get("disabled", []))
         ws.setWindowFlags(Qt.Widget)
         window._add(ws, st.name, "load")
+        return ws
+    if kind == "sph3d":
+        from .sph3d_ws import Sph3dWorkspace
+        from ..modules.sph3d.model import Sph3dStudy
+        st = Sph3dStudy.from_dict(rec["study"])
+        ws = Sph3dWorkspace(st, rec["geometry"], wd or window._unique_workdir(st.name))
+        ws.setWindowFlags(Qt.Widget)
+        window._add(ws, st.name, "velocity")
         return ws
     if kind == "dem":
         from .dem_ws import DemWorkspace

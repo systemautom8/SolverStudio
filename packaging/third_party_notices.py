@@ -18,6 +18,15 @@ SOLVERS = [
      "third-party library licences in solvers/OpenCourant/licenses", "https://github.com/OpenCourant/OpenCourant"),
     ("Elmer FEM (CSC, Windows build without GUI / MPI)", "GNU GPL v2 / LGPL v2.1 (the build's own license_texts)",
      "solvers/Elmer/share/elmersolver/license_texts", "https://github.com/ElmerCSC/elmerfem"),
+    ("DualSPHysics v6.0 - unofficial build made by SolverStudio from the official source (commit 92c27e03c0fd), not "
+     "an official DualSPHysics release; GenCase, PartVTK and the other tools are the official prebuilt files, "
+     "unchanged", "GNU Lesser General Public License v2.1 or later",
+     "packaging/licenses/DualSPHysics_LGPL-2.1.txt (the repository's LICENSE); solvers/DualSPHysics/"
+     "README_SOLVERSTUDIO.txt says how it was built", "https://github.com/DualSPHysics/DualSPHysics"),
+    ("NVIDIA CUDA Runtime 12.8 (cudart_static, linked into DualSPHysics6.0_win64.exe)",
+     "NVIDIA CUDA Toolkit End User License Agreement: a distributable file (its Attachment A)",
+     "packaging/licenses/NVIDIA_CUDA_EULA.txt (from the conda-forge cuda-cudart-static 12.8.90 package)",
+     "https://docs.nvidia.com/cuda/eula/"),
 ]
 
 

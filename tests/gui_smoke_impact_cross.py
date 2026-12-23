@@ -71,6 +71,13 @@ def main():
         st.drop = model.DropSetup(use_velocity=True, impact_velocity=40.0, friction=0.2)
         st.run = model.RunSettings(end_time_ms=0.25, frames=25, self_contact=False)
         c = cross(st, mesh, os.path.join(OUT, "drop_radioss"), "gui_x1.png")
+        rp = w.results_panel
+        vid = rp.export_video(os.path.join(b5.OUT, "drop.mp4"))
+        rp.play.setChecked(True)
+        pause = rp.play.toolTip() == "Pause"
+        rp.play.setChecked(False)
+        check("X1v video of the drop over time; Play shows Pause while it plays", vid is not None and
+              os.path.getsize(vid) > 2000 and pause and rp.play.toolTip() == "Play", f"{vid}, pause {pause}")
         check("X1 I3 drop test: a verdict with the floor rows", c[0] in ("verified", "disagree", "unsupported")
               and w.results_panel.cross_lab.isVisible(), f"{c[0]} - {c[2]}")
     else:

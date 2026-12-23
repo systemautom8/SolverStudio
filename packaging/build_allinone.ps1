@@ -53,6 +53,11 @@ $elmer = Get-ChildItem "$env:USERPROFILE\ElmerFEM" -Directory -ErrorAction Silen
 if ($elmer) { Copy-Tree $elmer.FullName "$stage\solvers\Elmer" @("stripped_gfortran") @() }
 else { throw "Elmer not found under $env:USERPROFILE\ElmerFEM" }
 
+# DualSPHysics (unofficial build, packaging/build_dualsphysics.py): the 3-D free-surface study's GPU / CPU solver
+$dsph = Join-Path $env:LOCALAPPDATA "SolverStudio\build\dualsphysics_out\bin"
+if (-not (Test-Path (Join-Path $dsph "DualSPHysics6.0CPU_win64.exe"))) { throw "DualSPHysics not built: run packaging\build_dualsphysics.py" }
+Copy-Tree $dsph "$stage\solvers\DualSPHysics" @() @()
+
 # the ENDF/B-VIII.0 subset (public domain) for the radiation study: the solver pack's installer copies it from here
 $nuc = Join-Path $env:LOCALAPPDATA "SolverStudio\native\nucdata\endfb-viii.0-hdf5"
 if (-not (Test-Path (Join-Path $nuc "cross_sections.xml"))) { throw "ENDF subset not found: $nuc" }

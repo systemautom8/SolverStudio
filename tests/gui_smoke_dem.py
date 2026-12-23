@@ -59,6 +59,13 @@ def main():
         rp.slider.setValue(k)
         app.processEvents()
         w.grab().save(os.path.join(OUT, f"frame_{k:03d}.png"))
+    vid = rp.export_video(os.path.join(OUT, "dem.mp4"))
+    rp.play.setChecked(True)
+    pause = rp.play.toolTip() == "Pause"
+    rp.play.setChecked(False)
+    good = vid is not None and os.path.getsize(vid) > 2000 and pause and rp.play.toolTip() == "Play"
+    print(f"video {vid} ({os.path.getsize(vid) if vid else 0} bytes); Play shows Pause while it plays: {pause}  "
+          f"{'PASS' if good else 'FAIL'}")
     pair = run_dem.engines_text()
     tree = [ws.tree.topLevelItem(0).child(i).text(0) for i in range(ws.tree.topLevelItem(0).childCount())]
     named = (all(any(n.startswith(e) for n in names) for e in run_dem.engines()) and pair in rp.ban.text()

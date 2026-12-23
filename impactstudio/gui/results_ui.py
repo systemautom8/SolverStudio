@@ -82,8 +82,8 @@ class ResultsPanel(QWidget):
         self.first = QToolButton()
         self.first.setIcon(st.standardIcon(QStyle.SP_MediaSkipBackward))
         self.play = QToolButton()
-        self.play.setIcon(st.standardIcon(QStyle.SP_MediaPlay))
-        self.play.setCheckable(True)
+        from .media import play_button
+        play_button(self.play)
         self.last = QToolButton()
         self.last.setIcon(st.standardIcon(QStyle.SP_MediaSkipForward))
         self.time_lab = QLabel()
@@ -114,6 +114,10 @@ class ResultsPanel(QWidget):
         tools.addWidget(gb)
         tools.addWidget(rb)
         tools.addWidget(sv)
+        vb = QPushButton(icon("run"), "Video")
+        vb.setToolTip("Save the animation over time as an .mp4 video (or .gif)")
+        tools.addWidget(vb)
+        vb.clicked.connect(lambda: self.export_video())
         g3 = QPushButton(icon("body"), "3-D")
         g3.setToolTip("Save the 3-D view as shown as a glTF file (for other viewers, browsers and slides)")
         tools.addWidget(g3)
@@ -308,6 +312,18 @@ class ResultsPanel(QWidget):
         self.time_lab.setText(f"t = {self.frames.times[i]:.4g} ms   ({i + 1}/{len(self.frames)})"
                               + (f"   deform x{scale:.3g}" if scale != 1 else ""))
         self.main.statusBar().showMessage(f"{lab}: frame {i + 1}/{len(self.frames)}{mx} {unit}")
+
+    def export_video(self, path=None):
+        """Every saved frame of the plot shown -> .mp4 / .gif (path given = no dialog: tests)."""
+        import os
+        from .media import export_video_dialog
+        self.play.setChecked(False)
+        was = self.slider.value()
+        m = self.main
+        base = os.path.join(m.workdir() if getattr(m, "study", None) else os.path.expanduser("~"),
+                            f"{self.plot.currentText()}.mp4".replace("/", "_").replace(":", "_"))
+        return export_video_dialog(self, m.viewer, self.slider.maximum() + 1, self.slider.setValue,
+                                   lambda: self.slider.setValue(was), base, path=path, quiet=path is not None)
 
     def export_gltf(self, path=None):
         """The 3-D view as shown -> .gltf (`path` given = no dialog, tests)."""

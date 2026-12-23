@@ -367,8 +367,15 @@ def main():
               and 0.95 * 1500 < c.area <= 1500.5,
               f"cut face {c.area if c is not None else 0:.5g} mm2, outline encloses {oa if oa else 0:.5g} mm2")
         shot(w, "s5_flow_setup")
-        wait(lambda: w.res is not None, 120)
-        w.show_results()
+        wait(lambda: w.res is not None, 20)
+        if w.res is None:
+            # the stored results belong to another set-up (another test ran this example with its own settings, and
+            # results are shown only with the set-up they were computed for): run the example here
+            w.run_study()
+            wait(lambda: w.results_panel is not None, 1500)
+            pump(1.0)
+        if w.results_panel is None:
+            w.show_results()
         pump(1.0)
         rpf = w.results_panel
         ghost_cut = clipped(actor(v, "ghost"))

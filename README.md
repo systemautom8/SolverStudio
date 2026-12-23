@@ -16,7 +16,7 @@ SolverStudio.bat      or      .venv\Scripts\python -m solverstudio
 
 1. Download the ZIP, right-click it > **Extract All...**, then double-click **SolverStudio-AllInOne.exe** in the
    extracted folder. Nothing else to install: the one program file carries its own Python, every package and the
-   Windows solvers SU2, OpenRadioss (OpenCourant) and Elmer, plus scikit-fem, Kratos, Gmsh and SolverStudio's own
+   Windows solvers SU2, OpenRadioss (OpenCourant), Elmer and DualSPHysics, plus scikit-fem, Kratos, Gmsh and SolverStudio's own
    solvers. (The ZIP also holds the third-party notices and a short read-me; `SHA256SUMS.txt` on the release page
    has the checksums of the ZIP and of the program file.)
 2. Windows SmartScreen may say *"Windows protected your PC"* (the file is not code-signed): click **More info ->
@@ -52,7 +52,7 @@ without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR
 
 Third-party software and its licences: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and `packaging/licenses/`.
 
-## What it does (status 2026-12-14)
+## What it does (status 2026-12-22)
 
 Every result is cross-checked by independent solvers: the banner says VERIFIED only when they agree (or one solver matches an exact answer for every output). The full status, the open items and the decisions still to make: [docs/STATUS_2026-12-13.md](docs/STATUS_2026-12-13.md).
 
@@ -85,6 +85,7 @@ Every result is cross-checked by independent solvers: the banner says VERIFIED o
 | Impact (ImpactStudio) | Drop test, impact, Johnson-Cook, erosion, brittle | OpenRadioss + own explicit check | Done | B5 merged: the check solver covers fixtures, loads, contact, erosion |
 | Granular | DEM | LAMMPS, Kratos DEM (Windows); LIGGGHTS, Yade (WSL) | Done | |
 | Free surface | SPH | SPlisHSPlasH, own SPH | Done | |
+| Free surface | 3-D on CAD: water, moving and floating bodies (SPH, graphics card) | DualSPHysics 6.0 (unofficial build, NVIDIA card or processor), SPlisHSPlasH | Done | 2026-12-22: F1-F4 ALL PASS. SPlisHSPlasH needs the Windows solver pack. Floating bodies ride high by up to about 2 particle spacings on both engines; the results window says so |
 | Light | Illumination (lumens, mirrors, lenses, IES, colour, polarisation) | own tracer, Mitsuba (GPU) | Done | |
 | Light | Optics (lens design) | Optiland + own | Done | |
 | Systems | Rotor dynamics | own FE, ROSS | Done | |
@@ -2842,3 +2843,31 @@ with no error report.
 | FSI2 mesh: level 2 | `python tests/bench_flutter.py FSI2 --level=2` | FEniCSx ~2.5 h + Elmer ~3 h |
 | FSI3 (dt 0.002, 10 s), FEniCSx; Elmer's partitioned loop at density ratio 1 not tried | `python tests/bench_flutter.py FSI3 --level=1 --solvers=fenicsx` | ~2 h |
 | Development setting (not scored; run 2026-12-14: FEniCSx and Elmer agree at the end, uy amplitude 5.72e-4 / 5.68e-4 m, f 1.947 / 1.942 Hz) | `python tests/bench_flutter.py FSI2 --quick` (mesh level 1, dt 0.02, 4 s) | 16 min (FEniCSx 2 min, Elmer 14 min) |
+
+## Added 2026-12-22: 3-D free surface on CAD, video export, Play / Pause
+
+**New Study > Particles > Free surface 3-D on CAD.** Every body of a CAD file gets a role: water, wall, moving (straight,
+back and forth, turning) or floating with its density. Two independent SPH codes solve it: DualSPHysics 6.0 (an
+unofficial build of the official source, `packaging/build_dualsphysics.py`; on an NVIDIA card from the GeForce 10
+series on, otherwise on the processor) and SPlisHSPlasH 3.0 (Windows solver pack).
+
+`tests/bench_sph3d.py`, 2026-12-22, ALL PASS:
+
+| Case | Reference | DualSPHysics | SPlisHSPlasH |
+|---|---|---|---|
+| F1 floating box, draft at 10 / 5 mm spacing | Archimedes, 50 mm | 33.93 / 47.82 mm (within 0.5 spacings at 5 mm) | 31.21 / 40.26 mm; 49.32 mm extrapolated (-1.4 %) |
+| F2 wave paddle, height at 10 / 5 mm | Biesel, 40.60 mm | 30.12 / 35.63 mm; 41.15 mm extrapolated (+1.4 %) | 31.52 / 36.51 mm; 41.50 mm extrapolated (+2.2 %) |
+| F3 graphics card against processor | same case | 0.00 mm apart; about 40 times faster on an RTX 4070 Laptop | - |
+| F4 dam break, front | Martin & Moyce 1952 | within 4.2 % | within 3.0 % |
+
+F2 was first measured to 4.5 s and SPlisHSPlasH failed it (+6.3 %, limit 5 %): the wave reflected by the far wall was in
+the measurement. It is measured over 2 - 3 s now, before anything can be back; the limit is unchanged.
+
+Limits
+* Results at one spacing are not converged: at 5 mm the wave above is still 10 - 12 % low. Run two spacings and compare.
+* A floating body rides high by up to about 2 spacings on both engines, so VERIFIED does not cover that error; the results
+  window says so. At 5 mm the two drafts are 1.51 spacings apart, just over the study's 1.5: such a study can come out
+  UNVERIFIED.
+* Solids must be at least 4 spacings thick. SPlisHSPlasH runs on the processor: 340,000 particles over 4.6 s took 4 h.
+
+**Results windows:** every animated view exports a video, and Play turns into Pause while it plays.

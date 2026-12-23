@@ -244,6 +244,22 @@ def main(keys):
                           rows >= 1 and not bad and not gbad and os.path.getsize(csvp) > 50 and
                           os.path.getsize(rep) > 500,
                           f"{rows} rows, {rp.view.count()} 3-D plots, {rp.graph.count()} graphs; empty: {bad} {gbad}")
+                    # video of every view that has frames (2026-12-21: no video export outside structural)
+                    vids = []
+                    for i in range(rp.view.count()):
+                        rp.view.setCurrentIndex(i)
+                        vw = rp.current_view()
+                        if vw is not None and vw.frames > 1:
+                            out = rp.export_video(os.path.join(OUT, f"{key}_{i}.mp4"))
+                            vids.append(out is not None and os.path.getsize(out) > 2000)
+                    play_ok = True
+                    if rp.frame_w.isVisible():
+                        rp.play.setChecked(True)
+                        play_ok = rp.play.toolTip() == "Pause"
+                        rp.play.setChecked(False)
+                        play_ok &= rp.play.toolTip() == "Play"
+                    check(f"[{key}] P4c video of every animated view; Play shows Pause while it plays", all(vids) and play_ok,
+                          f"{len(vids)} video(s) {vids}, play button {play_ok}")
                     if key == "battery" and battmo:
                         battery_results(ws, rp, check, pump, w)
                     ws.close_results()

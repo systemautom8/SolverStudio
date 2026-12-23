@@ -49,6 +49,12 @@ def _legend(fig, ax):
         ax.legend(hs, ls, fontsize=8)
 
 
+
+def _safe(path):
+    """A file name the user's file dialog accepts (the view names hold '/' and ':')."""
+    d, b = os.path.split(path)
+    return os.path.join(d, "".join(c if c.isalnum() or c in " -_.()" else "_" for c in b))
+
 class _Bridge(QObject):
     done = Signal(object)
     line = Signal(str)
@@ -288,8 +294,8 @@ class ResultsPanel(Panel):
         self.frame = QSlider(Qt.Horizontal)
         self.play = QToolButton()
         self.play.setIcon(icon("run"))
-        self.play.setCheckable(True)
-        self.play.setToolTip("Play")
+        from impactstudio.gui.media import play_button
+        play_button(self.play)
         row = QHBoxLayout()
         row.addWidget(self.play)
         row.addWidget(self.frame, 1)
@@ -326,7 +332,8 @@ class ResultsPanel(Panel):
             self.graph.parentWidget().setVisible(False)
         # ---- export
         row = QHBoxLayout()
-        for text, ic, slot in (("Save Image...", "save", self.save_image), ("3-D (glTF)...", "body", self.export_gltf),
+        for text, ic, slot in (("Save Image...", "save", self.save_image), ("Video...", "run", self.export_video),
+                               ("3-D (glTF)...", "body", self.export_gltf),
                                ("Values (CSV)...", "graph", self.export_csv),
                                ("Report...", "report", self.export_report)):
             b = QPushButton(icon(ic), "  " + text)
@@ -366,6 +373,24 @@ class ResultsPanel(Panel):
         if n <= 1:
             self.play.setChecked(False)
         self.redraw(reset=reset)
+
+    def export_video(self, path=None):
+        """The frames of the view shown, as an .mp4 / .gif (path given = no dialog: tests)."""
+        from impactstudio.gui.media import export_video_dialog
+        v = self.current_view()
+        n = v.frames if v is not None else 0
+        self.play.setChecked(False)
+        was = self.frame.value()
+
+        def show(k):
+            self.frame.setValue(k)
+            self.redraw()
+
+        def restore():
+            self.frame.setValue(was)
+        base = os.path.join(self.ws.workdir or os.path.expanduser("~"), f"{self.ws.study.name}_{self.view.currentText()}")
+        return export_video_dialog(self, self.ws.viewer, n, show, restore, _safe(base) + ".mp4", path=path,
+                                   quiet=getattr(self.ws, "_quiet", False) or path is not None)
 
     def _tick(self):
         n = self.frame.maximum() + 1
