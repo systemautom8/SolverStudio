@@ -2965,8 +2965,10 @@ class NewStructDialog(QDialog):
                    "fragment": True}
         else:
             need = {"box": ("x", "y", "z"), "cylinder": ("r", "h"), "tube": ("ro", "ri", "h")}[k]
-            if len(vals) < len(need):
-                QMessageBox.warning(self, "New study", f"Enter {len(need)} dimensions.")
+            from ..core import dims
+            bad = dims.problem(k, vals)       # (zero, negative and 1e308 mm were accepted until 2026-12-23)
+            if bad:
+                QMessageBox.warning(self, "New study", bad)
                 return
             geo = {"kind": k, "path": "", "dims": dict(zip(need, vals)), "scale_to_mm": 1.0}
         st = sm.StructStudy(name=self.name.text().strip() or "Study", type=self.type.currentData(),

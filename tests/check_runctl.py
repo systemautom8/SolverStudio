@@ -279,5 +279,15 @@ if sys.platform == "win32":
     check("R8 a solver process ends with the program that started it, even when that program is killed",
           before and gone and other, f"solver alive before {before}, gone after the kill {gone}, plain child left alone {other}")
 
+# ---------------------------------------------------------------- R9 maths-library threads of a solver process
+code = ("import os, time, numpy as np, scipy.linalg as sl, psutil; a = np.random.rand(1500, 1500); np.linalg.solve(a, a); "
+        "sl.lu_factor(a); print(os.environ['OMP_NUM_THREADS'], psutil.Process().num_threads())")
+clean = {k_: v_ for k_, v_ in os.environ.items() if k_ != "OMP_NUM_THREADS"}
+lim, n_thr = (int(x) for x in runctl.run([PY, "-c", code], capture_output=True, text=True, env=clean).stdout.split())
+own = runctl.run([PY, "-c", "import os; print(os.environ['OMP_NUM_THREADS'])"], capture_output=True, text=True,
+                 env=dict(clean, OMP_NUM_THREADS="7")).stdout.strip()
+check("R9 a solver's maths library takes at most 4 threads (NumPy's and SciPy's copy each), unless a number is given",
+      1 <= lim <= 4 and n_thr <= 2 * lim + 8 and own == "7", f"limit {lim}, threads {n_thr}, given 7 -> {own}")
+
 print("ALL PASS" if not fails else "SOME FAIL: " + ", ".join(fails))
 sys.exit(0 if not fails else 1)

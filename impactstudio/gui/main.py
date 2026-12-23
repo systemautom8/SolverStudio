@@ -1118,7 +1118,7 @@ class MainWindow(QMainWindow):
         return w
 
     def _run_plan_text(self, plan):
-        threads = self.study.run.threads or solver.default_threads()
+        threads = self.study.run.threads or solver.default_threads(plan["n_elements"])
         est = plan["cycles"] * plan["n_elements"] * 1.0e-6 / max(threads, 1)   # rough, measured ~0.7e-6
         nat = plan["cycles_natural"] * plan["n_elements"] * 1.0e-6 / max(threads, 1)
 

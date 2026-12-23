@@ -36,6 +36,10 @@ TAG_ENV = "SOLVERSTUDIO_RUN_TAG"            # a run's child processes inherit it
 WSL_TAG = "SOLVERSTUDIO_JOB"                # the Linux processes of a run carry it in their environment
 RUNS_DIR = os.path.join(tempfile.gettempdir(), "solverstudio_runs")      # <tag>.wsl: the distros a run used
 NOWIN = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+# a solver that names no thread count of its own got a thread per logical processor from its maths library (OpenBLAS /
+# OpenMP); they wait for each other by spinning: a Yagi antenna took 53-59 s and stopped the whole PC for 2.6-3.1 s;
+# on 4 threads 35 s, no stop, the same results to 6e-14; scikit-fem is as fast on 4 (2026-12-23)
+MATH_THREADS = str(max(1, min(4, (os.cpu_count() or 2) // 2)))
 # a run's solver processes start below normal priority (their own children inherit it): with the processor full the
 # window still gets its turn - the abuse test caught the 3-D view's drawing taking 2-7 s at 86 % host load while
 # solvers ran, and none with the machine idle (2026-12-14). A solver loses nothing when nothing else wants the CPU.
@@ -565,11 +569,12 @@ def popen(args, run=None, **kw):
     if run is not None:
         run.check()
     t = run.tag if run is not None else os.environ.get(TAG_ENV, "")
+    env = dict(kw.pop("env", None) or os.environ)
+    env.setdefault("OMP_NUM_THREADS", MATH_THREADS)
+    kw["env"] = env
     if t:
-        env = dict(kw.pop("env", None) or os.environ)
         env[TAG_ENV] = t
         env.setdefault("PYTHONUNBUFFERED", "1")      # progress lines arrive as they are printed (watchdog)
-        kw["env"] = env
         args = tag_wsl(args, t)
     kw.setdefault("creationflags", NOWIN)
     if run is not None:

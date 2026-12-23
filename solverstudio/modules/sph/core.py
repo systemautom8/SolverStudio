@@ -244,9 +244,11 @@ def run_pysph(st: SphStudy, workdir, log=None, threads=0):
 
 # ------------------------------------------------------------------------------ Windows-native engines
 def _threads(threads):
-    """Cores for one engine: as asked (never more than the PC has), else all but two."""
+    """Cores for one engine: as asked (never more than the PC has), else 8, or all but two on a smaller PC. (All but
+    two, 20 of 22, made the PC stutter and was slower on the 0.02 m dam break: SPlisHSPlasH 20-27 s against 10-15 s
+    on 8, the own solver 18 s against 8-11 s; 2026-12-23.)"""
     n = os.cpu_count() or 2
-    return max(1, min(int(threads), n)) if threads else max(n - 2, 1)
+    return max(1, min(int(threads), n)) if threads else max(min(n - 2, 8), 1)
 
 
 def _reuse(workdir, job):

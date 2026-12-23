@@ -180,8 +180,10 @@ class NewDemDialog(QDialog):
             geo = {"kind": "file", "path": cad, "dims": {}, "scale_to_mm": 1.0, "source": self.path.text()}
         else:
             need = ("x", "y", "z") if k == "box" else ("r", "h")
-            if len(vals) < len(need) or any(v <= 0 for v in vals[:len(need)]):
-                QMessageBox.warning(self, "New study", f"Enter {len(need)} dimensions, each above zero.")
+            from ..core import dims
+            bad = dims.problem(k, vals)       # (a 1e308 mm box was accepted, and the mesher never ended: 2026-12-23)
+            if bad:
+                QMessageBox.warning(self, "New study", bad)
                 return
             geo = {"kind": k, "path": "", "dims": dict(zip(need, vals)), "scale_to_mm": 1.0}
         rho, E, nu, e, mu = dm.MATERIALS["Glass beads"]

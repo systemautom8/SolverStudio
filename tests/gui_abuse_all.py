@@ -107,13 +107,14 @@ def main():
                     n0 = len(msgs)
                     dlg._ok()
                     app.processEvents()
-                    if dlg.result() == QDialog.Accepted:
-                        break
+                    if dlg.result() == QDialog.Accepted:       # none of these is a size a part can have
+                        raise AssertionError(f"{name}: the dimensions '{bad}' were accepted")
                     if len(msgs) == n0:
                         raise AssertionError(f"{name}: '{bad}' was neither accepted nor refused with a message")
                 dlg.src.setCurrentIndex(max(dlg.src.findData("file"), 0))
                 dlg.path.setText(NONSENSE)
                 dlg._ok()                                       # a file that does not exist: refused
+                dlg.path.setText("")                            # (a path left there means the file, not the box)
                 dlg.src.setCurrentIndex(max(dlg.src.findData("box"), 0))
                 dlg.dims.setText("10, 10, 40" if name == "NewStructDialog" else "30, 30, 60")
                 dlg._ok()
@@ -851,6 +852,10 @@ def main():
             else:
                 ws_msgs = [m for m in msgs[-5:]]
                 reached.append("no results (" + "; ".join(m[1][:80].replace("\n", " ") for m in ws_msgs) + ")")
+                if not any(r.startswith("stopped after") for r in reached):
+                    # a study that never ran is not a pass (2026-12-23: the granular one had not run for rounds)
+                    crashes.append(f"[{tag}] made runnable and run, but no results")
+                    print(f"!! [{tag}] made runnable and run, but no results", flush=True)
             if running(win):                                    # e.g. a cross-check still going: stop it
                 step(f"[{tag}] Stop the cross-check", lambda: w.stop_current())
                 pump(until=lambda: not running(win), limit_s=120)

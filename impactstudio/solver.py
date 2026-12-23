@@ -84,8 +84,26 @@ def environment(root: str, threads: int) -> dict:
     return env
 
 
-def default_threads() -> int:
-    return max(1, (os.cpu_count() or 2) // 2)
+LARGE_MODEL = 60_000             # elements
+
+
+def default_threads(n_elements: int = 0) -> int:
+    """The automatic thread count: 4, or 8 for a large model, at most half the logical processors.
+
+    It was half the logical processors (11 of 22). The engine's threads spin while they wait for each other; on a
+    processor with fast and slow cores 11 of them made the whole PC stutter (every program stopped for up to 4 s at
+    about 40 % load) and were slower too. Measured 2026-12-23: small drop test 4.7 s on 4 threads, 10-18 s
+    on 11; 32,000 elements 90-98 cycles/s on 4, 79 on 11; 132,000 elements 19-25 on 4, 39 on 8, 29 on 11. The results
+    do not depend on it (/PARITH/ON; checked: 4 and 11 threads agree to rounding)."""
+    return max(1, min(8 if n_elements > LARGE_MODEL else 4, (os.cpu_count() or 2) // 2))
+
+
+def _elements_in_deck(path: str) -> int:
+    """About how many elements a model file holds, from its size (66-75 bytes per element measured)."""
+    try:
+        return os.path.getsize(path) // 70
+    except OSError:
+        return 0
 
 
 # engine console lines with /PRINT/-n:   "NC=   24800 T= 1.8310E-03 DT= 7.3831E-08 ERR= -0.4% ..."
@@ -102,7 +120,7 @@ class Job:
     def __init__(self, root, workdir, job, t_end, threads=0, on_line=None, on_progress=None, on_done=None,
                  on_remaining=None):
         self.root, self.workdir, self.job, self.t_end = root, workdir, job, t_end
-        self.threads = threads or default_threads()
+        self.threads = threads or default_threads(_elements_in_deck(os.path.join(workdir, f"{job}_0000.rad")))
         self.on_line = on_line or (lambda s: None)
         self.on_progress = on_progress or (lambda f, msg: None)
         self.on_done = on_done or (lambda ok, msg: None)

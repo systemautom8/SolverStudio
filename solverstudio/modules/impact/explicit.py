@@ -225,6 +225,12 @@ def _curve(ct, cy, t):
     return float(np.interp(t, ct, cy))
 
 
+# The kernels are short and called several times a step, and their threads spin while they wait. On every logical
+# processor (22) they were slower (12,000 steps of a 1,300-element drop 44-58 s, 35-37 s on 4; 40,000 elements 7-11
+# steps/s, 13-20 on 4) and made the whole PC stutter (2026-12-23). The results are the same to the last digit.
+THREADS = 4
+
+
 def run(study, mesh, frames=None, log=None, stop=None):
     """Returns dict: t (ms), impulse (N s, along the floor normal), floor force (N), ke (J), ie (J), v_n (m/s),
     momentum per body (N s), frames [(t, u (n,3) mm, vm MPa per node, peeq per node)], node map, info, and the
@@ -257,6 +263,9 @@ def run(study, mesh, frames=None, log=None, stop=None):
         KN = None
     if os.environ.get("SS_EXPLICIT_NUMPY"):
         KN = None
+    if KN is not None:
+        import numba
+        numba.set_num_threads(min(THREADS, numba.config.NUMBA_NUM_THREADS))     # (this thread's calls only)
     if KN is None and md.contact:
         raise Unsupported("contact between bodies needs the compiled kernels (numba), which are not available")
 

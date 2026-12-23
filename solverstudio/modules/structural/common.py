@@ -93,8 +93,13 @@ def run_child(module: str, study, mesh_path: str, workdir: str, timeout=None, lo
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
     from ...core import runctl              # the run's process: Stop ends its tree, the watchdog reads its output
+    env = {**os.environ, "PYTHONPATH": root}
+    if module.endswith(".run_kratos"):
+        # one thread: Kratos took a thread per logical processor and they mostly waited on each other. Three 60 s
+        # studies at once: 68-69 s on 1 thread, 113-171 s without a limit; same results to 5e-14 (2026-12-23)
+        env["OMP_NUM_THREADS"] = "1"
     p = runctl.run([sys.executable, "-m", module, job], capture_output=True, text=True, cwd=workdir,
-                   creationflags=flags, timeout=timeout, env={**os.environ, "PYTHONPATH": root})
+                   creationflags=flags, timeout=timeout, env=env)
     with open(os.path.join(workdir, "solver.log"), "w", encoding="utf-8", errors="replace") as fh:
         fh.write(p.stdout + "\n" + p.stderr)
     if log:
