@@ -32,7 +32,8 @@ SOLVERS = ("scikit-fem", "FEniCSx")
 PROCESSES = {"casting": "Casting solidification (mould, pour temperature, interface heat transfer)",
              "welding": "Welding (moving heat source along a path; residual stress and distortion)",
              "am": "Additive manufacturing (layer-by-layer build on a plate; residual stress, distortion)",
-             "springback": "Sheet forming springback (a strip bent in pure bending, then released)"}
+             "springback": "Sheet forming springback (a strip bent in pure bending, then released)",
+             "airbend": "Sheet forming: air bending in a V-die (punch, die, friction, springback)"}
 DEFAULTS = {
     "process": "casting",
     # casting
@@ -77,10 +78,17 @@ def is_springback(st) -> bool:
     return settings(st)["process"] == "springback"
 
 
+def is_airbend(st) -> bool:
+    return settings(st)["process"] == "airbend"
+
+
 def solvers_for(st=None):
     """The solver pair of the study's process: FEniCSx + CalculiX for springback, scikit-fem + FEniCSx otherwise."""
     if st is not None and is_springback(st):
         from .springback import SOLVERS as _S
+        return _S
+    if st is not None and is_airbend(st):
+        from .airbend import SOLVERS as _S
         return _S
     return SOLVERS
 
@@ -89,6 +97,9 @@ def available(st=None):
     if st is not None and is_springback(st):
         from . import springback
         return springback.available()
+    if st is not None and is_airbend(st):
+        from . import airbend
+        return airbend.available()
     from ..structural.solvers import available as _av
     have = set(_av("thermal"))
     return [n for n in SOLVERS if n in have]
@@ -127,7 +138,7 @@ def effective(study, geometry):
     interfaces split (two sides, q = h (T_a - T_b)); every other interface is bonded (one conformal mesh)."""
     from ...core.mesher import SPLIT_OFFSET
     c = settings(study)
-    if c["process"] == "springback":                 # its own strip mesh (springback.py): nothing to change
+    if c["process"] in ("springback", "airbend"):    # their own sheet meshes: nothing to change
         return copy.deepcopy(study), geometry
     geo = dict(geometry, fragment=True) if study.connections else geometry
     st = copy.deepcopy(study)
@@ -177,6 +188,9 @@ def issues(st, mesh=None) -> list:
     if c["process"] == "springback":                 # no time, no thermal loads, no fixtures: the process sets them
         from . import springback
         return springback.issues(st)
+    if c["process"] == "airbend":                    # the tools and the stroke are the process (airbend.py)
+        from . import airbend
+        return airbend.issues(st)
     if st.t_end <= 0 or int(st.n_steps) < 1:
         out.append("Set the process time and the number of time steps (Process).")
     if not any(l.kind in ("temperature", "convection") for l in st.loads) and c["process"] != "casting":
@@ -467,6 +481,9 @@ def run(name, study, mesh, workdir, log=None):
     if c["process"] == "springback":                 # its own strip mesh; results on the whole strip (display mesh)
         from . import springback
         return springback.run(name, study, workdir, log=log)
+    if c["process"] == "airbend":                    # its own sheet and tools; results on the whole sheet
+        from . import airbend
+        return airbend.run(name, study, workdir, log=log)
     jp = prepare_heat(study, mesh, workdir)
     h = run_heat(name, jp, workdir, log)
     r = StructResult(solver=str(h["solver"]), nodes=mesh.nodes)
@@ -635,6 +652,9 @@ def key_outputs(study, r) -> dict:
     if proc == "springback":
         from . import springback
         return springback.key_outputs(m)
+    if proc == "airbend":
+        from . import airbend
+        return airbend.key_outputs(m)
     for i, xyz in enumerate(m.get("probe_xyz", [])):
         if i < np.shape(m["probe_T"])[1]:
             lab = f"P{i + 1} ({', '.join(f'{v:g}' for v in xyz)})"
@@ -671,6 +691,12 @@ def summary(st) -> str:
     elif p == "welding":
         s = (f"Welding: {c['power']:g} W at {c['speed']:g} mm/s, Goldak a {c['a']:g} b {c['b']:g} cf {c['cf']:g} "
              f"cr {c['cr']:g} mm, {len(c['path'])}-point path")
+    elif p == "airbend":
+        from .airbend import settings as _abs
+        a = _abs(c)
+        return (f"Air bending: sheet {a['t']:g} mm, die opening {a['W']:g} mm (shoulder R {a['Rd']:g}), punch R "
+                f"{a['Rp']:g}, stroke {a['stroke']:g} mm, friction {a['mu']:g}; sigma = {a['jc'][0]:g} + "
+                f"{a['jc'][1]:g} eps_p^{a['jc'][2]:g} MPa")
     elif p == "springback":
         return (f"Springback: strip {c['sb_L']:g} x {c['sb_b']:g} x {c['sb_t']:g} mm bent to {c['sb_angle']:g}° in pure "
                 f"bending, then released; " + (f"hardening {c['sb_H']:g} MPa" if c["sb_H"] > 0 else "perfectly plastic"))

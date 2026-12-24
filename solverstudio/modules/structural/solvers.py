@@ -417,7 +417,11 @@ KEY_TOL["manufacturing"] = {"(MPa)": 0.05, "(mm)": 0.05, "(°C)": 0.03, "(s)": 0
                             # sheet-forming springback (FEniCSx vs CalculiX, the same strip mesh): the angles 2 % (the
                             # springback angle is a difference of two close angles), R_i / R_f 1 %; moment 3 % (TOL);
                             # residual stresses 5 % as above (bench S1 / S2 score them against the exact answer)
-                            "(°)": 0.02, "R_i / R_f": 0.01}
+                            "(°)": 0.02, "R_i / R_f": 0.01,
+                            # air bending (P4a, CalculiX implicit vs OpenRadioss explicit, each its own mesh and
+                            # contact): punch force 10 % - bench_forming: within 2 % on the exact limit load, 5-8 % apart
+                            # with hardening at a 2 mm stroke (angles 2.0-2.6 deg apart, inside the 2 % above)
+                            "(N)": 0.10}
 
 
 def key_tol(study_type, key):
@@ -479,6 +483,9 @@ def verdict(study, results):
                                    if x is not None])
             if study.type == "manufacturing":
                 from ..manufacturing import process as _mp
+                if _mp.is_airbend(study):
+                    from ..manufacturing import airbend as _ab
+                    ref = max(ref, _ab.verdict_scale(study, k, list(outs.values())))
                 if _mp.is_springback(study):
                     # a bend that hardly yields: the angle after release, R_i / R_f and the residual stresses near
                     # zero are judged on the scale of what they are part of (springback.verdict_scale)

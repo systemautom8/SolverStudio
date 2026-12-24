@@ -119,7 +119,9 @@ def write(p: VBend, path, n_inc=200):
           "*BOUNDARY", f"RPN, 3, 3, {-p.stroke:.9e}",
           "*NODE PRINT, NSET=RPN, FREQUENCY=1", "U, RF",
           "*NODE PRINT, NSET=MID", "U", "*END STEP"]
-    L += [f"*STEP, NLGEOM, INC={20 * n_inc}", "*STATIC", f"{dt0:.6e}, 1.0, {dt0 * 1e-7:.6e}, {dt0:.6e}",
+    # release: a small first increment (the contact with the punch opens; at full size the frictionless release
+    # diverged in its first increment)
+    L += [f"*STEP, NLGEOM, INC={20 * n_inc}", "*STATIC", f"{dt0 * 0.02:.6e}, 1.0, {dt0 * 1e-7:.6e}, {dt0:.6e}",
           "*BOUNDARY, FIXED", "ANCHOR, 3, 3",
           "*BOUNDARY", "RPN, 3, 3, 0.0",
           "*NODE PRINT, NSET=RPN, FREQUENCY=1", "U, RF",

@@ -72,7 +72,7 @@ def write(p: VBend, workdir, job="vb", speed=0.05, settle=0.3):
     # elements through the thickness
     L += ["/PROP/SOLID/1", "sheet_heph",
           "#   Isolid    Ismstr      Iale     Icpre  Itetra10     Inpts   Itetra4    Iframe                  dn",
-          _i(int(os.environ.get("SS_RAD_ISOLID", 24))) + _i(0) + _i(0) + _i(int(os.environ.get("SS_RAD_ICPRE", 1))) + _i(0) + _i(0) + _i(0) + _i(0) + _f(0),
+          _i(int(os.environ.get("SS_RAD_ISOLID", 1))) + _i(0) + _i(0) + _i(int(os.environ.get("SS_RAD_ICPRE", 1))) + _i(0) + _i(0) + _i(0) + _i(0) + _f(0),
           "#                 qa                  qb                   h              Lambda                  Mu",
           _f(0) + _f(0) + _f(0) + _f(0) + _f(0),
           "#         deltaT_min            vdef_min            vdef_max             ASP_max             COL_min",
@@ -125,11 +125,13 @@ def write(p: VBend, workdir, job="vb", speed=0.05, settle=0.3):
           _i(1) + _i(2), "/END"]
     h = p.t / p.n_t
     dt_nat = 0.9 * h / math.sqrt(p.E * 1e-3 / rho)          # ms (E in GPa, rho kg/mm^3 -> mm/ms)
-    # quasi-static: 0.05 m/s and no added mass (0.5 m/s with mass scaling doubled the force by inertia and left the
-    # legs behind, 2026-12-24); after the punch has left, kinetic-energy relaxation (/KEREL: every velocity set to
-    # zero at each peak of the kinetic energy) settles the springback
+    # quasi-static: slow and no added mass (0.5 m/s with mass scaling doubled the force by inertia and left the
+    # legs behind, 2026-12-24)
+    # (no /KEREL: switched on after the release it threw the sheet's leg up by 2.7 mm on the elastic check - the slow
+    # punch already lets the sheet spring back quasi-statically while it retracts; the angle after release is the
+    # mean over the settling time that follows)
     eng = ["#RADIOSS ENGINE", f"/RUN/{job}/1", _f(t_end), "/TFILE/4", _f(t1 / 400.0), "/PRINT/-1000",
-           "/KEREL", _f(2 * t1) + _f(t_end * 2), "/PARITH/ON"]
+           "/PARITH/ON"]
     os.makedirs(workdir, exist_ok=True)
     with open(os.path.join(workdir, f"{job}_0000.rad"), "w", newline="\n") as fh:
         fh.write("\n".join(L) + "\n")
@@ -138,7 +140,7 @@ def write(p: VBend, workdir, job="vb", speed=0.05, settle=0.3):
     return {"mid": np.array(mid) - 1, "Ps": Ps, "w": float(Ps[:, 1].max()), "t1": t1, "t_end": t_end, "RP": RP}
 
 
-def run(p: VBend, workdir, speed=0.05, settle=0.3, threads=1):
+def run(p: VBend, workdir, speed=0.05, settle=0.3, threads=1, n_t=10):
     import subprocess
     import sys
     from impactstudio.solver import find_install, environment
@@ -149,6 +151,11 @@ def run(p: VBend, workdir, speed=0.05, settle=0.3, threads=1):
     for f in glob.glob(os.path.join(workdir, f"{job}*")):
         if not f.endswith(".rad"):
             os.remove(f)
+    # 10 elements through the thickness: with 6 the one-point solids gave the exact limit load 7 % low, with 10
+    # within 0.7 % (bench_forming)
+    import copy as _copy
+    p = _copy.copy(p)
+    p.n_t = max(int(p.n_t), n_t)
     info = write(p, workdir, job, speed, settle)
     env = environment(root, threads)
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
@@ -210,7 +217,12 @@ def read(p, workdir, job, info):
     # a quasi-static force: the mean over a short window (the explicit force rings)
     w = max(len(t) // 100, 1)
     fs = np.convolve(np.abs(f), np.ones(w) / w, mode="same")
-    return {"stroke": stroke[down], "force": fs[down] * scale, "angle_loaded": angle_at(k1),
+    kl = late[-1] if len(late) else len(t) - 1
+
+    def shape(k):
+        return np.c_[X0[:, 0] + dx[k], np.zeros(len(X0)), X0[:, 2] + dz[k]]
+    return {"shape_loaded": shape(k1), "shape_released": shape(kl),
+            "stroke": stroke[down], "force": fs[down] * scale, "angle_loaded": angle_at(k1),
             "angle_released": ang_r, "springback": ang_r - angle_at(k1),
             "angle_spread_released": float(np.ptp(angs)), "t": t,
             "solver": "OpenRadioss (explicit, HEPH, cylindrical rigid walls)"}

@@ -3236,7 +3236,7 @@ class StructuralWorkspace(QMainWindow):
                 it.setData(0, Qt.UserRole, ("expansion", None))
         # sheet-forming springback sets the strip's supports, its bend and its mesh itself (Process): Fixtures and
         # loads are listed only if some were added, marked as not used
-        sb_ = st.type == "manufacturing" and (st.mfg or {}).get("process") == "springback"
+        sb_ = st.type == "manufacturing" and (st.mfg or {}).get("process") in ("springback", "airbend")
         if st.type in ("thermal", "electric"):
             txt = (f"Thermal conductivity: {st.conductivity:g} W/m·K" if st.type == "thermal" else
                    f"Electrical conductivity: {st.sigma:g} S/m" if st.elec_mode == "dc" else
@@ -3246,7 +3246,8 @@ class StructuralWorkspace(QMainWindow):
             it.setIcon(0, icon("settings"))
             it.setData(0, Qt.UserRole, ("conduction", None))
         elif not sb_ or st.fixtures:
-            fx = QTreeWidgetItem(root, ["Fixtures" + (" (not used: springback holds the strip itself)" if sb_ else "")])
+            fx = QTreeWidgetItem(root, ["Fixtures" + (" (not used: the forming process holds the sheet itself)" if sb_
+                                                      else "")])
             fx.setIcon(0, icon("fixture"))
             fx.setData(0, Qt.UserRole, ("fixtures", None))
             for i, x in enumerate(st.fixtures):
@@ -3255,7 +3256,7 @@ class StructuralWorkspace(QMainWindow):
                 c.setData(0, Qt.UserRole, ("fixture", i))
         ld = None
         if not sb_ or st.loads:
-            ld = QTreeWidgetItem(root, [_load_title(st) + (" (not used: springback bends the strip itself)" if sb_
+            ld = QTreeWidgetItem(root, [_load_title(st) + (" (not used: the forming process bends the sheet)" if sb_
                                                            else "")])
             ld.setIcon(0, icon("load"))
             ld.setData(0, Qt.UserRole, ("loads", None))
@@ -3945,7 +3946,7 @@ class StructuralWorkspace(QMainWindow):
                                      "or OpenFOAM in WSL).")
             except ValueError as e:
                 issues.append(str(e))
-        springback = st.type == "manufacturing" and (st.mfg or {}).get("process") == "springback"
+        springback = st.type == "manufacturing" and (st.mfg or {}).get("process") in ("springback", "airbend")
         if st.mesh_size and st.mesh_size > 0 and self.tess is not None and not springback:
             # (springback meshes its strip itself; the geometry may be reloading after the Process panel made it)
             n_est = mesher.estimate_tets(self.tess, st.mesh_size)
@@ -4113,6 +4114,11 @@ class StructuralWorkspace(QMainWindow):
                         if why_:
                             names.remove(n_)
                             log(f"{n_} is not used for this frame: {why_}")
+            elif st.type == "manufacturing" and (st.mfg or {}).get("process") == "airbend":
+                # air bending: each solver meshes its own half sheet; the results are shown on the whole sheet
+                from ..modules.manufacturing import airbend as _ab
+                m = _ab.view_mesh(st, os.path.join(self.workdir, "mesh"))
+                log("Air bending: the sheet and the tools are set by the process (each solver its own half sheet)")
             elif springback:
                 # sheet-forming springback: its own structured strip mesh (modules/manufacturing/springback.py); the
                 # solvers solve half of it, the results are shown on the whole strip
@@ -4698,6 +4704,8 @@ class StructResultsPanel(QWidget):
             for i, fq in enumerate(v0.get("va_f", [])):
                 self.field.addItem(f"|p| at {fq:g} Hz [Pa]", ("va_p", i))
                 self.field.addItem(f"Displacement at {fq:g} Hz (in phase with the load) [mm]", ("va_u", i))
+        elif st.type == "manufacturing" and ws.results and (ws.results[0].mfg or {}).get("process") == "airbend":
+            self.field.addItem("Displacement after release [mm] (released shape, true scale)", "ab_u")
         elif st.type == "manufacturing" and ws.results and (ws.results[0].mfg or {}).get("process") == "springback":
             # sheet-forming springback: the strip at its true shape (no exaggeration)
             self.field.addItem("Residual stress along the strip after release [MPa] (released shape)", "sb_res")
@@ -5436,6 +5444,10 @@ class StructResultsPanel(QWidget):
             else:
                 vals, label, unit = np.linalg.norm(ud, axis=1), ("Displacement under load" if loaded else
                                                                  "Displacement after release"), "mm"
+        elif key == "ab_u":
+            ud = np.asarray(r.disp if r.disp is not None else np.zeros((len(P), 3)), float)
+            grid.point_data["Displacement"] = ud                 # the bent sheet at its true shape
+            vals, label, unit = np.linalg.norm(ud, axis=1), "Displacement after release", "mm"
         elif key in ("mfg_vm", "mfg_u", "mfg_pe"):
             ud = np.asarray(r.disp if r.disp is not None else np.zeros((len(P), 3)), float)
             umax = float(np.abs(ud).max()) or 1.0
