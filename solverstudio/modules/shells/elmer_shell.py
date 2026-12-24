@@ -1,0 +1,182 @@
+"""Elmer adapter for shells: ShellSolver (CSC, M. Malinen), the third independent shell code.
+
+Elmer's own formulation (Elmer Models Manual ch. 8): a 3-D-based shell model on 3/4-node elements with strain
+reduction operators against locking; the mid-surface is reconstructed from the nodal director (mesh.director: the
+true surface normal where the model gives one, else the averaged element normal). "Rotate DOFs = True" makes dofs
+4-6 the Cartesian rotation components, so held rotations map one to one. Pressure: the Body Force "Normal
+Pressure", a nodal force: "U i Load" at Target Nodes. Beams and self weight are not wired in (the adapter refuses
+such models).
+
+    python -m solverstudio.modules.shells.elmer_shell model.json result.npz
+"""
+from __future__ import annotations
+
+import glob
+import os
+import subprocess
+import sys
+
+import numpy as np
+
+from .model import ShellModel, ShellResult, save_result
+
+NOWIN = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
+
+def _n(x):
+    return f"{float(x):.12e}"
+
+
+def node_normals(m: ShellModel):
+    P = np.asarray(m.nodes, float)
+    if m.options.get("normals") is not None:
+        nn = np.asarray(m.options["normals"], float)
+        return nn / np.linalg.norm(nn, axis=1)[:, None]
+    nn = np.zeros_like(P)
+    for g in m.shells:
+        c = np.asarray(g["conn"], int)
+        v = np.cross(P[c[:, 1]] - P[c[:, 0]], P[c[:, -1]] - P[c[:, 0]])
+        for j in range(c.shape[1]):
+            np.add.at(nn, c[:, j], v)
+    return nn / np.maximum(np.linalg.norm(nn, axis=1), 1e-300)[:, None]
+
+
+def write_case(m: ShellModel, folder):
+    if m.beams:
+        raise SystemExit("Elmer shell adapter: beams are not wired in")
+    if np.linalg.norm(m.gravity) > 0:
+        raise SystemExit("Elmer shell adapter: self weight is not wired in")
+    mesh = os.path.join(folder, "mesh")
+    os.makedirs(mesh, exist_ok=True)
+    P = np.asarray(m.nodes, float)
+    with open(os.path.join(mesh, "mesh.nodes"), "w") as fh:
+        fh.write("".join(f"{i + 1} -1 {_n(p[0])} {_n(p[1])} {_n(p[2])}\n" for i, p in enumerate(P)))
+    nn = node_normals(m)
+    with open(os.path.join(mesh, "mesh.director"), "w") as fh:
+        fh.write("".join(f"{i + 1} {_n(d[0])} {_n(d[1])} {_n(d[2])}\n" for i, d in enumerate(nn)))
+    rows, counts, eid = [], {}, 0
+    # pressure: one body per (group, element subset) so each pressure has its own Body Force
+    body_of = {}
+    bodies = []
+    for gi, g in enumerate(m.shells):
+        body_of[gi] = np.zeros(len(g["conn"]), int)
+    for k, pr in enumerate(m.pressures):
+        gi = int(pr["group"])
+        el = np.arange(len(m.shells[gi]["conn"])) if pr.get("elems") is None else np.asarray(pr["elems"], int)
+        body_of[gi][el] = k + 1                       # 0 = no pressure; two pressures on one element: refused
+    for gi, g in enumerate(m.shells):
+        c = np.asarray(g["conn"], int)
+        et = {3: 303, 4: 404}[c.shape[1]]
+        for row, b in zip(c, body_of[gi]):
+            key = (float(g["t"]), int(b))
+            if key not in bodies:
+                bodies.append(key)
+            eid += 1
+            rows.append(f"{eid} {bodies.index(key) + 1} {et} " + " ".join(str(int(x) + 1) for x in row) + "\n")
+            counts[et] = counts.get(et, 0) + 1
+    with open(os.path.join(mesh, "mesh.elements"), "w") as fh:
+        fh.write("".join(rows))
+    with open(os.path.join(mesh, "mesh.boundary"), "w") as fh:
+        fh.write("")
+    with open(os.path.join(mesh, "mesh.header"), "w") as fh:
+        fh.write(f"{len(P)} {eid} 0\n{len(counts)}\n" + "".join(f"{k} {v}\n" for k, v in counts.items()))
+    L = ['Header', '  Mesh DB "." "mesh"', '  Results Directory "out"', 'End', '',
+         'Simulation', '  Max Output Level = 4', '  Coordinate System = Cartesian 3D',
+         '  Simulation Type = Steady State', '  Steady State Max Iterations = 1', '  Output Intervals = 1', 'End', '']
+    for bi, (t, pk) in enumerate(bodies):
+        L += [f'Body {bi + 1}', '  Equation = 1', f'  Material = {bi + 1}'] + \
+             ([f'  Body Force = {pk}'] if pk else []) + ['End', '']
+        L += [f'Material {bi + 1}', f'  Youngs Modulus = {_n(m.E)}', f'  Poisson Ratio = {_n(m.nu)}',
+              f'  Density = {_n(m.rho)}', f'  Shell Thickness = {_n(t)}', 'End', '']
+    for k, pr in enumerate(m.pressures):
+        # Elmer: "the sum of normal tractions applied to the upper and lower faces", positive along the director
+        # (+n); the model's positive p pushes along -n
+        L += [f'Body Force {k + 1}', f'  Normal Pressure = {_n(-float(pr["p"]))}', 'End', '']
+    eig = m.analysis == "frequency"
+    if m.analysis == "buckling":
+        raise SystemExit("Elmer shell adapter: buckling is not available in ShellSolver")
+    L += ['Equation 1', '  Active Solvers(2) = 1 2', 'End', '',
+          'Solver 1', '  Equation = Shell equations', '  Procedure = "ShellSolver" "ShellSolver"',
+          '  Variable = Deflection[U:3 DNU:3]', '  Variable DOFs = 6', '  Rotate DOFs = True',
+          '  Large Deflection = False', '  Displace Mesh = False',
+          '  Linear System Solver = Direct', '  Linear System Direct Method = Umfpack']
+    if eig:
+        L += ['  Eigen Analysis = True', f'  Eigen System Values = {int(m.n_modes)}',
+              '  Eigen System Select = Smallest Magnitude', '  Eigen System Convergence Tolerance = 1.0e-9']
+    L += ['End', '', 'Solver 2', '  Exec Solver = After Simulation', '  Equation = "result output"',
+          '  Procedure = "ResultOutputSolve" "ResultOutputSolver"', '  Output File Name = "case"',
+          '  Vtu Format = True', '  Ascii Output = True', '  Single Precision = False', '  Save Geometry Ids = True']
+    if eig:
+        L += ['  Eigen Analysis = True']
+    L += ['End', '']
+    bc = 0
+    held = {}
+    for b in m.bcs:
+        for nd in b["nodes"]:
+            held.setdefault(int(nd), set()).update(int(x) for x in b["dofs"])
+    by_set = {}
+    for nd, ds in held.items():
+        by_set.setdefault(tuple(sorted(ds)), []).append(nd)
+    for ds, nodes in by_set.items():
+        bc += 1
+        L += [f'Boundary Condition {bc}', f'  Target Nodes({len(nodes)}) = ' + " ".join(str(n + 1) for n in nodes)]
+        L += [f'  {"U" if d <= 3 else "DNU"} {(d - 1) % 3 + 1} = Real 0.0' for d in ds] + ['End', '']
+    for f in m.forces:
+        F = np.asarray(f["F"], float)
+        if np.any(F[3:]):
+            raise SystemExit("Elmer shell adapter: nodal moments are not wired in")
+        bc += 1
+        L += [f'Boundary Condition {bc}', f'  Target Nodes({len(f["nodes"])}) = ' +
+              " ".join(str(int(n) + 1) for n in f["nodes"])]
+        L += [f'  U {i + 1} Load = Real {_n(F[i])}' for i in range(3) if F[i]] + ['End', '']
+    with open(os.path.join(folder, "case.sif"), "w") as fh:
+        fh.write("\n".join(L) + "\n")
+
+
+def run(m: ShellModel, workdir) -> ShellResult:
+    from ..structural.run_elmer import find_elmer, read_vtu
+    exe = find_elmer()
+    if not exe:
+        raise SystemExit("ElmerSolver.exe not found")
+    os.makedirs(workdir, exist_ok=True)
+    for f in glob.glob(os.path.join(workdir, "out", "*.vtu")):
+        os.remove(f)
+    write_case(m, workdir)
+    with open(os.path.join(workdir, "ELMERSOLVER_STARTINFO"), "w") as fh:
+        fh.write("case.sif\n1\n")
+    env = dict(os.environ, ELMER_HOME=os.path.dirname(os.path.dirname(exe)), OMP_NUM_THREADS="1")
+    env["PATH"] = os.path.dirname(exe) + os.pathsep + env.get("PATH", "")
+    p = subprocess.run([exe, "case.sif"], capture_output=True, text=True, creationflags=NOWIN, env=env,
+                       errors="replace", cwd=workdir)
+    log = p.stdout + "\n" + p.stderr
+    with open(os.path.join(workdir, "elmer.log"), "w", encoding="utf-8") as fh:
+        fh.write(log)
+    if p.returncode != 0 or "ERROR" in log.upper().replace("ERROR CODE: 0", ""):
+        bad = [l for l in log.splitlines() if "ERROR" in l.upper()][-5:]
+        raise SystemExit("ElmerSolver failed: " + " | ".join(bad or log.splitlines()[-5:]))
+    vtus = sorted(glob.glob(os.path.join(workdir, "out", "case*.vtu")))
+    if not vtus:
+        raise SystemExit("ElmerSolver wrote no results")
+    n = len(m.nodes)
+    r = ShellResult(solver="Elmer ShellSolver")
+    if m.analysis == "static":
+        pts, arrs = read_vtu(vtus[-1])
+        low = {k.lower(): k for k in arrs}
+        u = np.asarray(arrs[low["u"]], float).reshape(len(pts), -1)
+        d = np.zeros((n, 6))
+        d[:, :3] = u[:n, :3]
+        if "dnu" in low:
+            d[:, 3:] = np.asarray(arrs[low["dnu"]], float).reshape(len(pts), -1)[:n, :3]
+        r.disp = d
+    else:
+        import re
+        ev = [float(x) for x in re.findall(r"EigenSolve:\s+\d+:\s+([-+0-9.Ee]+)", log)]
+        if not ev:
+            raise SystemExit("Elmer: no eigenvalues in the log")
+        r.freqs = np.sqrt(np.maximum(ev[:m.n_modes], 0)) / (2 * np.pi)
+    return r
+
+
+if __name__ == "__main__":
+    mdl = ShellModel.from_json(sys.argv[1])
+    save_result(run(mdl, os.path.dirname(os.path.abspath(sys.argv[2]))), sys.argv[2])

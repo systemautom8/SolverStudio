@@ -13,6 +13,7 @@ from .model import ShellModel, load_result
 ADAPTERS = {
     "CalculiX": "solverstudio.modules.shells.ccx_shell",
     "Kratos": "solverstudio.modules.shells.kratos_shell",
+    "Elmer": "solverstudio.modules.shells.elmer_shell",
 }
 
 
@@ -26,7 +27,29 @@ def available():
         pass
     if importlib.util.find_spec("KratosMultiphysics") is not None:
         out.append("Kratos")
+    try:
+        from ..structural.run_elmer import available as _ea
+        if _ea():
+            out.append("Elmer")
+    except Exception:  # noqa: BLE001
+        pass
     return out
+
+
+def supports(name: str, m: ShellModel) -> str:
+    """'' when the solver can run the model, else why not (shown to the user)."""
+    if name == "Elmer":
+        if m.beams:
+            return "Elmer's shell solver here has no beams"
+        if m.analysis == "buckling":
+            return "Elmer's shell solver has no buckling analysis"
+        if np.linalg.norm(m.gravity) > 0:
+            return "self weight is not available in Elmer's shell solver"
+        if any(np.any(np.asarray(f["F"][3:], float)) for f in m.forces):
+            return "nodal moments are not wired in for Elmer"
+        if len(m.pressures) != len({(p["group"], tuple(p.get("elems") or ())) for p in m.pressures}):
+            return "two pressures on one element"
+    return ""
 
 
 def run_one(name: str, m: ShellModel, workdir: str, timeout=None):
@@ -52,6 +75,8 @@ def run_one(name: str, m: ShellModel, workdir: str, timeout=None):
 def run_all(m: ShellModel, workdir: str, solvers=None, timeout=None):
     res = {}
     for s in solvers or available():
+        if supports(s, m):
+            continue
         res[s] = run_one(s, m, os.path.join(workdir, s.lower()), timeout=timeout)
     return res
 

@@ -72,6 +72,8 @@ def write_mdpa(m: ShellModel, path):
     cid = 1
     for k, pr in enumerate(m.pressures):
         c = np.asarray(m.shells[int(pr["group"])]["conn"], int)
+        if pr.get("elems") is not None:
+            c = c[np.asarray(pr["elems"], int)]
         cids = []
         L.append(f"Begin Conditions {COND[c.shape[1]]}")
         for row in c:

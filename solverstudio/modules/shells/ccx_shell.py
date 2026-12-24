@@ -36,21 +36,71 @@ def _sec_line(sec):
     raise ValueError(k)
 
 
+def quadratic_shells(m: ShellModel):
+    """Mid-side nodes for the shells of a linear model: S4 -> S8R, S3 -> S6 (CalculiX's own advice: its linear shells
+    are stiff on coarse irregular meshes; measured 2026-12-24 on a CAD strip meshed at 2 x the thickness: S4 -2.8 %,
+    S8R -0.01 % of beam theory). The original nodes keep their numbers; a mid-side node is held in the dofs held at
+    both its corners. Returns (nodes, shell connectivities, extra bc lines' (node, dofs) list)."""
+    P = np.asarray(m.nodes, float)
+    newP, key = [], {}
+    n0 = len(P)
+    true_mid = {(min(int(r[0]), int(r[1])), max(int(r[0]), int(r[1]))): np.asarray(r[2:5], float) for r in m.midside}
+
+    def mid(a, b):
+        k = (min(a, b), max(a, b))
+        if k not in key:
+            key[k] = n0 + len(newP)
+            newP.append(true_mid.get(k, (P[a] + P[b]) / 2))
+        return key[k]
+    conns = []
+    for g in m.shells:
+        c = np.asarray(g["conn"], int)
+        k = c.shape[1]
+        conns.append(np.array([list(r) + [mid(r[i], r[(i + 1) % k]) for i in range(k)] for r in c], int))
+    held = {}
+    for b in m.bcs:
+        for nd in b["nodes"]:
+            held.setdefault(int(nd), set()).update(int(x) for x in b["dofs"])
+    extra = []
+    for (a, b), mi in key.items():
+        common = held.get(a, set()) & held.get(b, set())
+        if common:
+            extra.append((mi, sorted(common)))
+    return np.vstack([P] + ([np.array(newP)] if newP else [])), conns, extra
+
+
 def write_inp(m: ShellModel, path):
     P = np.asarray(m.nodes, float)
+    quad = m.order == 1 and bool(m.shells) and m.options.get("ccx_quadratic", True)
+    conns = [np.asarray(g["conn"], int) for g in m.shells]
+    extra_bc = []
+    if quad:
+        P, conns, extra_bc = quadratic_shells(m)
     L = ["*HEADING", "SolverStudio shell / beam model", "*NODE, NSET=NALL"]
     L += [f"{i + 1},{p[0]:.12e},{p[1]:.12e},{p[2]:.12e}" for i, p in enumerate(P)]
     eid = 1
     L += ["*MATERIAL, NAME=M1", "*ELASTIC", f"{m.E:.12e},{m.nu:.12e}", "*DENSITY", f"{m.rho:.12e}"]
-    sets = []
+    sets, normals_cards = [], []
     for gi, g in enumerate(m.shells):
-        c = np.asarray(g["conn"], int)
-        et = SHELL_EL[(c.shape[1], m.order)]
+        c = conns[gi]
+        et = SHELL_EL[(c.shape[1], 2)] if quad else SHELL_EL[(c.shape[1], m.order)]
         L.append(f"*ELEMENT, TYPE={et}, ELSET=SH{gi}")
         for row in c:
             L.append(f"{eid}," + ",".join(str(int(x) + 1) for x in row))
             eid += 1
         sets.append(f"*SHELL SECTION, ELSET=SH{gi}, MATERIAL=M1\n{float(g['t']):.12e}")
+        if m.options.get("normals") is not None:
+            nn = np.asarray(m.options["normals"], float)
+            nn = nn / np.linalg.norm(nn, axis=1)[:, None]
+            e0 = eid - len(c)
+            lines = []
+            for k, row in enumerate(c):
+                cor = row[:c.shape[1] // 2 if quad else c.shape[1]]
+                ne = np.cross(P[cor[1]] - P[cor[0]], P[cor[-1]] - P[cor[0]])     # the element's own normal side
+                for nd in cor:
+                    v = nn[int(nd)] * (1.0 if nn[int(nd)] @ ne >= 0 else -1.0)
+                    lines.append(f"{e0 + k},{int(nd) + 1},{v[0]:.12e},{v[1]:.12e},{v[2]:.12e}")
+            normals_cards.append("*NORMAL\n" + "\n".join(lines))
     for bi, g in enumerate(m.beams):
         c = np.asarray(g["conn"], int)
         et = BEAM_EL[(c.shape[1], m.order)]
@@ -62,10 +112,10 @@ def write_inp(m: ShellModel, path):
         o = g.get("orient", [0, 0, 1])
         # ccx: line 2 = dimensions in the local 1 and 2 directions, line 3 = the local 1 direction
         sets.append(f"*BEAM SECTION, ELSET=BM{bi}, MATERIAL=M1, SECTION={kind}\n{dims}\n{o[0]},{o[1]},{o[2]}")
-    L += sets
+    L += sets + normals_cards
     held = np.zeros((len(P), 3), bool)
     rot = np.zeros((len(P), 3), bool)
-    for b in m.bcs:
+    for b in list(m.bcs) + [{"nodes": [mi], "dofs": d} for mi, d in extra_bc]:
         for n in b["nodes"]:
             for d in b["dofs"]:
                 (held if d <= 3 else rot)[int(n), (d - 1) % 3] = True
@@ -99,10 +149,17 @@ def write_inp(m: ShellModel, path):
                     loads.append(f"{int(n) + 1},{d + 1},{float(v):.12e}")
     if loads:
         L += ["*CLOAD"] + loads
-    for pr in m.pressures:
+    first = np.cumsum([0] + [len(g["conn"]) for g in m.shells])      # first element number of each group - 1
+    for k, pr in enumerate(m.pressures):
         # measured (2026-12-24, flat plate, normal +z): ccx 2.24 pushes a positive shell P ALONG the normal, so the
         # sign is flipped to the model's convention (positive p along -n)
-        L += ["*DLOAD", f"SH{int(pr['group'])},P,{-float(pr['p']):.12e}"]
+        gi = int(pr["group"])
+        if pr.get("elems") is not None:
+            ids = first[gi] + 1 + np.asarray(pr["elems"], int)
+            L.insert(L.index("*STEP"), f"*ELSET, ELSET=PR{k}\n" + "\n".join(f"{int(e)}," for e in ids))
+            L += ["*DLOAD", f"PR{k},P,{-float(pr['p']):.12e}"]
+        else:
+            L += ["*DLOAD", f"SH{gi},P,{-float(pr['p']):.12e}"]
     g = np.asarray(m.gravity, float)
     if np.linalg.norm(g) > 0:
         names = [f"SH{i}" for i in range(len(m.shells))] + [f"BM{i}" for i in range(len(m.beams))]
@@ -119,6 +176,8 @@ def write_inp(m: ShellModel, path):
     with open(path, "w", encoding="ascii") as fh:
         fh.write("\n".join(L) + "\n")
     write_inp.dropped = dropped
+    write_inp.n_all = len(P)
+    write_inp.quad = quad
     return held
 
 
@@ -157,7 +216,9 @@ def shell_surface_vm(txt, m: ShellModel):
     eid = 1
     for g in m.shells:
         c = np.asarray(g["conn"], int)
-        nip = 8 if c.shape[1] == 4 and m.order == 1 else None
+        nip = 8                              # C3D8I (S4) and C3D20R (S8R, S6 -> C3D15) all have 2 x 2 x 2 points
+        if c.shape[1] == 3:
+            nip = None                       # wedges (S3, S6): not taken (other point layout)
         for _ in range(len(c)):
             d = rows.get(eid, {})
             eid += 1
@@ -183,9 +244,12 @@ def run(m: ShellModel, workdir) -> ShellResult:
         tail = "\n".join(l for l in log.splitlines() if "ERROR" in l)[-2000:]
         raise RuntimeError("CalculiX failed:\n" + (tail or log[-2000:]))
     n = len(m.nodes)
-    d = parse_dat(os.path.join(workdir, "job.dat"), n, held=held)
+    d = parse_dat(os.path.join(workdir, "job.dat"), write_inp.n_all, held=held)
+    if "disp" in d:
+        d["disp"] = d["disp"][:n]                    # the model's own nodes (mid-side nodes are CalculiX's)
     txt = open(os.path.join(workdir, "job.dat"), encoding="latin-1").read()
-    el = sorted({SHELL_EL[(np.asarray(g["conn"]).shape[1], m.order)] for g in m.shells} |
+    el = sorted({SHELL_EL[(np.asarray(g["conn"]).shape[1] * (2 if write_inp.quad else 1),
+                           2 if write_inp.quad else m.order)] for g in m.shells} |
                 {BEAM_EL[(np.asarray(g["conn"]).shape[1], m.order)] for g in m.beams})
     r = ShellResult(solver="CalculiX " + "/".join(el))
     if write_inp.dropped:
@@ -202,7 +266,7 @@ def run(m: ShellModel, workdir) -> ShellResult:
             r.vm_top, r.vm_bot = shell_surface_vm(txt, m)
     elif m.analysis == "frequency":
         r.freqs = d["freqs"]
-        r.modes = parse_modes(txt, n, len(r.freqs))
+        r.modes = parse_modes(txt, write_inp.n_all, len(r.freqs))[:, :n]
     else:
         i = txt.find("B U C K L I N G   F A C T O R   O U T P U T")
         fac = []
@@ -213,7 +277,7 @@ def run(m: ShellModel, workdir) -> ShellResult:
             elif fac:
                 break                 # the table ends at the first other line (parse_dat ran into the mode tables)
         r.factors = np.array(fac)
-        r.modes = parse_modes(txt, n, len(r.factors))
+        r.modes = parse_modes(txt, write_inp.n_all, len(r.factors))[:, :n]
     return r
 
 

@@ -1,0 +1,251 @@
+"""Shell model from a CAD part: the picked faces of a thin solid (or of a surface part) become shell elements.
+
+    python -m solverstudio.modules.shells.cad job.json out.npz      (child process: gmsh)
+
+The user picks the faces of ONE side of a thin part (a sheet, a housing wall) and gives the thickness; "mid" moves
+the mesh half the thickness into the part, onto the mid-surface ("surface": the faces already are the mid-surface).
+Fixtures and loads are the ordinary face picks of the solid studies, carried over to the shell:
+  * a fixture face or force face (an end face, an edge face of the sheet) holds / loads the shell nodes that lie on
+    it (within a quarter of the thickness), or every node when it is one of the shell faces;
+  * a pressure face that is a shell face loads those elements; the opposite face of the sheet (parallel, about one
+    thickness away) loads the elements under it, with the sign from the two normals.
+Element normals point out of the part, so "top" (+n) is the outside of the picked side.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+
+import numpy as np
+
+DOFS = {"fixed": [1, 2, 3, 4, 5, 6], "hinge": [1, 2, 3], "fix_x": [1], "fix_y": [2], "fix_z": [3]}
+
+
+def _closest_dist(gmsh, f, P):
+    if len(P) == 0:
+        return np.zeros(0)
+    q, _ = gmsh.model.getClosestPoint(2, int(f), np.asarray(P, float).ravel().tolist())
+    return np.linalg.norm(np.asarray(q).reshape(-1, 3) - P, axis=1)
+
+
+def _child(job_path, out_path):
+    import gmsh
+    from ...core.mesher import _build
+    with open(job_path, encoding="utf-8") as fh:
+        job = json.load(fh)
+    t = float(job["t"])
+    faces = [int(f) for f in job["faces"]]
+    size = float(job["size"])
+    gmsh.initialize(interruptible=False)
+    gmsh.option.setNumber("General.Terminal", 0)
+    gmsh.option.setString("Geometry.OCCTargetUnit", "MM")
+    gmsh.model.add("s")
+    _build(gmsh, job["geometry"])
+    gmsh.model.occ.synchronize()
+    allf = {int(tg) for _d, tg in gmsh.model.getEntities(2)}
+    bad = [f for f in faces if f not in allf]
+    if bad:
+        raise SystemExit(f"Shell faces not in the part: {bad}")
+    vols = [tg for _d, tg in gmsh.model.getEntities(3)]
+    gmsh.option.setNumber("Mesh.MeshSizeMax", size)
+    gmsh.option.setNumber("Mesh.MeshSizeMin", size * float(job.get("min_ratio", 0.3)))
+    gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", int(job.get("curvature", 12)))
+    gmsh.option.setNumber("Mesh.Algorithm", 8)               # frontal-Delaunay for quads
+    gmsh.option.setNumber("Mesh.RecombinationAlgorithm", 1)  # blossom
+    for f in faces:
+        gmsh.model.mesh.setRecombine(2, f)
+    gmsh.model.mesh.generate(2)
+    tags, X, _ = gmsh.model.mesh.getNodes()
+    X = np.asarray(X).reshape(-1, 3)
+    pos = {int(tg): i for i, tg in enumerate(tags)}
+    groups, used = [], set()
+    for f in faces:
+        etypes, _et, enodes = gmsh.model.mesh.getElements(2, f)
+        for ty, en in zip(etypes, enodes):
+            k = {2: 3, 3: 4}.get(int(ty))
+            if k is None:
+                raise SystemExit(f"Unexpected surface element type {ty} on face {f}")
+            c = np.array([pos[int(x)] for x in en], int).reshape(-1, k)
+            groups.append({"face": f, "conn": c})
+            used.update(c.ravel().tolist())
+    used = np.array(sorted(used), int)
+    new = -np.ones(len(X), int)
+    new[used] = np.arange(len(used))
+    P0 = X[used]                                            # on the picked faces
+    for g in groups:
+        g["conn"] = new[g["conn"]]
+    # orient every face's elements out of the part (one test point per face, gmsh isInside)
+    eps = max(t * 0.25, 1e-4 * size)
+    for g in groups:
+        c = g["conn"]
+        a, b, d = P0[c[:, 0]], P0[c[:, 1]], P0[c[:, -1]]
+        nrm = np.cross(b - a, d - a)
+        k = int(np.argmax(np.linalg.norm(nrm, axis=1)))
+        n1 = nrm[k] / np.linalg.norm(nrm[k])
+        cen = P0[c[k]].mean(axis=0)
+        inside = any(gmsh.model.isInside(3, v, (cen + eps * n1).tolist()) for v in vols) if vols else False
+        if inside:
+            g["conn"] = c[:, ::-1].copy()
+    # node normals (area weighted) and the mid-surface
+    nn = np.zeros_like(P0)
+    for g in groups:
+        c = g["conn"]
+        v = np.cross(P0[c[:, 1]] - P0[c[:, 0]], P0[c[:, -1]] - P0[c[:, 0]])
+        for j in range(c.shape[1]):
+            np.add.at(nn, c[:, j], v)
+    nn /= np.maximum(np.linalg.norm(nn, axis=1), 1e-300)[:, None]
+    P = P0 - nn * t / 2 if job.get("ref", "mid") == "mid" else P0.copy()
+    # tributary area of every node (forces spread by it)
+    trib = np.zeros(len(P0))
+    for g in groups:
+        c = g["conn"]
+        ar = 0.5 * np.linalg.norm(np.cross(P0[c[:, 1]] - P0[c[:, 0]], P0[c[:, -1]] - P0[c[:, 0]]), axis=1)
+        if c.shape[1] == 4:
+            ar = ar + 0.5 * np.linalg.norm(np.cross(P0[c[:, 2]] - P0[c[:, 1]], P0[c[:, 3]] - P0[c[:, 1]]), axis=1)
+        for j in range(c.shape[1]):
+            np.add.at(trib, c[:, j], ar / c.shape[1])
+    tol = max(t * 0.25, 1e-6 * size)
+
+    def nodes_on(fs):
+        hit = np.zeros(len(P0), bool)
+        for f in fs:
+            f = int(f)
+            if f in faces:
+                for g in groups:
+                    if g["face"] == f:
+                        hit[np.unique(g["conn"])] = True
+            else:
+                hit |= _closest_dist(gmsh, f, P0) < tol
+        return np.flatnonzero(hit)
+
+    def roller_dof(fs):
+        tri = []
+        for f in fs:
+            try:
+                gmsh.model.mesh.getElements(2, int(f))
+            except Exception:  # noqa: BLE001
+                pass
+            ets, _e, en = gmsh.model.mesh.getElements(2, int(f))
+            for ty, e in zip(ets, en):
+                k = {2: 3, 3: 4}.get(int(ty))
+                if k:
+                    tri.append(X[np.array([pos[int(x)] for x in e]).reshape(-1, k)][:, :3])
+        if not tri:
+            raise SystemExit("roller face without mesh")
+        T = np.concatenate(tri)
+        v = np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0])
+        a = np.abs(v).sum(axis=0)
+        return int(np.argmax(a)) + 1
+
+    bcs, notes = [], []
+    for fx in job.get("fixtures", []):
+        ids = nodes_on(fx["faces"])
+        if not len(ids):
+            raise SystemExit(f"Fixture {fx.get('name') or fx['faces']}: no shell node lies on its faces - pick faces "
+                             "that touch the shell faces (an end face or edge face of the sheet)")
+        d = [roller_dof(fx["faces"])] if fx["kind"] == "roller" else DOFS[fx["kind"]]
+        bcs.append({"nodes": ids.tolist(), "dofs": d})
+    forces, pressures = [], []
+    grav = [0.0, 0.0, 0.0]
+    for ld in job.get("loads", []):
+        if ld["kind"] == "gravity":
+            dv = np.asarray(ld["direction"], float)
+            grav = (dv / np.linalg.norm(dv) * float(ld["value"]) * 1000.0 + np.asarray(grav)).tolist()
+            continue
+        if ld["kind"] == "force":
+            ids = nodes_on(ld["faces"])
+            if not len(ids):
+                raise SystemExit(f"Force {ld.get('name') or ld['faces']}: no shell node lies on its faces")
+            dv = np.asarray(ld["direction"], float)
+            dv = dv / np.linalg.norm(dv) * float(ld["value"])
+            w = trib[ids] / trib[ids].sum()
+            forces += [{"nodes": [int(i)], "F": [*(dv * wi).tolist(), 0.0, 0.0, 0.0]} for i, wi in zip(ids, w)]
+            continue
+        if ld["kind"] == "pressure":
+            for f in ld["faces"]:
+                f = int(f)
+                hit = False
+                for gi, g in enumerate(groups):
+                    c = g["conn"]
+                    if g["face"] == f:
+                        pressures.append({"group": gi, "p": float(ld["value"])})
+                        hit = True
+                        continue
+                    cen = P0[c].mean(axis=1)
+                    dist = _closest_dist(gmsh, f, cen)
+                    near = np.flatnonzero(dist < 1.5 * t)
+                    if not len(near):
+                        continue
+                    q, _ = gmsh.model.getClosestPoint(2, f, cen[near].ravel().tolist())
+                    q = np.asarray(q).reshape(-1, 3)
+                    nf = []
+                    for qi in q:
+                        uv = gmsh.model.getParametrization(2, f, qi.tolist())
+                        nv = np.asarray(gmsh.model.getNormal(f, uv))
+                        out = not any(gmsh.model.isInside(3, v, (qi + eps * nv).tolist()) for v in vols)
+                        nf.append(nv if out else -nv)
+                    nf = np.array(nf)
+                    ne = np.cross(P0[c[near, 1]] - P0[c[near, 0]], P0[c[near, -1]] - P0[c[near, 0]])
+                    ne /= np.linalg.norm(ne, axis=1)[:, None]
+                    s = np.sign(np.einsum("ij,ij->i", nf, ne))
+                    for sg in (1.0, -1.0):
+                        el = near[s == sg]
+                        if len(el):
+                            pressures.append({"group": gi, "p": float(ld["value"]) * sg, "elems": el.tolist()})
+                            hit = True
+                if not hit:
+                    raise SystemExit(f"Pressure {ld.get('name') or f}: face {f} is neither a shell face nor a face "
+                                     "of the sheet over the shell faces")
+            continue
+        raise SystemExit(f"Load kind {ld['kind']} is not available on shells")
+    gmsh.finalize()
+    out = {"nodes": P, "nodes_surface": P0, "normals": nn, "trib": trib,
+           "groups": json.dumps([{"face": g["face"], "conn": g["conn"].tolist()} for g in groups]),
+           "bcs": json.dumps(bcs), "forces": json.dumps(forces), "pressures": json.dumps(pressures),
+           "gravity": np.asarray(grav, float), "t": t, "notes": json.dumps(notes)}
+    np.savez(out_path, **out)
+
+
+def build(geometry, faces, t, size, fixtures, loads, workdir, ref="mid", min_ratio=0.3, curvature=12):
+    """Run the CAD shell mesher in a child process -> dict (nodes, groups, bcs, forces, pressures, gravity, ...)."""
+    from ...core import runctl
+    os.makedirs(workdir, exist_ok=True)
+    job = os.path.join(workdir, "shell_mesh_job.json")
+    out = os.path.join(workdir, "shell_mesh.npz")
+    with open(job, "w", encoding="utf-8") as fh:
+        json.dump({"geometry": geometry, "faces": list(faces), "t": t, "size": size, "fixtures": fixtures,
+                   "loads": loads, "ref": ref, "min_ratio": min_ratio, "curvature": curvature}, fh)
+    if os.path.exists(out):
+        os.remove(out)
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    with runctl.stage("meshing"):
+        p = runctl.run([sys.executable, "-m", "solverstudio.modules.shells.cad", job, out], capture_output=True,
+                       text=True, cwd=root, creationflags=flags, env={**os.environ, "PYTHONPATH": root})
+    if p.returncode != 0 or not os.path.exists(out):
+        msg = ((p.stderr or "") + (p.stdout or "")).strip().splitlines()
+        raise RuntimeError("Shell meshing failed: " + (msg[-1] if msg else "no output"))
+    z = np.load(out, allow_pickle=False)
+    d = {k: z[k] for k in z.files}
+    for k in ("groups", "bcs", "forces", "pressures", "notes"):
+        d[k] = json.loads(str(d[k]))
+    for g in d["groups"]:
+        g["conn"] = np.asarray(g["conn"], int)
+    d["t"] = float(d["t"])
+    return d
+
+
+def to_model(d, material, analysis="static", n_modes=6):
+    """ShellModel of a CAD shell mesh; material: the study's material dict (E GPa, nu, density kg/m^3)."""
+    from .model import ShellModel
+    return ShellModel(nodes=d["nodes"], shells=[{"conn": g["conn"], "t": d["t"], "name": f"face {g['face']}"}
+                                                for g in d["groups"]],
+                      E=float(material["E"]) * 1000.0, nu=float(material["nu"]),
+                      rho=float(material.get("density", 7850.0)) * 1e-12, bcs=d["bcs"], forces=d["forces"],
+                      pressures=d["pressures"], gravity=d["gravity"].tolist(), analysis=analysis, n_modes=n_modes)
+
+
+if __name__ == "__main__":
+    _child(sys.argv[1], sys.argv[2])

@@ -64,6 +64,10 @@ class ShellModel:
     analysis: str = "static"
     n_modes: int = 6
     order: int = 1                                      # 1 = 3/4-node shells, 2-node beams; 2 = quadratic
+    # positions of edge mid-points on the true (curved) surface, [[a, b, x, y, z], ...] for edge a-b: solvers that
+    # add mid-side nodes (CalculiX S8R / S6) put them there; edges not listed get the straight mid-point
+    midside: list = field(default_factory=list)
+    options: dict = field(default_factory=dict)          # per-solver settings, e.g. {"ccx_quadratic": False}
     name: str = "model"
 
     def to_json(self, path):
