@@ -318,11 +318,20 @@ class MainWindow(QMainWindow):
         a.setShortcut("Ctrl+Shift+S")
         a.triggered.connect(lambda: self.save_study(as_new=True))
         m.addAction(a)
+        a = QAction("Close Study", self)
+        a.setShortcut("Ctrl+W")
+        a.triggered.connect(lambda: self.user_close_tab(self.tabs.currentIndex()) if self.tabs.count() else None)
+        m.addAction(a)
         m.addSeparator()
         m.addAction(QAction("Exit", self, triggered=self.user_exit))
         self.setAcceptDrops(True)                # a study file dropped on the window opens it
         self.tabs.currentChanged.connect(lambda _i: self._update_title())
         s = self.menuBar().addMenu("&Study")
+        a = QAction(icon("run"), "Run This Study", self)
+        a.setShortcut("F5")
+        a.setToolTip("Runs the study shown (its Run button)")
+        a.triggered.connect(lambda: self.run_current())
+        s.addAction(a)
         a = QAction(icon("run"), "Run All Studies (one after another)", self)
         a.setShortcut("Ctrl+Shift+R")
         a.setToolTip("Runs every open study in turn (structural types, Flow, Impact, Granular, Free surface), unattended, "
@@ -347,6 +356,7 @@ class MainWindow(QMainWindow):
         s.addAction(a)
         s.addSeparator()
         a = QAction(icon("stop"), "Stop This Study's Run", self)
+        a.setShortcut("Shift+F5")
         a.setToolTip("Stops the run of the study shown: ends the solver processes this study started (nothing else)")
         a.triggered.connect(lambda: self.stop_current())
         s.addAction(a)
@@ -370,6 +380,11 @@ class MainWindow(QMainWindow):
         a.triggered.connect(lambda: self.mass_properties())
         t.addAction(a)
         h = self.menuBar().addMenu("&Help")
+        a = QAction("Getting Started", self)
+        a.setShortcut("F1")
+        a.triggered.connect(lambda: self.user_guide())
+        h.addAction(a)
+        h.addSeparator()
         # through a lambda: 'triggered' hands its 'checked' flag (False) to a slot that takes an argument, which
         # solver_status would read as show=False - the menu item then built the dialog and never showed it
         h.addAction(QAction("Solvers and verification status", self, triggered=lambda: self.solver_status()))
@@ -1308,6 +1323,40 @@ class MainWindow(QMainWindow):
             return bool(f()) if callable(f) else False
         except Exception:  # noqa: BLE001
             return False
+
+    def run_current(self):
+        """Study > Run This Study (F5): the Run button of the study shown."""
+        ws = self._current_ws()
+        f = getattr(ws, "run", None)
+        if ws is None or not callable(f):
+            self.statusBar().showMessage("Open a study first (File > New Study or Open Study)", 10000)
+            return
+        f()
+
+    def user_guide(self):
+        """Help > Getting Started (F1): the user guide (solverstudio/USER_GUIDE.md) in a window of its own."""
+        from PySide6.QtWidgets import QTextBrowser, QDialogButtonBox
+        # the guide lives in the package folder (the build copies the whole package: it is always there)
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "USER_GUIDE.md")
+        path = path if os.path.isfile(path) else None
+        d = QDialog(self)
+        d.setWindowTitle("SolverStudio - Getting Started")
+        d.resize(980, 820)
+        v = QVBoxLayout(d)
+        tb = QTextBrowser()
+        tb.setOpenExternalLinks(True)
+        if path:
+            with open(path, encoding="utf-8") as fh:
+                tb.setMarkdown(fh.read())
+        else:
+            tb.setPlainText("The user guide (USER_GUIDE.md) is not part of this installation.")
+        v.addWidget(tb)
+        bb = QDialogButtonBox(QDialogButtonBox.Close)
+        bb.rejected.connect(d.reject)
+        v.addWidget(bb)
+        d.setAttribute(Qt.WA_DeleteOnClose)
+        d.show()
+        self._guide = d
 
     def stop_current(self):
         """Study > Stop This Study's Run."""
