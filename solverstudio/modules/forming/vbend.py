@@ -29,6 +29,7 @@ class VBend:
     nu: float = 0.3
     # true stress - plastic strain table [[eps_p, sigma]] (empty = elastic)
     flow: list = field(default_factory=list)
+    jc: tuple = ()                   # (a, b, n) when the flow table is the law a + b eps_p^n (jc_table)
     mu: float = 0.1                  # Coulomb friction, sheet - tools
     die_angle: float = 90.0          # included angle of the V (its flanks follow the shoulder radius)
     punch_angle: float = 89.0        # included angle of the punch (its flanks follow the tip radius)
@@ -45,6 +46,12 @@ def swift_table(K, n, sy, eps_max=0.5, npts=40):
     eps0 = (sy / K) ** (1.0 / n)
     e = np.r_[0.0, np.geomspace(1e-4, eps_max, npts - 1)]
     return [[float(x), float(K * (eps0 + x) ** n)] for x in e]
+
+
+def jc_table(a, b, n, eps_max=0.6, npts=60):
+    """[[eps_p, sigma]] of sigma = a + b eps_p^n (both forming solvers then use the same hardening exactly)."""
+    e = np.r_[0.0, np.geomspace(1e-5, eps_max, npts - 1)]
+    return [[float(x), float(a + b * x ** n)] for x in e]
 
 
 def sheet_mesh(p: VBend):
