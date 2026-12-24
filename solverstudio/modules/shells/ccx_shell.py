@@ -1,0 +1,175 @@
+"""CalculiX adapter for shells and beams: S4 / S3 (S8R / S6 quadratic) shells, B31 (B32R) beams.
+
+CalculiX expands shells and beams into 3-D solid elements internally (ccx manual 6.2.12, 6.2.33); rotations at the
+nodes are handled by its own knot / rigid-body equations. Pressure is CalculiX's own *DLOAD P on the shell faces,
+mass its own consistent mass of the expanded elements.
+
+    python -m solverstudio.modules.shells.ccx_shell model.json result.npz
+"""
+from __future__ import annotations
+
+import os
+import re
+import sys
+
+import numpy as np
+
+from .model import ShellModel, ShellResult, save_result, section_props  # noqa: F401
+from ..structural.run_calculix import run_ccx, parse_dat, _NUM
+
+SHELL_EL = {(3, 1): "S3", (4, 1): "S4", (6, 2): "S6", (8, 2): "S8R"}
+BEAM_EL = {(2, 1): "B31", (3, 2): "B32R"}
+
+
+def _sec_line(sec):
+    k = sec["shape"]
+    if k == "rect":
+        return "RECT", f"{sec['b']},{sec['h']}"
+    if k == "circ":
+        return "CIRC", f"{sec['d'] / 2},{sec['d'] / 2}"
+    if k == "pipe":
+        return "PIPE", f"{sec['D'] / 2},{sec['t']}"
+    if k == "box":
+        t = sec["t"]
+        return "BOX", f"{sec['b']},{sec['h']},{t},{t},{t},{t}"
+    raise ValueError(k)
+
+
+def write_inp(m: ShellModel, path):
+    P = np.asarray(m.nodes, float)
+    L = ["*HEADING", "SolverStudio shell / beam model", "*NODE, NSET=NALL"]
+    L += [f"{i + 1},{p[0]:.12e},{p[1]:.12e},{p[2]:.12e}" for i, p in enumerate(P)]
+    eid = 1
+    L += ["*MATERIAL, NAME=M1", "*ELASTIC", f"{m.E:.12e},{m.nu:.12e}", "*DENSITY", f"{m.rho:.12e}"]
+    sets = []
+    for gi, g in enumerate(m.shells):
+        c = np.asarray(g["conn"], int)
+        et = SHELL_EL[(c.shape[1], m.order)]
+        L.append(f"*ELEMENT, TYPE={et}, ELSET=SH{gi}")
+        for row in c:
+            L.append(f"{eid}," + ",".join(str(int(x) + 1) for x in row))
+            eid += 1
+        sets.append(f"*SHELL SECTION, ELSET=SH{gi}, MATERIAL=M1\n{float(g['t']):.12e}")
+    for bi, g in enumerate(m.beams):
+        c = np.asarray(g["conn"], int)
+        et = BEAM_EL[(c.shape[1], m.order)]
+        L.append(f"*ELEMENT, TYPE={et}, ELSET=BM{bi}")
+        for row in c:
+            L.append(f"{eid}," + ",".join(str(int(x) + 1) for x in row))
+            eid += 1
+        kind, dims = _sec_line(g["section"])
+        o = g.get("orient", [0, 0, 1])
+        # ccx: line 2 = dimensions in the local 1 and 2 directions, line 3 = the local 1 direction
+        sets.append(f"*BEAM SECTION, ELSET=BM{bi}, MATERIAL=M1, SECTION={kind}\n{dims}\n{o[0]},{o[1]},{o[2]}")
+    L += sets
+    held = np.zeros((len(P), 3), bool)
+    rot = np.zeros((len(P), 3), bool)
+    for b in m.bcs:
+        for n in b["nodes"]:
+            for d in b["dofs"]:
+                (held if d <= 3 else rot)[int(n), (d - 1) % 3] = True
+    # CalculiX expands shells and beams into solids; a held translation holds every expanded node through the
+    # thickness, which already gives the rotation conditions of a symmetry plane. A held rotation becomes a rigid
+    # "knot": on the pinched hemisphere (symmetry edges u_n, two rotations) that made the shell 570 times too stiff
+    # (1.65e-4 instead of 0.094; translations only: 0.0945). So rotations are written only at fully held nodes.
+    full = held.all(axis=1)
+    bc_lines = []
+    for k in np.flatnonzero(held.any(axis=1) | rot.any(axis=1)):
+        for d in range(3):
+            if held[k, d]:
+                bc_lines.append(f"{k + 1},{d + 1},{d + 1}")
+        if full[k]:
+            for d in range(3):
+                if rot[k, d]:
+                    bc_lines.append(f"{k + 1},{d + 4},{d + 4}")
+    dropped = int((rot.any(axis=1) & ~full).sum())
+    hn = np.flatnonzero(held.any(axis=1))
+    if len(hn):
+        L += ["*NSET, NSET=FALL"] + [f"{int(n) + 1}," for n in hn]
+    L += ["*BOUNDARY"] + bc_lines if bc_lines else []
+    step = {"static": "*STATIC", "frequency": f"*FREQUENCY\n{int(m.n_modes)}",
+            "buckling": f"*BUCKLE\n{int(m.n_modes)},1e-8"}[m.analysis]
+    L += ["*STEP", step]
+    loads = []
+    for f in m.forces:
+        for n in f["nodes"]:
+            for d, v in enumerate(f["F"]):
+                if v:
+                    loads.append(f"{int(n) + 1},{d + 1},{float(v):.12e}")
+    if loads:
+        L += ["*CLOAD"] + loads
+    for pr in m.pressures:
+        # measured (2026-12-24, flat plate, normal +z): ccx 2.24 pushes a positive shell P ALONG the normal, so the
+        # sign is flipped to the model's convention (positive p along -n)
+        L += ["*DLOAD", f"SH{int(pr['group'])},P,{-float(pr['p']):.12e}"]
+    g = np.asarray(m.gravity, float)
+    if np.linalg.norm(g) > 0:
+        names = [f"SH{i}" for i in range(len(m.shells))] + [f"BM{i}" for i in range(len(m.beams))]
+        L += ["*ELSET, ELSET=EALL"] + [n + "," for n in names]
+        gn = np.linalg.norm(g)
+        L += ["*DLOAD", f"EALL,GRAV,{gn:.12e},{g[0] / gn:.12e},{g[1] / gn:.12e},{g[2] / gn:.12e}"]
+    L += ["*NODE PRINT, NSET=NALL", "U"]
+    if len(hn) and m.analysis == "static":
+        L += ["*NODE PRINT, NSET=FALL, TOTALS=YES", "RF"]
+    L += ["*NODE FILE", "U", "*END STEP"]
+    with open(path, "w", encoding="ascii") as fh:
+        fh.write("\n".join(L) + "\n")
+    write_inp.dropped = dropped
+    return held
+
+
+def parse_modes(txt, n_nodes, k):
+    """Mode shapes (translations) printed by *NODE PRINT in a *FREQUENCY / *BUCKLE step, one block per mode."""
+    blocks = re.findall(r"displacements \(vx,vy,vz\) for set NALL and time.*?\n\s*\n(.*?)(?:\n\s*\n|\Z)", txt, re.S)
+    out = np.zeros((min(k, len(blocks)), n_nodes, 3))
+    for i, b in enumerate(blocks[:k]):
+        for line in b.splitlines():
+            v = re.findall(_NUM, line)
+            if len(v) >= 4:
+                out[i, int(v[0]) - 1] = [float(x) for x in v[1:4]]
+    return out
+
+
+def run(m: ShellModel, workdir) -> ShellResult:
+    os.makedirs(workdir, exist_ok=True)
+    held = write_inp(m, os.path.join(workdir, "job.inp"))
+    ok, log, where = run_ccx("job", cwd=workdir)
+    if not ok:
+        tail = "\n".join(l for l in log.splitlines() if "ERROR" in l)[-2000:]
+        raise RuntimeError("CalculiX failed:\n" + (tail or log[-2000:]))
+    n = len(m.nodes)
+    d = parse_dat(os.path.join(workdir, "job.dat"), n, held=held)
+    txt = open(os.path.join(workdir, "job.dat"), encoding="latin-1").read()
+    el = sorted({SHELL_EL[(np.asarray(g["conn"]).shape[1], m.order)] for g in m.shells} |
+                {BEAM_EL[(np.asarray(g["conn"]).shape[1], m.order)] for g in m.beams})
+    r = ShellResult(solver="CalculiX " + "/".join(el))
+    if write_inp.dropped:
+        r.extra["note"] = (f"{write_inp.dropped} nodes: held rotations without held translations are not written "
+                           "for CalculiX (its expanded shells take them from the held translations)")
+    if m.analysis == "static":
+        u = np.zeros((n, 6))
+        u[:, :3] = d["disp"]
+        r.disp = u
+        # not taken: ccx's RF of expanded shells misses part of the reaction (9.38 of 10 N on the uniformly loaded
+        # plate whose deflection is exact to 0.1 %); the total is checked against the applied loads instead
+        r.reaction = None
+    elif m.analysis == "frequency":
+        r.freqs = d["freqs"]
+        r.modes = parse_modes(txt, n, len(r.freqs))
+    else:
+        i = txt.find("B U C K L I N G   F A C T O R   O U T P U T")
+        fac = []
+        for line in txt[i:].splitlines()[1:]:
+            v = re.findall(_NUM, line)
+            if len(v) == 2 and v[0].isdigit():
+                fac.append(float(v[1]))
+            elif fac:
+                break                 # the table ends at the first other line (parse_dat ran into the mode tables)
+        r.factors = np.array(fac)
+        r.modes = parse_modes(txt, n, len(r.factors))
+    return r
+
+
+if __name__ == "__main__":
+    mdl = ShellModel.from_json(sys.argv[1])
+    save_result(run(mdl, os.path.dirname(os.path.abspath(sys.argv[2]))), sys.argv[2])
