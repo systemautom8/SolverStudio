@@ -95,6 +95,8 @@ class ShellResult:
     modes: np.ndarray | None = None         # (k, n, 3) mode shapes, translations
     factors: np.ndarray | None = None       # buckling load factors
     reaction: np.ndarray | None = None      # total reaction force at the held nodes (3,)
+    vm_top: np.ndarray | None = None        # (n,) von Mises stress on the +n surface of the shells, MPa (static)
+    vm_bot: np.ndarray | None = None        # (n,) the same on the -n surface
     extra: dict = field(default_factory=dict)
 
 
@@ -107,7 +109,7 @@ def save_result(r: ShellResult, path):
 def load_result(path) -> ShellResult:
     z = np.load(path, allow_pickle=False)
     r = ShellResult(solver=str(z["solver"]))
-    for k in ("disp", "freqs", "modes", "factors", "reaction"):
+    for k in ("disp", "freqs", "modes", "factors", "reaction", "vm_top", "vm_bot"):
         if k in z:
             setattr(r, k, z[k])
     r.extra = json.loads(str(z["extra"]))
@@ -135,3 +137,27 @@ def rect_plate(a, b, nx, ny):
 
 def quads_to_tris(q):
     return np.r_[q[:, [0, 1, 2]], q[:, [0, 2, 3]]]
+
+
+def nodal_average(n_nodes, conns, values):
+    """Element values (one per element, groups in order) -> node values, the plain average of the elements around."""
+    acc, cnt = np.zeros(n_nodes), np.zeros(n_nodes)
+    k = 0
+    for c in conns:
+        c = np.asarray(c, int)
+        v = np.asarray(values[k:k + len(c)], float)
+        k += len(c)
+        for j in range(c.shape[1]):
+            np.add.at(acc, c[:, j], v)
+            np.add.at(cnt, c[:, j], 1)
+    out = np.full(n_nodes, np.nan)
+    m = cnt > 0
+    out[m] = acc[m] / cnt[m]
+    return out
+
+
+def von_mises(s):
+    """s (..., 6): xx yy zz xy yz zx."""
+    s = np.asarray(s, float)
+    xx, yy, zz, xy, yz, zx = (s[..., i] for i in range(6))
+    return np.sqrt(0.5 * ((xx - yy) ** 2 + (yy - zz) ** 2 + (zz - xx) ** 2) + 3 * (xy ** 2 + yz ** 2 + zx ** 2))

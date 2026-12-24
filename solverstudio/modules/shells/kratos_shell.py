@@ -234,6 +234,16 @@ def run(m: ShellModel, workdir) -> ShellResult:
             u[i] = [nd.GetSolutionStepValue(v) for v in (KM.DISPLACEMENT_X, KM.DISPLACEMENT_Y, KM.DISPLACEMENT_Z,
                                                          KM.ROTATION_X, KM.ROTATION_Y, KM.ROTATION_Z)]
         r.disp = u
+        if m.shells:
+            from .model import nodal_average
+            pi = mp.ProcessInfo
+            top, bot = [], []
+            for gi in range(len(m.shells)):
+                for el in mp.GetSubModelPart(f"SH{gi}").Elements:
+                    top.append(np.mean(el.CalculateOnIntegrationPoints(SMA.VON_MISES_STRESS_TOP_SURFACE, pi)))
+                    bot.append(np.mean(el.CalculateOnIntegrationPoints(SMA.VON_MISES_STRESS_BOTTOM_SURFACE, pi)))
+            conns = [g["conn"] for g in m.shells]
+            r.vm_top, r.vm_bot = nodal_average(n, conns, top), nodal_average(n, conns, bot)
     else:
         ev = mp.ProcessInfo[SMA.EIGENVALUE_VECTOR]
         lam = np.array([ev[i] for i in range(ev.Size())])

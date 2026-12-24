@@ -76,6 +76,45 @@ def s1():
                  0.00406235 * q * a ** 4 / D, 1.0)
 
 
+def s7():
+    """SS plate, uniform pressure: surface stress at the centre, exact 6 Mx / t^2 with Mx = My = 0.0479 q a^2
+    (Timoshenko & Woinowsky-Krieger table 8, nu 0.3); equal biaxial, so von Mises = that stress, on both faces."""
+    a, t, q, n = 100.0, 1.0, 1e-3, 32
+    P, Q = rect_plate(a, a, n, n)
+    ed = edges(P, a, a)
+    allE = np.unique(np.r_[ed["x0"], ed["xa"], ed["y0"], ed["yb"]])
+    m = ShellModel(nodes=P, shells=[{"conn": Q, "t": t}], E=E, nu=NU,
+                   bcs=[{"nodes": allE, "dofs": [3]}, {"nodes": [0], "dofs": [1, 2]}, {"nodes": [n], "dofs": [2]}],
+                   pressures=[{"group": 0, "p": q}])
+    mid = int(np.argmin(np.linalg.norm(P - [a / 2, a / 2, 0], axis=1)))
+    r = run_all(m, os.path.join(OUT, "S7"))
+    ex = 6 * 0.0479 * q * a ** 2 / t ** 2
+    ok = check("S7", "SS plate centre stress, top face (MPa)", {s: float(x.vm_top[mid]) for s, x in r.items()}, ex, 2.5)
+    ok &= check("S7", "SS plate centre stress, bottom face (MPa)", {s: float(x.vm_bot[mid]) for s, x in r.items()}, ex,
+                2.5)
+    return ok
+
+
+def s8():
+    """Strip clamped at x = 0 (nu = 0, so exact beam theory), end loads: axial 100 N and -0.1 N transverse (along -z,
+    the normal is +z). At x = L/2: sigma = N / bt +- 6 M / b t^2 with M = 0.1 L/2: top (+z, hogging tension)
+    10 + 3 = 13 MPa, bottom 10 - 3 = 7 MPa - top and bottom must not be swapped."""
+    L, b, t, n = 100.0, 10.0, 1.0, 40
+    P, Q = rect_plate(L, b, n, 4)
+    ed = edges(P, L, b)
+    tip = ed["xa"]
+    w = np.where((P[tip, 1] < 1e-9) | (P[tip, 1] > b - 1e-9), 0.5, 1.0)
+    w = w / w.sum()
+    fs = [{"nodes": [int(k)], "F": [100.0 * wi, 0, -0.1 * wi, 0, 0, 0]} for k, wi in zip(tip, w)]
+    m = ShellModel(nodes=P, shells=[{"conn": Q, "t": t}], E=E, nu=0.0,
+                   bcs=[{"nodes": ed["x0"], "dofs": [1, 2, 3, 4, 5, 6]}], forces=fs)
+    mid = np.flatnonzero((np.abs(P[:, 0] - L / 2) < 1e-6) & (np.abs(P[:, 1] - b / 2) < 1e-6))[0]
+    r = run_all(m, os.path.join(OUT, "S8"))
+    ok = check("S8", "strip top-face stress (MPa)", {s: float(x.vm_top[mid]) for s, x in r.items()}, 13.0, 2.0)
+    ok &= check("S8", "strip bottom-face stress (MPa)", {s: float(x.vm_bot[mid]) for s, x in r.items()}, 7.0, 2.0)
+    return ok
+
+
 def s2():
     a, t, q, n = 100.0, 1.0, 1e-3, 32
     P, Q = rect_plate(a, a, n, n)
@@ -217,7 +256,7 @@ def b3():
                  math.pi ** 2 * E * min(s["Iy"], s["Iz"]) / (4 * L ** 2), 1.5)
 
 
-CASES = {"S1": s1, "S2": s2, "S3": s3, "S4": s4, "S5": s5, "S6": s6, "B1": b1, "B2": b2, "B3": b3}
+CASES = {"S8": s8, "S7": s7, "S1": s1, "S2": s2, "S3": s3, "S4": s4, "S5": s5, "S6": s6, "B1": b1, "B2": b2, "B3": b3}
 
 if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)

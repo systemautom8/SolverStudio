@@ -8,6 +8,7 @@ mass its own consistent mass of the expanded elements.
 """
 from __future__ import annotations
 
+import math
 import os
 import re
 import sys
@@ -111,6 +112,9 @@ def write_inp(m: ShellModel, path):
     L += ["*NODE PRINT, NSET=NALL", "U"]
     if len(hn) and m.analysis == "static":
         L += ["*NODE PRINT, NSET=FALL, TOTALS=YES", "RF"]
+    if m.analysis == "static" and m.shells:
+        L += ["*EL PRINT, ELSET=SHALL", "S"]
+        L.insert(L.index("*STEP"), "*ELSET, ELSET=SHALL\n" + "\n".join(f"SH{i}," for i in range(len(m.shells))))
     L += ["*NODE FILE", "U", "*END STEP"]
     with open(path, "w", encoding="ascii") as fh:
         fh.write("\n".join(L) + "\n")
@@ -128,6 +132,47 @@ def parse_modes(txt, n_nodes, k):
             if len(v) >= 4:
                 out[i, int(v[0]) - 1] = [float(x) for x in v[1:4]]
     return out
+
+
+def shell_surface_vm(txt, m: ShellModel):
+    """Von Mises stress on both surfaces of the shells from *EL PRINT S of the expanded elements.
+
+    An expanded S4 is a C3D8I whose third direction runs along the shell normal: integration points 1-4 lie at
+    zeta = -1/sqrt(3), 5-8 at +1/sqrt(3) (ccx manual, C3D8 Gauss order). The stress is linear through a thin shell, so
+    each surface (zeta = +-1) is the layer mean extrapolated by sqrt(3). Checked on the simply supported plate
+    (bench_shells S7) against the exact bending stress."""
+    from .model import nodal_average, von_mises
+    i = txt.find("stresses (elem, integ.pnt.,sxx,syy,szz,sxy,sxz,syz)")
+    rows = {}
+    for line in txt[i:].splitlines()[2:]:
+        v = line.split()[:8]           # each row ends in the expanded element's name (_shell_0000000001)
+        if len(v) != 8 or not v[0].isdigit():
+            if rows:
+                break
+            continue
+        e, ip = int(v[0]), int(v[1])
+        sx, sy, sz, sxy, sxz, syz = (float(x) for x in v[2:])
+        rows.setdefault(e, {})[ip] = [sx, sy, sz, sxy, syz, sxz]
+    top, bot = [], []
+    eid = 1
+    for g in m.shells:
+        c = np.asarray(g["conn"], int)
+        nip = 8 if c.shape[1] == 4 and m.order == 1 else None
+        for _ in range(len(c)):
+            d = rows.get(eid, {})
+            eid += 1
+            if nip != 8 or len(d) < 8:
+                top.append(np.nan)
+                bot.append(np.nan)
+                continue
+            lo = np.mean([d[k] for k in (1, 2, 3, 4)], axis=0)
+            hi = np.mean([d[k] for k in (5, 6, 7, 8)], axis=0)
+            mid, half = (lo + hi) / 2, (hi - lo) / 2 * math.sqrt(3)
+            top.append(float(von_mises(mid + half)))
+            bot.append(float(von_mises(mid - half)))
+    conns = [g["conn"] for g in m.shells]
+    n = len(m.nodes)
+    return nodal_average(n, conns, top), nodal_average(n, conns, bot)
 
 
 def run(m: ShellModel, workdir) -> ShellResult:
@@ -153,6 +198,8 @@ def run(m: ShellModel, workdir) -> ShellResult:
         # not taken: ccx's RF of expanded shells misses part of the reaction (9.38 of 10 N on the uniformly loaded
         # plate whose deflection is exact to 0.1 %); the total is checked against the applied loads instead
         r.reaction = None
+        if m.shells:
+            r.vm_top, r.vm_bot = shell_surface_vm(txt, m)
     elif m.analysis == "frequency":
         r.freqs = d["freqs"]
         r.modes = parse_modes(txt, n, len(r.freqs))
