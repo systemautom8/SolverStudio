@@ -157,27 +157,33 @@ def search(study, geometry, key, lo, hi, output, target, workdir, tol=0.005, max
     # in one or two steps (straight-line steps on 1 / t^3 needed more than 8, check_sweep W5)
     logs = lo > 0 and hi > 0 and target > 0
 
-    def f(x):
-        xr = float(np.exp(x)) if logs else x
+    def g(xr):
         r = sweep(study, geometry, key, [xr], os.path.join(workdir, f"s{len(rows) + 1:02d}"), log=log,
                   disabled=disabled)[0]
         r["run"] = len(rows) + 1
         rows.append(r)
         if r["error"]:
             raise RuntimeError(f"{key} = {xr:g}: {r['error']}")
-        y = mean_output(r, output)
-        if logs:
-            return float(np.log(y / target)) if y > 0 else float("nan")
-        return y - target
+        return mean_output(r, output)
+    ya, yb = g(float(lo)), g(float(hi))
+    if not (np.isfinite(ya) and np.isfinite(yb)):
+        raise RuntimeError(f"'{output}' is not an output of this study")
+    # a zero or negative output has no logarithm: straight-line steps then (it was reported as "not an output of this
+    # study" - review 2026-12-24)
+    logs = logs and ya > 0 and yb > 0
+
+    def tr(y):
+        return float(np.log(max(y, 1e-300 * target) / target)) if logs else y - target
+
+    def f(x):
+        return tr(g(float(np.exp(x)) if logs else x))
     if logs:
         lo, hi = float(np.log(lo)), float(np.log(hi))
         tol = float(np.log1p(tol))
         target_scale = 1.0
     else:
         target_scale = abs(target)
-    fa, fb = f(lo), f(hi)
-    if not (np.isfinite(fa) and np.isfinite(fb)):
-        raise RuntimeError(f"'{output}' is not an output of this study")
+    fa, fb = tr(ya), tr(yb)
     if fa * fb > 0:
         raise RuntimeError(f"'{output}' does not reach {target:g} in that range of the parameter")
     a, b, side = lo, hi, 0

@@ -169,25 +169,36 @@ def write_inp(m: ShellModel, path):
     step = {"static": "*STATIC", "frequency": f"*FREQUENCY\n{int(m.n_modes)}",
             "buckling": f"*BUCKLE\n{int(m.n_modes)},1e-8"}[m.analysis]
     L += ["*STEP", step]
-    loads = []
+    # loads on the same node / element face are summed here, one card each: whether CalculiX adds or replaces a
+    # repeated *CLOAD / *DLOAD then does not matter (the other solvers add them - review 2026-12-24)
+    tot = {}
     for f in m.forces:
         for n in f["nodes"]:
             for d, v in enumerate(f["F"]):
                 if v:
-                    loads.append(f"{int(n) + 1},{d + 1},{float(v):.12e}")
+                    tot[(int(n), d)] = tot.get((int(n), d), 0.0) + float(v)
+    loads = [f"{n + 1},{d + 1},{v:.12e}" for (n, d), v in sorted(tot.items()) if v]
     if loads:
         L += ["*CLOAD"] + loads
     first = np.cumsum([0] + [len(g["conn"]) for g in m.shells])      # first element number of each group - 1
-    for k, pr in enumerate(m.pressures):
-        # measured (2026-12-24, flat plate, normal +z): ccx 2.24 pushes a positive shell P ALONG the normal, so the
-        # sign is flipped to the model's convention (positive p along -n)
+    ptot = {gi: np.zeros(len(g["conn"])) for gi, g in enumerate(m.shells)}
+    for pr in m.pressures:
         gi = int(pr["group"])
-        if pr.get("elems") is not None:
-            ids = first[gi] + 1 + np.asarray(pr["elems"], int)
-            L.insert(L.index("*STEP"), f"*ELSET, ELSET=PR{k}\n" + "\n".join(f"{int(e)}," for e in ids))
-            L += ["*DLOAD", f"PR{k},P,{-float(pr['p']):.12e}"]
-        else:
-            L += ["*DLOAD", f"SH{gi},P,{-float(pr['p']):.12e}"]
+        el = np.arange(len(m.shells[gi]["conn"])) if pr.get("elems") is None else np.asarray(pr["elems"], int)
+        np.add.at(ptot[gi], el, float(pr["p"]))
+    k = 0
+    for gi, pt in ptot.items():
+        for pv in sorted({float(v) for v in pt if v != 0.0}):
+            # measured (2026-12-24, flat plate, normal +z): ccx 2.24 pushes a positive shell P ALONG the normal, so
+            # the sign is flipped to the model's convention (positive p along -n)
+            sel = np.flatnonzero(pt == pv)
+            if len(sel) == len(pt):
+                L += ["*DLOAD", f"SH{gi},P,{-pv:.12e}"]
+            else:
+                ids = first[gi] + 1 + sel
+                L.insert(L.index("*STEP"), f"*ELSET, ELSET=PR{k}\n" + "\n".join(f"{int(e)}," for e in ids))
+                L += ["*DLOAD", f"PR{k},P,{-pv:.12e}"]
+                k += 1
     g = np.asarray(m.gravity, float)
     if np.linalg.norm(g) > 0:
         names = [f"SH{i}" for i in range(len(m.shells))] + [f"BM{i}" for i in range(len(m.beams))]

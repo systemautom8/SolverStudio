@@ -144,7 +144,10 @@ def run(p: VBend, workdir, n_inc=200, timeout=None):
     from ..structural.run_calculix import run_ccx
     os.makedirs(workdir, exist_ok=True)
     info = write(p, os.path.join(workdir, "job.inp"), n_inc=n_inc)
-    ok, log, _where = run_ccx("job", cwd=workdir, timeout=timeout)
+    try:
+        ok, log, _where = run_ccx("job", cwd=workdir, timeout=timeout)
+    except SystemExit as e:              # "ccx not installed": a normal failure here (SystemExit slipped past the GUI
+        raise RuntimeError(str(e)) from None    # worker's handler and hung the run - review 2026-12-24)
     if not ok:
         bad = [l for l in log.splitlines() if "ERROR" in l]
         raise RuntimeError("CalculiX failed: " + " | ".join(bad[-5:] or log.splitlines()[-5:]))
@@ -171,5 +174,5 @@ def run(p: VBend, workdir, n_inc=200, timeout=None):
     ang_l = bend_angle(loaded[sel][:, [0, 2]], x_from)
     ang_r = bend_angle(released[sel][:, [0, 2]], x_from)
     return {"stroke": stroke, "force": force, "angle_loaded": ang_l, "angle_released": ang_r,
-            "springback": ang_r - ang_l, "shape_loaded": loaded, "shape_released": released,
+            "springback": ang_r - ang_l, "shape_loaded": loaded, "shape_released": released, "x0": X0[:, 0].copy(),
             "solver": "CalculiX (implicit, C3D8I, penalty contact)"}

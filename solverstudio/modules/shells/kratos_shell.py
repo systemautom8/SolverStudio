@@ -166,7 +166,9 @@ def run(m: ShellModel, workdir) -> ShellResult:
         if np.linalg.norm(m.gravity) > 0:
             loads.append({"python_module": "assign_vector_variable_process", "kratos_module": "KratosMultiphysics",
                           "Parameters": {"model_part_name": "Structure", "variable_name": "VOLUME_ACCELERATION",
-                                         "constrained": [False] * 3, "value": [float(x) for x in m.gravity],
+                                         # scaled by the load factor in buckling like every other load (it was
+                                         # constant there while CalculiX's *BUCKLE scales GRAV - review 2026-12-24)
+                                         "constrained": [False] * 3, "value": [_v(x, m) for x in m.gravity],
                                          "interval": [0.0, "End"]}})
         st = {"solver_type": "Static", "model_part_name": "Structure", "domain_size": 3, "echo_level": 0,
               "analysis_type": "linear", "time_stepping": {"time_step": 1.0},
@@ -227,7 +229,7 @@ def run(m: ShellModel, workdir) -> ShellResult:
     mp = model["Structure"]
     n = len(m.nodes)
     kinds = sorted({SHELL_EL[np.asarray(g["conn"]).shape[1]] for g in m.shells} |
-                   ({"CrLinearBeamElement3D2N"} if m.beams else set()))
+                   ({"CrBeamElement3D2N" if m.analysis == "buckling" else "CrLinearBeamElement3D2N"} if m.beams else set()))
     r = ShellResult(solver="Kratos " + "/".join(kinds))
     if m.analysis == "static":
         u = np.zeros((n, 6))

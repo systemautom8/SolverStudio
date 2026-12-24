@@ -146,16 +146,18 @@ def quads_to_tris(q):
 
 
 def nodal_average(n_nodes, conns, values):
-    """Element values (one per element, groups in order) -> node values, the plain average of the elements around."""
+    """Element values (one per element, groups in order) -> node values, the plain average of the elements around
+    that have one (NaN = no value)."""
     acc, cnt = np.zeros(n_nodes), np.zeros(n_nodes)
     k = 0
     for c in conns:
         c = np.asarray(c, int)
         v = np.asarray(values[k:k + len(c)], float)
         k += len(c)
-        for j in range(c.shape[1]):
-            np.add.at(acc, c[:, j], v)
-            np.add.at(cnt, c[:, j], 1)
+        ok = np.isfinite(v)               # elements without a value (NaN) do not spoil their neighbours' nodes
+        for j in range(c.shape[1]):       # (review 2026-12-24: a triangle's NaN reached every node around it)
+            np.add.at(acc, c[ok, j], v[ok])
+            np.add.at(cnt, c[ok, j], 1)
     out = np.full(n_nodes, np.nan)
     m = cnt > 0
     out[m] = acc[m] / cnt[m]

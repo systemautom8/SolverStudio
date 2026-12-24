@@ -155,20 +155,20 @@ def write_case(m: ShellModel, folder):
     with open(os.path.join(mesh, "mesh.director"), "w") as fh:
         fh.write("".join(f"{i + 1} {_n(d[0])} {_n(d[1])} {_n(d[2])}\n" for i, d in enumerate(nn)))
     rows, counts, eid = [], {}, 0
-    # pressure: one body per (group, element subset) so each pressure has its own Body Force
-    body_of = {}
-    bodies = []
-    for gi, g in enumerate(m.shells):
-        body_of[gi] = np.zeros(len(g["conn"]), int)
-    for k, pr in enumerate(m.pressures):
+    # pressure: elements grouped by their TOTAL pressure, one body and Body Force per value - two pressures on one
+    # element add up as in the other solvers (the last one silently replaced the first: review 2026-12-24)
+    ptot = {gi: np.zeros(len(g["conn"])) for gi, g in enumerate(m.shells)}
+    for pr in m.pressures:
         gi = int(pr["group"])
         el = np.arange(len(m.shells[gi]["conn"])) if pr.get("elems") is None else np.asarray(pr["elems"], int)
-        body_of[gi][el] = k + 1                       # 0 = no pressure; two pressures on one element: refused
+        np.add.at(ptot[gi], el, float(pr["p"]))
+    pvals = sorted({float(v) for a in ptot.values() for v in a if v != 0.0})
+    bodies = []
     for gi, g in enumerate(m.shells):
         c = np.asarray(g["conn"], int)
         et = {3: 303, 4: 404}[c.shape[1]]
-        for row, b in zip(c, body_of[gi]):
-            key = (float(g["t"]), int(b))
+        for row, pv in zip(c, ptot[gi]):
+            key = (float(g["t"]), pvals.index(float(pv)) + 1 if pv != 0.0 else 0)
             if key not in bodies:
                 bodies.append(key)
             eid += 1
@@ -180,6 +180,9 @@ def write_case(m: ShellModel, folder):
     # 8.5: elementwise director data (mesh.elements.data, "may generally be discontinuous over adjacent finite
     # elements") with the drilling-dof formulation for a mid-surface that is not smooth
     folds = _has_folds(m)
+    edata = os.path.join(mesh, "mesh.elements.data")
+    if not folds and os.path.exists(edata):       # left by an earlier run with folds: ElmerSolver would read it
+        os.remove(edata)
     if folds:
         lines, e = [], 0
         for g in m.shells:
@@ -202,10 +205,10 @@ def write_case(m: ShellModel, folder):
              ([f'  Body Force = {pk}'] if pk else []) + ['End', '']
         L += [f'Material {bi + 1}', f'  Youngs Modulus = {_n(m.E)}', f'  Poisson Ratio = {_n(m.nu)}',
               f'  Density = {_n(m.rho)}', f'  Shell Thickness = {_n(t)}', 'End', '']
-    for k, pr in enumerate(m.pressures):
+    for k, pv in enumerate(pvals):
         # Elmer: "the sum of normal tractions applied to the upper and lower faces", positive along the director
         # (+n); the model's positive p pushes along -n
-        L += [f'Body Force {k + 1}', f'  Normal Pressure = {_n(-float(pr["p"]))}', 'End', '']
+        L += [f'Body Force {k + 1}', f'  Normal Pressure = {_n(-pv)}', 'End', '']
     eig = m.analysis == "frequency"
     if m.analysis == "buckling":
         raise SystemExit("Elmer shell adapter: buckling is not available in ShellSolver")

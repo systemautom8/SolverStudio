@@ -98,21 +98,22 @@ def frame_auto_size(tess):
 
 
 def _wedges_to_tets(bot, top):
-    """Each triangle (bottom a b c, top A B C) -> 3 tetrahedra, split by the lowest global index so that
-    neighbouring wedges cut their shared quadrilateral faces the same way (a conformal mesh)."""
+    """Each wedge (bottom triangle a b c, top A B C) -> 3 tetrahedra, every quadrilateral face cut through its
+    smallest global index (Dompierre et al. 1999), so neighbouring wedges cut a shared face the same way (a
+    conformal mesh). The earlier rule cut the two faces next to the smallest index along the other diagonal and was
+    not conformal (review 2026-12-24)."""
     tets = []
-    for (a, b, c), (A, B, C) in zip(bot, top):
-        v = [a, b, c]
-        k = int(np.argmin(v))                    # rotate so the smallest index is first
-        a, b, c = v[k], v[(k + 1) % 3], v[(k + 2) % 3]
-        A, B, C = [A, B, C][k], [A, B, C][(k + 1) % 3], [A, B, C][(k + 2) % 3]
-        tets.append([a, b, c, A])
-        if min(b, C) < min(B, c):
-            tets.append([b, c, A, C])
-            tets.append([b, C, A, B])
+    for tb, tt in zip(bot, top):
+        b6, t6 = [int(x) for x in tb], [int(x) for x in tt]
+        if min(t6) < min(b6):                    # the smallest of the six on the bottom
+            b6, t6 = t6, b6
+        k = int(np.argmin(b6))
+        a, b, c = b6[k], b6[(k + 1) % 3], b6[(k + 2) % 3]
+        A, B, C = t6[k], t6[(k + 1) % 3], t6[(k + 2) % 3]
+        if min(b, C) < min(c, B):
+            tets += [[a, b, c, C], [a, b, C, B], [a, B, C, A]]
         else:
-            tets.append([b, c, A, B])
-            tets.append([c, A, B, C])
+            tets += [[a, b, c, B], [a, B, c, C], [a, B, C, A]]
     return np.array(tets, int)
 
 
@@ -180,7 +181,10 @@ def frame_view_mesh(st, geometry, size, folder, log=None):
           for l in st.loads]
     d = members.build(geometry, [], size, fx, ld, folder)
     mem = d["members"]
-    disp_size = max(min(mm["size"] for mm in mem) / 2.0, 1e-3)
+    # display tetrahedra at half the smallest section size, but no finer than ~200,000 elements over all members (one
+    # thin rod among big posts asked for millions - review 2026-12-24)
+    vol = sum(float(mm.get("volume", 0.0)) for mm in mem)
+    disp_size = max(min(mm["size"] for mm in mem) / 2.0, (vol / (0.118 * 200000)) ** (1 / 3), 1e-3)
     m = mesher.run_mesher(geometry, "mesh", disp_size, 0.5, os.path.join(folder, "display"), curvature=0)
     tag = {int(mm["body"]): k for k, mm in enumerate(mem)}
     nb = np.full(len(m.nodes), -1)
@@ -290,16 +294,24 @@ def frame_run(name, st, mesh, workdir):
     chains = _chains(d)
     tie = d["tie"]
 
-    def to_display(u):
+    frame_axes = [(np.asarray(mm["y"], float), np.cross(np.asarray(mm["axis"], float), np.asarray(mm["y"], float)))
+                  for mm in d["members"]]
+
+    def to_display(u, rot=False):
+        """Beam node results -> display nodes; with rotations the section turns with them (theta x r), so a member
+        in torsion shows its twist (translations alone showed none - review 2026-12-24)."""
         out = np.zeros((len(tie), 3))
-        for i, (k, j, rr, _y, _z) in enumerate(tie):
+        for i, (k, j, rr, yy, zz) in enumerate(tie):
             ch = chains[int(k)]
             a, b = ch[int(j)], ch[int(j) + 1]
             out[i] = (1 - rr) * u[a, :3] + rr * u[b, :3]
+            if rot:
+                yv, zv = frame_axes[int(k)]
+                out[i] += np.cross((1 - rr) * u[a, 3:6] + rr * u[b, 3:6], yy * yv + zz * zv)
         return out
     if r.disp is not None:
-        res.disp = to_display(r.disp)
-        has_rot = float(np.abs(r.disp[:, 3:]).max()) > 0          # CalculiX gives translations only
+        has_rot = r.disp.shape[1] >= 6 and float(np.abs(r.disp[:, 3:]).max()) > 0   # CalculiX: translations only
+        res.disp = to_display(r.disp, rot=has_rot)
         if has_rot:
             res.vm = np.abs(frame_stress(d, r.disp, m.E, m.nu))
             res.notes.append("Beam stress: axial + bending (|N/A - Mz y/Iz + My z/Iy|); shear and torsion stresses "

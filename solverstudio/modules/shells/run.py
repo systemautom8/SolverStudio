@@ -59,8 +59,6 @@ def supports(name: str, m: ShellModel) -> str:
             return "self weight is not available in Elmer's shell solver"
         if any(np.any(np.asarray(f["F"][3:], float)) for f in m.forces):
             return "nodal moments are not wired in for Elmer"
-        if len(m.pressures) != len({(p["group"], tuple(p.get("elems") or ())) for p in m.pressures}):
-            return "two pressures on one element"
     return ""
 
 

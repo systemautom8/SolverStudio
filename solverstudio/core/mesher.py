@@ -783,7 +783,10 @@ def _child(job_path: str, out_path: str):
         # mesh; Gmsh interpolates it as a background field. `size` stays the upper limit.
         d = np.load(sfield)
         P, T, H = np.asarray(d["nodes"], float), np.asarray(d["tets"], np.int64)[:, :4], np.asarray(d["h"], float)
-        data = np.hstack([P[T].reshape(len(T), 12), H[T]]).ravel()
+        # Gmsh's list data wants each element's x of all 4 nodes, then the y, then the z (then the values): the
+        # interleaved x1 y1 z1 x2 ... put every node somewhere else and the refinement was lost (review 2026-12-24,
+        # shown with gmsh.view.probe)
+        data = np.hstack([P[T].transpose(0, 2, 1).reshape(len(T), 12), H[T]]).ravel()
         view = gmsh.view.add("size")
         gmsh.view.addListData(view, "SS", len(T), data.tolist())
         fpv = gmsh.model.mesh.field.add("PostView")

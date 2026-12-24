@@ -16,7 +16,8 @@ import numpy as np
 
 def properties(P2, tris):
     """P2 (n, 2) points (y, z) in mm, tris (m, 3). Returns a dict with A, cy, cz, Iyy, Izz, Iyz, I1, I2, angle
-    (rad, of principal axis 1 from y), J, c_max (largest distance of the section from its centroid)."""
+    (rad from y, of principal axis 1 - the axis about which the larger moment I1 acts), J, c_max (largest distance of
+    the section from its centroid)."""
     from skfem import MeshTri, Basis, FacetBasis, ElementTriP2, BilinearForm, LinearForm, asm, solve, condense
     from skfem.helpers import dot, grad
     P2 = np.asarray(P2, float)
@@ -36,7 +37,9 @@ def properties(P2, tris):
     Iyy = float(asm(LinearForm(lambda v, w: (w.x[1] - cz) ** 2 * v), ib).sum())
     Iyz = float(asm(LinearForm(lambda v, w: (w.x[0] - cy) * (w.x[1] - cz) * v), ib).sum())
     Iavg, R = 0.5 * (Iyy + Izz), np.hypot(0.5 * (Iyy - Izz), Iyz)
-    ang = 0.5 * np.arctan2(-2 * Iyz, Izz - Iyy)
+    # principal axis 1 = the axis ABOUT which the larger moment I1 acts: square to the direction of largest spread
+    # 0.5 atan2(2 Iyz, Izz - Iyy) (the former formula named the spread direction - review 2026-12-24)
+    ang = 0.5 * np.arctan2(2 * Iyz, Izz - Iyy) + 0.5 * np.pi
     # warping function (centroid as origin; J does not depend on the origin)
     K = asm(BilinearForm(lambda u, v, w: dot(grad(u), grad(v))), ib)
     fb = FacetBasis(m, e)

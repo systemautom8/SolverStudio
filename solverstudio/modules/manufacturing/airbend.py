@@ -6,8 +6,9 @@ The sheet's hardening is the law sigma = a + b eps_p^n (both solvers take it exa
 over the stroke, the included bend angle under load and after release, the springback, the shape. The 3-D view
 shows the whole sheet (both halves, the real width) rebuilt from each solver's mid-surface.
 
-Valid while the sheet stays on the punch tip radius and the die shoulder radius (OpenRadioss has no flanks): the
-run is refused when the bend under load gets within 5 deg of the tools' angles (the sheet is then bottoming).
+Valid while the sheet stays on the punch tip radius and the die shoulder radius (OpenRadioss has no flanks): a
+stroke that bends the sheet to within 5 deg of the tools' angles (bottoming) is refused before the run (geometric
+estimate) and a solver result that ends there fails with that message.
 """
 from __future__ import annotations
 
@@ -54,7 +55,21 @@ def issues(study) -> list:
     a, b, n = p.jc
     if a <= 0 or b < 0 or n <= 0:
         out.append("Air bending: the hardening law a + b eps_p^n needs a > 0, b >= 0, n > 0")
+    if p.W > 0 and p.stroke > 0:
+        est = 180.0 - 2.0 * math.degrees(math.atan(p.stroke / (p.W / 2.0)))   # legs from the punch to the shoulders
+        lim = max(p.die_angle, p.punch_angle) + 5.0
+        if est < lim:
+            out.append(f"Air bending: a {p.stroke:g} mm stroke bends the sheet to about {est:.0f} deg, within 5 deg of "
+                       f"the tools' angles (the sheet bottoms) - this model covers air bending only: use a shorter "
+                       "stroke")
     return out
+
+
+def leg_period(p) -> float:
+    """First bending period (ms) of the sheet's leg beyond the die shoulder, as a clamped strip (1.875^2 rule)."""
+    lg = max(p.L - p.W / 2.0, p.t)
+    w = 1.875 ** 2 * (p.t / lg ** 2) * math.sqrt(p.E / (12.0 * p.rho))      # E MPa, rho t/mm^3, lengths mm -> 1/s
+    return 2.0 * math.pi / w * 1000.0
 
 
 def available() -> list:
@@ -111,10 +126,17 @@ def display_mesh(p, folder):
     return MeshData(path), {"src": src, "mir": mir, "nx": nx, "P0": P, "xfull": xfull}
 
 
-def display_disp(p, dmap, shape):
-    """Displacement of every display node from a solver's deformed mid-surface (x >= 0 half, (n, 3)): the column's
-    mid point moves with it and its thickness offset turns with the local tangent (mirrored for x < 0)."""
+def display_disp(p, dmap, shape, x0=None):
+    """Displacement of every display node from a solver's deformed mid-surface (x >= 0 half, (n, 3); x0 = the
+    original x of its points): the column's mid point moves with it and its thickness offset turns with the local
+    tangent (mirrored for x < 0). The solver's points are interpolated at the display columns' original x - indexed
+    one to one, OpenRadioss' finer sheet (more columns) was drawn a third as long (review 2026-12-24)."""
     S = np.asarray(shape, float)[:, [0, 2]]
+    if x0 is not None:
+        x0 = np.asarray(x0, float)
+        o = np.argsort(x0)
+        xs = dmap["xfull"][dmap["nx"] - 1:]
+        S = np.c_[np.interp(xs, x0[o], S[o, 0]), np.interp(xs, x0[o], S[o, 1])]
     src, mir, P0 = dmap["src"], dmap["mir"], dmap["P0"]
     tang = np.gradient(S, axis=0)
     ang = np.arctan2(tang[:, 1], tang[:, 0])
@@ -146,20 +168,22 @@ def run(name, study, workdir, log=None):
     if name == "CalculiX":
         r = vbend_ccx.run(p, workdir, n_inc=150)
     elif name == "OpenRadioss":
-        r = vbend_rad.run(p, workdir, speed=0.2)
+        # quasi-static: the stroke takes at least 7 bending periods of the leg (a 0.25 ms stroke was 28 % stiff and
+        # did not spring back, bench_forming); 0.2 m/s when that is slower already (review 2026-12-24)
+        r = vbend_rad.run(p, workdir, speed=min(0.2, p.stroke / (7.0 * leg_period(p))))
     else:
         raise RuntimeError(f"Air bending: no solver {name}")
     limit = max(p.die_angle, p.punch_angle) + 5.0
+    if r["angle_loaded"] < limit:
+        raise RuntimeError(f"The bend under load ({r['angle_loaded']:.1f} deg) is within 5 deg of the tools' angles: "
+                           "the sheet is bottoming, outside what this air-bending model covers - use a shorter stroke")
     m, dmap = display_mesh(p, os.path.join(workdir, "display"))
     res = StructResult(solver=r["solver"], nodes=m.nodes)
-    res.disp = display_disp(p, dmap, r["shape_released"]) if "shape_released" in r else None
+    res.disp = display_disp(p, dmap, r["shape_released"], r.get("x0")) if "shape_released" in r else None
     res.mfg = {"process": "airbend", "stroke": [float(x) for x in r["stroke"]],
                "force": [float(x) for x in r["force"]], "angle_loaded": float(r["angle_loaded"]),
                "angle_released": float(r["angle_released"]), "springback": float(r["springback"]),
-               "max_force": float(np.max(r["force"])), "bottoming": bool(r["angle_loaded"] < limit)}
-    if res.mfg["bottoming"]:
-        res.notes.append(f"The bend under load ({r['angle_loaded']:.1f} deg) is within 5 deg of the tools' angles: "
-                         "the sheet is bottoming, outside what this model covers")
+               "max_force": float(np.max(r["force"])), "bottoming": False}
     res.seconds = time.time() - t0
     return res
 

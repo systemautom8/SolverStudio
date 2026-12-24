@@ -1,5 +1,6 @@
 """OpenRadioss solver of the air-bending model (vbend.py): explicit dynamics, quasi-static punch speed with mass
-scaling, the same hex8 sheet (HEPH solids, Isolid 24), law 2 (a + b eps_p^n), the punch tip and the die shoulder as
+scaling, the same hex8 sheet (one-point solids, Isolid 1, 10 through the thickness), law 2 (a + b eps_p^n), the
+punch tip and the die shoulder as
 cylindrical rigid walls (/RWALL/CYL) with Coulomb friction. Independent of CalculiX (implicit, contact elements):
 its own element, plasticity, contact and time integration. The punch wall's node is driven by /IMPVEL (down, back
 up); the angle after release is the mean of the settled sheet over the last part of the run (the explicit sheet
@@ -48,9 +49,12 @@ def write(p: VBend, workdir, job="vb", speed=0.05, settle=0.3):
     Ps, Hs, (nx, ny, nz), idx = sheet_mesh(p)
     N = len(Ps)
     RP = N + 1
-    t1 = p.stroke / speed                                   # ms down, then the same time up
+    # the punch's speed ramps up and down (5 % of the plateau time each): the plateau is lengthened by one ramp so the
+    # punch travels the full stroke - with the ramps inside the plateau time it went 0.95 x the stroke while CalculiX
+    # went the whole stroke (found by the code review of 2026-12-24)
+    ramp = 0.05 * p.stroke / speed
+    t1 = p.stroke / speed + ramp                            # ms down, then the same time up
     t_end = t1 * (2 + settle)
-    ramp = 0.05 * t1
     L = ["#RADIOSS STARTER", "/BEGIN", job, "      2026         0",
          "                  kg                  mm                  ms",
          "                  kg                  mm                  ms", "/TITLE", "SolverStudio air bending",
@@ -68,9 +72,10 @@ def write(p: VBend, workdir, job="vb", speed=0.05, settle=0.3):
           _f(0) + _f(0) + _i(0) + _i(0) + _f(0) + _f(0),
           "#                  m              T_melt              rhoC_p                 T_r",
           _f(0) + _f(0) + _f(0) + _f(0)]
-    # HEPH (Isolid 24): one-point hexahedron with physical hourglass stabilisation, good in bending with few
-    # elements through the thickness
-    L += ["/PROP/SOLID/1", "sheet_heph",
+    # one-point solids (Isolid 1) with reduced pressure (Icpre 1), 10 through the thickness: the exact limit load of the
+    # plastic hinge within 0.7 % (bench_forming F3); HEPH (Isolid 24) was 22 % stiff in plastic bending here, H8C
+    # (Isolid 17) 17 % - measured 2026-12-24. SS_RAD_ISOLID / SS_RAD_ICPRE only for such element studies.
+    L += ["/PROP/SOLID/1", "sheet_solid",
           "#   Isolid    Ismstr      Iale     Icpre  Itetra10     Inpts   Itetra4    Iframe                  dn",
           _i(int(os.environ.get("SS_RAD_ISOLID", 1))) + _i(0) + _i(0) + _i(int(os.environ.get("SS_RAD_ICPRE", 1))) + _i(0) + _i(0) + _i(0) + _i(0) + _f(0),
           "#                 qa                  qb                   h              Lambda                  Mu",
@@ -169,13 +174,15 @@ def run(p: VBend, workdir, speed=0.05, settle=0.3, threads=1, n_t=10):
     if not _re.search(r"\b0 ERROR\(S\)", out):
         bad = [l for l in out.splitlines() if "ERROR" in l.upper()][:8]
         raise RuntimeError("OpenRadioss starter: " + " | ".join(bad))
-    runctl.run([os.path.join(ex, "engine_win64.exe"), "-i", f"{job}_0001.rad", "-nt", str(threads)], cwd=workdir,
-               env=env, capture_output=True, text=True, creationflags=flags)
+    r2 = runctl.run([os.path.join(ex, "engine_win64.exe"), "-i", f"{job}_0001.rad", "-nt", str(threads)],
+                    cwd=workdir, env=env, capture_output=True, text=True, creationflags=flags)
     th = os.path.join(workdir, f"{job}T01")
-    if not os.path.exists(th):
-        eo = os.path.join(workdir, f"{job}_0001.out")
-        tail = open(eo, errors="replace").read()[-1500:] if os.path.exists(eo) else ""
-        raise RuntimeError("OpenRadioss engine wrote no time history: " + tail)
+    eo = os.path.join(workdir, f"{job}_0001.out")
+    eng_out = open(eo, errors="replace").read() if os.path.exists(eo) else ""
+    # the time history exists from the first cycle: only a normal termination means the whole run was done (an error
+    # termination mid-run left loading-phase samples where the release was read - review 2026-12-24)
+    if not os.path.exists(th) or r2.returncode != 0 or "NORMAL TERMINATION" not in eng_out.upper():
+        raise RuntimeError("OpenRadioss engine did not finish normally: " + eng_out[-1500:])
     runctl.run([os.path.join(ex, "th_to_csv_win64.exe"), os.path.basename(th)], cwd=workdir, env=env,
                capture_output=True, text=True, creationflags=flags)
     return read(p, workdir, job, info)
@@ -203,6 +210,8 @@ def read(p, workdir, job, info):
     f = np.gradient(imp, t) * 1000.0                          # kN -> N
     scale = 2.0 * p.width / info["w"]
     t1 = info["t1"]
+    if t[-1] < 0.99 * info["t_end"]:
+        raise RuntimeError(f"OpenRadioss stopped at t = {t[-1]:.4g} ms of {info['t_end']:.4g} ms")
     down = t <= t1 + 1e-12
     x_from = p.W / 2 + p.Rd
     sel = X0[:, 0] >= x_from
@@ -221,8 +230,8 @@ def read(p, workdir, job, info):
 
     def shape(k):
         return np.c_[X0[:, 0] + dx[k], np.zeros(len(X0)), X0[:, 2] + dz[k]]
-    return {"shape_loaded": shape(k1), "shape_released": shape(kl),
+    return {"shape_loaded": shape(k1), "shape_released": shape(kl), "x0": X0[:, 0].copy(),
             "stroke": stroke[down], "force": fs[down] * scale, "angle_loaded": angle_at(k1),
             "angle_released": ang_r, "springback": ang_r - angle_at(k1),
             "angle_spread_released": float(np.ptp(angs)), "t": t,
-            "solver": "OpenRadioss (explicit, HEPH, cylindrical rigid walls)"}
+            "solver": "OpenRadioss (explicit, one-point solids, cylindrical rigid walls)"}
