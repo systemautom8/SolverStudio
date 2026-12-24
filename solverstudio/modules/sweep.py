@@ -115,7 +115,7 @@ def run_once(study, geometry, workdir, names=None, log=None, disabled=()):
     return m, res, solvers.verdict(st, res)
 
 
-def sweep(study, geometry, key, values, workdir, log=None, disabled=(), stop=None):
+def sweep(study, geometry, key, values, workdir, log=None, disabled=(), stop=None, label=None):
     """One row per value: {"value", "verdict", "worst", "outputs": {output: {solver: value}}, "seconds", "error"}."""
     from .structural.model import key_outputs
     rows = []
@@ -125,7 +125,7 @@ def sweep(study, geometry, key, values, workdir, log=None, disabled=(), stop=Non
         t0 = time.time()
         st, geo = apply(study, geometry, key, v)
         if log:
-            log(f"Value {i + 1} of {len(values)}: {key} = {v:g}")
+            log(f"Value {i + 1} of {len(values)}: {label or key} = {v:g}")
         row = {"value": float(v), "verdict": None, "worst": None, "outputs": {}, "error": None}
         try:
             _m, res, ver = run_once(st, geo, os.path.join(workdir, f"run{i + 1:03d}"), log=log, disabled=disabled)

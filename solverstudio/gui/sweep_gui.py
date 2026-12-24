@@ -62,7 +62,7 @@ class DesignStudyDialog(QDialog):
             r2.addWidget(w_)
         f.addRow("Range", r2)
         self.list = QLineEdit()
-        self.list.setPlaceholderText("or type the values: 1, 1.5, 2, 3")
+        self.list.setPlaceholderText("or type the values (they replace the range): 1, 1.5, 2, 3")
         f.addRow("Values", self.list)
         self.output = QComboBox()
         self.output.setEditable(True)
@@ -163,6 +163,7 @@ class DesignStudyDialog(QDialog):
         if not find and len(vals) < 1:
             return
         out_name, target = self.output.currentText(), self.target.value()
+        label = self.param.currentText().split("  (now")[0]
         lo, hi = self.lo.value(), self.hi.value()
         self.rows = []
         self.table.setRowCount(0)
@@ -177,7 +178,7 @@ class DesignStudyDialog(QDialog):
             if find:
                 x, rows, conv = sw.search(st, geo, key, lo, hi, out_name, target, wd, log=log, disabled=disabled)
                 return {"rows": rows, "found": x, "converged": conv}
-            return {"rows": sw.sweep(st, geo, key, vals, wd, log=log, disabled=disabled)}
+            return {"rows": sw.sweep(st, geo, key, vals, wd, log=log, disabled=disabled, label=label)}
         g.start(work)
 
     def _ended(self, payload, status, msg):
