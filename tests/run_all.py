@@ -80,6 +80,9 @@ CASES = [
      "(NOT FOUND), per-body materials follow their bodies", "tests/check_cadmap.py", [], ROOT, 900),
     ("GUI: Replace CAD File - picks carried over and VERIFIED, a lost load face refuses the run, a file changed while "
      "closed is remapped on opening", "tests/gui_smoke_cadmap.py", [], ROOT, 1800),
+    ("GUI: study files - Save / Open / Save As / Recent, Save-Discard-Cancel on close, a moved folder keeps its CAD, a "
+     "missing CAD located, shell and parametric round trips, bad and newer files refused", "tests/gui_smoke_projects.py",
+     [], ROOT, 1200),
     ("GUI: shell study - Shell Faces panel and Measure, static / frequency / buckling runs VERIFIED, results fields, "
      "refused without faces; a frame of two bars VERIFIED with its beam stress", "tests/gui_smoke_shell.py", [], ROOT,
      3600),

@@ -58,7 +58,8 @@ CATALOG = [
     ("Electromagnetics", "mag3d", "Magnetostatics on any CAD shape (3-D, with air: magnets, coils, iron; B, force, "
      "energy)", "magnet", None),
     ("Electromagnetics", "piezo", "Piezoelectric / pyroelectric", "settings", None),
-    ("Electromagnetics", "antenna", "Antennas (dipole impedance)", "settings", None),
+    ("Electromagnetics", "antenna", "Antennas (dipole, monopole, loop, Yagi-Uda: impedance, gain, pattern)", "settings",
+     None),
     ("Electromagnetics", "rf_wall", "Radio through a wall (Wi-Fi / phone signal loss)", "settings", None),
     ("Waves", "acoustic", "Acoustic modes (rooms, ducts)", "graph", None),
     ("Waves", "acoustic_harm", "Acoustic response (driven sweep)", "graph", None),
@@ -79,6 +80,29 @@ CATALOG = [
 
 # Coupled (multiphysics) studies: the physics a user can tick, and the chains that exist.
 # COUPLINGS: selection -> (study key or None if not built yet, description shown in the chooser)
+# short titles for the New Study buttons (the catalogue's full description is each button's tooltip): long titles
+# were cut off in the middle ("Flutter: an elastic flap vibrating in ...", seen 2026-12-24)
+SHORT_TITLE = {
+    "harmonic": "Harmonic / random vibration (PSD)",
+    "shock": "Response spectrum (shock, seismic)",
+    "shell": "Shells and frames (sheet, weldments)",
+    "electronics": "Electronics cooling (boards, heat sinks)",
+    "flutter": "Flutter (elastic flap in a flow, 2-D)",
+    "manufacturing": "Casting, welding, additive, forming",
+    "creep": "Creep over time (Norton)",
+    "composite_damage": "Composite damage (progressive)",
+    "sph3d": "Free surface 3-D on CAD (SPH)",
+    "magnet": "Permanent magnets (field, gauss)",
+    "fullwave": "Full-wave EM on CAD (S-params, RCS)",
+    "mag3d": "Magnetostatics 3-D on CAD",
+    "antenna": "Antennas (dipole, monopole, loop, Yagi)",
+    "rf_wall": "Radio through a wall (signal loss)",
+    "vibroacoustic": "Vibro-acoustics (sound + structure)",
+    "illumination": "Illumination (lamps, mirrors, lenses)",
+    "radiation": "Radiation shielding (gamma, neutrons)",
+    "corrosion": "Corrosion over the years (ISO 9224)",
+}
+
 COUPLED_PHYSICS = [("thermal", "Thermal"), ("stress", "Stress (static)"), ("electric", "Electric current"),
                    ("flow", "Fluid flow"), ("frequency", "Frequency")]
 COUPLINGS = {
@@ -95,6 +119,13 @@ COUPLINGS = {
     frozenset({"stress", "frequency"}): ("prestress_frequency", "Static -> frequency: natural frequencies of the "
                                                                 "loaded part (stress stiffening). 2 solvers."),
 }
+
+
+def _has_icon(name):
+    try:
+        return not icon(name).isNull()
+    except Exception:  # noqa: BLE001
+        return False
 
 
 class NewStudyDialog(QDialog):
@@ -129,7 +160,7 @@ class NewStudyDialog(QDialog):
             b.setIcon(icon(ic))
             b.setIconSize(QSize(28, 28))
             b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-            b.setText(label + ("" if status is None else chr(10) + "(not available)"))
+            b.setText(SHORT_TITLE.get(key, label) + ("" if status is None else chr(10) + "(not available)"))
             b.setToolTip(label if status is None else label + chr(10) + chr(10) + "Not available: " + status)
             b.setEnabled(status is None)
             b.setMinimumWidth(240)
@@ -270,7 +301,27 @@ class MainWindow(QMainWindow):
         a.setShortcut("Ctrl+N")
         a.triggered.connect(self.new_study)
         m.addAction(a)
+        a = QAction(icon("open"), "Open Study...", self)
+        a.setShortcut("Ctrl+O")
+        a.setToolTip("Open a study file (SolverStudio *.ssproj, Flow *.flow, Impact *.impact)")
+        a.triggered.connect(lambda: self.open_study())
+        m.addAction(a)
+        self._recent_menu = m.addMenu("Recent Studies")
+        self._recent_menu.aboutToShow.connect(self._fill_recent)
+        m.addSeparator()
+        a = QAction(icon("save") if _has_icon("save") else icon("study"), "Save Study", self)
+        a.setShortcut("Ctrl+S")
+        a.setToolTip("Save the study shown to its file (asks for a file the first time)")
+        a.triggered.connect(lambda: self.save_study())
+        m.addAction(a)
+        a = QAction("Save Study As...", self)
+        a.setShortcut("Ctrl+Shift+S")
+        a.triggered.connect(lambda: self.save_study(as_new=True))
+        m.addAction(a)
+        m.addSeparator()
         m.addAction(QAction("Exit", self, triggered=self.user_exit))
+        self.setAcceptDrops(True)                # a study file dropped on the window opens it
+        self.tabs.currentChanged.connect(lambda _i: self._update_title())
         s = self.menuBar().addMenu("&Study")
         a = QAction(icon("run"), "Run All Studies (one after another)", self)
         a.setShortcut("Ctrl+Shift+R")
@@ -336,7 +387,7 @@ class MainWindow(QMainWindow):
                        "https://github.com/systemautom8/SolverStudio. Third-party components keep their own "
                        "licences (THIRD_PARTY_NOTICES.md).")))
         self._welcome()
-        self.statusBar().showMessage("Ready - File > New Study")
+        self.statusBar().showMessage("Ready")
         import threading
         self._warm = threading.Thread(target=_warm_imports, name="warm-up imports", daemon=True)
         self._warm.start()
@@ -345,24 +396,181 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(2500, self._pack_check)
 
     def _welcome(self):
+        from . import projects
         w = QWidget()
         v = QVBoxLayout(w)
         v.addStretch(1)
-        t = QLabel("<h1>SolverStudio</h1><p>Structures, impact and fluid flow - more domains as solvers are "
-                   "installed.<br>Every result is cross-checked by independent solvers where possible.</p>")
+        t = QLabel("<h1>SolverStudio</h1><p>Structures, shells and frames, vibration, heat, fluid flow, impact, "
+                   "manufacturing, particles, electromagnetics, light and more - on open-source solvers.<br>"
+                   "Every result is cross-checked by independent solvers or exact answers.</p>")
         t.setAlignment(Qt.AlignCenter)
+        t.setWordWrap(True)
         v.addWidget(t)
-        b = QPushButton(icon("study"), "  New Study")
-        b.setIconSize(QSize(40, 40))
-        b.setFixedWidth(260)
-        b.clicked.connect(self.new_study)
         row = QHBoxLayout()
         row.addStretch(1)
-        row.addWidget(b)
+        for text, ic, slot in (("  New Study", "study", self.new_study), ("  Open Study...", "open", self.open_study)):
+            b = QPushButton(icon(ic), text)
+            b.setIconSize(QSize(40, 40))
+            b.setFixedWidth(260)
+            b.clicked.connect(lambda _=False, f=slot: f())
+            row.addWidget(b)
         row.addStretch(1)
         v.addLayout(row)
+        rec = projects.recent()
+        if rec:
+            lab = QLabel("<b>Recent studies</b>")
+            lab.setAlignment(Qt.AlignCenter)
+            v.addSpacing(18)
+            v.addWidget(lab)
+            for p in rec[:6]:
+                b = QPushButton(f"{os.path.splitext(os.path.basename(p))[0]}   ({os.path.dirname(p)})")
+                b.setFlat(True)
+                b.setCursor(Qt.PointingHandCursor)
+                b.setToolTip(p)
+                b.setStyleSheet("QPushButton { color: #1565c0; text-align: center; } "
+                                "QPushButton:hover { text-decoration: underline; }")
+                b.clicked.connect(lambda _=False, q=p: self.open_study(q))
+                v.addWidget(b, 0, Qt.AlignHCenter)
         v.addStretch(2)
         self.tabs.addTab(w, icon("study"), "Start")
+        self._update_title()
+
+    # ------------------------------------------------------------------ study files (projects.py)
+    def _update_title(self):
+        w = self.tabs.currentWidget() if hasattr(self, "tabs") else None
+        inner = getattr(w, "inner", w)
+        name = self.tabs.tabText(self.tabs.currentIndex()) if w is not None else ""
+        f = getattr(inner, "_project_file", None) or getattr(inner, "project_path", None)
+        title = APP if not name or name == "Start" else f"{name} - {APP}"
+        if f:
+            title = f"{name} ({os.path.basename(f)}) - {APP}"
+        self.setWindowTitle(title)
+
+    def _fill_recent(self):
+        from . import projects
+        m = self._recent_menu
+        m.clear()
+        rec = projects.recent()
+        if not rec:
+            a = m.addAction("(none yet)")
+            a.setEnabled(False)
+            return
+        for p in rec:
+            m.addAction(os.path.basename(p), lambda q=p: self.open_study(q)).setToolTip(p)
+
+    def open_study(self, path=None):
+        """File > Open Study: a SolverStudio study file, or a Flow / Impact project file. Returns the tab or None."""
+        from PySide6.QtWidgets import QFileDialog
+        from . import projects
+        if not path:
+            rec = projects.recent()
+            start = os.path.dirname(rec[0]) if rec else projects.DEFAULT_DIR
+            path, _ = QFileDialog.getOpenFileName(
+                self, "Open study", start, "Studies (*.ssproj *.flow *.impact);;SolverStudio study (*.ssproj);;"
+                                          "Flow study (*.flow);;Impact study (*.impact)")
+        if not path:
+            return None
+        if not os.path.isfile(path):
+            QMessageBox.warning(self, APP, f"{path} no longer exists.")
+            projects.forget(path)
+            return None
+        for i in range(self.tabs.count()):           # already open: show it
+            inner = getattr(self.tabs.widget(i), "inner", self.tabs.widget(i))
+            f = getattr(inner, "_project_file", None) or getattr(inner, "project_path", None)
+            if f and os.path.normcase(os.path.abspath(f)) == os.path.normcase(os.path.abspath(path)):
+                self.tabs.setCurrentIndex(i)
+                return self.tabs.widget(i)
+        ext = os.path.splitext(path)[1].lower()
+        try:
+            if ext in (".flow", ".impact"):
+                if ext == ".flow":
+                    from flowstudio.gui import main as fm
+                    w = fm.MainWindow()
+                else:
+                    from impactstudio.gui import main as im
+                    im.MainWindow._welcome = lambda self: None
+                    w = im.MainWindow()
+                w.setWindowFlags(Qt.Widget)
+                w.open_project(path)
+                if getattr(w, "study", None) is None:
+                    self._discard_window(w)
+                    return None
+                tab = self._add_flow_window(w) if ext == ".flow" else self._add_impact_window(w)
+                projects.remember(path)
+                return tab
+
+            def ask_cad(old):
+                from PySide6.QtWidgets import QFileDialog as _FD
+                if QMessageBox.question(self, APP, f"The study's CAD file was not found:\n{old}\n\nLocate it?",
+                                        QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Yes) != QMessageBox.Yes:
+                    return ""
+                q, _ = _FD.getOpenFileName(self, "Locate the CAD file", os.path.dirname(path),
+                                           "CAD (*.step *.stp *.iges *.igs *.brep *.stl *.sldprt *.sldasm);;All (*)")
+                return q
+            ws = projects.open_into(self, path, ask_cad=ask_cad)
+        except ValueError as e:
+            QMessageBox.warning(self, APP, str(e))
+            return None
+        except Exception:  # noqa: BLE001 - a file that cannot be opened is reported, never a crash
+            rp = crash.report_exception("opening a study file")
+            QMessageBox.warning(self, APP, f"{os.path.basename(path)} could not be opened. A report was saved to "
+                                           f"{rp or crash.reports_dir()}.")
+            return None
+        self._update_title()
+        self.statusBar().showMessage(f"Opened {path}", 10000)
+        return ws
+
+    def save_study(self, ws=None, as_new=False):
+        """File > Save Study (As): the study shown (or `ws`) to its file. Returns the path, or None (cancelled)."""
+        from PySide6.QtWidgets import QFileDialog
+        from . import projects, recovery
+        w = ws if ws is not None else self.tabs.currentWidget()
+        inner = getattr(w, "inner", w)
+        if inner is None or getattr(inner, "study", None) is None:
+            QMessageBox.information(self, APP, "Open a study first: Save writes the study shown.")
+            return None
+        kind = recovery.kind_of(inner)
+        if kind in ("flow", "impact"):                # their own project files
+            ok = (inner.save_as() if as_new else inner.save_project()) if kind == "flow" else \
+                inner.save_project(as_new=as_new)
+            self._update_title()
+            return getattr(inner, "project_path", None) if ok else None
+        if hasattr(inner, "apply_open_panel") and not inner.apply_open_panel():
+            return None                               # a property panel with invalid input: fix it first
+        idx = next((i for i in range(self.tabs.count()) if self.tabs.widget(i) is w
+                    or getattr(self.tabs.widget(i), "inner", None) is w), -1)
+        title = self.tabs.tabText(idx) if idx >= 0 else getattr(inner.study, "name", "Study")
+        path = None if as_new else getattr(inner, "_project_file", None)
+        if not path:
+            name = "".join(c if c.isalnum() or c in " -_" else "_" for c in str(getattr(inner.study, "name", title))).strip()
+            start = os.path.join(os.path.dirname(getattr(inner, "_project_file", "") or "") or projects.DEFAULT_DIR,
+                                 (name or "Study") + projects.EXT)
+            os.makedirs(projects.DEFAULT_DIR, exist_ok=True)
+            path, _ = QFileDialog.getSaveFileName(self, "Save study", start, projects.FILTER)
+            if not path:
+                return None
+            if not path.lower().endswith(projects.EXT):
+                path += projects.EXT
+        try:
+            projects.write(inner, path, title)
+        except Exception as e:  # noqa: BLE001 - e.g. a read-only folder or a full disk
+            QMessageBox.warning(self, APP, f"The study could not be saved to {path}:\n{e}")
+            return None
+        projects.attach(self, inner, path)
+        self._update_title()
+        self.statusBar().showMessage(f"Saved {path}", 10000)
+        return path
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls() and any(u.toLocalFile().lower().endswith((".ssproj", ".flow", ".impact"))
+                                          for u in e.mimeData().urls()):
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        for u in e.mimeData().urls():
+            p = u.toLocalFile()
+            if p.lower().endswith((".ssproj", ".flow", ".impact")):
+                self.open_study(p)
 
     def replace_cad(self):
         from . import structural_ws as _sw
@@ -966,9 +1174,10 @@ class MainWindow(QMainWindow):
         inner = getattr(w, "inner", w)
         if self._queue is None and w is not None and not self._running(inner) and self._session_only(inner) \
                 and self._has_work(inner):
-            if QMessageBox.question(self, APP, f"Close '{self.tabs.tabText(i)}'? This study has no project file: its "
-                                               "set-up and results are lost when it is closed.",
-                                    QMessageBox.Close | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Close:
+            a = QMessageBox.question(self, APP, f"Save '{self.tabs.tabText(i)}' before closing it? It has not been "
+                                                f"saved to a study file, so its set-up is lost when it is closed.",
+                                     QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Save)
+            if a == QMessageBox.Cancel or (a == QMessageBox.Save and self.save_study(w) is None):
                 return
         self.close_tab(i)
 
@@ -1466,6 +1675,10 @@ def main():
     from PySide6.QtCore import QTimer
     QTimer.singleShot(200, to_front)
     QTimer.singleShot(1500, to_front)
+    # a study file given on the command line (or opened from Explorer) opens once the window is up
+    files = [a for a in sys.argv[1:] if a.lower().endswith((".ssproj", ".flow", ".impact")) and os.path.isfile(a)]
+    for f_ in files:
+        QTimer.singleShot(1200, lambda q=f_: w.open_study(q))
 
     # one hook for every unexpected error (sys.excepthook, threading.excepthook, Qt's messages): a full report in
     # %LOCALAPPDATA%/SolverStudio/reports, a short plain message, the program keeps running (gui/crash.py)

@@ -284,16 +284,17 @@ class DirectionPicker(QWidget):
             self.combo.addItem(lab, v)
         self.combo.addItem("Custom vector...", "custom")
         self.spins = [dspin(0, -1e6, 1e6, 4) for _ in range(3)]
+        self.labels = [QLabel(lab) for lab in "XYZ"]
         lay.addWidget(self.combo, 0, 0, 1, 6)
-        for k, (lab, s) in enumerate(zip("XYZ", self.spins)):
-            lay.addWidget(QLabel(lab), 1, 2 * k)
+        for k, (lab, s) in enumerate(zip(self.labels, self.spins)):
+            lay.addWidget(lab, 1, 2 * k)
             lay.addWidget(s, 1, 2 * k + 1)
         self.combo.currentIndexChanged.connect(self._mode)
         self.set(vec)
 
     def _mode(self):
         custom = self.combo.currentData() == "custom"
-        for s in self.spins:
+        for s in self.spins + self.labels:          # the X / Y / Z labels too (they stood alone under a preset)
             s.setVisible(custom)
         self.parentWidget() and self.parentWidget().adjustSize()
 
