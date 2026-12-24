@@ -29,6 +29,7 @@ CATALOG = [
     ("Structural", "harmonic", "Harmonic / random vibration (frequency response, PSD)", "graph", None),
     ("Structural", "shock", "Response spectrum (shock / seismic base excitation, SRSS / CQC)", "graph", None),
     ("Structural", "buckling", "Buckling", "pressure", None),
+    ("Structural", "shell", "Shells: thin parts (sheet metal, walls) - static, frequency, buckling", "material", None),
     ("Structural", "thermal", "Thermal", "settings", None),
     ("Structural", "electronics", "Electronics cooling (boards, components, heat sinks)", "settings", None),
     ("Impact / Explicit", "impact", "Drop Test / Impact / Crush", "drop", None),
@@ -366,6 +367,8 @@ class MainWindow(QMainWindow):
             elif k == "manufacturing":              # casting / welding / additive (C5)
                 self._new_structural(k)
             elif k == "mag3d":                      # 3-D magnetostatics on CAD (B10)
+                self._new_structural(k)
+            elif k == "shell":                      # shells on CAD faces (P1)
                 self._new_structural(k)
             elif k == "composite":
                 self._new_structural("static")

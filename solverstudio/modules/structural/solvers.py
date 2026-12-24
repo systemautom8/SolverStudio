@@ -176,6 +176,10 @@ def available_for(study):
         # full-wave electromagnetics: its own pair (modules/fullwave: FEniCSx N1curl + Elmer VectorHelmholtz)
         from ..fullwave import fullwave
         return fullwave.available()
+    if study.type == "shell":
+        # shells: their own solvers (modules/shells: CalculiX S8R, Kratos thin shells, Elmer ShellSolver)
+        from ..shells import study as _sh
+        return _sh.available(study) if not _sh.issues(study) else []
     if study.type == "mag3d":
         # 3-D magnetostatics: its own pair (modules/mag3d: FEniCSx N1curl + Elmer WhitneyAV)
         from ..mag3d import mag3d as _m3
@@ -223,6 +227,9 @@ def _run(name, study, mesh, workdir, log=None):
     if study.type == "mag3d":
         from ..mag3d import mag3d as _m3
         return _m3.run(name, study, mesh, workdir, log=log)
+    if study.type == "shell":
+        from ..shells import study as _sh
+        return _sh.run(name, study, mesh, workdir, log=log)
     if study.type == "composite_damage":
         from . import composite_damage
         return composite_damage.run(name, study, mesh, workdir, log)
@@ -398,6 +405,11 @@ KEY_TOL = {"harmonic": {"(Hz)": 0.01}, "shock": {"(Hz)": 0.01, "(%)": 0.01}, "vi
 # manufacturing (C5): temperatures, solidification times, fusion zone size of two independent enthalpy solvers (and the
 # residual stress of two independent elastic-plastic solvers) - 3 % as the other derived transient results
 TOL["manufacturing"] = 0.03
+# shells (P1): three different shell formulations on one mesh - 3 % on displacement and surface stress, 2 % on
+# frequencies (bench_shells: plates within 0.1-1.3 %; CalculiX's expanded shells off by 7.8 % on a thin doubly curved
+# shell, which then shows as 'disagree')
+TOL["shell"] = 0.03
+KEY_TOL["shell"] = {"(Hz)": 0.02}
 # residual stress and distortion: 5 % - the two thermo-plastic solvers agree to 0.001 % on the same temperature history
 # (bench_manufacturing W3); the band covers the thermal stage's own discretisation difference near the weld pool, which
 # the path-dependent plastic zone carries into the residual state

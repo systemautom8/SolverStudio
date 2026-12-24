@@ -96,7 +96,31 @@ def _child(job_path, out_path):
         for j in range(c.shape[1]):
             np.add.at(nn, c[:, j], v)
     nn /= np.maximum(np.linalg.norm(nn, axis=1), 1e-300)[:, None]
-    P = P0 - nn * t / 2 if job.get("ref", "mid") == "mid" else P0.copy()
+    # normal of every face at each of its nodes (a node on a fold belongs to two faces with different normals)
+    fnorm = []                                   # per group: (n_nodes_total, 3) summed normals of that face
+    for g in groups:
+        c = g["conn"]
+        v = np.cross(P0[c[:, 1]] - P0[c[:, 0]], P0[c[:, -1]] - P0[c[:, 0]])
+        acc = np.zeros_like(P0)
+        for j in range(c.shape[1]):
+            np.add.at(acc, c[:, j], v)
+        fnorm.append(acc)
+    off = -nn * t / 2
+    # on a fold the node moves so that EACH face's plane moves t/2 inward: n_i . d = -t/2 for every face normal n_i
+    # (least squares; with one normal this is -n t/2). The averaged normal alone put the corner of a 90 deg bend
+    # at 0.707 t/2 instead of t/2 from each face (bench_shells_cad C2, 2026-12-24)
+    for k in range(len(P0)):
+        ns = [f[k] / np.linalg.norm(f[k]) for f in fnorm if np.linalg.norm(f[k]) > 0]
+        uniq = []
+        for v in ns:
+            if all(abs(v @ u) < 0.999 for u in uniq):
+                uniq.append(v)
+        if len(uniq) > 1:
+            A = np.array(uniq)
+            off[k] = np.linalg.lstsq(A, -np.full(len(A), t / 2), rcond=None)[0]
+    P = P0 + off if job.get("ref", "mid") == "mid" else P0.copy()
+    # per face director at its nodes (for solvers whose shell director may jump across a fold: Elmer)
+    face_dir = [(f / np.maximum(np.linalg.norm(f, axis=1), 1e-300)[:, None]) for f in fnorm]
     # tributary area of every node (forces spread by it)
     trib = np.zeros(len(P0))
     for g in groups:
@@ -202,7 +226,9 @@ def _child(job_path, out_path):
         raise SystemExit(f"Load kind {ld['kind']} is not available on shells")
     gmsh.finalize()
     out = {"nodes": P, "nodes_surface": P0, "normals": nn, "trib": trib,
-           "groups": json.dumps([{"face": g["face"], "conn": g["conn"].tolist()} for g in groups]),
+           "groups": json.dumps([{"face": g["face"], "conn": g["conn"].tolist(),
+                                  "dir": face_dir[i][np.unique(g["conn"])].tolist(),
+                                  "dir_nodes": np.unique(g["conn"]).tolist()} for i, g in enumerate(groups)]),
            "bcs": json.dumps(bcs), "forces": json.dumps(forces), "pressures": json.dumps(pressures),
            "gravity": np.asarray(grav, float), "t": t, "notes": json.dumps(notes)}
     np.savez(out_path, **out)
@@ -240,7 +266,9 @@ def build(geometry, faces, t, size, fixtures, loads, workdir, ref="mid", min_rat
 def to_model(d, material, analysis="static", n_modes=6):
     """ShellModel of a CAD shell mesh; material: the study's material dict (E GPa, nu, density kg/m^3)."""
     from .model import ShellModel
-    return ShellModel(nodes=d["nodes"], shells=[{"conn": g["conn"], "t": d["t"], "name": f"face {g['face']}"}
+    return ShellModel(nodes=d["nodes"], shells=[{"conn": g["conn"], "t": d["t"], "name": f"face {g['face']}",
+                                                 **({"dir": g["dir"], "dir_nodes": g["dir_nodes"]} if "dir" in g
+                                                    else {})}
                                                 for g in d["groups"]],
                       E=float(material["E"]) * 1000.0, nu=float(material["nu"]),
                       rho=float(material.get("density", 7850.0)) * 1e-12, bcs=d["bcs"], forces=d["forces"],

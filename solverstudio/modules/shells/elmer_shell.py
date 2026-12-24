@@ -41,6 +41,20 @@ def node_normals(m: ShellModel):
     return nn / np.maximum(np.linalg.norm(nn, axis=1), 1e-300)[:, None]
 
 
+def _has_folds(m: ShellModel) -> bool:
+    """True when the model carries per-face directors that differ at a shared node (a fold of the sheet)."""
+    if not all("dir" in g for g in m.shells) or len(m.shells) < 2:
+        return False
+    seen = {}
+    for g in m.shells:
+        for k, v in zip(g["dir_nodes"], g["dir"]):
+            v = np.asarray(v, float)
+            if int(k) in seen and abs(seen[int(k)] @ v) < 0.999:
+                return True
+            seen.setdefault(int(k), v)
+    return False
+
+
 def write_case(m: ShellModel, folder):
     if m.beams:
         raise SystemExit("Elmer shell adapter: beams are not wired in")
@@ -76,6 +90,20 @@ def write_case(m: ShellModel, folder):
             counts[et] = counts.get(et, 0) + 1
     with open(os.path.join(mesh, "mesh.elements"), "w") as fh:
         fh.write("".join(rows))
+    # a fold (a node whose faces have different normals): the director must jump across it. Elmer Models Manual 8.3 /
+    # 8.5: elementwise director data (mesh.elements.data, "may generally be discontinuous over adjacent finite
+    # elements") with the drilling-dof formulation for a mid-surface that is not smooth
+    folds = _has_folds(m)
+    if folds:
+        lines, e = [], 0
+        for g in m.shells:
+            dmap = {int(k): np.asarray(v, float) for k, v in zip(g["dir_nodes"], g["dir"])}
+            for row in np.asarray(g["conn"], int):
+                e += 1
+                vals = " ".join(" ".join(_n(x) for x in dmap[int(nd)]) for nd in row)
+                lines.append(f"element: {e}\ndirector: {vals}\nend\n")
+        with open(os.path.join(mesh, "mesh.elements.data"), "w") as fh:
+            fh.write("".join(lines))
     with open(os.path.join(mesh, "mesh.boundary"), "w") as fh:
         fh.write("")
     with open(os.path.join(mesh, "mesh.header"), "w") as fh:
@@ -98,10 +126,13 @@ def write_case(m: ShellModel, folder):
     L += ['Equation 1', '  Active Solvers(2) = 1 2', 'End', '',
           'Solver 1', '  Equation = Shell equations', '  Procedure = "ShellSolver" "ShellSolver"',
           '  Variable = Deflection[U:3 DNU:3]', '  Variable DOFs = 6', '  Rotate DOFs = True',
-          '  Large Deflection = False', '  Displace Mesh = False',
+          '  Large Deflection = False', '  Displace Mesh = False'] + \
+         (['  Drilling DOFs = True'] if folds else []) + [
           '  Linear System Solver = Direct', '  Linear System Direct Method = Umfpack']
     if eig:
-        L += ['  Eigen Analysis = True', f'  Eigen System Values = {int(m.n_modes)}',
+        # twice the modes asked for, then the lowest ones: with exactly n values Arnoldi skipped one (a strip on a
+        # fine mesh returned 903.9 Hz as mode 4, the other solvers 732.4 Hz; 2026-12-24)
+        L += ['  Eigen Analysis = True', f'  Eigen System Values = {2 * int(m.n_modes) + 2}',
               '  Eigen System Select = Smallest Magnitude', '  Eigen System Convergence Tolerance = 1.0e-9']
     L += ['End', '', 'Solver 2', '  Exec Solver = After Simulation', '  Equation = "result output"',
           '  Procedure = "ResultOutputSolve" "ResultOutputSolver"', '  Output File Name = "case"',
@@ -173,7 +204,7 @@ def run(m: ShellModel, workdir) -> ShellResult:
         ev = [float(x) for x in re.findall(r"EigenSolve:\s+\d+:\s+([-+0-9.Ee]+)", log)]
         if not ev:
             raise SystemExit("Elmer: no eigenvalues in the log")
-        r.freqs = np.sqrt(np.maximum(ev[:m.n_modes], 0)) / (2 * np.pi)
+        r.freqs = np.sort(np.sqrt(np.maximum(ev, 0)) / (2 * np.pi))[:m.n_modes]
     return r
 
 

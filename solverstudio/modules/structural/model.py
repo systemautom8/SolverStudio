@@ -33,10 +33,12 @@ STUDY_TYPES = {
     "manufacturing": "Manufacturing (casting solidification, welding, additive manufacturing, sheet-forming springback)",
 }
 STUDY_TYPES["mag3d"] = "Magnetostatics on any CAD shape (3-D, with air: magnets, coils, iron)"   # B10
+STUDY_TYPES["shell"] = "Shells: thin parts (sheet metal, walls) - static, frequency, buckling"    # P1
 ELECTRIC = {"voltage": "Voltage (V)", "current": "Current into the face (A) / charge (C, electrostatics)"}
 EPS0 = 8.8541878128e-12
 MU0 = 1.25663706212e-6
-FIXTURES = {"fixed": "Fixed geometry", "roller": "Roller/Slider (normal fixed)", "fix_x": "Fixed X",
+FIXTURES = {"fixed": "Fixed geometry", "hinge": "Hinge (positions held, free to rotate; shells)",
+            "roller": "Roller/Slider (normal fixed)", "fix_x": "Fixed X",
             "fix_y": "Fixed Y", "fix_z": "Fixed Z", "open": "Open (pressure release, p = 0)",
             "absorbing": "Anechoic (absorbs plane waves, rho c)",
             "radiation": "Open space (radiation boundary, outgoing spherical waves)"}
@@ -131,6 +133,8 @@ class StructStudy:
     mu_part: float = 2000.0
     # contact between parts: pairs {"slave": [faces], "master": [faces]}, Coulomb friction (0 = frictionless),
     # optional material per body {"<body tag>": material dict} (bodies not listed use `material`)
+    # shells (P1, modules/shells/study.py): {"faces", "t", "ref", "analysis", "n_modes"}
+    shell: dict = field(default_factory=dict)
     contact_pairs: list = field(default_factory=list)
     friction: float = 0.0
     body_materials: dict = field(default_factory=dict)
@@ -388,6 +392,9 @@ def key_outputs(study: StructStudy, r: StructResult) -> dict:
     if study.type == "mag3d":
         from ..mag3d import mag3d as _m3
         return _m3.key_outputs(study, r)
+    if study.type == "shell":
+        from ..shells import study as _sh
+        return _sh.key_outputs(study, r)
     if study.type == "creep" and r.disp is not None:
         out["max displacement at the end (mm)"] = float(np.linalg.norm(r.disp, axis=1).max())
         if r.vm is not None:

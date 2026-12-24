@@ -35,6 +35,7 @@ TYPE_ICON = {"static": "load", "frequency": "graph", "buckling": "pressure", "th
 
 TYPE_ICON["manufacturing"] = "graph"           # manufacturing (C5)
 TYPE_ICON["mag3d"] = "magnet"                   # 3-D magnetostatics (B10)
+TYPE_ICON["shell"] = "material"                  # shells on CAD faces (P1)
 
 
 def _load_types(st):
@@ -50,6 +51,9 @@ def _load_types(st):
     if st.type == "vibroacoustic":                  # structure loads and sound sources, all as amplitudes
         from .vibro_gui import LOADS as _VA_LOADS
         return dict(_VA_LOADS)
+    if st.type == "shell":                          # shells: force on an edge / face, pressure, self weight
+        return {"force": sm.LOADS["force"], "pressure": "Pressure (MPa, into the picked face)",
+                "gravity": sm.LOADS["gravity"]}
     if st.type == "composite_damage":               # scaled by the load factor (no gravity)
         return {"force": sm.LOADS["force"], "pressure": sm.LOADS["pressure"]}
     return {"thermal": sm.THERMAL, "electric": sm.ELECTRIC, "acoustic_harm": sm.ACOUSTIC_LOADS}.get(st.type, sm.LOADS)
@@ -181,9 +185,12 @@ def fixture_kinds(study_type):
     """The fixture kinds a study type offers: acoustic studies the fluid's boundaries, vibro-acoustics both the
     structure's supports and the fluid's boundaries, the others the structure's supports."""
     if study_type == "vibroacoustic":
-        return tuple(sm.FIXTURES)
+        return tuple(k for k in sm.FIXTURES if k != "hinge")
+    if study_type == "shell":                       # shells: the edge supports of modules/shells/cad.py
+        from ..modules.shells.study import KINDS_FIX
+        return KINDS_FIX
     return {"acoustic": ("open",), "acoustic_harm": ("open", "absorbing")}.get(
-        study_type, tuple(k for k in sm.FIXTURES if k not in ("open", "absorbing", "radiation")))
+        study_type, tuple(k for k in sm.FIXTURES if k not in ("open", "absorbing", "radiation", "hinge")))
 
 
 # ---------------------------------------------------------------------------- panels
@@ -3158,6 +3165,11 @@ class StructuralWorkspace(QMainWindow):
             it = QTreeWidgetItem(root, [shock_summary(st)])
             it.setIcon(0, icon("graph"))
             it.setData(0, Qt.UserRole, ("shock", None))
+        if st.type == "shell":
+            from . import shell_gui
+            it = QTreeWidgetItem(root, [shell_gui.summary(st)])
+            it.setIcon(0, icon("material"))
+            it.setData(0, Qt.UserRole, ("shell", None))
         if st.type == "manufacturing":
             from . import mfg_gui
             it = QTreeWidgetItem(root, [mfg_gui.summary(st)])
@@ -3360,6 +3372,9 @@ class StructuralWorkspace(QMainWindow):
         elif k == "mfg":
             from .mfg_gui import ProcessPanel
             self.show_panel(ProcessPanel(self))
+        elif k == "shell":
+            from .shell_gui import ShellPanel
+            self.show_panel(ShellPanel(self))
         elif k in ("plate", "plates"):
             from .vibro_gui import PlatePanel
             self.show_panel(PlatePanel(self, i))
@@ -3390,7 +3405,8 @@ class StructuralWorkspace(QMainWindow):
             return
         d = item.data(0, Qt.UserRole) or (None, None)
         k, i = d
-        faces = (self.study.fixtures[i].faces if k == "fixture" else
+        faces = ((self.study.shell or {}).get("faces", []) if k == "shell" else
+                 self.study.fixtures[i].faces if k == "fixture" else
                  self.study.loads[i].faces if k == "load" else
                  ((self.study.vibro or {}).get("plates") or [{}] * (i + 1))[i].get("faces", [])
                  if k == "plate" else [])
@@ -3928,8 +3944,11 @@ class StructuralWorkspace(QMainWindow):
             st_eff, _geo = sm.effective_study(st, self.geometry)
         except ValueError:                  # contact in another study type: the issue above says what to do
             st_eff = st
+        if st.type == "shell":
+            from ..modules.shells import study as _shs
+            issues += _shs.issues(st)
         names = [n for n in solvers.available_for(st_eff) if n not in self.disabled]
-        if not names:
+        if not names and not (st.type == "shell" and issues):
             issues.append("No solver installed for this study type.")
         return issues, names
 
@@ -3994,7 +4013,17 @@ class StructuralWorkspace(QMainWindow):
             full_crack = bool(st.type == "static" and st.crack and st.crack.get("model") == "full")
             cf = None
             springback = st.type == "manufacturing" and (st.mfg or {}).get("process") == "springback"
-            if springback:
+            if st.type == "shell":
+                # shells: the picked faces meshed as a surface, moved to the mid-surface; the display mesh is that
+                # surface thickened back to the sheet (modules/shells/study.py)
+                from ..modules.shells import study as _shs
+                s_ = _shs.settings(st)
+                if not st.mesh_size:
+                    size = _shs.auto_size(tess_snap, s_["faces"], s_["t"]) or size
+                log(f"Shell mesh (element size {size:.3g} mm, quadrilaterals on the picked faces)...")
+                m = _shs.view_mesh(st, geo_run, size, os.path.join(self.workdir, "mesh"), log=log, curvature=curv,
+                                   min_ratio=mr)
+            elif springback:
                 # sheet-forming springback: its own structured strip mesh (modules/manufacturing/springback.py); the
                 # solvers solve half of it, the results are shown on the whole strip
                 from ..modules.manufacturing import springback as _sb
@@ -4349,11 +4378,26 @@ class ConvergenceDialog(QDialog):
         lay.addWidget(b)
 
 
+def _view_study(st):
+    """The study as the results views see it: a shell study is shown as its analysis (static / frequency /
+    buckling) - its results are those of that analysis on the shell's display mesh."""
+    if getattr(st, "type", "") != "shell":
+        return st
+    import copy as _c
+    v = _c.copy(st)
+    v.type = (st.shell or {}).get("analysis", "static")
+    if v.type == "frequency":
+        v.n_modes = int((st.shell or {}).get("n_modes", 6))
+    if v.type == "buckling":
+        v.n_buckling = int((st.shell or {}).get("n_modes", 6))
+    return v
+
+
 class StructResultsPanel(QWidget):
     def __init__(self, ws: StructuralWorkspace):
         super().__init__()
         self.ws = ws
-        st = ws.study
+        st = _view_study(ws.study)
         # the content scrolls (as the property panels do): with a crack's text, its K_I graph or a response curve it is
         # taller than a laptop window, and squeezed widgets were cut off (seen 2026-12-11 on the crack results)
         from PySide6.QtWidgets import QScrollArea, QFrame, QSizePolicy
@@ -4457,7 +4501,7 @@ class StructResultsPanel(QWidget):
             self.fsi_lab.setStyleSheet(f"color:white;background:{col};padding:6px;border-radius:4px;")
             lay.addWidget(self.fsi_lab)
         self.crack_lab = None
-        if ws.study.type == "static" and ws.study.crack:
+        if _view_study(ws.study).type == "static" and ws.study.crack:
             self.crack_lab = QLabel(crack_text(ws))
             self.crack_lab.setWordWrap(True)
             self.crack_lab.setStyleSheet("color:#1d2733;background:#eef3f8;padding:6px;border-radius:4px;")
@@ -4830,7 +4874,7 @@ class StructResultsPanel(QWidget):
         import pyvista as pv
         from impactstudio.gui.viewer import material_look
         from .param_domains import solid
-        ws, st = self.ws, self.ws.study
+        ws, st = self.ws, _view_study(self.ws.study)
         r = ws.results[self.solver.currentIndex()]
         m = ws.mesh
         P = np.asarray(m.nodes, float)
@@ -4869,7 +4913,7 @@ class StructResultsPanel(QWidget):
         import pyvista as pv
         from impactstudio.gui.viewer import material_look, glow_colors, is_plastic, DRAPER_C
         from ..core import materials as cm
-        ws, st = self.ws, self.ws.study
+        ws, st = self.ws, _view_study(self.ws.study)
         r = ws.results[self.solver.currentIndex()]
         m = ws.mesh
         P = np.asarray(m.nodes, float)
@@ -5049,7 +5093,7 @@ class StructResultsPanel(QWidget):
     def redraw(self, *_, reset=False):
         import pyvista as pv
         if getattr(self, "view", None) is not None and self.view.currentData() == "actual":
-            if self.ws.study.type == "creep":
+            if _view_study(self.ws.study).type == "creep":
                 return self._redraw_actual_creep(reset=reset)
             return self._redraw_actual(reset=reset)
         ws = self.ws
@@ -5109,7 +5153,7 @@ class StructResultsPanel(QWidget):
             else:
                 vals, label, unit = np.asarray(r.vm, float), "von Mises of combined components", "MPa"
             grid.point_data["Displacement"] = u * (self.scale.value() / 100 * 0.08 * bb / (np.abs(u).max() or 1.0))
-        elif ws.study.type == "harmonic" and key in ("h_amp", "vm", "disp") and r.harm:
+        elif _view_study(ws.study).type == "harmonic" and key in ("h_amp", "vm", "disp") and r.harm:
             # the complex field at the peak: amplitude (largest |u| over a cycle) or the real field Re(U e^{i theta}) at
             # the worst instant (a video plays the whole cycle, theta + 2 pi x the animation factor)
             from ..modules.structural import harmonic as hm
@@ -5150,7 +5194,9 @@ class StructResultsPanel(QWidget):
                 if o_:
                     from ..modules.structural.ortho import C_tensor
                     Ct = C_tensor(o_)
-                if r.coupling and r.vm is not None and np.shape(r.vm) == (len(P),):
+                if (r.coupling or getattr(r, "shell", None)) and r.vm is not None and np.shape(r.vm) == (len(P),):
+                    # two-way coupled, or shells: the solver's own stress (shells: on each face, from the shell
+                    # solver; the display mesh's tetrahedra are only a picture of the sheet)
                     # two-way coupled: the solver's own stress with E(T) and the thermal strain eps_th(T)
                     vals = np.asarray(r.vm, float)
                 elif (o_ or {}).get("layup"):
@@ -5158,9 +5204,9 @@ class StructResultsPanel(QWidget):
                     vals = laminate.nodal_von_mises(m, u, o_)
                 elif has_body_materials(ws.study) and not getattr(m, "is_hex", False):
                     # each body with its own material (a joint node takes the larger of its bodies' values)
-                    vals, _sy = stress.study_stress(ws.study, m, u, temp=r.temp if ws.study.type == "thermal_stress"
+                    vals, _sy = stress.study_stress(ws.study, m, u, temp=r.temp if _view_study(ws.study).type == "thermal_stress"
                                                     and r.temp is not None else None)
-                elif ws.study.type == "thermal_stress" and r.temp is not None:
+                elif _view_study(ws.study).type == "thermal_stress" and r.temp is not None:
                     _, vals = stress.nodal_stress(P, m.tets, u, mat["E"] * 1000.0, mat["nu"],
                                                   dT=np.asarray(r.temp) - ws.study.t_ref, alpha=ws.study.alpha)
                 elif getattr(m, "is_hex", False):
@@ -5173,7 +5219,7 @@ class StructResultsPanel(QWidget):
                 vals = np.linalg.norm(u, axis=1)
                 label, unit = "Displacement", "mm"
             umax = np.abs(u).max() or 1.0
-            sc = 1.0 if (ws.study.type == "nonlinear" and ws.study.nlgeom) else self.scale.value() / 100 * 0.08 * bb / umax
+            sc = 1.0 if (_view_study(ws.study).type == "nonlinear" and ws.study.nlgeom) else self.scale.value() / 100 * 0.08 * bb / umax
             grid.point_data["Displacement"] = u * sc
         elif isinstance(key, tuple) and key[0] in ("va_mu", "va_mp", "va_u", "va_p"):
             # vibro-acoustics: coupled mode shapes (structure / pressure) and the sweep's fields (SI in the solvers)
@@ -5211,7 +5257,7 @@ class StructResultsPanel(QWidget):
             # the list of modes comes from the first solver: this one found fewer (found 2026-12-13: IndexError)
             vals = np.zeros(len(P))
             label, unit = f"Mode {key[1] + 1}: not found by this solver", ""
-        elif isinstance(key, tuple) and ws.study.type == "em_cavity":
+        elif isinstance(key, tuple) and _view_study(ws.study).type == "em_cavity":
             if r.modes is None or len(r.modes) <= key[1]:
                 vals = np.zeros(len(P))
                 label, unit = f"Mode {key[1] + 1}: {r.freqs[key[1]] / 1e9:.5g} GHz (no field from this solver)", ""
@@ -5222,7 +5268,7 @@ class StructResultsPanel(QWidget):
             md = r.modes[key[1]] if r.modes is not None else np.zeros_like(P)
             vals = md[:, 2]
             label, unit = f"Pressure amplitude at {r.freqs[key[1]]:g} Hz", "Pa"
-        elif isinstance(key, tuple) and ws.study.type == "acoustic":
+        elif isinstance(key, tuple) and _view_study(ws.study).type == "acoustic":
             md = r.modes[key[1]] if r.modes is not None else np.zeros_like(P)
             vals = md[:, 0]
             label, unit = f"Mode {key[1] + 1}: {r.freqs[key[1]]:.5g} Hz - pressure", "relative"
@@ -5328,9 +5374,9 @@ class StructResultsPanel(QWidget):
             self._clim = (float(np.min(r.frames)), float(np.max(r.frames)))       # same colours at every time
         else:
             vals = r.temp
-            label, unit = ("Electric potential", "V") if ws.study.type in ("electric", "piezo") else ("Temperature", "°C")
+            label, unit = ("Electric potential", "V") if _view_study(ws.study).type in ("electric", "piezo") else ("Temperature", "°C")
         lo, hi = float(np.min(vals)), float(np.max(vals))
-        harm = ws.study.type == "harmonic" and key in ("h_amp", "vm", "disp") and r.harm is not None
+        harm = _view_study(ws.study).type == "harmonic" and key in ("h_amp", "vm", "disp") and r.harm is not None
         if (key == "temp" and getattr(self, "has_time", False) or key in ("dyn_u", "dyn_vm", "liquid", "creep_u")
                 or harm) and getattr(self, "_clim", None):
             lo, hi = self._clim
@@ -5341,7 +5387,7 @@ class StructResultsPanel(QWidget):
             if "Displacement" in grid.point_data:
                 grid.point_data["Displacement"] = np.asarray(grid.point_data["Displacement"]) * fa
             lin = isinstance(key, tuple) or key in ("vm", "disp", "temp", "nl_vm", "nl_peeq")
-            if lin and not (key == "temp" and ws.study.type in ("thermal", "thermal_stress", "electric") and lo != 0):
+            if lin and not (key == "temp" and _view_study(ws.study).type in ("thermal", "thermal_stress", "electric") and lo != 0):
                 vals = np.asarray(vals) * abs(fa)
             elif key == "temp":                      # temperatures / potentials ramp from their minimum
                 vals = lo + (np.asarray(vals) - lo) * abs(fa)
@@ -5422,7 +5468,7 @@ class StructResultsPanel(QWidget):
     def _play_start(self):
         from . import export
         timed = self._timed()
-        fac = (list(range(self.time.maximum() + 1)) if timed else export._frames_factors(self.ws.study.type, 48))
+        fac = (list(range(self.time.maximum() + 1)) if timed else export._frames_factors(_view_study(self.ws.study).type, 48))
         v = self.ws.viewer
         frames = None
         actual = getattr(self, "view", None) is not None and self.view.currentData() == "actual"

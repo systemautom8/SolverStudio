@@ -60,6 +60,15 @@ CASES = [
      "Biesel (two spacings, extrapolated), F3 graphics card vs processor, F4 dam break vs Martin & Moyce",
      "tests/bench_sph3d.py", [], ROOT, 86400),
     ("3-D free surface: study rules, verdict rules, graphics-card fallback", "tests/check_sph3d.py", [], ROOT, 900),
+    ("Shells and beams (P1) on CalculiX, Kratos and Elmer vs exact / published answers: plates (deflection, face "
+     "stress, frequencies, buckling), Scordelis-Lo roof, pinched hemisphere, tension + bending faces, beams (both "
+     "section axes, frequencies, Euler)", "tests/bench_shells.py", [], ROOT, 1800),
+    ("Shells from CAD faces: strip vs beam theory (pressure on either side, end force), bent L-bracket vs the solid "
+     "model (deflection, two frequencies)", "tests/bench_shells_cad.py", [], ROOT, 3600),
+    ("Shell study through the structural framework: issues, solvers, display mesh, VERIFIED static / frequency / "
+     "buckling", "tests/check_shells_study.py", [], ROOT, 1800),
+    ("GUI: shell study - Shell Faces panel and Measure, static / frequency / buckling runs VERIFIED, results fields, "
+     "refused without faces", "tests/gui_smoke_shell.py", [], ROOT, 2700),
     ("Flow: SU2 sphere Re 100", "tests/bench_su2.py", [], ROOT, 7200),
     ("Flow: SU2 pipe (0.4 mm)", "tests/bench_su2.py", ["pipe"], ROOT, 7200),
     ("ImpactStudio verification (OpenRadioss)", os.path.join(DOCS, "ImpactStudio", "tests", "verify_all.py"), [],
