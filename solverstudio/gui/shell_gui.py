@@ -49,8 +49,8 @@ class ShellPanel(Panel):
         s = shs.settings(ws.study)
         k = self.group("Model as")
         self.kind = QComboBox()
-        self.kind.addItem("Shell: a thin sheet or wall (pick the faces of one side)", "shell")
-        self.kind.addItem("Frame: every body is a straight member (a weldment) -> beams", "frame")
+        self.kind.addItem("Shell (a thin sheet or wall)", "shell")
+        self.kind.addItem("Frame (every body is a beam member)", "frame")
         self.kind.setCurrentIndex(max(self.kind.findData(s["kind"]), 0))
         k.addRow(self.kind)
         g = self.group("Analysis")
@@ -70,12 +70,12 @@ class ShellPanel(Panel):
         self.thick_group = h.parentWidget()          # the group box (group() returns its form layout)
         self.t = dspin(float(s["t"] or 0.0), 0.0, 1e5, 4, "mm")
         h.addRow("Thickness", self.t)
-        b = QPushButton("Measure from the part (volume / area of the picked faces)")
+        b = QPushButton("Measure (volume / area)")
         b.clicked.connect(self._measure)
         h.addRow(b)
         self.ref = QComboBox()
-        self.ref.addItem("The faces are one side of a solid sheet: move the shell to the mid-surface", "mid")
-        self.ref.addItem("The faces are the mid-surface already (a surface model)", "surface")
+        self.ref.addItem("One side of a solid sheet (shell at mid-surface)", "mid")
+        self.ref.addItem("Already the mid-surface (surface model)", "surface")
         self.ref.setCurrentIndex(max(self.ref.findData(s["ref"]), 0))
         h.addRow(self.ref)
         self.note = QLabel("Fixtures and loads: pick faces as for a solid. An end or edge face of the sheet holds or "
@@ -90,6 +90,14 @@ class ShellPanel(Panel):
         self.fnote.setWordWrap(True)
         self.body.addWidget(self.fnote)
         self.kind.currentIndexChanged.connect(self._vis)
+        for cb in (self.kind, self.analysis, self.ref):     # never wider than the pane (texts were cut off)
+            cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            cb.setMinimumContentsLength(12)
+        b.setToolTip("Thickness = the body's volume / the area of the picked faces (exact for a flat sheet)")
+        self.kind.setToolTip("Shell: pick the faces of one side of a thin sheet. Frame: every body becomes a beam "
+                             "along its axis, with its cross-section measured from the CAD.")
+        self.ref.setToolTip("One side of a solid sheet: the shell is moved half the thickness into the part. "
+                            "Already the mid-surface: the faces are used where they are.")
         self._vis()
 
     def _vis(self, *_):
