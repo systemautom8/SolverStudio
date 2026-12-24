@@ -3431,6 +3431,9 @@ class StructuralWorkspace(QMainWindow):
         if k == "study":
             m.addAction(icon("run"), "Run", self.run)
             m.addAction("Rename...", self.rename)
+            from ..modules import sweep as _swp
+            if st.type in _swp.SWEEP_TYPES:
+                m.addAction(icon("graph"), "Design Study...", self.design_study)
             if self.results:
                 m.addAction(icon("results"), "Show Results", self.show_results)
         elif k == "material":
@@ -3497,6 +3500,16 @@ class StructuralWorkspace(QMainWindow):
             st.vibro = v_
         self.close_panel()
         self._changed()
+
+    def design_study(self):
+        """Sweep a parameter of this study or find the value for a target (sweep_gui.DesignStudyDialog)."""
+        if self._no_geometry() or not self.apply_open_panel():
+            return
+        from .sweep_gui import DesignStudyDialog
+        d = DesignStudyDialog(self)
+        d.setAttribute(Qt.WA_DeleteOnClose)
+        self._design = d
+        d.show()
 
     def rename(self, name=None):
         if name is None:

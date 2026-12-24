@@ -284,6 +284,12 @@ class MainWindow(QMainWindow):
         a.triggered.connect(lambda: self.run_all(parallel=2))
         s.addAction(a)
         s.addSeparator()
+        a = QAction(icon("graph"), "Design Study (sweep a parameter / find a value)...", self)
+        a.setToolTip("Runs the study shown once per value of a load, material property, thickness, dimension or "
+                     "element size - every solver each time - and tabulates the results with each row's verdict")
+        a.triggered.connect(lambda: self.design_study())
+        s.addAction(a)
+        s.addSeparator()
         a = QAction(icon("stop"), "Stop This Study's Run", self)
         a.setToolTip("Stops the run of the study shown: ends the solver processes this study started (nothing else)")
         a.triggered.connect(lambda: self.stop_current())
@@ -352,6 +358,17 @@ class MainWindow(QMainWindow):
         v.addLayout(row)
         v.addStretch(2)
         self.tabs.addTab(w, icon("study"), "Start")
+
+    def design_study(self):
+        """Design Study dialog for the structural / shell study shown (sweep_gui.py)."""
+        from . import structural_ws as _sw
+        from ..modules import sweep as _swp
+        ws = self.tabs.currentWidget()
+        if not isinstance(ws, _sw.StructuralWorkspace) or getattr(ws.study, "type", "") not in _swp.SWEEP_TYPES:
+            QMessageBox.information(self, "SolverStudio", "Open a Static, Frequency, Buckling, Thermal, Fatigue, "
+                                    "Thermal stress or Shell study first: the design study runs the study shown.")
+            return
+        ws.design_study()
 
     # ------------------------------------------------------------------ studies
     def new_study(self):

@@ -72,6 +72,10 @@ CASES = [
      "tests/bench_frames.py", [], ROOT, 1800),
     ("Frame study through the framework: static VERIFIED with the beam stress at the root, frequency, Euler buckling",
      "tests/check_frames_study.py", [], ROOT, 1800),
+    ("Design studies (P2): sweeps of force, E, a box dimension and shell thickness against exact scaling laws, the "
+     "search for a target deflection, CSV and failed rows", "tests/check_sweep.py", [], ROOT, 3600),
+    ("GUI: Design Study - menus, parameter list, force sweep VERIFIED with chart and CSV, find a thickness, refused "
+     "with issues", "tests/gui_smoke_sweep.py", [], ROOT, 3600),
     ("GUI: shell study - Shell Faces panel and Measure, static / frequency / buckling runs VERIFIED, results fields, "
      "refused without faces; a frame of two bars VERIFIED with its beam stress", "tests/gui_smoke_shell.py", [], ROOT,
      3600),
