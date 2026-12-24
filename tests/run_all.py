@@ -67,8 +67,14 @@ CASES = [
      "model (deflection, two frequencies)", "tests/bench_shells_cad.py", [], ROOT, 3600),
     ("Shell study through the structural framework: issues, solvers, display mesh, VERIFIED static / frequency / "
      "buckling", "tests/check_shells_study.py", [], ROOT, 1800),
+    ("Beams from the solid members of a CAD frame: L-frame vs Euler-Bernoulli (rectangle recognised, J exact), pipe "
+     "portal vs the exact stiffness solution, open angle (principal I, deflection along a principal axis)",
+     "tests/bench_frames.py", [], ROOT, 1800),
+    ("Frame study through the framework: static VERIFIED with the beam stress at the root, frequency, Euler buckling",
+     "tests/check_frames_study.py", [], ROOT, 1800),
     ("GUI: shell study - Shell Faces panel and Measure, static / frequency / buckling runs VERIFIED, results fields, "
-     "refused without faces", "tests/gui_smoke_shell.py", [], ROOT, 2700),
+     "refused without faces; a frame of two bars VERIFIED with its beam stress", "tests/gui_smoke_shell.py", [], ROOT,
+     3600),
     ("Flow: SU2 sphere Re 100", "tests/bench_su2.py", [], ROOT, 7200),
     ("Flow: SU2 pipe (0.4 mm)", "tests/bench_su2.py", ["pipe"], ROOT, 7200),
     ("ImpactStudio verification (OpenRadioss)", os.path.join(DOCS, "ImpactStudio", "tests", "verify_all.py"), [],

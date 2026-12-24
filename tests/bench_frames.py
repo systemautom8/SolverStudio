@@ -91,7 +91,7 @@ def f1():
     ok = check("F1", "rectangle recognised; J vs 0.1406 a^4 (series)", {"section": sec["J"]},
                0.140577 * 20 ** 4, 0.2) and sec.get("as", {}).get("shape") == "rect"
     ok &= check("F1", "free-end deflection (mm)", {s: float(-x.disp[tip, 2]) for s, x in r.items()}, ex, 1.0)
-    return ok and len(r) == 3
+    return ok and len(r) == 2 and "CalculiX" not in r       # rectangles: Kratos + Elmer (run.supports)
 
 
 def portal_exact(h, L, Ic, Ib, Ac, Ab, H, stub=0.0):

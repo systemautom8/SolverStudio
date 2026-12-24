@@ -21,6 +21,7 @@ ANALYSES = {"static": "Static", "frequency": "Frequency (natural modes)", "buckl
 
 def settings(st) -> dict:
     s = dict(getattr(st, "shell", None) or {})
+    s.setdefault("kind", "shell")          # "shell" (picked faces of a sheet) | "frame" (every body a beam member)
     s.setdefault("faces", [])
     s.setdefault("t", 0.0)
     s.setdefault("ref", "mid")
@@ -32,10 +33,14 @@ def settings(st) -> dict:
 def issues(st) -> list:
     s = settings(st)
     out = []
-    if not s["faces"]:
+    if s["kind"] == "shell" and not s["faces"]:
         out.append("Shells: pick the faces of one side of the thin part (Shell faces)")
-    if not s["t"] or float(s["t"]) <= 0:
+    if s["kind"] == "shell" and (not s["t"] or float(s["t"]) <= 0):
         out.append("Shells: give the thickness (mm)")
+    if s["kind"] == "frame":
+        for f in st.fixtures:
+            if f.kind == "roller":
+                out.append("Frame: a roller is not available on beams - use Fixed X / Y / Z")
     if not st.fixtures and s["analysis"] != "frequency":
         out.append("Shells: add a fixture")
     for f in st.fixtures:
@@ -82,6 +87,16 @@ def auto_size(tess, faces, t):
     return max(float(np.sqrt(A / 2500.0)), 0.5 * float(t))
 
 
+def frame_auto_size(tess):
+    """Beam element length for a frame: a fortieth of the part's largest extent (members get >= 1 element each;
+    end-loaded Euler-Bernoulli members are exact with one, distributed loads and modes need more)."""
+    try:
+        P = tess.nodes
+        return max(float(np.max(np.ptp(P, axis=0))) / 40.0, 1e-3)
+    except Exception:  # noqa: BLE001
+        return 10.0
+
+
 def _wedges_to_tets(bot, top):
     """Each triangle (bottom a b c, top A B C) -> 3 tetrahedra, split by the lowest global index so that
     neighbouring wedges cut their shared quadrilateral faces the same way (a conformal mesh)."""
@@ -111,6 +126,8 @@ def view_mesh(st, geometry, size, folder, log=None, curvature=12, min_ratio=0.3)
     from . import cad
     from ...core.mesher import MeshData
     s = settings(st)
+    if s["kind"] == "frame":
+        return frame_view_mesh(st, geometry, size, folder, log=log)
     fx = [{"kind": f.kind, "faces": list(f.faces), "name": f.name} for f in st.fixtures]
     ld = [{"kind": l.kind, "faces": list(l.faces), "value": l.value, "direction": list(l.direction), "name": l.name}
           for l in st.loads]
@@ -144,6 +161,162 @@ def view_mesh(st, geometry, size, folder, log=None, curvature=12, min_ratio=0.3)
     return m
 
 
+def _chains(d):
+    """Per member: its node ids in order along the axis."""
+    out = []
+    for c in d["conns"]:
+        c = np.asarray(c, int)
+        out.append([int(c[0, 0])] + [int(x) for x in c[:, 1]])
+    return out
+
+
+def frame_view_mesh(st, geometry, size, folder, log=None):
+    """Frame: every body is a beam member (members.build); the display mesh is the bodies themselves, meshed with
+    coarse tetrahedra, each node tied to its member's axis position and section coordinates."""
+    from . import members
+    from ...core import mesher
+    fx = [{"kind": f.kind, "faces": list(f.faces), "name": f.name} for f in st.fixtures]
+    ld = [{"kind": l.kind, "faces": list(l.faces), "value": l.value, "direction": list(l.direction), "name": l.name}
+          for l in st.loads]
+    d = members.build(geometry, [], size, fx, ld, folder)
+    mem = d["members"]
+    disp_size = max(min(mm["size"] for mm in mem) / 2.0, 1e-3)
+    m = mesher.run_mesher(geometry, "mesh", disp_size, 0.5, os.path.join(folder, "display"), curvature=0)
+    tag = {int(mm["body"]): k for k, mm in enumerate(mem)}
+    nb = np.full(len(m.nodes), -1)
+    for b in m.bodies:
+        nb[m.body_nodes(b)] = tag.get(int(b), -1)
+    if (nb < 0).any():
+        raise RuntimeError("Frame: every body must be a straight member (a body was not turned into a beam)")
+    P = d["nodes"]
+    chains = _chains(d)
+    # each display node: member k, element j of its chain, position r in [0, 1] along it, section coordinates y, z
+    tie = np.zeros((len(m.nodes), 5))
+    for k, mm in enumerate(mem):
+        ids = np.flatnonzero(nb == k)
+        ax, y = np.asarray(mm["axis"], float), np.asarray(mm["y"], float)
+        z = np.cross(ax, y)
+        ch = np.asarray(chains[k])
+        sch = (P[ch] - P[ch[0]]) @ ax
+        sx = (m.nodes[ids] - P[ch[0]]) @ ax
+        j = np.clip(np.searchsorted(sch, sx) - 1, 0, len(ch) - 2)
+        r = np.clip((sx - sch[j]) / np.maximum(sch[j + 1] - sch[j], 1e-12), 0, 1)
+        q = m.nodes[ids] - (P[ch[j]] + r[:, None] * (P[ch[j + 1]] - P[ch[j]]))
+        tie[ids] = np.c_[np.full(len(ids), k), j, r, q @ y, q @ z]
+    sd = os.path.join(folder, "frame_data.npz")
+    np.savez(sd, nodes=P, tie=tie, members=json.dumps(mem), conns=json.dumps([np.asarray(c).tolist() for c in d["conns"]]),
+             bcs=json.dumps(d["bcs"]), forces=json.dumps(d["forces"]), gravity=d["gravity"])
+    m.shell_data = sd
+    m.frame = True
+    if log:
+        log(f"Frame: {len(mem)} members, {int(d['joints'])} joints, {len(P):,} beam nodes; sections: " +
+            "; ".join(f"body {mm['body']}: " + (f"{mm['section']['as']['shape']}" if mm["section"].get("as") else
+                                                 "general") + f" A {mm['section']['A']:.4g} mm2" for mm in mem))
+    return m
+
+
+def frame_end_forces(mm, P, a, b, u, E, G):
+    """Local end forces of one Euler-Bernoulli element a-b from its nodal translations and rotations (global)."""
+    from .model import section_props
+    sp = section_props(mm["section"])
+    ax = P[b] - P[a]
+    L = float(np.linalg.norm(ax))
+    x = ax / L
+    y = np.asarray(mm["y"], float)
+    y = y - x * (y @ x)
+    y /= np.linalg.norm(y)
+    z = np.cross(x, y)
+    R = np.array([x, y, z])
+    dl = np.r_[R @ u[a, :3], R @ u[a, 3:], R @ u[b, :3], R @ u[b, 3:]]
+    EA, GJ, EIz, EIy = E * sp["A"], G * sp["J"], E * sp["Iz"], E * sp["Iy"]
+    k = np.zeros((12, 12))
+    k[np.ix_([0, 6], [0, 6])] = EA / L * np.array([[1, -1], [-1, 1]])
+    k[np.ix_([3, 9], [3, 9])] = GJ / L * np.array([[1, -1], [-1, 1]])
+    for (v, th, EI, sg) in ((1, 5, EIz, 1), (2, 4, EIy, -1)):
+        ids = [v, th, v + 6, th + 6]
+        kk = EI / L ** 3 * np.array([[12, 6 * L, -12, 6 * L], [6 * L, 4 * L * L, -6 * L, 2 * L * L],
+                                     [-12, -6 * L, 12, -6 * L], [6 * L, 2 * L * L, -6 * L, 4 * L * L]])
+        S = np.diag([1, sg, 1, sg])
+        k[np.ix_(ids, ids)] = S @ kk @ S
+    return k @ dl, sp
+
+
+def frame_stress(d, r_disp, E, nu):
+    """Axial + bending stress at every display node, sigma = N/A - Mz y / Iz + My z / Iy, from the solver's nodal
+    translations and rotations (internal forces of each element, linear between its ends)."""
+    P = d["nodes"]
+    G = E / (2 * (1 + nu))
+    chains = _chains(d)
+    tie = d["tie"]
+    out = np.zeros(len(tie))
+    cache = {}
+    for i, (k, j, rr, yy, zz) in enumerate(tie):
+        k, j = int(k), int(j)
+        key = (k, j)
+        if key not in cache:
+            ch = chains[k]
+            f, sp = frame_end_forces(d["members"][k], P, ch[j], ch[j + 1], r_disp, E, G)
+            # internal forces: at end a minus the end force, at end b plus it
+            Na, Nb = -f[0], f[6]
+            Mya, Myb = -f[4], f[10]
+            Mza, Mzb = -f[5], f[11]
+            cache[key] = (Na, Nb, Mya, Myb, Mza, Mzb, sp)
+        Na, Nb, Mya, Myb, Mza, Mzb, sp = cache[key]
+        N = Na + rr * (Nb - Na)
+        My = Mya + rr * (Myb - Mya)
+        Mz = Mza + rr * (Mzb - Mza)
+        out[i] = N / sp["A"] - Mz * yy / sp["Iz"] + My * zz / sp["Iy"]
+    return out
+
+
+def frame_run(name, st, mesh, workdir):
+    from . import members
+    from .run import run_one, supports
+    from ..structural.model import StructResult
+    import time
+    s = settings(st)
+    z = np.load(mesh.shell_data, allow_pickle=False)
+    d = {k: z[k] for k in z.files}
+    for k in ("members", "conns", "bcs", "forces"):
+        d[k] = json.loads(str(d[k]))
+    d["conns"] = [np.asarray(c, int) for c in d["conns"]]
+    m = members.to_model(d, st.material, analysis=s["analysis"], n_modes=int(s["n_modes"]))
+    why = supports(name, m)
+    if why:
+        raise RuntimeError(f"{name} is not used for this frame: {why}")
+    t0 = time.time()
+    r = run_one(name, m, workdir)
+    res = StructResult(solver=r.solver, nodes=mesh.nodes)
+    chains = _chains(d)
+    tie = d["tie"]
+
+    def to_display(u):
+        out = np.zeros((len(tie), 3))
+        for i, (k, j, rr, _y, _z) in enumerate(tie):
+            ch = chains[int(k)]
+            a, b = ch[int(j)], ch[int(j) + 1]
+            out[i] = (1 - rr) * u[a, :3] + rr * u[b, :3]
+        return out
+    if r.disp is not None:
+        res.disp = to_display(r.disp)
+        has_rot = float(np.abs(r.disp[:, 3:]).max()) > 0          # CalculiX gives translations only
+        if has_rot:
+            res.vm = np.abs(frame_stress(d, r.disp, m.E, m.nu))
+            res.notes.append("Beam stress: axial + bending (|N/A - Mz y/Iz + My z/Iy|); shear and torsion stresses "
+                             "are not included")
+        else:
+            res.notes.append(f"{name} gives no nodal rotations for beams here: no beam stress from it")
+    if r.freqs is not None:
+        res.freqs = [float(f) for f in r.freqs]
+    if r.factors is not None:
+        res.factors = [float(f) for f in sorted(r.factors, key=abs)]
+    if r.modes is not None and len(r.modes):
+        res.modes = [to_display(np.c_[md, np.zeros_like(md)]) for md in r.modes]
+    res.seconds = time.time() - t0
+    res.shell = {"frame": True}
+    return res
+
+
 def load_data(path):
     z = np.load(path, allow_pickle=False)
     d = {k: z[k] for k in z.files}
@@ -156,6 +329,8 @@ def load_data(path):
 
 
 def run(name, st, mesh, workdir, log=None):
+    if getattr(mesh, "frame", False) or settings(st)["kind"] == "frame":
+        return frame_run(name, st, mesh, workdir)
     from . import cad
     from .run import run_one
     from ..structural.model import StructResult

@@ -4018,11 +4018,31 @@ class StructuralWorkspace(QMainWindow):
                 # surface thickened back to the sheet (modules/shells/study.py)
                 from ..modules.shells import study as _shs
                 s_ = _shs.settings(st)
-                if not st.mesh_size:
+                if s_["kind"] == "frame":
+                    if not st.mesh_size:
+                        size = _shs.frame_auto_size(tess_snap)
+                    log(f"Frame: beams from the bodies (element length {size:.3g} mm)...")
+                elif not st.mesh_size:
                     size = _shs.auto_size(tess_snap, s_["faces"], s_["t"]) or size
-                log(f"Shell mesh (element size {size:.3g} mm, quadrilaterals on the picked faces)...")
+                if s_["kind"] != "frame":
+                    log(f"Shell mesh (element size {size:.3g} mm, quadrilaterals on the picked faces)...")
                 m = _shs.view_mesh(st, geo_run, size, os.path.join(self.workdir, "mesh"), log=log, curvature=curv,
                                    min_ratio=mr)
+                # a frame member section CalculiX cannot take (or not right in torsion): it is left out, with why
+                if getattr(m, "frame", False):
+                    import json
+                    from ..modules.shells import members as _mem, run as _shr
+                    z_ = np.load(m.shell_data, allow_pickle=False)
+                    d_ = {k_: z_[k_] for k_ in z_.files}
+                    for k_ in ("members", "conns", "bcs", "forces"):
+                        d_[k_] = json.loads(str(d_[k_]))
+                    d_["conns"] = [np.asarray(c_, int) for c_ in d_["conns"]]
+                    mdl_ = _mem.to_model(d_, st.material, analysis=s_["analysis"])
+                    for n_ in list(names):
+                        why_ = _shr.supports(n_, mdl_)
+                        if why_:
+                            names.remove(n_)
+                            log(f"{n_} is not used for this frame: {why_}")
             elif springback:
                 # sheet-forming springback: its own structured strip mesh (modules/manufacturing/springback.py); the
                 # solvers solve half of it, the results are shown on the whole strip

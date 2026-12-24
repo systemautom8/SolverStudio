@@ -11,6 +11,10 @@ from ..modules.shells import study as shs
 
 def summary(st) -> str:
     s = shs.settings(st)
+    if s["kind"] == "frame":
+        an = shs.ANALYSES.get(s["analysis"], s["analysis"])
+        return (f"Frame: every body a beam member, {an}" +
+                (f", {int(s['n_modes'])} modes" if s["analysis"] != "static" else ""))
     nf = len(s["faces"])
     t = float(s["t"] or 0)
     an = shs.ANALYSES.get(s["analysis"], s["analysis"])
@@ -43,6 +47,12 @@ class ShellPanel(Panel):
     def __init__(self, ws):
         super().__init__("Shell Faces", "material", ws)
         s = shs.settings(ws.study)
+        k = self.group("Model as")
+        self.kind = QComboBox()
+        self.kind.addItem("Shell: a thin sheet or wall (pick the faces of one side)", "shell")
+        self.kind.addItem("Frame: every body is a straight member (a weldment) -> beams", "frame")
+        self.kind.setCurrentIndex(max(self.kind.findData(s["kind"]), 0))
+        k.addRow(self.kind)
         g = self.group("Analysis")
         self.analysis = QComboBox()
         for k, v in shs.ANALYSES.items():
@@ -57,6 +67,7 @@ class ShellPanel(Panel):
         self.analysis.currentIndexChanged.connect(self._vis)
         self.add_faces(s["faces"], "Faces of ONE side of the sheet (they become the shell)")
         h = self.group("Thickness")
+        self.thick_group = h.parentWidget()          # the group box (group() returns its form layout)
         self.t = dspin(float(s["t"] or 0.0), 0.0, 1e5, 4, "mm")
         h.addRow("Thickness", self.t)
         b = QPushButton("Measure from the part (volume / area of the picked faces)")
@@ -72,12 +83,25 @@ class ShellPanel(Panel):
                            "Solvers: CalculiX, Kratos and Elmer (Elmer: no buckling, no self weight).")
         self.note.setWordWrap(True)
         self.body.addWidget(self.note)
+        self.fnote = QLabel("Frame: each body's axis, length and cross-section are measured from the CAD (area, "
+                            "bending stiffness, torsion constant J); members meet where their axes meet. Fix or "
+                            "load a member by picking its end face (acts on the end) or a side face (along it). "
+                            "Solvers: Kratos and Elmer; CalculiX too for round bars and pipes (and for buckling).")
+        self.fnote.setWordWrap(True)
+        self.body.addWidget(self.fnote)
+        self.kind.currentIndexChanged.connect(self._vis)
         self._vis()
 
     def _vis(self, *_):
         on = self.analysis.currentData() != "static"
         self.modes.setVisible(on)
         self.mlab.setVisible(on)
+        frame = self.kind.currentData() == "frame"
+        for w_ in (self.thick_group, self.note):
+            w_.setVisible(not frame)
+        if self.faces is not None:
+            self.faces.setVisible(not frame)
+        self.fnote.setVisible(frame)
 
     def _measure(self):
         t = guess_thickness(self.main, list(self.faces.faces) if self.faces else [])
@@ -89,10 +113,15 @@ class ShellPanel(Panel):
                                                           "too) - or type the thickness.")
 
     def apply(self):
+        if self.kind.currentData() == "frame":
+            self.main.study.shell = {"kind": "frame", "faces": [], "t": 0.0, "ref": "mid",
+                                     "analysis": self.analysis.currentData(), "n_modes": int(self.modes.value())}
+            return
         faces = list(self.faces.faces) if self.faces else []
         if not faces:
             raise ValueError("Pick the faces of one side of the sheet.")
         if self.t.value() <= 0:
             raise ValueError("Give the thickness (or press Measure).")
-        self.main.study.shell = {"faces": faces, "t": float(self.t.value()), "ref": self.ref.currentData(),
+        self.main.study.shell = {"kind": "shell", "faces": faces, "t": float(self.t.value()),
+                                 "ref": self.ref.currentData(),
                                  "analysis": self.analysis.currentData(), "n_modes": int(self.modes.value())}

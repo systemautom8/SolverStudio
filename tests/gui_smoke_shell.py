@@ -7,6 +7,8 @@ A steel strip 200 x 20 x 2 mm (box), nu 0 so beam theory is exact.
   G3 frequency run: modes as results fields, VERIFIED, mode 1 within 2 % of beam theory
   G4 buckling run (end force pushing): Elmer not used, CalculiX + Kratos VERIFIED, within 2 % of Euler
   G5 issues: a shell study without faces is refused before it runs, with the reason
+  G6 frame (an L of two 20 x 20 bars, a STEP): Model as Frame, static: Kratos + Elmer VERIFIED (CalculiX left out
+     for rectangles, said in the log), free end within 1 % of Euler-Bernoulli, beam stress shown
 """
 import math
 import os
@@ -158,6 +160,48 @@ def main():
     said = " ".join(m[1] for m in msgs[n0:])
     check("G5 no shell faces: refused before running, with the reason", "pick the faces" in said.lower()
           and ws2.results_panel is None, said[:160])
+    from tests.bench_frames import write_step
+    os.makedirs(os.path.join(os.path.dirname(OUT), "frames"), exist_ok=True)
+    path, _F = write_step("lframe", boxes=[(0, 0, 0, 20, 20, 500), (20, 0, 480, 400, 20, 20)])
+    st3 = sm.StructStudy(name="Frame L", type="shell", material=materials.Material(
+        "Steel", 7850, 210.0, 0.3, 0, 0, 0).to_dict())
+    geo3 = {"kind": "file", "path": path, "scale_to_mm": 1.0}
+    ws3 = sw.StructuralWorkspace(st3, geo3, os.path.join(OUT, "frame"))
+    w._add(ws3, st3.name, "material")
+    t0 = time.time()
+    while ws3.tess is None and time.time() - t0 < 300:
+        pump(0.1)
+    T3 = ws3.tess
+    fc3 = {f: T3.nodes[T3.face_tris([f])].reshape(-1, 3).mean(0) for f in T3.faces}
+    near3 = lambda p: min(fc3, key=lambda f: np.linalg.norm(fc3[f] - np.asarray(p, float)))   # noqa: E731
+    p3 = shell_gui.ShellPanel(ws3)
+    ws3.show_panel(p3)
+    p3.kind.setCurrentIndex(p3.kind.findData("frame"))
+    pump(0.2)
+    hidden = not p3.thick_group.isVisible() and p3.fnote.isVisible()
+    p3.apply()
+    ws3._panel_done(True)
+    st3.fixtures = [sm.Fixture("fixed", [near3([10, 10, 0])], "Fixed")]
+    st3.loads = [sm.Load("force", [near3([420, 10, 490])], 10.0, [0, 0, -1], "Force")]
+    ws3._changed()
+    logs = []
+    rp3 = run_and_wait(ws3)
+    if rp3 is None:
+        check("G6 frame run", False, f"no results: {msgs[-3:]}")
+    else:
+        status, names, rows, worst = ws3.verdict
+        Ib, A_, Pf, Lb, hc = 20 ** 4 / 12, 400.0, 10.0, 410.0, 490.0
+        exf = Pf * Lb ** 3 / (3 * E * Ib) + Pf * Lb ** 2 * hc / (E * Ib) + Pf * hc / (E * A_)
+        tipn = np.flatnonzero(np.linalg.norm(ws3.mesh.nodes - [420, 10, 490], axis=1) < 15)
+        wf = [-float(r.disp[tipn, 2].mean()) for r in ws3.results]
+        rp3.field.setCurrentIndex(rp3.field.findData("vm"))
+        rp3.redraw()
+        pump(0.5)
+        check("G6 frame: Kratos + Elmer VERIFIED, CalculiX left out, free end within 1 %, stress shown; panel hides "
+              "the thickness", status == "verified" and len(names) == 2 and not any("CalculiX" in n for n in names)
+              and all(abs(x / exf - 1) < 0.01 for x in wf) and all(r.vm is not None for r in ws3.results) and hidden,
+              f"{status} {names}, free end {[round(x, 5) for x in wf]} vs {exf:.5f}")
+    ws3.dirty = False
     check("no crashes", not crashes, "; ".join(crashes)[:300])
     print("ALL PASS" if ok else "SOME FAIL", flush=True)
     for x in (ws, ws2):

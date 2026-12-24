@@ -237,6 +237,8 @@ def beam(n, L):
 
 
 SEC = {"shape": "rect", "b": 10.0, "h": 20.0}          # b along local y = global Y, h along local z = global Z
+# (CalculiX is left out of rectangular beams: its expanded rectangles are too stiff in torsion - run.supports; the
+#  bending-only cases B1-B3 passed on it at -0.07 / +0.01 / +0.06 % before that rule)
 
 
 def b1():

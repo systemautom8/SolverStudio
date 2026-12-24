@@ -38,9 +38,18 @@ def available():
 
 def supports(name: str, m: ShellModel) -> str:
     """'' when the solver can run the model, else why not (shown to the user)."""
-    if name == "CalculiX" and any(g["section"].get("shape") == "general" and not g["section"].get("as")
-                                  for g in m.beams):
-        return "CalculiX 2.24 takes only rectangle, circle, pipe and box beam sections (no general section)"
+    if name == "CalculiX" and m.beams:
+        shapes = [(g["section"].get("as") or {}).get("shape") if g["section"].get("shape") == "general"
+                  else g["section"].get("shape") for g in m.beams]
+        # buckling: Elmer has none, so CalculiX is the only second solver - it is used for rectangles and boxes too
+        # (bending buckling within 0.1 %, bench B3 / check_frames R3); a mode with twist then shows as 'disagree'
+        ok_shapes = ("circ", "pipe", "rect", "box") if m.analysis == "buckling" else ("circ", "pipe")
+        if any(sh not in ok_shapes for sh in shapes):
+            # measured 2026-12-24 (torsion frequency of a cantilever vs the exact sqrt(GJ / rho Ip) / 4L): CalculiX's
+            # expanded beams are exact in torsion for round bars and pipes, too stiff for rectangles (+8.8 % in
+            # frequency on a square, +5.5 % on a 4:1 bar) and boxes (+16 %); a general section it cannot take at all
+            return ("CalculiX's expanded beams are right in torsion only for round bars and pipes (rectangles and "
+                    "boxes too stiff, other sections not accepted)")
     if name == "Elmer":
         if m.beams and m.shells:
             return "shells and beams together are not wired in for Elmer"

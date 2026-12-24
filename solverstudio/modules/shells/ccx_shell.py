@@ -106,7 +106,7 @@ def write_inp(m: ShellModel, path):
     for bi, g in enumerate(m.beams):
         c = np.asarray(g["conn"], int)
         sec0 = g["section"].get("as") if g["section"].get("shape") == "general" else g["section"]
-        pipe = (sec0 or {}).get("shape") == "pipe"
+        pipe = (sec0 or {}).get("shape") in ("pipe", "circ", "box")    # ccx: PIPE, CIRC and BOX on B32R only
         if c.shape[1] == 2 and pipe:
             rows = []
             for a, b in c:
