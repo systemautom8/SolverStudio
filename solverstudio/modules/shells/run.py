@@ -38,9 +38,12 @@ def available():
 
 def supports(name: str, m: ShellModel) -> str:
     """'' when the solver can run the model, else why not (shown to the user)."""
+    if name == "CalculiX" and any(g["section"].get("shape") == "general" and not g["section"].get("as")
+                                  for g in m.beams):
+        return "CalculiX 2.24 takes only rectangle, circle, pipe and box beam sections (no general section)"
     if name == "Elmer":
-        if m.beams:
-            return "Elmer's shell solver here has no beams"
+        if m.beams and m.shells:
+            return "shells and beams together are not wired in for Elmer"
         if m.analysis == "buckling":
             return "Elmer's shell solver has no buckling analysis"
         if np.linalg.norm(m.gravity) > 0:

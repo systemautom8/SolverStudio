@@ -76,8 +76,7 @@ def write_inp(m: ShellModel, path):
     extra_bc = []
     if quad:
         P, conns, extra_bc = quadratic_shells(m)
-    L = ["*HEADING", "SolverStudio shell / beam model", "*NODE, NSET=NALL"]
-    L += [f"{i + 1},{p[0]:.12e},{p[1]:.12e},{p[2]:.12e}" for i, p in enumerate(P)]
+    L = ["*HEADING", "SolverStudio shell / beam model", "*NODE, NSET=NALL", "@NODES@"]
     eid = 1
     L += ["*MATERIAL, NAME=M1", "*ELASTIC", f"{m.E:.12e},{m.nu:.12e}", "*DENSITY", f"{m.rho:.12e}"]
     sets, normals_cards = [], []
@@ -101,18 +100,47 @@ def write_inp(m: ShellModel, path):
                     v = nn[int(nd)] * (1.0 if nn[int(nd)] @ ne >= 0 else -1.0)
                     lines.append(f"{e0 + k},{int(nd) + 1},{v[0]:.12e},{v[1]:.12e},{v[2]:.12e}")
             normals_cards.append("*NORMAL\n" + "\n".join(lines))
+    # beams: B31, but pipes on B32R (CalculiX takes PIPE sections only on B32R) with the mid-node of each element
+    # added here and held like both its ends
+    beam_mid = {}
     for bi, g in enumerate(m.beams):
         c = np.asarray(g["conn"], int)
-        et = BEAM_EL[(c.shape[1], m.order)]
+        sec0 = g["section"].get("as") if g["section"].get("shape") == "general" else g["section"]
+        pipe = (sec0 or {}).get("shape") == "pipe"
+        if c.shape[1] == 2 and pipe:
+            rows = []
+            for a, b in c:
+                k = (min(a, b), max(a, b))
+                if k not in beam_mid:
+                    beam_mid[k] = len(P)
+                    P = np.vstack([P, (P[a] + P[b]) / 2])
+                rows.append([a, beam_mid[k], b])
+            c = np.array(rows, int)
+        # B31 where ccx allows it (more accurate on slender beams: -0.07 % vs -0.82 % for B32R, bench B1)
+        et = "B32R" if c.shape[1] == 3 else "B31"
         L.append(f"*ELEMENT, TYPE={et}, ELSET=BM{bi}")
         for row in c:
             L.append(f"{eid}," + ",".join(str(int(x) + 1) for x in row))
             eid += 1
-        kind, dims = _sec_line(g["section"])
+        sec = g["section"]
+        if sec.get("shape") == "general":
+            if not sec.get("as"):
+                raise SystemExit("CalculiX: a general beam section (no standard profile) cannot be given to ccx 2.24")
+            sec = sec["as"]
+        kind, dims = _sec_line(sec)
         o = g.get("orient", [0, 0, 1])
         # ccx: line 2 = dimensions in the local 1 and 2 directions, line 3 = the local 1 direction
         sets.append(f"*BEAM SECTION, ELSET=BM{bi}, MATERIAL=M1, SECTION={kind}\n{dims}\n{o[0]},{o[1]},{o[2]}")
     L += sets + normals_cards
+    L[L.index("@NODES@")] = "\n".join(f"{i + 1},{p[0]:.12e},{p[1]:.12e},{p[2]:.12e}" for i, p in enumerate(P))
+    held_d = {}
+    for b in m.bcs:
+        for nd in b["nodes"]:
+            held_d.setdefault(int(nd), set()).update(int(x) for x in b["dofs"])
+    for (a, b), mi in beam_mid.items():
+        common = held_d.get(a, set()) & held_d.get(b, set())
+        if common:
+            extra_bc.append((mi, sorted(common)))
     held = np.zeros((len(P), 3), bool)
     rot = np.zeros((len(P), 3), bool)
     for b in list(m.bcs) + [{"nodes": [mi], "dofs": d} for mi, d in extra_bc]:
@@ -250,7 +278,7 @@ def run(m: ShellModel, workdir) -> ShellResult:
     txt = open(os.path.join(workdir, "job.dat"), encoding="latin-1").read()
     el = sorted({SHELL_EL[(np.asarray(g["conn"]).shape[1] * (2 if write_inp.quad else 1),
                            2 if write_inp.quad else m.order)] for g in m.shells} |
-                {BEAM_EL[(np.asarray(g["conn"]).shape[1], m.order)] for g in m.beams})
+                ({"B31/B32R"} if m.beams else set()))
     r = ShellResult(solver="CalculiX " + "/".join(el))
     if write_inp.dropped:
         r.extra["note"] = (f"{write_inp.dropped} nodes: held rotations without held translations are not written "

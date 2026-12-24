@@ -25,6 +25,8 @@ def section_props(sec: dict) -> dict:
     rect b x h (b along y, h along z); circ d; pipe D, t; box b x h, wall t (thin-walled Bredt J).
     """
     k = sec["shape"]
+    if k == "general":                   # measured from a CAD cross-section (section.properties)
+        return {"A": float(sec["A"]), "Iy": float(sec["Iy"]), "Iz": float(sec["Iz"]), "J": float(sec["J"])}
     if k == "rect":
         b, h = float(sec["b"]), float(sec["h"])
         a, c = max(b, h), min(b, h)

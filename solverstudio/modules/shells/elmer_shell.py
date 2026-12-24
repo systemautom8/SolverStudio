@@ -55,9 +55,95 @@ def _has_folds(m: ShellModel) -> bool:
     return False
 
 
+def write_beam_case(m: ShellModel, folder):
+    """Beam-only models: BeamSolver3D (Elmer Models Manual ch. 10, Timoshenko beams; section by A, I2, I3, JT and
+    the principal direction e2 = the section's width direction y)."""
+    from .model import section_props
+    if np.linalg.norm(m.gravity) > 0:
+        raise SystemExit("Elmer beam adapter: self weight is not wired in")
+    mesh = os.path.join(folder, "mesh")
+    os.makedirs(mesh, exist_ok=True)
+    P = np.asarray(m.nodes, float)
+    with open(os.path.join(mesh, "mesh.nodes"), "w") as fh:
+        fh.write("".join(f"{i + 1} -1 {_n(p[0])} {_n(p[1])} {_n(p[2])}\n" for i, p in enumerate(P)))
+    rows, eid = [], 0
+    for bi, g in enumerate(m.beams):
+        for row in np.asarray(g["conn"], int):
+            eid += 1
+            rows.append(f"{eid} {bi + 1} 202 {int(row[0]) + 1} {int(row[1]) + 1}\n")
+    with open(os.path.join(mesh, "mesh.elements"), "w") as fh:
+        fh.write("".join(rows))
+    with open(os.path.join(mesh, "mesh.boundary"), "w") as fh:
+        fh.write("")
+    with open(os.path.join(mesh, "mesh.header"), "w") as fh:
+        fh.write(f"{len(P)} {eid} 0\n1\n202 {eid}\n")
+    G = m.E / (2 * (1 + m.nu))
+    L = ['Header', '  Mesh DB "." "mesh"', '  Results Directory "out"', 'End', '',
+         'Simulation', '  Max Output Level = 4', '  Coordinate System = Cartesian 3D',
+         '  Simulation Type = Steady State', '  Steady State Max Iterations = 1', '  Output Intervals = 1', 'End', '']
+    for bi, g in enumerate(m.beams):
+        sp = section_props(g["section"])
+        o = np.asarray(g.get("orient", [0, 0, 1]), float)
+        c = np.asarray(g["conn"], int)
+        ax = P[c[0, 1]] - P[c[0, 0]]
+        ax = ax / np.linalg.norm(ax)
+        e2 = o - ax * (o @ ax)
+        e2 = e2 / np.linalg.norm(e2)
+        L += [f'Body {bi + 1}', '  Equation = 1', f'  Material = {bi + 1}', 'End', '',
+              f'Material {bi + 1}', f'  Youngs Modulus = {_n(m.E)}', f'  Shear Modulus = {_n(G)}',
+              f'  Density = {_n(m.rho)}', f'  Cross Section Area = {_n(sp["A"])}',
+              f'  Torsional Constant = {_n(sp["J"])}',
+              # Elmer: I2 = int y3^2 dA (about e2 = our y) = our Iy; I3 = int y2^2 dA = our Iz
+              f'  Second Moment of Area 2 = {_n(sp["Iy"])}', f'  Second Moment of Area 3 = {_n(sp["Iz"])}',
+              f'  Principal Direction 2(3) = {_n(e2[0])} {_n(e2[1])} {_n(e2[2])}', 'End', '']
+    eig = m.analysis == "frequency"
+    if m.analysis == "buckling":
+        raise SystemExit("Elmer beam adapter: buckling is not available in BeamSolver3D")
+    L += ['Equation 1', '  Active Solvers(2) = 1 2', 'End', '',
+          'Solver 1', '  Equation = Beams', '  Procedure = "BeamSolver3D" "TimoshenkoSolver"',
+          '  Variable = Deflection[U:3 Theta:3]', '  Linear System Solver = Direct',
+          '  Linear System Direct Method = Umfpack']
+    if eig:
+        L += ['  Eigen Analysis = True', f'  Eigen System Values = {2 * int(m.n_modes) + 2}',
+              '  Eigen System Select = Smallest Magnitude', '  Eigen System Convergence Tolerance = 1.0e-9']
+    L += ['End', '', 'Solver 2', '  Exec Solver = After Simulation', '  Equation = "result output"',
+          '  Procedure = "ResultOutputSolve" "ResultOutputSolver"', '  Output File Name = "case"',
+          '  Vtu Format = True', '  Ascii Output = True', '  Single Precision = False', '  Save Geometry Ids = True']
+    L += (['  Eigen Analysis = True'] if eig else []) + ['End', '']
+    L += _bc_lines(m, "Theta")
+    with open(os.path.join(folder, "case.sif"), "w") as fh:
+        fh.write("\n".join(L) + "\n")
+
+
+def _bc_lines(m: ShellModel, rot):
+    L, bc, held = [], 0, {}
+    for b in m.bcs:
+        for nd in b["nodes"]:
+            held.setdefault(int(nd), set()).update(int(x) for x in b["dofs"])
+    by_set = {}
+    for nd, ds in held.items():
+        by_set.setdefault(tuple(sorted(ds)), []).append(nd)
+    for ds, nodes in by_set.items():
+        bc += 1
+        L += [f'Boundary Condition {bc}', f'  Target Nodes({len(nodes)}) = ' + " ".join(str(n + 1) for n in nodes)]
+        L += [f'  {"U" if d <= 3 else rot} {(d - 1) % 3 + 1} = Real 0.0' for d in ds] + ['End', '']
+    for f in m.forces:
+        F = np.asarray(f["F"], float)
+        if rot == "DNU" and np.any(F[3:]):
+            raise SystemExit("Elmer shell adapter: nodal moments are not wired in")
+        bc += 1
+        L += [f'Boundary Condition {bc}', f'  Target Nodes({len(f["nodes"])}) = ' +
+              " ".join(str(int(n) + 1) for n in f["nodes"])]
+        L += [f'  U {i + 1} Load = Real {_n(F[i])}' for i in range(3) if F[i]]
+        L += [f'  {rot} {i + 1} Load = Real {_n(F[3 + i])}' for i in range(3) if F[3 + i]] + ['End', '']
+    return L
+
+
 def write_case(m: ShellModel, folder):
+    if m.beams and not m.shells:
+        return write_beam_case(m, folder)
     if m.beams:
-        raise SystemExit("Elmer shell adapter: beams are not wired in")
+        raise SystemExit("Elmer shell adapter: shells and beams together are not wired in")
     if np.linalg.norm(m.gravity) > 0:
         raise SystemExit("Elmer shell adapter: self weight is not wired in")
     mesh = os.path.join(folder, "mesh")
@@ -140,26 +226,7 @@ def write_case(m: ShellModel, folder):
     if eig:
         L += ['  Eigen Analysis = True']
     L += ['End', '']
-    bc = 0
-    held = {}
-    for b in m.bcs:
-        for nd in b["nodes"]:
-            held.setdefault(int(nd), set()).update(int(x) for x in b["dofs"])
-    by_set = {}
-    for nd, ds in held.items():
-        by_set.setdefault(tuple(sorted(ds)), []).append(nd)
-    for ds, nodes in by_set.items():
-        bc += 1
-        L += [f'Boundary Condition {bc}', f'  Target Nodes({len(nodes)}) = ' + " ".join(str(n + 1) for n in nodes)]
-        L += [f'  {"U" if d <= 3 else "DNU"} {(d - 1) % 3 + 1} = Real 0.0' for d in ds] + ['End', '']
-    for f in m.forces:
-        F = np.asarray(f["F"], float)
-        if np.any(F[3:]):
-            raise SystemExit("Elmer shell adapter: nodal moments are not wired in")
-        bc += 1
-        L += [f'Boundary Condition {bc}', f'  Target Nodes({len(f["nodes"])}) = ' +
-              " ".join(str(int(n) + 1) for n in f["nodes"])]
-        L += [f'  U {i + 1} Load = Real {_n(F[i])}' for i in range(3) if F[i]] + ['End', '']
+    L += _bc_lines(m, "DNU")
     with open(os.path.join(folder, "case.sif"), "w") as fh:
         fh.write("\n".join(L) + "\n")
 
@@ -189,15 +256,16 @@ def run(m: ShellModel, workdir) -> ShellResult:
     if not vtus:
         raise SystemExit("ElmerSolver wrote no results")
     n = len(m.nodes)
-    r = ShellResult(solver="Elmer ShellSolver")
+    r = ShellResult(solver="Elmer BeamSolver3D" if m.beams else "Elmer ShellSolver")
     if m.analysis == "static":
         pts, arrs = read_vtu(vtus[-1])
         low = {k.lower(): k for k in arrs}
         u = np.asarray(arrs[low["u"]], float).reshape(len(pts), -1)
         d = np.zeros((n, 6))
         d[:, :3] = u[:n, :3]
-        if "dnu" in low:
-            d[:, 3:] = np.asarray(arrs[low["dnu"]], float).reshape(len(pts), -1)[:n, :3]
+        for rk in ("dnu", "theta"):
+            if rk in low:
+                d[:, 3:] = np.asarray(arrs[low[rk]], float).reshape(len(pts), -1)[:n, :3]
         r.disp = d
     else:
         import re
