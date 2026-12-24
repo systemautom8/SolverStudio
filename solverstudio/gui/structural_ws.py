@@ -3434,6 +3434,8 @@ class StructuralWorkspace(QMainWindow):
             from ..modules import sweep as _swp
             if st.type in _swp.SWEEP_TYPES:
                 m.addAction(icon("graph"), "Design Study...", self.design_study)
+            if self.geometry.get("kind") == "file":
+                m.addAction(icon("open"), "Replace CAD File (keep loads and fixtures)...", self.replace_cad)
             if self.results:
                 m.addAction(icon("results"), "Show Results", self.show_results)
         elif k == "material":
@@ -3710,6 +3712,7 @@ class StructuralWorkspace(QMainWindow):
                 QMessageBox.warning(self, "SolverStudio", f"Could not load the geometry:\n{crash.plain(err)}")
             return
         self.tess = t
+        self._cad_check(t)
         if t is not None and len(getattr(t, "interfaces", [])):
             sm.sync_connections(self.study, t.interfaces)
         restored = self._load_results_cache()            # opened again, nothing changed: the last results (C2)
@@ -3717,6 +3720,58 @@ class StructuralWorkspace(QMainWindow):
         self.redraw(reset=True)
         if restored and not getattr(self, "_quiet", False):
             self.show_results()
+
+    def _cad_check(self, t):
+        """P3: the CAD file differs from the one the study was set up on -> its face picks are matched to the new
+        faces (modules/cadmap.py) and the user is told what moved and what was lost. Then the fingerprint is renewed."""
+        if t is None or self.geometry.get("kind") != "file" or not self.geometry.get("path"):
+            return
+        from ..modules import cadmap
+        try:
+            fid = file_id(self.geometry["path"])
+            new_sig = cadmap.signatures(t)
+        except Exception:  # noqa: BLE001 - a fingerprint that cannot be made: nothing to compare
+            return
+        old = getattr(self.study, "geo_sig", None) or {}
+        self.cad_report = None
+        if old.get("faces") and old.get("file_id") != fid and cadmap.used_faces(self.study):
+            rep, lost = cadmap.remap(self.study, old, new_sig)
+            self.cad_report = (rep, lost)
+            self.dirty = True
+            nl = "\n"
+            txt = ("The CAD file has changed since this study was set up. Its faces were matched to the new "
+                   "geometry:" + nl + nl + "- " + ((nl + "- ").join(rep) if rep else
+                                                  "every face unchanged (renumbering only)") + nl + nl +
+                   ("Features that lost faces are kept without them: pick their faces again before running."
+                    if lost else "Check the moved or resized ones before running."))
+            if getattr(self, "_quiet", False):
+                self.statusBar().showMessage("CAD file changed: faces matched" + (f", {lost} lost" if lost else ""),
+                                             15000)
+            else:
+                QMessageBox.information(self, "SolverStudio", txt)
+        self.study.geo_sig = dict(new_sig, file_id=fid)
+
+    def replace_cad(self, path=None):
+        """Use another CAD file (a new version of the part): the study's picks are carried over by face matching."""
+        if path is None:
+            from PySide6.QtWidgets import QFileDialog
+            path, _ = QFileDialog.getOpenFileName(self, "Replace the CAD file", os.path.dirname(
+                self.geometry.get("path") or ""), "CAD (*.step *.stp *.iges *.igs *.brep *.stl)")
+        if not path:
+            return
+        if self.is_running():
+            QMessageBox.information(self, "SolverStudio", "Wait for the run to end (or stop it) first.")
+            return
+        if self.tess is not None and not (self.study.geo_sig or {}).get("faces"):
+            from ..modules import cadmap
+            self.study.geo_sig = dict(cadmap.signatures(self.tess), file_id="(before replace)")
+        self.close_results()
+        self.results, self.verdict = [], None
+        self.geometry = dict(self.geometry, kind="file", path=path)
+        self.tess = None
+        self.dirty = True
+        import threading
+        threading.Thread(target=self._load_geo, daemon=True).start()
 
     def redraw(self, reset=False):
         if self.tess is None or self.results_panel is not None:
@@ -3960,6 +4015,8 @@ class StructuralWorkspace(QMainWindow):
         if st.type == "shell":
             from ..modules.shells import study as _shs
             issues += _shs.issues(st)
+        from ..modules import cadmap as _cm
+        issues += [i for i in _cm.lost_issues(st) if i not in issues]
         names = [n for n in solvers.available_for(st_eff) if n not in self.disabled]
         if not names and not (st.type == "shell" and issues):
             issues.append("No solver installed for this study type.")

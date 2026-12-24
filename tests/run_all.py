@@ -76,6 +76,10 @@ CASES = [
      "search for a target deflection, CSV and failed rows", "tests/check_sweep.py", [], ROOT, 3600),
     ("GUI: Design Study - menus, parameter list, force sweep VERIFIED with chart and CSV, find a thickness, refused "
      "with issues", "tests/gui_smoke_sweep.py", [], ROOT, 3600),
+    ("CAD file changes (P3): faces matched by fingerprint - same file, longer plate with a hole, a face cut away "
+     "(NOT FOUND), per-body materials follow their bodies", "tests/check_cadmap.py", [], ROOT, 900),
+    ("GUI: Replace CAD File - picks carried over and VERIFIED, a lost load face refuses the run, a file changed while "
+     "closed is remapped on opening", "tests/gui_smoke_cadmap.py", [], ROOT, 1800),
     ("GUI: shell study - Shell Faces panel and Measure, static / frequency / buckling runs VERIFIED, results fields, "
      "refused without faces; a frame of two bars VERIFIED with its beam stress", "tests/gui_smoke_shell.py", [], ROOT,
      3600),

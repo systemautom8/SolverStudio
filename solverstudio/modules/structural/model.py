@@ -135,6 +135,9 @@ class StructStudy:
     # optional material per body {"<body tag>": material dict} (bodies not listed use `material`)
     # shells (P1, modules/shells/study.py): {"faces", "t", "ref", "analysis", "n_modes"}
     shell: dict = field(default_factory=dict)
+    # fingerprint of the CAD faces the study was set up on (modules/cadmap.py) with the file's hash: a changed file
+    # is remapped face by face when it is loaded (P3)
+    geo_sig: dict = field(default_factory=dict)
     contact_pairs: list = field(default_factory=list)
     friction: float = 0.0
     body_materials: dict = field(default_factory=dict)

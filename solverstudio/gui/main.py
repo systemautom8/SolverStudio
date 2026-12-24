@@ -289,6 +289,11 @@ class MainWindow(QMainWindow):
                      "element size - every solver each time - and tabulates the results with each row's verdict")
         a.triggered.connect(lambda: self.design_study())
         s.addAction(a)
+        a = QAction(icon("open"), "Replace CAD File (keep loads and fixtures)...", self)
+        a.setToolTip("Use a new version of the part's CAD file: every load, fixture and other face pick is carried "
+                     "over by matching the faces; you are told what moved and what was lost")
+        a.triggered.connect(lambda: self.replace_cad())
+        s.addAction(a)
         s.addSeparator()
         a = QAction(icon("stop"), "Stop This Study's Run", self)
         a.setToolTip("Stops the run of the study shown: ends the solver processes this study started (nothing else)")
@@ -358,6 +363,14 @@ class MainWindow(QMainWindow):
         v.addLayout(row)
         v.addStretch(2)
         self.tabs.addTab(w, icon("study"), "Start")
+
+    def replace_cad(self):
+        from . import structural_ws as _sw
+        ws = self.tabs.currentWidget()
+        if not isinstance(ws, _sw.StructuralWorkspace) or ws.geometry.get("kind") != "file":
+            QMessageBox.information(self, "SolverStudio", "Open a study whose part is a CAD file first.")
+            return
+        ws.replace_cad()
 
     def design_study(self):
         """Design Study dialog for the structural / shell study shown (sweep_gui.py)."""
