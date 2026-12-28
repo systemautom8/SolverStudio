@@ -203,8 +203,25 @@ def weld_bar(tmp):
           f"bar reached {bar:.0f} degC, plate {r.mfg['Tmax']:.0f} degC; said: {said}")
 
 
+def grades():
+    """M2 library steels find their melting data by grade; other materials get none; a material's own data goes first."""
+    from solverstudio.core import materials
+    want = {"1.0038 (S235JRG2)": (1517.4, 1535.5), "1.0045 (S355JR)": (1476.9, 1526.9), "ASTM A36 Steel": (1480, 1520),
+            "AISI 304": (1400, 1455), "1.4404 (X2CrNiMo17-12-2)": (1370, 1400), "AISI 1020 Steel, Cold Rolled": (1480, 1520)}
+    got = {n: materials.melting({"name": n}) or {} for n in want}
+    check("M2", all((g.get("solidus"), g.get("liquidus")) == want[n] and g["src"] for n, g in got.items()) and
+          all((materials.latent_heat({"name": n}) or (0, ""))[0] > 2e5 for n in want), str(got)[:200])
+    none = ["AISI 1045 Steel, cold drawn", "Gray Cast Iron", "AISI 3160", "S2355", "1.4301x", "My A365", ""]
+    check("M2", not any(materials.melting({"name": n}) or materials.latent_heat({"name": n}) for n in none),
+          f"no data for {none}")
+    own = {"name": "ASTM A36 Steel", "t_solidus": 1420.0, "t_liquidus": 1460.0, "latent_heat": 2.5e5}
+    check("M2", materials.melting(own)["solidus"] == 1420.0 and materials.latent_heat(own)[0] == 2.5e5, "own data first")
+    check("M2", "proxy" in got["ASTM A36 Steel"]["src"], got["ASTM A36 Steel"]["src"])
+
+
 def main():
     arrows()
+    grades()
     lens_sign()
     if "--quick" not in sys.argv:
         tmp = tempfile.mkdtemp(prefix="rv1227_")

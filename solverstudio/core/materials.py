@@ -10,6 +10,7 @@ dialog lets you edit every field).
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, asdict, field
 
 
@@ -334,6 +335,34 @@ def creep_law(name: str, t_c: float):
     return None
 
 
+# Steels of the installed libraries by their grade (a pattern of the name). Until 2026-12-27 only the curated names had
+# melting data: a weld on "ASTM A36 Steel" or "1.0038 (S235JRG2)" was refused although data can be had.
+#   S235: DSC, heated at 20 K/min, Kargul, Wielgosz & Falkus, Arch. Metall. Mater. 60 (2015) no. 1, Table 2, DOI
+#         10.1515/amm-2015-0035: 1517.4 / 1535.5 degC (0.08 % C). (Their 113.5 J/g of melting is less than half of pure
+#         iron's: not used.) Scheil and lever-rule calculations in the same paper start melting at 1417 and 1487 degC.
+#   S355: 1750 / 1800 K, used for S355J2 by Siwek, Kac & Pikula, Comput. Methods Mater. Sci. 23 (2023) no. 4, Table 1.
+_S235 = dict(solidus=1517.4, liquidus=1535.5, src="S235JR with 0.08 % C measured by DSC, Kargul et al. 2015; a melt that "
+                                                 "cools fast can stay partly liquid 30 to 100 K longer")
+_S355 = dict(solidus=1476.9, liquidus=1526.9, src="S355J2 as used in the laser welding model of Siwek et al. 2023")
+GRADES = (                                 # (pattern of the name, melting data or the curated grade, "" or what is not exact)
+    (r"\bS235", _S235, ""), (r"\bS355", _S355, ""),
+    (r"\bS275|\bA36\b", "AISI 1020 Steel, hot rolled", "proxy: a carbon steel with about as much carbon; "),
+    (r"^AISI 1020\b", "AISI 1020 Steel, hot rolled", ""),
+    (r"^AISI 304$|1\.4301\b", "AISI 304 Stainless, annealed", ""),
+    (r"^AISI 316 |1\.4404\b", "AISI 316 Stainless, annealed", ""),
+)
+
+
+def _grade(name):
+    """(melting data, latent heat with its source) of a library steel by its grade, or None."""
+    for pat, data, note in GRADES:
+        if re.search(pat, name or ""):
+            m = MELTING[data] if isinstance(data, str) else data
+            q = LATENT[data] if isinstance(data, str) else _FE
+            return dict(m, src=note + m["src"]), (q[0], note + q[1])
+    return None
+
+
 def latent_heat(mat: dict):
     """(latent heat of fusion J/kg, source) of a material dict: the curated table by name, else its own
     'latent_heat' entry; None when unknown."""
@@ -343,7 +372,10 @@ def latent_heat(mat: dict):
     if v:
         return float(v[0]), v[1]
     own = float(mat.get("latent_heat") or 0)
-    return (own, "the material's own data") if own > 0 else None
+    if own > 0:
+        return own, "the material's own data"
+    g = _grade(mat.get("name"))
+    return g[1] if g else None
 
 
 def melting(mat: dict) -> dict | None:
@@ -360,7 +392,8 @@ def melting(mat: dict) -> dict | None:
         own.setdefault("solidus", own.get("liquidus"))
         own["src"] = "the material's own data"
         return {k: v for k, v in own.items() if v is not None}
-    return None
+    g = _grade(mat.get("name"))
+    return g[0] if g else None
 
 
 LOAD_LOG: list[str] = []

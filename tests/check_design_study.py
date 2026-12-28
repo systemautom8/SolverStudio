@@ -691,6 +691,16 @@ def part_w():
         t = run(reach(lambda s, g: s.loads[0].value, apart=0.1))
         check("W8 rows that are not verified: red and in words", "DISAGREE" in t and "do not use" in t and
               colour() == "red", f"{colour()}: {t}")
+        # ---- a load deleted while the dialog is open (2026-12-27: the check for it was lost once already)
+        pick("load:0")
+        gone, before = study.loads.pop(0), len(said)
+        m = reach(lambda s, g: 1.0)
+        run(m)
+        check("W8b a parameter that is no longer in the study is not run", not m.calls and len(said) == before + 1 and
+              "no longer" in said[-1] and d.param.findData("load:0") < 0, str(said[before:]))
+        study.loads.append(gone)
+        del said[before:]
+        d.refresh()
         # ---- the search
         d.mode_find.setChecked(True)
         names = [d.output.itemText(i) for i in range(d.output.count())]

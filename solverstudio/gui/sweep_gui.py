@@ -48,10 +48,8 @@ class DesignStudyDialog(QDialog):
         v.addWidget(about)
         f = QFormLayout()
         self.param = QComboBox()
-        self.params = sw.parameters(ws.study, ws.geometry, None if ws.tess is None else ws.tess.bodies)
-        for key, label, cur in self.params:
-            now = f"{cur:g}" if cur or key != "mesh_size" else f"automatic, {ws.auto_mesh_size():.3g}"
-            self.param.addItem(f"{label}  (now {now})", key)
+        self.params = self._parameters()
+        self._list_params()
         f.addRow("Parameter", self.param)
         self.mode_sweep = QRadioButton("Sweep: run each value")
         self.mode_find = QRadioButton("Find the value that gives a target output")
@@ -133,6 +131,36 @@ class DesignStudyDialog(QDialog):
         sp.addWidget(bottom)
         v.addWidget(sp, 1)
 
+    def _parameters(self):
+        ws = self.ws
+        return sw.parameters(ws.study, ws.geometry, None if ws.tess is None else ws.tess.bodies)
+
+    def _list_params(self):
+        for key, label, cur in self.params:
+            now = f"{cur:g}" if cur or key != "mesh_size" else f"automatic, {self.ws.auto_mesh_size():.3g}"
+            self.param.addItem(f"{label}  (now {now})", key)
+
+    def refresh(self):
+        """The parameter list as the study is now; False when the chosen parameter is no longer in it. (Found 2026-12-25:
+        the keys are 'load:<number>' and the list was read once, so after a load was deleted the next one was swept under
+        the deleted one's name.)"""
+        if self.guard is not None and self.guard.running:
+            return True
+        now = self._parameters()
+        if now == self.params:
+            return True
+        was = self.params[self.param.currentIndex()][:2]
+        self.params = now
+        self.param.blockSignals(True)
+        self.param.clear()
+        self._list_params()
+        same = [i for i, p in enumerate(now) if p[:2] == was]
+        self.param.setCurrentIndex(same[0] if same else 0)
+        self.param.blockSignals(False)
+        if not same:
+            self._range()
+        return bool(same)
+
     def _outputs(self):
         from ..modules.structural.model import key_outputs
         outs = sw.output_names(self.ws.study)
@@ -201,6 +229,10 @@ class DesignStudyDialog(QDialog):
         if self.ws.is_running():
             QMessageBox.information(self, "SolverStudio", "The study is running - wait for it to end (or stop it) "
                                                           "first.")
+            return
+        if not self.refresh():
+            QMessageBox.information(self, "SolverStudio", "The study has changed and the parameter chosen here is no longer "
+                                                          "in it. Choose the parameter and its values again.")
             return
         key = self.param.currentData()
         st, geo = self.ws.study, self.ws.geometry
