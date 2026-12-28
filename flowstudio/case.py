@@ -833,15 +833,18 @@ runTimeModifiable true;""")
 
 
 def _schemes(case_dir, turb):
+    # The limited gradient is for the convection term only, under a name of its own. Under "grad(U)" the shear rate of the
+    # viscosity models and the production of turbulence took it too, and it is too small beside a wall (2026-12-28:
+    # pastes lost 11 to 26 % too much pressure in tests/bench_flow_fluids.py).
     tk = ("".join(f"    div(phi,{q}) bounded Gauss limitedLinear 1;\n" for q in ("k", "omega", "epsilon", "nuTilda"))
           if turb else "")
     _write(os.path.join(case_dir, "system", "fvSchemes"), "dictionary", "fvSchemes", f"""
 ddtSchemes      {{ default steadyState; }}
-gradSchemes     {{ default Gauss linear; grad(U) cellLimited Gauss linear 1; }}
+gradSchemes     {{ default Gauss linear; convected cellLimited Gauss linear 1; }}
 divSchemes
 {{
     default         none;
-    div(phi,U)      bounded Gauss linearUpwindV grad(U);
+    div(phi,U)      bounded Gauss linearUpwindV convected;
 {tk}    div((nuEff*dev2(T(grad(U))))) Gauss linear;
 }}
 laplacianSchemes {{ default Gauss linear limited corrected 0.5; }}

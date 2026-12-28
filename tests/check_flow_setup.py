@@ -26,6 +26,8 @@ The parts are written as STEP files by Gmsh/OpenCASCADE here and loaded the way 
      rest, a negative yield stress); a paste's viscosity cap is automatic, and one typed too low is reported with what it costs
   S16 'Inside the part' of a housing in two halves (tube r 5 / 7 x 20, split along its axis): the bore, pi 5^2 20 = 1570.8 mm3, with
      two lids of 78.54 mm2; with a gap of 0.2 mm between the halves it is refused, and the message names the gap
+  S17 OpenFOAM's limited gradient serves the convection term alone: the shear rate of the viscosity and turbulence models is taken
+     from the plain one (it was too small beside the walls: pastes lost 11 to 26 % too much pressure, 2026-12-28)
 Exit code 0 = every check passed. Arguments: names of single checks (S3 S7).
 """
 import json
@@ -516,9 +518,27 @@ def S16():
     check("S16 a gap between the halves is refused and named", "do not touch" in msg and "gap" in msg, msg[:400] or "(accepted)")
 
 
+def S17():
+    import re
+    st, t = pipe()
+    _pl, d = write_case(st, t)
+    found = 0
+    for root, _dirs, files in os.walk(d):
+        if "fvSchemes" not in files:
+            continue
+        found += 1
+        with open(os.path.join(root, "fvSchemes"), encoding="utf-8") as fh:
+            s = fh.read()
+        grads = dict(re.findall(r"([\w()]+)\s+([^;{}]+);", re.search(r"gradSchemes\s*\{(.*?)\}", s, re.S).group(1)))
+        conv = re.search(r"div\(phi,U\)\s+([^;]+);", s).group(1).split()[-1]
+        check("S17 the models get the plain gradient of the speed", grads.get("grad(U)", grads["default"]) == "Gauss linear", str(grads))
+        check("S17 convection gets a limited one", "cellLimited" in grads.get(conv, ""), f"{conv}: {grads.get(conv)}")
+    check("S17 a case was written", found > 0, f"{found} fvSchemes")
+
+
 def main(args):
     steps()
-    names = args or [f"S{i}" for i in range(1, 17)]
+    names = args or [f"S{i}" for i in range(1, 18)]
     for n in names:
         try:
             globals()[n]()
