@@ -521,6 +521,21 @@ def _gas_functions(pl, groups, ext, p0, visc, behind=None):
         writeControl    writeTime;
         log             false;
     }}""")
+    if not visc:
+        # a running average of the fields: the results of a flow that swings around a steady average (foam.GoalMonitor.swing)
+        from .foam import SWING_WINDOW
+        mean = f"{{ mean on; prime2Mean off; base iteration; window {SWING_WINDOW}; windowType approximate; }}"
+        fo.append("""    averages
+    {
+        type            fieldAverage;
+        libs            (fieldFunctionObjects);
+        writeControl    writeTime;
+        log             false;
+        fields
+        (
+""" + "\n".join(f"            {f} {mean}" for f in ("p", "U", "T", "rho")) + """
+        );
+    }""")
     fo.append("""    stopAtFile
     {
         type            abort;

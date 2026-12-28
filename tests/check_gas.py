@@ -15,6 +15,8 @@
   G10 the force on the cut planes of a quarter model is not added to the force on the walls
   G11 the static-pressure outlet lets a supersonic jet go; SU2's iteration limit follows "Maximum iterations", and its
       stopping residual the size of the cells
+  G12 a flow that swings around averages that stand still is reported as those averages, with the size of the swing; one
+      that drifts, swings slowly or swings far is not
 Exit code 0 = every check passed. Arguments: names of single checks (G3 G5).
 
 Published values used in G1 (opened 2026-12-25)
@@ -548,7 +550,58 @@ def G11():
     check("G11 SU2 does not stop early in small cells", worst < 1e-5, f"stops at {worst:.1e} of the flow through one cell at most")
 
 
-ALL = [G1, G2, G3, G4, G5, G6, G7, G8, G9, G10, G11]
+def G12():
+    from flowstudio import foam, results
+
+    def run(outlet, n=8000):
+        m = foam.GoalMonitor(1e-3)
+        m.min_iter = 200
+        for i in range(1, n + 1):
+            m.add(i, {"p:in": 101325.0, "p:out": outlet(i), "q:out": 0.5, "F": 60.0})
+            if i % 50 == 0:
+                s = m.swing(i)
+                if s is not None:
+                    return i, s
+        return n, None
+    at, s = run(lambda i: 160000 + 600 * math.sin(i / 9))
+    check("G12 a swing of 2 % around a steady average", at == 4000 and near(s, 1200 / 58675, 0.01), f"{s} at {at}")
+    for name, f in (("drifts", lambda i: 160000 + 600 * math.sin(i / 9) + 0.6 * i),
+                    ("swings slowly", lambda i: 160000 + 600 * math.sin(i / 477)),
+                    ("swings by 12 %", lambda i: 160000 + 3600 * math.sin(i / 9)),
+                    ("still comes closer", lambda i: 160000 - 20000 * math.exp(-i / 2500) + 300 * math.sin(i / 9))):
+        at, s = run(f)
+        check(f"G12 one that {name}: no average", s is None, f"{s} at {at}")
+
+    w = fresh("averages")
+    case_dir = os.path.join(w, "native", "esi")
+    for swing in (0.02, None):
+        shutil.rmtree(case_dir, ignore_errors=True)
+        os.makedirs(os.path.join(case_dir, "4000"))
+        for name, v in (("p", 1), ("pMean", 2), ("U", 3), ("UMean", 4)):
+            with open(os.path.join(case_dir, "4000", name), "w", newline="\n") as fh:
+                fh.write(f"FoamFile\n{{\n    class       volField;\n    object      {name};\n}}\ninternalField uniform {v};\n")
+        j = foam.Job.__new__(foam.Job)
+        j.native, j.gas, j.swing, j.stopped_on_goals = True, {"app": "rhoCentralFoam"}, swing, swing is None
+        j._averages(case_dir)
+        got = {n: open(os.path.join(case_dir, "4000", n)).read() for n in sorted(os.listdir(os.path.join(case_dir, "4000")))}
+        want = "2" if swing else "1"
+        check(f"G12 fields {'averaged' if swing else 'as they are'}", sorted(got) == ["U", "p"] and f"uniform {want};" in got["p"]
+              and "object      p;" in got["p"] and "object      U;" in got["U"], str({k: v[-20:] for k, v in got.items()}))
+
+    put(w, "flow_bc1", "surfaceFieldValue.dat", *[f"{i}\t{5.0 + (-1) ** i}" for i in range(1, 1001)])
+    r_ = results.Results.__new__(results.Results)
+    r_.workdir = w
+    alone = r_.flow_rate("bc1")
+    with open(os.path.join(w, foam.AVERAGED), "w") as fh:
+        fh.write('{"iterations": 500, "swing": 0.02}')
+    check("G12 numbers from the histories are averages too", near(alone, 6.0, 1e-9) and near(r_.flow_rate("bc1"), 5.0, 1e-9),
+          f"{alone} -> {r_.flow_rate('bc1')}")
+    from flowstudio import gas_notes
+    said = " ".join(gas_notes.run_notes(duct_study(), None, w))
+    check("G12 the window says so", "swing by up to 2 %" in said and "last 500 iterations" in said, said[:300])
+
+
+ALL = [G1, G2, G3, G4, G5, G6, G7, G8, G9, G10, G11, G12]
 if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
     want = [a.upper() for a in sys.argv[1:]]

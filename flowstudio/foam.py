@@ -390,12 +390,42 @@ class GoalMonitor:
                 worst, self.moving = most, _GOAL_NAMES[grp]
         return worst
 
+    def swing(self, it):
+        """How far the goals swing (largest - smallest, as a part of their group's size) when they swing around averages
+        that stand still, else None. A shock on a coarse mesh can keep the limiter of the gas solver switching for ever:
+        the supersonic ramp moved by 2.2 % of its pressure drop after 1000 iterations and after 8000, at every time step
+        tried, while the average over 1000 iterations stayed the same to 0.005 % (2026-12-28). "Raise Maximum iterations"
+        was no help there. The averages of three stretches one after the other must agree within the same tolerance the
+        goals themselves have to keep."""
+        w = max(SWING_WINDOW, int(0.1 * it))
+        if it < max(self.min_iter, 8 * SWING_WINDOW, 4 * w):
+            return None
+        most = 0.0
+        for grp in ("p:", "q:", "F", "V"):
+            tails = [[v for _i, v in self.hist[k][-3 * w:]] for k in self.hist if k.startswith(grp)]
+            if not tails:
+                continue
+            if any(len(t) < 3 * w for t in tails):
+                return None
+            means = [[sum(t[i * w:(i + 1) * w]) / w for i in range(3)] for t in tails]
+            scale = max(abs(x) for m in means for x in m) or 1e-30
+            if grp == "p:" and len(means) > 1:          # (as in spread: against the pressure drop)
+                last = [m[-1] for m in means]
+                scale = (max(last) - min(last)) or scale
+            if max((max(m) - min(m)) / scale for m in means) >= self.tol:
+                return None
+            most = max(most, max((max(t[-w:]) - min(t[-w:])) / scale for t in tails))
+        return most if most <= MAX_SWING else None
+
     def converged(self, it):
         s = self.spread(it)
         return s is not None and s < self.tol
 
 
 _GOAL_NAMES = {"p:": "the pressures", "q:": "the flow rates", "F": "the force on the walls", "V": "the friction on the walls"}
+SWING_WINDOW = 500                  # iterations the fields of a gas run are averaged over (gas._gas_functions)
+MAX_SWING = 0.05                    # a flow that moves more than this is not steady: it is not reported as an average
+AVERAGED = "averaged.json"          # in the study's folder when its results are averages: {"iterations", "swing"}
 UNSETTLED = "unsettled.txt"         # in the study's folder while its last run ended before the goals settled
 
 
@@ -419,6 +449,7 @@ class Job:
         self.monitor = GoalMonitor(goal_tol)
         self.on_goals = on_goals or (lambda it, goals, spread: None)
         self.stopped_on_goals = False
+        self.swing = None                   # GoalMonitor.swing of a gas run whose results are averages
         self._proc = None
         self._cancel = False
         self.cells = None
@@ -684,6 +715,8 @@ echo "##DONE"
                 yield f"##FAILED {name} rc={rc}"
                 self._native_fetch(case, results=False)
                 return
+            if name == "solve" and self.gas and not self.mesh_only:
+                self._averages(case)
             if name == "solve":
                 times = [float(t) for t in os.listdir(case) if re.fullmatch(r"[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?", t)
                          and os.path.isdir(os.path.join(case, t))]
@@ -705,6 +738,31 @@ echo "##DONE"
         yield "##STEP fetch"
         self._native_fetch(case)
         yield "##DONE"
+
+    def _may_swing(self):
+        """Averages are made for a gas without friction on the Windows solver."""
+        return bool(self.native and self.gas and not self.gas.get("viscous"))
+
+    def _averages(self, case):
+        """Of a flow that swings around a steady average the averaged fields (pMean ...) become the results; of any other
+        run they are removed."""
+        if self.swing is None and not self.stopped_on_goals and self._may_swing():
+            self.swing = self.monitor.swing(self.steps)
+        for t in os.listdir(case):
+            if not re.fullmatch(r"[1-9][0-9]*", t):
+                continue
+            for f in os.listdir(os.path.join(case, t)):
+                if not f.endswith("Mean"):
+                    continue
+                src = os.path.join(case, t, f)
+                if self.swing is None:
+                    os.remove(src)
+                    continue
+                with open(src, "rb") as fh:
+                    data = fh.read()
+                with open(os.path.join(case, t, f[:-4]), "wb") as fh:       # (the file's header names the field too)
+                    fh.write(re.sub(rb"(object\s+)" + f.encode() + rb"\s*;", rb"\g<1>" + f[:-4].encode() + b";", data, count=1))
+                os.remove(src)
 
     def _request_stop(self):
         """Goals settled: ask the solver to write and stop (its stopAtFile / abort function object)."""
@@ -783,6 +841,12 @@ echo "##DONE"
                                 self.on_line(f"FlowStudio: all goals changed less than {self.monitor.tol * 100:g} % "
                                              f"over the last iterations - stopping at iteration {it}")
                                 self._request_stop()
+                            elif (self._may_swing() and it % 50 == 0 and not self.stopped_on_goals and self.swing is None):
+                                self.swing = self.monitor.swing(it)
+                                if self.swing is not None:
+                                    self.on_line(f"FlowStudio: the results swing by {self.swing * 100:.2g} % around averages "
+                                                 f"that stand still - stopping at iteration {it}, the averages are kept")
+                                    self._request_stop()
                             goals = {}
                         it = int(float(m.group(1)))
                         self.steps = it
@@ -827,6 +891,12 @@ echo "##DONE"
                     msg += f" ({failed[len('##FAILED '):]})"
                 return self.on_done(False, msg)
             if not self.mesh_only:
+                avg = os.path.join(self.workdir, AVERAGED)
+                if self.swing is not None:
+                    with open(avg, "w", encoding="utf-8") as fh:
+                        json.dump({"iterations": SWING_WINDOW, "swing": self.swing}, fh)
+                elif os.path.exists(avg):
+                    os.remove(avg)
                 note = os.path.join(self.workdir, UNSETTLED)       # kept with the results: results panel, report
                 why = self.unsettled(it)
                 if why:
@@ -847,7 +917,7 @@ echo "##DONE"
     def unsettled(self, it) -> str:
         """Empty when the goals had settled; else the warning that the iteration limit ended the run first (a gas plate
         stopped at its limit showed 32 % too much friction with nothing said about it, 2026-12-16)."""
-        if self.stopped_on_goals or not self.monitor.hist:
+        if self.stopped_on_goals or self.swing is not None or not self.monitor.hist:
             return ""
         sp = self.monitor.spread(it)
         if sp is not None and sp < self.monitor.tol:

@@ -179,7 +179,13 @@ def coldest(workdir):
 
 def run_notes(study, plan, workdir) -> list:
     from . import balance
+    from .results import averaged
     out = balance.warnings(study, balance.read(study, workdir))
+    a = averaged(workdir)
+    if a:
+        out.insert(0, f"The computed flow does not come to rest: its pressures, flow rates and forces swing by up to {a['swing'] * 100:.2g} % "
+                      f"around averages that stand still. All results shown are averages over the last {a['iterations']} iterations. "
+                      "More iterations would not change them.")
     t = coldest(workdir)
     if t is not None and t < T_AIR_LIQUID and _is_air(study.gas):
         out.append(f"The gas cools down to {t:.0f} K: below about {T_AIR_LIQUID:.0f} K air begins to turn liquid, which this method does not "

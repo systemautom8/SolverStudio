@@ -38,9 +38,9 @@ REVERSED = 0.01
 
 
 def _rows(workdir, name, file="*.dat"):
-    from .results import _last_numbers, by_time
+    from .results import last_rows, by_time
     fs = by_time(glob.glob(os.path.join(workdir, "postProcessing", name, "*", file)))
-    return _last_numbers(fs[-1]) if fs else []
+    return last_rows(workdir, fs[-1]) if fs else []
 
 
 def _last(workdir, name, n):

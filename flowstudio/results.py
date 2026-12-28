@@ -7,6 +7,7 @@ converted back to mm so results line up with the CAD and the picking tessellatio
 from __future__ import annotations
 
 import glob
+import json
 import os
 import re
 
@@ -51,6 +52,25 @@ def by_time(files):
         except ValueError:
             return (-1, 0.0, f)                 # (not a time folder: before every time)
     return sorted(files, key=key)
+
+
+def averaged(workdir):
+    """{"iterations", "swing"} when the results of a run are averages over its last iterations (foam.GoalMonitor.swing)."""
+    try:
+        with open(os.path.join(workdir, "averaged.json"), encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def last_rows(workdir, path):
+    """_last_numbers of a file of this run; where its results are averages, the last row is the average as well."""
+    rows = _last_numbers(path)
+    a = averaged(workdir) if rows else None
+    if a:
+        tail = [r for r in rows[-int(a["iterations"]):] if len(r) == len(rows[-1])]
+        rows[-1] = [rows[-1][0]] + np.mean([r[1:] for r in tail], axis=0).tolist()
+    return rows
 
 
 def _last_numbers(path):
@@ -255,7 +275,7 @@ class Results:
     # ------------------------------------------------------------------ goals
     def _dat(self, name):
         fs = by_time(glob.glob(os.path.join(self.workdir, "postProcessing", name, "*", "*.dat")))
-        return _last_numbers(fs[-1]) if fs else []
+        return last_rows(self.workdir, fs[-1]) if fs else []
 
     def flow_rate(self, patch):
         rows = self._dat(f"flow_{patch}")
@@ -321,7 +341,7 @@ class Results:
         split, from the last iteration."""
         esi = by_time(glob.glob(os.path.join(self.workdir, "postProcessing", walls, "*", "force.dat")))
         if esi:                                   # OpenFOAM v2412: Time, total(3), pressure(3), viscous(3)
-            rows = [r for r in _last_numbers(esi[-1]) if len(r) >= 10]
+            rows = [r for r in last_rows(self.workdir, esi[-1]) if len(r) >= 10]
             if not rows:
                 return None
             r = rows[-1]
