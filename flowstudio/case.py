@@ -515,6 +515,9 @@ def write_case(study: Study, surf: MeshData, case_dir: str, threads: int) -> dic
         if "outlet_pressure" not in kinds:
             raise CaseError("Add at least one outlet with a static pressure (Boundary Conditions > "
                             "Static pressure). Without a pressure opening the pressure level is undefined.")
+    wrong = [] if gas_on else fluids.problems(fl)     # before the plan, which divides by the viscosity
+    if wrong:
+        raise CaseError(" ".join(wrong) + " Correct it in the Fluid dialog.")
     pl = plan(study, surf)
     bad = checks.refusals(study, pl)
     if bad:

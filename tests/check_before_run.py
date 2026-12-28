@@ -35,8 +35,9 @@ from solverstudio.modules.structural import model as sm  # noqa: E402
 
 OUT = os.path.join(HERE, "_out", "check_before_run")
 STEEL = materials.get(materials.DEFAULT).to_dict()            # E 200 GPa, yield 210 MPa, tears at a strain of 0.45
-IRON = materials.get("Gray Cast Iron").to_dict()              # no yield strength in the library
-PLASTIC = materials.get("Epoxy, Unfilled").to_dict()          # no thermal expansion in the library
+# two materials with gaps, written out: the program finds them only on a PC with SOLIDWORKS (values as read there)
+IRON = materials.Material("Gray Cast Iron", 7200.0, 66.178, 0.27, 0.0, 151.7, 0.0, 0.0, "Iron", "", 45.0, 1.2e-5, 510.0).to_dict()
+PLASTIC = materials.Material("Epoxy, Unfilled", 1100.0, 2.415, 0.35, 0.0, 28.0, 0.0, 0.0, "Plastics", "", 0.188).to_dict()
 BAR = [((0, 0, 0), (10, 10, 60))]
 GEO = {                                                       # name: (boxes, share their joint face)
     "bar": (BAR, True),

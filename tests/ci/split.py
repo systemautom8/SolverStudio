@@ -52,9 +52,11 @@ PARTS = {
 }
 # cases that read what others leave in tests/_out or in the user's documents: in the same job, after them
 AFTER = {
-    "tests/gui_smoke_section.py": ["tests/bench_impact.py", "tests/gui_smoke_flow.py"],
-    "tests/gui_smoke_drop_setup.py": ["tests/bench_impact.py"],
+    "tests/gui_smoke_section.py": ["tests/bench_impact.py drop", "tests/gui_smoke_flow.py"],
+    "tests/gui_smoke_drop_setup.py": ["tests/bench_impact.py drop"],
 }
+# longer than SHORT, but short cases need what they leave behind (19 minutes on the project's PC)
+ALSO = ["tests/bench_impact.py drop"]
 # shown beside the verdict: what GitHub cannot check of a case ...
 _CPU = "Mitsuba on the processor, not on a graphics card"
 NOTE = {
@@ -105,7 +107,7 @@ def make(seconds, runner=None):
         s = seconds.get(k)
         if s is not None:
             row["seconds"] = round(s, 1)
-        if s is None or s > SHORT:
+        if s is None or s > SHORT and k not in ALSO:
             out["home"].append(row if s is not None else dict(row, why="no recorded time yet"))
         elif k in SKIP:
             out["skip"].append(dict(row, why=SKIP[k]))

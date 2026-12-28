@@ -535,7 +535,7 @@ def _run_children(sp, tasks, nproc, workdir, variant="scalar_rgb", mode="ptracer
         for p, out in procs:
             _o, e = p.communicate()
             if p.returncode != 0 or not os.path.exists(out):
-                errs.append((e or b"").decode("utf-8", "replace").strip().splitlines()[-3:])
+                errs.append([f"it ended with code {p.returncode}"] + (e or b"").decode("utf-8", "replace").strip().splitlines()[-6:])
                 continue
             with np.load(out) as z:
                 for name in z.files:

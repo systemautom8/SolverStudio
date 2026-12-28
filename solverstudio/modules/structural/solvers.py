@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import math
+import os
 import re
 import shutil
 
@@ -626,4 +627,8 @@ def verdict(study, results, seen=None):
         status = "flow"
     out = Verdict((status, list(outs), rows, worst))
     out.look = o
+    if status == "disagree" and os.environ.get("SOLVERSTUDIO_SAY_WHY"):      # (the logs of the tests on GitHub)
+        print("  why:", {k: (round(o.spreads[k], 4), o.limits[k], {a: b for a, b in (o.gaps.get(k) or {}).items()
+                                                                  if a in ("body", "node", "mode", "pair", "apart", "why")})
+                         for k in o.bad}, "lost", o.lost, "dead", o.dead, "copies", o.copies, flush=True)
     return out

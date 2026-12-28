@@ -454,7 +454,7 @@ class MeshPanel(Panel):
             tet = self.etype.currentData() == "tet"
             for w_ in (self.mc.kind, self.mc.min, self.mc.circle):        # bricks: one size, no curvature rule
                 w_.setEnabled(tet)
-            self.quad.setEnabled(tet and st.type != "contact")
+            self.quad.setEnabled(tet and st.type not in ("contact", "fatigue"))
             self.adapt.setEnabled(tet and self.ad_ok)
             on = self.adapt.isEnabled() and self.adapt.isChecked()
             self.ad_target.setEnabled(on)
@@ -1040,7 +1040,7 @@ class CompositePanel(Panel):
         from ..modules.structural import composite_failure as cf
         o = {k: x.value() for k, x in list(self.sw.items()) + [(k, self.w[k]) for k in ("E2", "E3")]}
         o["criterion"] = self.crit.currentData()
-        missing = [k for k in cf.KEYS if not o[k] > 0]
+        missing = [k for k in cf.STRENGTH_KEYS if not o[k] > 0]
         if missing and any(x.value() > 0 for x in self.sw.values()):
             self.used.setText(f"<span style='color:#c62828'>Still needed for the check: {', '.join(missing)}.</span>")
         elif self.main.study.type == "composite_damage" or missing:
@@ -4263,10 +4263,13 @@ class StructuralWorkspace(QMainWindow):
             geo = self.geometry
         self.geo_error = None                 # (a new load: the last one's error no longer applies)
         try:
-            t = mesher.run_mesher(geo, "tess", 1.0, 0.3, os.path.join(self.workdir, "geometry"))
-            self.bridge.tess_gen.emit(t, "", gen)
+            t, err = mesher.run_mesher(geo, "tess", 1.0, 0.3, os.path.join(self.workdir, "geometry")), ""
         except Exception as e:  # noqa: BLE001
-            self.bridge.tess_gen.emit(None, str(e), gen)
+            t, err = None, str(e)
+        try:
+            self.bridge.tess_gen.emit(t, err, gen)
+        except RuntimeError:                  # the study was closed while its file loaded: nobody is waiting for it
+            pass
 
     def _tess_gen_done(self, t, err, gen):
         if gen != getattr(self, "_geo_gen", gen):

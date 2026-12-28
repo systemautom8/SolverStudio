@@ -43,6 +43,7 @@ def environment(bundle, pack):
         "PYTHONPATH": R.ROOT, "PYTHONNOUSERSITE": "1",
         "SOLVERSTUDIO_BUNDLE": bundle, "SOLVERSTUDIO_NATIVE_PACK": pack, "SOLVERSTUDIO_NO_WSL": "1",
         "SOLVERSTUDIO_SETTINGS": "SolverStudioTest", "SOLVERSTUDIO_NO_PACK_PROMPT": "1",
+        "SOLVERSTUDIO_SAY_WHY": "1",           # the log says which numbers made a verdict "disagree"
         # Mesa draws with the processor. One sample for each pixel instead of PyVista's 8, and Mesa's own threads: 25 ms
         # a picture instead of 440 (1200 x 700, 4 processors, 2026-12-25). The 3-D view draws itself 5 times a second:
         # with slower pictures than that a window test did nothing else, and ran into its time limit.
