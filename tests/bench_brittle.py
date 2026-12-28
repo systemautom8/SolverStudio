@@ -78,7 +78,7 @@ def break_times(rw):
     return out
 
 
-def first_break(st, mesh, work, own, points=1):
+def first_break(st, mesh, work, own, stresses=False):
     """(time of the first break or None, largest von Mises stress of the last frame in MPa, results)"""
     if own:
         from solverstudio.modules.impact import explicit
@@ -89,16 +89,12 @@ def first_break(st, mesh, work, own, points=1):
     rw = os.path.join(work, "radioss")
     _s, _e, t_run = deck.write(st, mesh, rw)
     txt = open(os.path.join(rw, "model_0000.rad")).read()
-    if points > 1:                          # an element breaks off when this many of its integration points have reached the stress
-        head, tail = txt.split("FAILIP\n", 1)
-        line, rest = tail.split("\n", 1)
-        assert line.split()[-1] == "1", line
-        txt = head + "FAILIP\n" + line[:-1] + str(points) + "\n" + rest
-        with open(os.path.join(rw, "model_0000.rad"), "w") as fh:
-            fh.write(txt)
     assert "/FAIL/GENE1/" in txt, "no brittle card written"
     # the app's prescribed velocity drives only Z here: the pulled face is free sideways (one card)
     assert txt.count("/IMPVEL/") == sum(ld.kind == "velocity" for ld in st.loads), txt.count("/IMPVEL/")
+    if stresses:                            # every element's whole stress state in the frames
+        with open(os.path.join(rw, "model_0001.rad"), "a") as fh:
+            fh.write("/ANIM/BRICK/TENS/STRESS\n")
     _job(rw, t_run)
     fr = results.Frames(rw)
     tb = break_times(rw)
@@ -119,14 +115,14 @@ def faces_by_plane(mesh):
     return out
 
 
-def cube(tag, sign, v, t_end, glass, own=False, hq=False):
+def cube(tag, sign, v, t_end, glass, own=False, hq=False, stresses=False):
     from impactstudio import mesher as imesh
     work = os.path.join(OUT, tag)
     mesh = imesh.run_mesher({"kind": "box", "path": "", "dims": {"x": 10, "y": 10, "z": 10}, "scale_to_mm": 1.0},
                             "mesh", 2.5, 0.5, os.path.join(work, "mesh"))
     st = cube_study(tag, mesh, sign, v, t_end, glass)
     st.mesh.quadratic = hq
-    return first_break(st, mesh, work, own)
+    return first_break(st, mesh, work, own, stresses)
 
 
 def cube_study(tag, mesh, sign, v, t_end, glass):
@@ -142,23 +138,28 @@ def cube_study(tag, mesh, sign, v, t_end, glass):
     return st
 
 
-def what_it_saw(rw, t_end, q_b, tb):
-    """Prints the largest stress in the bar over the beam's own, frame by frame up to the first break, and the listing's words."""
-    from impactstudio import results
+def other_element(glass):
+    """The high-accuracy element in the evenly pulled cube: when it breaks, and the stress state it reports before (not judged:
+    the program gives it to no brittle body, deck.high_accuracy)."""
+    from impactstudio import deck, results
+    deck.BRITTLE_STANDARD = False
+    try:
+        tb, _vm, rw = cube("b1_other", +1, 0.02, 0.45, glass, False, True, True)
+    finally:
+        deck.BRITTLE_STANDARD = True
+    s = glass["E"] * 1e3 * math.log1p(0.02 * tb / 10.0) if tb else float("nan")
+    print(f"   B1 for information, the high-accuracy element: first break at {s:.2f} MPa, entered 45", flush=True)
     fr = results.Frames(rw)
-    out = []
-    for i in range(1, len(fr)):
-        q = 2 * q_b * fr.times[i] / t_end
-        if tb and fr.times[i] > tb:
-            break
-        out.append(f"{q / q_b:.2f}: {float(np.max(fr.values(i, 'vm')[0])) / (45.0 * q / q_b):.2f}")
-    print("      pressure / exact: largest von Mises stress / beam: " + ", ".join(out), flush=True)
-    with open(os.path.join(rw, "model_0001.out"), encoding="latin-1") as fh:
-        said = [ln.strip() for ln in fh if "GENE1) el" in ln or "1ST PRINCIPAL STRESS VALUE" in ln][:6]
-    print("      " + " | ".join(said), flush=True)
+    i = max(k for k in range(len(fr)) if fr.times[k] < (tb or 1e9))
+    true = glass["E"] * 1e3 * math.log1p(0.02 * fr.times[i] / 10.0)
+    print(f"      at a true stress of {true:.2f} MPa (lengthwise only):", flush=True)
+    for name, a in fr.mesh(i).cell_data.items():
+        a = np.asarray(a, float).reshape(len(a), -1)
+        print(f"      {name}: mean {np.round(a.mean(0), 5).tolist()}, least {np.round(a.min(0), 5).tolist()}, "
+              f"most {np.round(a.max(0), 5).tolist()}", flush=True)
 
 
-def bent_bar(n, hq=False, own=False, points=1):
+def bent_bar(n, hq=False, own=False):
     """B4: pressure at the first break over the exact one (None: no break up to twice that), where the element is that broke
     first (its middle: mm from the middle of the beam, part of the thickness from the side in tension), elements, seconds."""
     import bench_impact_materials as B
@@ -179,11 +180,9 @@ def bent_bar(n, hq=False, own=False, points=1):
         top = {1: 2.0, 2: 1.6, 3: 1.5}.get(n, 1.2)
         st.loads[0].value, st.run.end_time_ms = top * q_b, t_end * top / 2
     st.run.frames = 40
-    work = os.path.join(OUT, f"b4_{n}{'_hq' if hq else ''}{points if points > 1 else ''}")
+    work = os.path.join(OUT, f"b4_{n}{'_hq' if hq else ''}")
     t0 = time.time()
-    tb, _vm, r = first_break(st, mesh, work, own, points)
-    if hq:
-        what_it_saw(r, t_end, q_b, tb)
+    tb, _vm, r = first_break(st, mesh, work, own)
     if tb is None:
         return None, "", len(mesh.tets), time.time() - t0
     if own:
@@ -305,9 +304,13 @@ def main(args=()):
         try:
             tb, _vm, _r = cube("b1_hq", +1, 0.02, 0.45, glass, False, True)
             s = glass["E"] * 1e3 * math.log1p(0.02 * tb / 10.0) if tb else float("nan")
-            tell("B1 glass cube pulled, OpenRadioss, high accuracy", abs(s / 45.0 - 1) <= 0.03, f"first break at {s:.2f} MPa, entered 45")
+            tell("B1 glass cube pulled, OpenRadioss, high accuracy chosen (a brittle body keeps the standard element)", abs(s / 45.0 - 1) <= 0.03, f"first break at {s:.2f} MPa, entered 45")
         except Exception as e:  # noqa: BLE001
             tell("B1 high accuracy", False, f"ERROR {e}")
+        try:
+            other_element(glass)
+        except Exception as e:  # noqa: BLE001
+            print(f"   B1 for information: ERROR {e}", flush=True)
         for who, own in both:
             try:
                 tb, vm, _r = cube("b2_compression", -1, 0.02, 0.9, glass, own)
@@ -351,13 +354,6 @@ def main(args=()):
             tell(f"B4 glass bar bent, {who}", abs(err[-1] - 1) <= 0.20 and falls,
                  "pressure at the first break with 1, 2, 3, 5 elements " +
                  ", ".join(f"{(e - 1) * 100:+.0f} %" for e in err))
-        for points in (2, 4):
-            try:
-                f, where, ne, secs = bent_bar(3, True, False, points)
-                print(f"   B4 for comparison, high accuracy, 3 elements, {points} of 4 integration points must reach the stress: "
-                      f"{f} x the exact pressure ({where}), {secs:.0f} s", flush=True)
-            except Exception as e:  # noqa: BLE001
-                print(f"   B4 for comparison, {points} points: ERROR {e}", flush=True)
     print("ALL PASS" if ok else "SOME FAIL")
     return ok
 

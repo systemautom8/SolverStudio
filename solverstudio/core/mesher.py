@@ -1000,8 +1000,8 @@ def _child(job_path: str, out_path: str):
         bt = {tuple(sorted(int(x) for x in t)) for t in tris}
         if free != bt:
             raise RuntimeError(f"Crack: the opened mesh has {len(free - bt)} element faces open inside the part and "
-                               f"{len(bt - free)} surface triangles on no element - the crack surface was not opened "
-                               "consistently (are all crack segments one connected surface?).")
+                               f"{len(bt - free)} surface triangles on no element - {_CRACK_GAP} "
+                               "(are all crack segments one connected surface?).")
 
     # Orient boundary triangles outward (volume mesh only): find the tet that
     # owns each triangle and flip when its normal points toward that tet.
@@ -1387,6 +1387,9 @@ def size_for(tess, n_tets: float = MAX_TETS) -> float:
     return (estimate_tets(tess, 1.0) / n_tets) ** (1.0 / 3.0)
 
 
+_CRACK_GAP = "the crack surface was not opened consistently"
+
+
 def run_mesher(geometry: dict, mode: str, size: float, min_ratio: float, out_dir: str,
                log=None, size_field: str | None = None, curvature: int = 12) -> MeshData:
     """size_field: path of an .npz with nodes (N, 3), tets (M, >= 4) and h (N,) = wanted element size at those
@@ -1410,17 +1413,25 @@ def run_mesher(geometry: dict, mode: str, size: float, min_ratio: float, out_dir
                 return m
         except Exception:  # noqa: BLE001 - an unreadable cached mesh: mesh again
             pass
-    with open(job, "w", encoding="utf-8") as fh:
-        json.dump(spec, fh)
-    for f_ in (out, keyp):
-        if os.path.exists(f_):
-            os.remove(f_)
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     from . import runctl                    # inside a run: Stop ends the mesher too
-    with runctl.stage("meshing"):
-        p = runctl.run([sys.executable, "-m", "solverstudio.core.mesher", job, out],
-                       capture_output=True, text=True, creationflags=flags,
-                       cwd=os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    # Whether Gmsh opens a crack cleanly depends on where the nodes happen to lie: the same growing crack was meshed in
+    # one run and refused by the check of the opened mesh (_CRACK_GAP) in the next, its path a hair different (2026-12-28).
+    # Such a mesh is made again with elements a little smaller; the check stays as strict.
+    for finer in (1.0, 0.96, 0.92):
+        with open(job, "w", encoding="utf-8") as fh:
+            json.dump(dict(spec, size=spec["size"] * finer), fh)
+        for f_ in (out, keyp):
+            if os.path.exists(f_):
+                os.remove(f_)
+        with runctl.stage("meshing"):
+            p = runctl.run([sys.executable, "-m", "solverstudio.core.mesher", job, out],
+                           capture_output=True, text=True, creationflags=flags,
+                           cwd=os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+        if p.returncode == 0 or _CRACK_GAP not in (p.stderr or "") + (p.stdout or ""):
+            break
+        if log:
+            log("The crack did not open cleanly in this mesh - meshing again with slightly smaller elements")
     if log:
         notes = [l for l in p.stdout.splitlines() if "sliver" in l]
         log("\n".join(notes + [p.stdout[-4000:]]))

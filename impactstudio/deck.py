@@ -179,10 +179,33 @@ DEBRIS_ID_OLD = 100
 HARDENING_ID = 500000        # /FUNCT of material k's hardening curve: HARDENING_ID + k (the loads' curves count from 1)
 
 
+STANDARD_PROP = 2            # property of the bodies that keep the standard element although "High-accuracy" is chosen
+BRITTLE_STANDARD = True      # (False only to examine the other element: tests/bench_brittle.py)
+
+
+def is_brittle(body) -> bool:
+    """Does this body break at a largest principal stress (and never yield)?"""
+    m = body.material
+    return float(m.get("yield_mpa") or 0.0) <= 0.0 and jc.brittle_strength(m.get("name", ""), m) is not None
+
+
+def high_accuracy(study: Study, body) -> bool:
+    """Does this body get the high-accuracy element (rotations, 4 integration points)? Not a brittle one: the largest
+    principal stress the solver compares with the breaking stress there is wrong. A glass cube pulled evenly broke at
+    35.1 instead of 45 MPa, a bent bar at 0.81 of the exact pressure on every mesh; the standard element breaks at 44.9
+    MPa and comes within 7 % in the bar (tests/bench_brittle.py, 2026-12-28)."""
+    return bool(study.mesh.quadratic) and not (BRITTLE_STANDARD and is_brittle(body))
+
+
+def element_kinds(study: Study) -> set:
+    """{True, False}: which elements (high-accuracy or not) the bodies of the study get."""
+    return {high_accuracy(study, b) for b in study.bodies if b.include} or {bool(study.mesh.quadratic)}
+
+
 def _solid_prop(w: _W, pid: int, quadratic: bool, ndir: int = 0, sph_part: int = 0):
     """Solid property: TETRA4 with nodal pressure (Itetra4 3) or 6-dof / 4-point (1); with Ndir / sphpartID a failed
     element turns into SPH particles of that part (Sol2SPH)."""
-    w.add(f"/PROP/SOLID/{pid}", "tetra4_nodal_pressure" if pid == 1 else f"tetra4_with_debris_{pid}",
+    w.add(f"/PROP/SOLID/{pid}", "tetra4_nodal_pressure" if pid in (1, STANDARD_PROP) else f"tetra4_with_debris_{pid}",
           "#   Isolid    Ismstr      Iale     Icpre  Itetra10     Inpts   Itetra4    Iframe                  dn",
           _i(0) + _i(0) + _i(0) + _i(0) + _i(0) + _i(0) + _i(1 if quadratic else 3) + _i(0) + _f(0),
           "#                 qa                  qb                   h              Lambda                  Mu",
@@ -494,6 +517,8 @@ def write(study: Study, mesh: MeshData, workdir: str, job: str = "model"):
     # ------------------------------------------------- materials, parts, elements
     w.sep("PROPERTY")
     _solid_prop(w, 1, study.mesh.quadratic)
+    if study.mesh.quadratic and not all(high_accuracy(study, setup[b]) for b in bodies):
+        _solid_prop(w, STANDARD_PROP, False)
     w.sep("MATERIALS / PARTS")
     part_of = {}
     breaks_of = {}
@@ -503,7 +528,7 @@ def write(study: Study, mesh: MeshData, workdir: str, job: str = "model"):
         bs = setup[b]
         m = Material.from_dict(bs.material)
         _mat_cards(w, k, m, raw=bs.material)
-        prop = 1
+        prop = 1 if high_accuracy(study, bs) or not study.mesh.quadratic else STANDARD_PROP
         breaks = (m.fail_strain > 0 and m.yield_mpa > 0) or (m.yield_mpa <= 0 and
                                                              jc.brittle_strength(m.name, bs.material) is not None)
         breaks_of[b] = breaks
@@ -512,7 +537,7 @@ def write(study: Study, mesh: MeshData, workdir: str, job: str = "model"):
             # in a debris part of its own whose material is the same without the failure card (a particle inherits
             # the element's damage and would fail at once). Checked 2026-12-10: TETRA4 parents are accepted.
             prop, dp = 2 * DEBRIS_ID + k, DEBRIS_ID + k          # property ids share one namespace
-            _solid_prop(w, prop, study.mesh.quadratic, ndir=1, sph_part=dp)
+            _solid_prop(w, prop, high_accuracy(study, bs), ndir=1, sph_part=dp)
             w.add(f"/PROP/SPH/{dp}", _title(f"debris_{bs.name}"),
                   "#                 Mp                  qa                  qb            Alpha_cs   skew_ID",
                   _f(0) + _f(0) + _f(0) + _f(0) + _i(0),
