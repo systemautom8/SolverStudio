@@ -345,8 +345,8 @@ _S235 = dict(solidus=1517.4, liquidus=1535.5, src="S235JR with 0.08 % C measured
                                                  "cools fast can stay partly liquid 30 to 100 K longer")
 _S355 = dict(solidus=1476.9, liquidus=1526.9, src="S355J2 as used in the laser welding model of Siwek et al. 2023")
 GRADES = (                                 # (pattern of the name, melting data or the curated grade, "" or what is not exact)
-    (r"\bS235", _S235, ""), (r"\bS355", _S355, ""),
-    (r"\bS275|\bA36\b", "AISI 1020 Steel, hot rolled", "proxy: a carbon steel with about as much carbon; "),
+    (r"\bS235(?!\d)", _S235, ""), (r"\bS355(?!\d)", _S355, ""),
+    (r"\bS275(?!\d)|\bA36\b", "AISI 1020 Steel, hot rolled", "proxy: a carbon steel with about as much carbon; "),
     (r"^AISI 1020\b", "AISI 1020 Steel, hot rolled", ""),
     (r"^AISI 304$|1\.4301\b", "AISI 304 Stainless, annealed", ""),
     (r"^AISI 316 |1\.4404\b", "AISI 316 Stainless, annealed", ""),
