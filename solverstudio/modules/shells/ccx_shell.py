@@ -316,7 +316,9 @@ def run(m: ShellModel, workdir) -> ShellResult:
             elif fac:
                 break                 # the table ends at the first other line (parse_dat ran into the mode tables)
         r.factors = np.array(fac)
-        r.modes = parse_modes(txt, write_inp.n_all, len(r.factors))[:, :n]
+        # the movement printed before the table of factors is the static one under the load itself, not a mode (until
+        # 2026-12-28 it was shown as the first mode and every mode as the next one)
+        r.modes = parse_modes(txt[max(i, 0):], write_inp.n_all, len(r.factors))[:, :n]
     return r
 
 

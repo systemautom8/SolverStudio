@@ -95,7 +95,7 @@ def main():
         p.apply()
         return p
 
-    def run(ws, timeout=900):
+    def run(ws, timeout=3000):                     # (GitHub's machines need more than the 900 s that were enough here)
         ws.run()
         pump(lambda: ws.results_panel is not None or any(m[0] in ("warning", "critical") for m in msgs)
              or ws.run_status == "failed", timeout)

@@ -3,14 +3,15 @@
 U1 a study it cannot repeat (an unknown type, a crack, a two-way flow coupling) is refused by name, before any mesh
 U2 every result offered as a target before a run is one the solvers return: static, frequency, buckling, thermal,
    thermal stress, fatigue and the three shell analyses, each solved once on a coarse mesh (until 2026-12-25 a study
-   that had not been run offered "max von Mises stress (MPa)", which no static study returns)
+   that had not been run offered "max von Mises stress (MPa)", which no static study returned; now the design study
+   works it out itself)
 U3 a target the study does not have is refused after one solve, naming the results there are (before: after two solves,
    without them)
 G1 the same mesh and the same numbers as Run in the real window: a cylinder with the curvature mesher and a smallest
    element, a box of hexahedra, adaptive refinement. Limits: every node the same (1e-9 mm), the largest displacement and
    the reaction force to 1e-9 of themselves (the same solver on the same mesh; until 2026-12-25 the design study
    made another mesh in all three cases)
-G2 the dialog: the target list before a run, why stress is not on it, and the refusal of a study with a crack in words
+G2 the dialog: the target list before a run, what to know about a stress on it, and the refusal of a study with a crack in words
 
     python tests/check_sweep_setup.py [U G]      (default: both; one solver is enough here: scikit-fem, CalculiX for
                                                   the hexahedra)
@@ -89,14 +90,15 @@ def part_u():
         from solverstudio.modules.structural import solvers
         name = ONE if ONE in solvers.available_for(st) else solvers.available_for(st)[0]
         _m, res, _v = sw.run_once(st, g, os.path.join(OUT, "u2_" + st.name.replace(" ", "_")), names=[name])
-        got = sm.key_outputs(st, res[0])
+        got = list(sm.key_outputs(st, res[0])) + (
+            list(sw._stresses(st, _m, res)[0]) if st.type in ("static", "thermal_stress") else [])
         check(f"U2 {st.name}: every target offered is a result", bool(offered) and set(offered) <= set(got),
               f"offered {offered}; {name} gives {list(got)}")
     # ---- U3
     said, n = "", []
     disabled = [x for x in solvers.available_for(study("static")) if x != ONE]
     try:
-        sw.search(study("static"), geo, "load:0", 50.0, 200.0, "max von Mises stress (MPa)", 10.0,
+        sw.search(study("static"), geo, "load:0", 50.0, 200.0, "largest strain (%)", 10.0,
                   os.path.join(OUT, "u3"), log=lambda s: n.append(s) if s.startswith("Value") else None,
                   disabled=disabled)
     except RuntimeError as e:
@@ -184,11 +186,12 @@ def part_g():
     d.show()
     pump(0.2)
     names = [d.output.itemText(i) for i in range(d.output.count())]
+    d.output.setCurrentIndex(max(d.output.findText(sw.STRESS), 0))
     note = d.out_note.text() if hasattr(d, "out_note") else ""
     d.grab().save(os.path.join(OUT, "dialog.png"))
-    check("G2 the targets of a static study, and why stress is not one",
-          names == ["max displacement (mm)", "reaction force (N)"] and not d.output.isEditable()
-          and "Stress is not offered" in note, f"{names}; '{note}'")
+    check("G2 the targets of a static study, and what to know about a stress",
+          names == ["max displacement (mm)", sw.STRESS, sw.STRESS_FAR, "reaction force (N)"] and not d.output.isEditable()
+          and "Take care" in note, f"{names}; '{note}'")
     st.crack = {"model": "embedded", "plane": "xy", "center": [0, 0, 20], "dir": [1, 0, 0], "c": 2.0, "a": 2.0}
     ws.preflight = lambda: ([], [])             # (this check is about the design study's own refusal)
     msgs.clear()

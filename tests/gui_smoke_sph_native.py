@@ -98,7 +98,7 @@ def main():
     # ---- N8
     keep = dict(ws.p)
     said = []
-    for change in ({"block_x0": 0.0, "block_w": ws.p["tank_l"]}, {"dx": ws.p["block_w"] / 8}):
+    for change in ({"block_x0": 0.0, "block_w": ws.p["tank_l"]}, {"dx": ws.p["block_w"] / 3}):
         ws.p.update(change)
         said.append(" ".join(ws.issues()))
         ws.p.update(keep)

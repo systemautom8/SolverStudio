@@ -158,6 +158,8 @@ def main():
         check("S23 typed alone is not dropped without a word", "enter all of Xt" in said and "Still needed for the check: Xt, Xc, "
               "Yt, Yc, S12" in live, f"on Apply: {said or 'nothing'}")
         check("and the study keeps what it had", st.ortho.get("Xt") == ref.AS4_S["Xt"], str(st.ortho.get("Xt")))
+        p.done.emit(False)                           # Cancel: an open panel is applied by Run, which would refuse this one
+        app.processEvents()
 
     # -------------------------------------------------------------------------------------------- the solved study
     f = ws.tess.find_face

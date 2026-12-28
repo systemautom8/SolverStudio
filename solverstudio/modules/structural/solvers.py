@@ -629,6 +629,7 @@ def verdict(study, results, seen=None):
     out.look = o
     if status == "disagree" and os.environ.get("SOLVERSTUDIO_SAY_WHY"):      # (the logs of the tests on GitHub)
         print("  why:", {k: (round(o.spreads[k], 4), o.limits[k], {a: b for a, b in (o.gaps.get(k) or {}).items()
-                                                                  if a in ("body", "node", "mode", "pair", "apart", "why")})
+                                                                  if a in ("body", "node", "mode", "pair", "apart", "why", "at", "seen", "meet", "moved",
+                                                                           "axis")})
                          for k in o.bad}, {k: x for k, x, _sp in rows if k in o.bad}, "lost", o.lost, "dead", o.dead, "copies", o.copies, flush=True)
     return out

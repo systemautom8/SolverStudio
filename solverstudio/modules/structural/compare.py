@@ -141,17 +141,36 @@ def _peaks(study, mesh, v):
         k = int(nodes[np.argmax(v[nodes])])
         conn = mine[(mine == k).any(axis=1)]
         ids, local = np.unique(conn, return_inverse=True)
+        more = {"nu": min(float(body_material(study, tag).get("nu") or 0.3), 0.49),
+                "ref": mesh.hex_ref if getattr(mesh, "is_hex", False) else None}
         out.append({"name": name, "value": float(v[k]), "node": k, "at": mesh.nodes[k].tolist(), "ring": ids,
-                    "X": mesh.nodes[ids], "conn": local.reshape(conn.shape), "mid": int(np.searchsorted(ids, k)),
-                    "nu": min(float(body_material(study, tag).get("nu") or 0.3), 0.49),
-                    "ref": mesh.hex_ref if getattr(mesh, "is_hex", False) else None})
+                    "X": mesh.nodes[ids], "conn": local.reshape(conn.shape), "mid": int(np.searchsorted(ids, k)), **more})
+        if len(conn) == 1:                           # a corner of the part: its neighbours tell what the mesh costs
+            out[-1]["near"] = [_meet(mesh, mine, int(c), more) for c in conn[0][:_n]
+                               if (mine == c).any(axis=1).sum() > 1]
     return out
+
+
+def _meet(mesh, mine, k, more):
+    """The elements that meet at node k, as in _peaks."""
+    conn = mine[(mine == k).any(axis=1)]
+    ids, local = np.unique(conn, return_inverse=True)
+    return {"ring": ids, "X": mesh.nodes[ids], "conn": local.reshape(conn.shape), "mid": int(np.searchsorted(ids, k)), **more}
 
 
 def _apart(p, disp):
     """How far the elements that meet at a peak disagree about its stress: the largest difference from their mean, relative
     to it (as fatigue.spot_error, for one body's elements and for bricks too). It falls with a finer mesh, except at a
-    sharp corner."""
+    sharp corner. Where a single element meets (a corner of the part, usual with bricks) nothing can disagree; until
+    2026-12-28 that counted as no error at all. There it is the largest such difference at the element's other corners."""
+    mean, off = _jump(p, disp)
+    for q in p.get("near", ()):
+        off = max(off, _jump(q, disp)[1])
+    return off / max(mean, 1e-300)
+
+
+def _jump(p, disp):
+    """(size of the mean stress of the elements that meet there, largest difference from it), for E = 1."""
     from . import stress
     from .fatigue import _size
     u, S = np.asarray(disp, float)[p["ring"]], []
@@ -161,7 +180,7 @@ def _apart(p, disp):
             stress.nodal_stress_hex(p["X"][t], one, p["ref"], u[t], 1.0, p["nu"])
         S.append(s[0][int(np.flatnonzero(t == p["mid"])[0])])
     S = np.array(S)
-    return float(_size(S - S.mean(axis=0)).max() / max(float(_size(S.mean(axis=0))), 1e-300))
+    return float(_size(S.mean(axis=0))), float(_size(S - S.mean(axis=0)).max())
 
 
 def _held(study, mesh, vm, peak):
@@ -439,6 +458,9 @@ def _stress(A, B, whole):
             apart = min(_apart(mine, A["u"]), _apart(mine, B["u"])) if gap > STRESS and A["u"] is not None \
                 and B["u"] is not None else 0.0
             best = _worse(best, {"gap": gap, "node": mine["node"], "body": mine["name"], "apart": apart,
+                                 "at": mine["at"], "seen": (mine["value"], there), "meet": len(mine["conn"]),
+                                 "moved": None if A["u"] is None or B["u"] is None else float(np.abs(
+                                     np.asarray(A["u"], float)[mine["ring"]] - np.asarray(B["u"], float)[mine["ring"]]).max()),
                                  "soft": STRESS < gap <= apart})
     return best
 

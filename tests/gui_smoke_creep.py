@@ -215,7 +215,7 @@ def main():
                 "") for p_ in (rp, rp2)]
     check("C5 the red box when the bar would tear, and no green VERIFIED over it", "Do not use these numbers" in red
           and "tears" in red and "VERIFIED" in ban[0] and "DO NOT USE YET" in ban[1] and "VERIFIED" not in ban[1],
-          f"'{red[:300]}'; banner '{ban[1][:200]}'")
+          f"'{red[:300]}'; banners '{ban[0][:200]}' / '{ban[1][:200]}'")
     rp2.hide()
     ws._st_run = ran
     from solverstudio.gui import export

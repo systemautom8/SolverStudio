@@ -614,7 +614,7 @@ def _elements(st, mesh, auto) -> tuple:
         x = np.asarray(mesh.nodes, float)[mesh.face_nodes(_faces_of(mesh, [b]))]
         ext = np.sort(np.ptp(x, axis=0))
         who = "part" if len(mesh.bodies) == 1 else _who(mesh, [b])[4:]
-        if h >= ext[2]:
+        if h > ext[2] * (1 + 1e-6):                  # (as large as the part: one element, coarse but no nonsense)
             return [f"The element size, {h:g} mm, is larger than the whole {who} ({ext[2]:.3g} mm). {fit}"], []
         if h > 2 * ext[0] and h > 1.01 * auto > 0:
             return [], [f"The elements ({h:g} mm) are much larger than the {who} is thick ({ext[0]:.3g} mm): deflection "

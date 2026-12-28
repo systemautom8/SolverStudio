@@ -24,7 +24,8 @@ TOL = 0.005
 
 def params(**kw):
     p = dict(L_m=0.6, d_mm=20.0, E_GPa=200.0, rho=7850e-4, disk_kg=10.0, disk_d_mm=200.0, elements=24,
-             bearing_kN_mm=0.0, overhang_mm=0.0, speed_max_rpm=20000.0)
+             bearing_kN_mm=0.0, overhang_mm=0.0, speed_max_rpm=20000.0,
+             disk_w_mm=0.01)            # thin: left out it follows from the density, here 400 m
     p.update(kw)
     return p
 

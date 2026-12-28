@@ -78,7 +78,7 @@ def run_one(name: str, m: ShellModel, workdir: str, timeout=None):
         fh.write((p.stdout or "") + "\n" + (p.stderr or ""))
     if p.returncode != 0 or not os.path.exists(rz):
         tail = ((p.stderr or "") + (p.stdout or "")).strip().splitlines()[-12:]
-        raise RuntimeError(f"{name} failed:\n" + "\n".join(tail))
+        raise RuntimeError(f"{name} failed: {tail[-1] if tail else f'it ended with code {p.returncode}'}\n" + "\n".join(tail[:-1]))
     return load_result(rz)
 
 

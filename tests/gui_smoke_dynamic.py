@@ -97,7 +97,9 @@ def main():
     print(f"catalog {in_catalog}; preflight issues before set-up {len(issues0)}; panel round trip {round_trip}; "
           f"verdict {status} on {len(names)} solvers (spread {worst * 100:.3f} %); peak {peak:.5f} mm (series "
           f"{np.abs(ref).max():.5f}, {e:+.2f} %); slider '{labels[0]}'; video {nfr} frames of {len(r.frames)}; "
-          f"report {'ok' if rep else 'FAILED'}; messages {[m for m in msgs if m[0] != 'information']}  "
+          f"report {'ok' if rep else 'FAILED'}; messages {[m for m in msgs if m[0] != 'information']}; catalog {in_catalog}, undamped {undamped}, history "
+          f"{rp.has_time and rp.hist is not None}, picture {not shot.isNull()}, 'largest deflection' in the report "
+          f"{'largest deflection' in html}  "
           f"{'PASS' if ok else 'FAIL'}")
     print("ALL PASS" if ok else "SOME FAIL")
     os._exit(0 if ok else 1)
