@@ -34,7 +34,7 @@ import numpy as np  # noqa: E402
 
 from solverstudio.core import mesher  # noqa: E402
 from solverstudio.modules import sweep as sw  # noqa: E402
-from solverstudio.modules.structural import model as sm, solvers  # noqa: E402
+from solverstudio.modules.structural import compare, model as sm, solvers  # noqa: E402
 
 OUT = os.path.join(ROOT, "tests", "_out", "design_study")
 STEEL = {"E": 200.0, "nu": 0.3, "density": 7850.0, "yield_mpa": 250.0, "uts_mpa": 400.0, "name": "Steel"}
@@ -97,8 +97,8 @@ MESH = None                              # the block of BOX, 2 x 2 x 8 cells, 10
 
 
 def bar(kind="static", **kw):
-    """The box held at z = 0 and pulled at z = 40."""
-    kw = dict(dict(material=dict(STEEL), mesh_size=5.0, fixtures=[sm.Fixture("roller", [5])],
+    """The box on three rollers (free to contract sideways), pulled at z = 40."""
+    kw = dict(dict(material=dict(STEEL), mesh_size=5.0, fixtures=[sm.Fixture("roller", [f]) for f in (1, 3, 5)],
                    loads=[sm.Load("force", [6], 1000.0, [0, 0, 1], "Force")]), **kw)
     return sm.StructStudy(name="Bar", type=kind, **kw)
 
@@ -125,11 +125,17 @@ class Made:
         if log:
             log("  made-up solvers...")
         fields = self.results(study, geometry)
-        res = [sm.StructResult(solver=n, nodes=MESH.nodes, disp=u, reaction=np.array([0.0, 0.0, -1000.0]))
+        pull = next((ld.value for ld in study.loads if ld.kind == "force"), 0.0)          # (the supports carry the load)
+        res = [sm.StructResult(solver=n, nodes=MESH.nodes, disp=u, reaction=np.array([0.0, 0.0, -pull]))
                for n, u in fields.items() if not names or n in names]
+        for i, r in enumerate(res):      # (two solvers never agree to the last digit: one that does is taken for a copy)
+            r.disp, r.reaction = np.asarray(r.disp) * (1.0 + 1e-7 * i), r.reaction * (1.0 + 1e-7 * i)
         if study.type == "fatigue":
             for r, vm in zip(res, fields.values()):
                 r.vm = np.full(len(MESH.nodes), float(np.ravel(vm)[0]))
+        for r in res:                    # (what solvers.run adds to every result)
+            r.load_scale = abs(pull) or None
+            compare.prepare(study, MESH, r)
         return MESH, res, solvers.verdict(study, res)
 
 
@@ -273,7 +279,7 @@ def part_t():
     s = [x["outputs"].get(S, {}) for x in r]
     check("T1 a bar in tension: the stress is F / A for every solver",
           S in offered and all(len(v) == 2 for v in s) and
-          max([abs(x / y - 1) for v, y in zip(s, (10.0, 20.0)) for x in v.values()] or [9]) < 1e-9 and
+          max([abs(x / y - 1) for v, y in zip(s, (10.0, 20.0)) for x in v.values()] or [9]) < 1e-6 and
           all(x["verdict"] == "verified" for x in r), f"offered {offered}; {s} for 10 and 20 MPa")
     f = look(Made(tension), "geometry:dims:x", 2.0, 20.0, S, 40.0)
     check("T2 the width for an allowed stress of 40 MPa under 1000 N: 2.5 mm", f["status"] == "found" and
@@ -311,7 +317,7 @@ def part_t():
     r = run_rows(Made(tension), "load:0", [1000.0])[0]
     check("T6 a smooth stress has no remark; a roller holds nothing sideways", r.get("stress_note") == "" and
           S_FAR not in r["outputs"], f"{r.get('stress_note')!r}, {sorted(r['outputs'])}")
-    f = look(Made(spike(rim, 1e-4)), "geometry:dims:x", 2.0, 20.0, S, 60.0, held)
+    f = look(Made(spike(rim, 1e-4)), "geometry:dims:x", 2.0, 20.0, S, 30.0, held)
     g = look(Made(spike(rim, 1e-4)), "geometry:dims:x", 2.0, 20.0, S_FAR, 40.0, held)
     check("T7 a value found for a peak at a fixture says so and is not sure; away from the fixtures it is",
           f["status"] == "found" and not f["sure"] and any("edge of a fixture" in w for w in f["warnings"]) and
@@ -356,16 +362,19 @@ def part_f():
           f["status"] == "found" and (len(f["others"]) == 1 or any("other values" in w for w in f["warnings"])),
           f"{f['value']}, {f['others']}, {f['warnings']}")
 
-    def holes(lo, hi):
+    def holes(lo, hi, bent=0.0):
         def fn(s, g):
             if lo <= x_of(s, g) <= hi:
                 raise RuntimeError("Meshing failed: made up")
-            return 1000.0 / x_of(s, g) ** 3
+            return 1000.0 / x_of(s, g) ** 3 + bent * x_of(s, g)
         return fn
-    f = look(reach(holes(9.95, 10.4)), "geometry:dims:x", 5.0, 21.0, D, 1.05)
+    # (not a pure power law: on one the first step lands on the solution, and no run would fail)
+    from scipy.optimize import brentq
+    want = brentq(lambda x: 1000.0 / x ** 3 + 0.02 * x - 1.05, 5.0, 21.0)
+    f = look(reach(holes(14.4, 14.9, 0.02)), "geometry:dims:x", 5.0, 21.0, D, 1.05)
     check("F7 a run that fails in the middle: the search goes on beside it", f["status"] == "found" and
-          abs(f["value"] / (1000.0 / 1.05) ** (1 / 3) - 1) < 0.005 and any(r["error"] for r in f["rows"]),
-          f"{f['value']}, {[round(r['value'], 3) for r in f['rows']]}, failed "
+          abs(f["value"] / want - 1) < 0.005 and any(r["error"] for r in f["rows"]),
+          f"{f['value']} (exact {want:.5g}), {[round(r['value'], 3) for r in f['rows']]}, failed "
           f"{[round(r['value'], 3) for r in f['rows'] if r['error']]}")
     f = look(reach(holes(9.0, 11.0)), "geometry:dims:x", 5.0, 21.0, D, 1.0)
     check("F8 runs that fail all around the solution: where it lies and why it stopped, no value",
@@ -445,7 +454,7 @@ def part_r():
           t[0].startswith("Force (N),verdict") and "DISAGREE" in t[2] and "4.76" in t[2] and
           "The solvers differ" in t[2] and "failed" in t[3] and "ERROR reading" in t[3] and "single solver" in t[4] and
           all(f"[{n}]" in t[0] for n in ("CalculiX", "FEniCSx")), " | ".join(t)[:600])
-    same = run_rows(reach(lambda s, g: 2.0), "load:0", [1.0, 2.0])
+    same = run_rows(reach(lambda s, g: 2.0), "geometry:dims:x", [9.0, 11.0])
     other = run_rows(reach(lambda s, g: s.loads[0].value), "load:0", [1.0, 2.0])
     check("R6 a parameter that changes nothing is noticed", hasattr(sw, "unchanged") and sw.unchanged(same) and
           not sw.unchanged(other))
@@ -530,7 +539,7 @@ def part_m():
         raise RuntimeError("asked")
     ends = [sm.Load("temperature", [5], 20.0, name="Cold"), sm.Load("temperature", [6], 120.0, name="Hot")]
     ply = {"E1": 140.0, "E2": 10.0, "E3": 10.0, "nu12": 0.3, "nu13": 0.3, "nu23": 0.4, "G12": 5.0, "G13": 5.0,
-           "G23": 4.0, "density": 1600.0, "layup": [[2.5, 0.0], [2.5, 90.0], [2.5, 90.0], [2.5, 0.0]]}
+           "G23": 4.0, "density": 1600.0, "layup": [[10.0, 0.0], [10.0, 90.0], [10.0, 90.0], [10.0, 0.0]]}
     face = {"kind": "shell", "faces": [6], "t": 2.0, "ref": "surface", "analysis": "static"}
     side = [sm.Fixture("fixed", [1])]
     fixed = [sm.Fixture("fixed", [5])]
@@ -673,10 +682,12 @@ def part_w():
         check("W6 a value that cannot be is named at once, without a run", not m.calls and "above zero" in t and
               colour() == "red", f"{colour()}: {t}")
         # ---- a parameter without effect, a row that is not verified
-        pick("load:0")
-        d.list.setText("100, 200")
+        pick("geometry:dims:x")
+        d.list.setText("9, 11")
         t = run(reach(lambda s, g: 1.0))
         check("W7 a parameter that changes nothing is named", "does not matter" in t and colour() == "amber", t)
+        pick("load:0")
+        d.list.setText("100, 200")
         t = run(reach(lambda s, g: s.loads[0].value, apart=0.1))
         check("W8 rows that are not verified: red and in words", "DISAGREE" in t and "do not use" in t and
               colour() == "red", f"{colour()}: {t}")
@@ -714,7 +725,7 @@ def part_w():
             u[rim] += [1e-4, 1e-4, 0.0]
             return {"CalculiX": u, "FEniCSx": u.copy()}
         d.output.setCurrentText(S)
-        d.target.setValue(60.0)
+        d.target.setValue(30.0)
         t = run(Made(spike))
         check("W14 found for a peak at a fixture: amber, and it says so", colour() == "amber" and
               t.startswith("Found") and "edge of a fixture" in t, f"{colour()}: {t}")

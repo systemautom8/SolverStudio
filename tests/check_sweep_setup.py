@@ -82,7 +82,7 @@ def part_u():
                               fixtures=[sm.Fixture("fixed", [s0])], loads=[sm.Load("force", [s1], 1.0, d, "F")])
     cases = [(study("static"), geo), (study("frequency", loads=[], n_modes=3), geo),
              (study("buckling", loads=down, n_modes=3), geo), (study("thermal", fixtures=[], loads=ends), geo),
-             (study("thermal_stress", loads=ends), geo), (study("fatigue"), geo), (shell("static", [0, 0, -1]), gs),
+             (study("thermal_stress", loads=ends), geo), (study("fatigue", material=dict(STEEL, uts_mpa=400.0)), geo), (shell("static", [0, 0, -1]), gs),
              (shell("frequency", [0, 0, -1]), gs), (shell("buckling", [-1, 0, 0]), gs)]
     for st, g in cases:
         offered = sw.output_names(st) if hasattr(sw, "output_names") else ["max von Mises stress (MPa)"]
