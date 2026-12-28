@@ -682,7 +682,7 @@ def key_outputs(st, r) -> dict:
         for i, x in enumerate(res["eig_f"]):
             out[f"resonance {i + 1} (GHz)"] = float(x) / 1e9
             q = res.get("eig_Q")
-            if q is not None and np.isfinite(q[i]):
+            if q is not None and not np.isinf(q[i]):     # (inf: nothing loses energy; nan: a failure, and it counts)
                 out[f"resonance {i + 1}: Q"] = float(q[i])
     S = res.get("S")
     if S is not None and len(f):
@@ -696,7 +696,8 @@ def key_outputs(st, r) -> dict:
         if len(f) >= 3 and npt >= 1:
             m = np.abs(S[:, 0, 0])
             k = int(np.argmin(m))
-            if 0 < k < len(f) - 1:
+            # (a dip no deeper than the limit of |S| is round-off on a flat curve: its place says nothing, 2026-12-27)
+            if 0 < k < len(f) - 1 and min(m[:k].max(), m[k + 1:].max()) - m[k] > 0.02:
                 y0, y1, y2 = m[k - 1], m[k], m[k + 1]
                 den = y0 - 2 * y1 + y2
                 dx = 0.5 * (y0 - y2) / den if den > 0 else 0.0

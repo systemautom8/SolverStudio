@@ -186,6 +186,7 @@ def expected(st, mesh, res) -> dict:
     if t == "creep":
         out["max displacement at the end (mm)"] = each(lambda r: norm(r.frames[-1]))
         out["max von Mises stress at the end (MPa)"] = each(lambda r: float(np.max(r.vm)))
+        out["max von Mises stress at the start (MPa)"] = each(lambda r: float(np.max(r.vm0)))
         out["max creep strain at the end"] = each(lambda r: float(np.max(r.ceeq)))
     if t == "harmonic":
         out["peak displacement amplitude at the probe (mm)"] = each(lambda r: r.harm["h_peak"][1])
@@ -257,6 +258,11 @@ def results_part():
                 faults.append(f"row {row}")
                 continue
             lab = re.sub(r"\s*[*†‡]+$", "", row[0])                  # (a mark: see W)
+            if lab == "mode shapes: difference at the worst point (%)" and name in ("frequency", "buckling", "acoustic"):
+                # not a number of a solver: how far its shapes are from the other one's (the kit: at most 1e-6 = 1e-4 %)
+                if not (0 < float(row[1]) <= 1e-4 and row[1] == row[2] and row[0].endswith("*")):
+                    faults.append(f"row {row}")
+                continue
             key = lab if lab in want else next((k for k in want if k.startswith("factor of safety on yield") and
                                                 lab.startswith(k)), None)
             if key is None:
@@ -269,7 +275,21 @@ def results_part():
                     faults.append(f"{lab}: {kit.SOLVERS[i]} printed {row[1 + i]}, is {v[i]:.8g}")
             top = max(abs(x) for x in v)
             if row[3] and top and not lab.startswith("minimum life") and not lab.startswith("smallest factor"):
+                if name in ("thermal", "transient") and "temperature" in lab:
+                    # a temperature is judged on the span between the coldest and the hottest one, given or computed (the
+                    # page says so): 0.1 degree of 100 is not small when the whole part lies within 1 degree
+                    all_t = [{"temperature": l.value, "convection": l.value2}[l.kind] for l in ws._st_run.loads
+                             if l.kind in ("temperature", "convection")] + ([ws._st_run.t_init] if name == "transient" else [])
+                    for r in ws.results:
+                        for t_ in [r.temp] + list(r.frames if r.frames is not None else []):
+                            if t_ is not None:
+                                all_t += [float(np.min(t_)), float(np.max(t_))]
+                    span = max(all_t) - min(all_t)
+                    top = min(top, span)
                 d = 100 * (max(v) - min(v)) / top
+                if name == "transient" and lab.startswith("max temperature at t ="):
+                    # (this row stands for the whole history: the largest difference at any corner and any moment)
+                    d = 100 * float(np.max(np.abs(np.asarray(ws.results[0].frames) - np.asarray(ws.results[1].frames)))) / span
                 if abs(float(row[3].strip(" %")) - d) > off(d, 2):
                     faults.append(f"{lab}: difference printed {row[3]}, is {d:.4g} %")
         faults += [f"no row for {k} ({', '.join(f'{x:.6g}' for x in v)})" for k, v in want.items() if k not in seen]
@@ -666,7 +686,7 @@ def who_part():
            "fatigue": ["max von Mises", "minimum life", "factor of safety", "smallest factor"], "dynamic": ["max von Mises", "factor of safety"],
            "thermal_stress": ["max von Mises", "factor of safety"], "harmonic": ["max von Mises", "RMS", "PSD"],
            "shock": ["max displacement", "max von Mises", "base reaction", "effective mass"],
-           "electric": ["resistance"]}
+           "electric": ["resistance"], "frequency": ["mode shapes: "], "buckling": ["mode shapes: "]}
     faults = []
     for name in ("static", "contact", "fatigue", "dynamic", "thermal_stress", "harmonic", "shock", "electric", "frequency", "buckling",
                  "nonlinear", "creep", "thermal"):

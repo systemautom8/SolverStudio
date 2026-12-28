@@ -86,6 +86,36 @@ def _where(native_comp=None, wsl_key=None, builtin=False):
     return MISSING
 
 
+# The structural study types in the words of the table (every type of model.STUDY_TYPES: tests/check_verdict.py).
+WORD = {"static": "static", "frequency": "frequency", "buckling": "buckling", "nonlinear": "nonlinear", "contact": "contact",
+        "dynamic": "dynamics", "fatigue": "fatigue", "creep": "creep", "harmonic": "harmonic", "shock": "response spectrum",
+        "thermal": "thermal", "thermal_stress": "thermal stress", "electric": "electric", "piezo": "piezo",
+        "acoustic": "sound modes", "acoustic_harm": "driven sound", "vibroacoustic": "vibro-acoustics", "em_cavity": "RF cavity",
+        "fullwave": "full-wave", "mag3d": "3-D magnetostatics", "composite_damage": "composite damage",
+        "manufacturing": "manufacturing", "shell": "shells"}
+# the study types with solvers of their own (their modules' available())
+_OWN = {"vibroacoustic": ("scikit-fem", "FEniCSx"), "composite_damage": ("scikit-fem", "FEniCSx"),
+        "fullwave": ("FEniCSx", "Elmer"), "mag3d": ("FEniCSx", "Elmer"), "shell": ("CalculiX", "Kratos", "Elmer"),
+        "manufacturing": ("scikit-fem", "FEniCSx", "CalculiX")}
+
+
+def users(kind) -> list:
+    """The solvers that can take part in a structural study type, installed or not (as solvers.available says it)."""
+    from ..modules.structural.solvers import ADAPTERS
+    if kind in _OWN:
+        return list(_OWN[kind])
+    if kind == "thermal_stress":
+        return [n for n in users("thermal") if n in users("static") and n != "Elmer"]
+    kind = {"fatigue": "static", "electric": "thermal"}.get(kind, kind)
+    return [n for n, (_mod_, types, _ok) in ADAPTERS.items() if kind in types]
+
+
+def used_for(name) -> str:
+    """A solver's line of the table, worked out from the list the program itself goes by. (Until 2026-12-27 it was typed by
+    hand: Elmer's full-wave and magnetic studies and FEniCSx's static and thermal ones were missing.)"""
+    return "Structural: " + ", ".join(w for k, w in WORD.items() if name in users(k))
+
+
 def rows():
     """[(solver, used for, where)] - one row per solver."""
     out = []
@@ -94,23 +124,21 @@ def rows():
         out.append((name, used, where))
 
     from ..modules.structural import solvers as ss
-    add("Kratos Multiphysics", "Structural: static, frequency, nonlinear, contact", _where(builtin=ss.ADAPTERS["Kratos"][2]())
+    add("Kratos Multiphysics", used_for("Kratos"), _where(builtin=ss.ADAPTERS["Kratos"][2]())
         if ss.ADAPTERS["Kratos"][2]() else MISSING)
-    add("scikit-fem", "Structural, thermal, acoustics, RF cavity, piezo, harmonic, response spectrum; magnetics", BUILTIN if _mod("skfem")
+    add("scikit-fem", used_for("scikit-fem") + "; magnetics", BUILTIN if _mod("skfem")
         else MISSING)
     try:
         from ..modules.structural.run_elmer import available as elmer_ok
-        add("Elmer", "Structural: static, frequency, thermal, electric", BUILTIN if elmer_ok() else MISSING)
+        add("Elmer", used_for("Elmer"), BUILTIN if elmer_ok() else MISSING)
     except Exception:  # noqa: BLE001
-        add("Elmer", "Structural: static, frequency, thermal, electric", MISSING)
-    add("CalculiX", "Structural: static, frequency, thermal, nonlinear, contact, dynamics, creep, harmonic, response spectrum, hexahedra, "
-                    "laminates", _where("calculix", "calculix"))
+        add("Elmer", used_for("Elmer"), MISSING)
+    add("CalculiX", used_for("CalculiX") + ", hexahedra, laminates", _where("calculix", "calculix"))
     from . import native
     fx = _where("fenicsx", "fenicsx")
     if fx.startswith(PACK) and not native.has("gcc"):
         fx = MISSING + " (the pack has no form compiler)"
-    add("FEniCSx (DOLFINx)", "Structural: frequency, buckling, nonlinear, piezo, acoustics, RF cavity, dynamics, "
-                             "harmonic, response spectrum, melting; magnetics", fx)
+    add("FEniCSx (DOLFINx)", used_for("FEniCSx") + ", melting; magnetics", fx)
     try:
         from impactstudio import solver as isol
         add("OpenRadioss (OpenCourant)", "Drop / impact", BUILTIN if isol.find_install() else MISSING)

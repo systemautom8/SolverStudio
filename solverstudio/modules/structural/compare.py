@@ -270,6 +270,8 @@ def outputs(study, r) -> dict:
         out[vm] = c["vm_max"]
         if "fos" in c:
             out[fos] = c["fos"]
+    if study.type == "creep" and getattr(r, "vm0", None) is not None:
+        out["max von Mises stress at the start (MPa)"] = float(np.max(r.vm0))
     if study.type == "thermal_stress" and r.volt is not None and not any(l.kind == "current" for l in study.loads):
         out[VOLT] = float(np.max(r.volt) - np.min(r.volt))
     F, R = c.get("load"), getattr(r, "reaction", None)
@@ -287,7 +289,8 @@ def _worse(old, new):
     """The one that weighs more: a disagreement before what the mesh leaves open, then the larger."""
     if old is None or new is None:
         return old or new
-    a, b = (not old.get("soft"), old["gap"]), (not new.get("soft"), new["gap"])
+    # (a small difference elsewhere is no disagreement: until 2026-12-27 one of 0.15 % in the next body hid a sharp corner)
+    a, b = ((1 if g.get("soft") else 2 if g["gap"] > STRESS else 0, g["gap"]) for g in (old, new))
     return new if b > a or not math.isfinite(new["gap"]) else old
 
 

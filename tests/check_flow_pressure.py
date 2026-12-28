@@ -167,7 +167,8 @@ def main():
                 ("V6", "Flow study not confirmed", False, dict(cross="unconverged", message=COARSE))):
             st = bar.study({"kind": "flow", "dir": ff.write(fold(tag), duct, liquid, **kw), "rho": 998.0})
             r = solvers.run("scikit-fem", st, bar.mesh, fold("run_" + tag))
-            r2 = copy.deepcopy(r)                             # a second structural solver that agrees to the last digit
+            r2 = copy.deepcopy(r)       # a second structural solver that agrees to six digits (to the last one: a copy)
+            r2.disp, r2.reaction = r2.disp * (1 + 1e-6), np.asarray(r2.reaction) * (1 + 1e-6)
             r2.solver = "second solver"
             v = solvers.verdict(st, [r, r2])[0]
             why = str((getattr(r, "flow", None) or {}).get("why"))

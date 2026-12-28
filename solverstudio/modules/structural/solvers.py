@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import math
 import re
 import shutil
 
@@ -243,6 +244,13 @@ def run(name, study, mesh, workdir, log=None):
             fatigue.fill_stress(study, mesh, [r])
         from . import composite_failure       # the first failure of a composite (until 2026-12-25 only the window worked it
         composite_failure.add_index(study, mesh, [r])      # out: mesh check and design study knew the displacement alone)
+        if getattr(r, "load_scale", None) is None:       # (a thermal stress study had none, and a load lost in it was not
+            try:                                         # noticed: 2026-12-27)
+                r.load_scale = load_scale(study, mesh)
+            except Exception:  # noqa: BLE001 - as in _run
+                r.load_scale = None
+        from . import compare                 # its stress, its largest values, the load it should carry: for the verdict
+        compare.prepare(study, mesh, r)
         if flow:
             r.flow = flow                     # which flow the load came from, and whether it can be relied on
         return r
@@ -487,31 +495,68 @@ from ...core.agree import clean, spread as _spread  # noqa: E402
 from .fatigue import lives_agree  # noqa: E402
 
 
-def verdict(study, results):
-    """Compare the key outputs of all solvers. Returns (status, table rows, worst spread).
+def look(study, results):
+    """The comparison of the whole fields, the slow part of a verdict on a large model."""
+    from . import compare
+    return compare.look(study, results, TOL.get(study.type, 0.02))
 
-    status: 'verified' (>= 2 solvers agree within the study tolerance), 'disagree', 'partial', 'single',
-    'unconverged' (a two-way coupled solve did not converge - multiphysics.py, fsi.py), or 'flow': they agree, but the
-    pressure they were all given comes from a Flow study that is not verified (StructResult.flow says what is wrong)."""
+
+class Verdict(tuple):
+    """(status, solver names, table rows, worst spread) as before, with what the comparison of whole fields found in .look
+    (compare.Look), which verdict_text.py puts into words."""
+    look = None
+
+
+def _with_look(v, o, limit_of):
+    """A verdict with its look: every row's spread and limit, the rows over their limit."""
+    v = Verdict(v)
+    for k, _vals, sp in v[2]:
+        if sp is not None:
+            o.spreads[k], o.limits[k] = sp, limit_of(k)
+    o.bad = [k for k, sp in o.spreads.items() if not sp <= o.limits[k] and k not in o.soft]
+    v.look = o
+    return v
+
+
+def verdict(study, results, seen=None):
+    """Compare what the solvers gave: whole fields where they share a mesh (compare.py), else the key outputs. Returns a
+    Verdict (status, solver names, table rows, worst spread).
+
+    status: 'verified' (>= 2 solvers agree within every limit), 'disagree', 'partial', 'single', 'unconverged' (a two-way
+    coupled solve did not converge - multiphysics.py, fsi.py), or 'flow': they agree, but the pressure they were all given
+    comes from a Flow study that is not verified (StructResult.flow says what is wrong).
+    seen: look(study, results) worked out before (the window does it in the run's thread; used up here)."""
+    from . import compare
+    o = seen or look(study, results)
+    counted = [r for r in results if r.solver not in o.copies]
     if study.type == "fullwave":            # each output its own tolerance (|S| absolute, gain in dB)
         from ..fullwave import fullwave
-        return fullwave.verdict(study, results)
+        return _with_look(fullwave.verdict(study, counted), o, lambda k: fullwave.tol_of(k)[0])
     if study.type == "mag3d":               # energy 2 %, |B| 3 %, forces 5 % (of the body's force scale)
         from ..mag3d import mag3d as _m3
-        return _m3.verdict(study, results)
-    outs = {r.solver: key_outputs(study, r) for r in results}
+        return _with_look(_m3.verdict(study, counted), o, _m3.tol_of)
+    outs = {r.solver: {**key_outputs(study, r), **compare.outputs(study, r)} for r in results}
     if study.type == "manufacturing":       # outputs that need both results (a casting's last point to freeze)
         from ..manufacturing import process as _mp
         for s_, more in _mp.cross_outputs(study, results).items():
             outs[s_].update(more)
+
     def natural(k):     # "mode 10" after "mode 9", "600 Hz" before "1100 Hz"
         return [float(t) if re.fullmatch(r"[0-9.]+", t) else t for t in re.findall(r"[0-9.]+|[^0-9.]+", k)]
-    keys = sorted(set().union(*[o.keys() for o in outs.values()]), key=natural) if outs else []
-    rows, worst = [], 0.0
+
+    def limit_of(k):
+        return compare.ROW_TOL.get(k) or key_tol(study.type, k)
+    keys = sorted(set().union(*[q.keys() for q in outs.values()]), key=natural) if outs else []
+    rows, soft_at = [], (o.gaps.get(compare.VM) or o.gaps.get(compare.VM_DYN) or {})
     for k in keys:
-        vals = clean([outs[s].get(k) for s in outs])
-        v = [x for x in vals if x is not None]
-        if len(v) >= 2:
+        vals = [outs[s].get(k) for s in outs]
+        if compare.must_exist(k) and all(x is None or not math.isfinite(x) for x in vals):
+            o.lost.append(k)                # (every solver failed alike: until 2026-12-27 the row was left out)
+        vals = clean(vals)
+        v = [x for x, s in zip(vals, outs) if x is not None and s not in o.copies]
+        if k == compare.CARRIED:            # judged against the load itself, one solver is enough
+            spread = o.gaps[k]["gap"] if k in o.gaps else None
+        elif len(v) >= 2:
             ref = max(abs(x) for x in v) or 1.0
             if k.startswith("|K_II| at crack tip"):
                 # K_II next to zero (a crack nearly in mode I): judged on the scale of that tip's K_I
@@ -532,34 +577,42 @@ def verdict(study, results):
                     # zero are judged on the scale of what they are part of (springback.verdict_scale)
                     from ..manufacturing import springback as _sb
                     ref = max(ref, _sb.verdict_scale(study, k, list(outs.values())))
-            spread = _spread(v, ref)
-            worst = max(worst, spread)
+            spread = _spread(v, compare.ref_of(study, k, ref, o.span))
+            g = o.gaps.get(k)
+            if g:                           # the whole field: a movement to the wrong side has the same largest value
+                spread = max(spread, g["gap"])
+            if k in (compare.VM, compare.VM_DYN, compare.FOS, compare.FOS_DYN) and spread > limit_of(k) and \
+                    soft_at.get("soft") and spread <= soft_at.get("apart", 0.0):
+                o.soft.append(k)            # the elements that meet there differ even more: the mesh, not a solver
         else:
             spread = None
         rows.append((k, vals, spread))
-    tol = TOL.get(study.type, 0.02)
-    if study.type == "fatigue":
-        # life is ~ stress^(1/b) (|1/b| ~ 12): judge agreement on the stresses, name the lives (fatigue.banner)
-        worst = max([sp for k, v, sp in rows if sp is not None and "life" not in k] + [0.0])
-    # (Until 2026-12-25 the first-failure ratio of a composite was left out here: the banner was green whatever the solvers
-    # said about it. They share the mesh, so their peaks must agree like every other output.)
-    within = worst <= tol
-    if study.type in KEY_TOL:                # every output against its own tolerance (key_tol)
-        within = all(sp <= key_tol(study.type, k) for k, v, sp in rows if sp is not None)
-    compared = [sp for _k, _v, sp in rows if sp is not None]
-    lone = [k for k, v, sp in rows if sp is None and any(x is not None for x in v)]
+    g = o.gaps.get(compare.SHAPES)
+    if g:                                   # a row of its own: how far each solver's shapes are from the closest other's
+        near = o.near.get(compare.SHAPES, {})
+        rows.append((compare.SHAPES, [100.0 * near[s] if s in near else None for s in outs], g["gap"]))
+    v = _with_look((None, list(outs), rows, 0.0), o, limit_of)
+    life = [k for k in o.spreads if study.type == "fatigue" and "life" in k]
+    # life is ~ stress^(1/b) (|1/b| ~ 12): judge agreement on the stresses, name the lives (fatigue.banner)
+    o.bad = [k for k in o.bad if k not in life]
+    # (rows with a limit of their own are not part of 'worst': the banner sets it beside the study's tolerance)
+    worst = max([sp for k, sp in o.spreads.items() if k not in life and k not in compare.ROW_TOL] + [0.0])
+    compared = [k for k in o.spreads if k != compare.CARRIED]
+    lone = [k for k, x, sp in rows if sp is None and any(y is not None for y in x)]
     if any(r.coupling is not None and not r.coupling.get("converged", False) for r in results):
         # a two-way coupled solve that did not converge: its fields are the last iterate, not a solution (C4)
         status = "unconverged"
-    elif len(results) < 2 or not compared:
+    elif o.lost or o.dead or compare.CARRIED in o.bad:
+        status = "disagree"                 # seen without a second solver: no number, no movement, a load that got lost
+    elif len(counted) < 2 or not compared:
         # nothing that two solvers both gave (found 2026-12-13: two solvers with no common output were "verified")
         status = "single"
-    elif not within:
+    elif o.bad:
         status = "disagree"
-    elif lone:
+    elif lone or o.soft:
         # some outputs came from one solver only (e.g. a mode one eigen solver did not find): not all cross-checked
         status = "partial"
-    elif study.type == "fatigue" and not lives_agree(next((v for k, v, _sp in rows if "life" in k), [])):
+    elif study.type == "fatigue" and not lives_agree(next((x for k, x, _sp in rows if "life" in k), [])):
         # the stresses agree, the lives do not: a flat S-N line, or one solver under the endurance limit and the next
         # above it (until 2026-12-25 VERIFIED stood over "unlimited" beside 1 million cycles)
         status = "partial"
@@ -571,4 +624,6 @@ def verdict(study, results):
     elif flow and flow["level"] != "ok" and status in ("verified", "partial"):
         # (until 2026-12-25 a flow run on one solver, or one that ended UNVERIFIED, gave a green banner here)
         status = "flow"
-    return status, list(outs), rows, worst
+    out = Verdict((status, list(outs), rows, worst))
+    out.look = o
+    return out

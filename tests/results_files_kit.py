@@ -190,6 +190,9 @@ def results(st, mesh, scale=0.0004):
                            rs_react=np.ones((2, 3)), rs_sa=np.array([9000.0, 7000.0]), rs_q=np.ones((nd, 2)),
                            rs_frac=np.array([0.725, 0.65, 0.15][:nd]) * f, rs_msolver=np.array([3.0]), rs_mm=np.zeros(0),
                            rs_zpa=np.array([4000.0]), rs_out=np.zeros(0))
+        if k and r.modes is not None:
+            # two solvers never return the same shape to the last digit (one that does is taken for a copy, and rightly)
+            r.modes = [np.asarray(m) * (1.0 + 1e-6 * z[:, None]) for m in r.modes]
         out.append(r)
     if t == "fatigue":
         from solverstudio.modules.structural import fatigue

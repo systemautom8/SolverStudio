@@ -321,7 +321,7 @@ def mechanical():
          level("potential", lambda m: m["electric"].temp), scaled(disp), label="heated by a current")
     own_vm = stress.study_stress(study("static"), M, U)[0]
     st = study("nonlinear", plastic=True)
-    peeq = np.maximum(own_vm / 210.0 - 1, 0) * 0.01
+    peeq = np.maximum(own_vm / 100.0 - 1, 0) * 0.01      # (over 210 it was zero everywhere: twice zero is right)
     case("nonlinear", st, lambda e: {"": res(disp=near(U, e), reaction=-F * (1 + e), vm=near(own_vm, e), peeq=near(peeq, e))},
          vector("movement", disp) + force(reac) + own("stress", lambda m: m[""].vm)
          + own("plastic strain", lambda m: m[""].peeq, "in percent", "plastic strain"), scaled(disp))
@@ -401,7 +401,7 @@ def over_time():
         for q in ("h_u", "h_field"):
             m[""].harm[q] *= 1 + k
         m[""].harm["h_peak"][1] *= 1 + k
-    case("harmonic", st, make_h, vector("field at the peak", fld)
+    case("harmonic", st, make_h, [(w, f, "phase" if w == "field at the peak: to the wrong side" else k) for w, f, k in vector("field at the peak", fld)]
          + [("sweep: second resonance half as high", second, None)]
          + number("peak", lambda m: m[""].harm["h_peak"][1], lambda m, v: m[""].harm["h_peak"].__setitem__(1, v))
          + number("frequency of the peak", lambda m: m[""].harm["h_peak"][0],
@@ -467,7 +467,9 @@ def by_modes():
     fa = np.array([5716.1, 5719.8, 11433.2, 17150.4, 18077.6, 21001.2])
     case("acoustic", study("acoustic", loads=[], fixtures=[]),
          lambda e: {"": res(freqs=[float(v * (1 + e / 10)) for v in fa], modes=[near(q, e) for q in P])},
-         [w for w in modes()], off("freqs"), fine)
+         # (the mirror image of a cosine is the cosine: another place is no mistake there)
+         [w for w in modes() if "mode 3 in another place" not in w[0]]
+         + [("mode 3: half as loud in the pin", lambda m: times(.5, PIN)(m[""].modes[2]), None)], off("freqs"), fine)
     case("em_cavity", study("em_cavity", loads=[], fixtures=[]),
          lambda e: {"": res(freqs=[float(v * 1e6 * (1 + e / 10)) for v in f6], modes=[near(q, e) for q in S6] if e <= 0 else None)},
          [w for w in modes() if "values" in w[0]]
@@ -477,7 +479,8 @@ def by_modes():
         if make_ is None:
             own_vm = stress.study_stress(study("static"), M, U)[0]
             case("shell", st, lambda e: {"": res(disp=near(U, e), vm=near(own_vm, e)), "whole": True},
-                 vector("movement", disp) + own("stress", lambda m: m[""].vm), scaled(disp), label=what)
+                 vector("movement", disp) + [(w, f, "gives no stress" if "one point" in w else k) for w, f, k in own("stress", lambda m: m[""].vm)],
+                 scaled(disp), label=what)
         else:
             mk = make(make_, S6)
             case("shell", st, lambda e, mk=mk: dict(mk(e), whole=True), modes("freqs" if make_ is f6 else "factors"),
@@ -607,7 +610,7 @@ def own_verdicts():
         return {"whole": True, "": res(mag=dict(
             energy=0.0123456 * k, mean_B={1: 0.81 * k, 2: 0.33 * k}, names={1: "bracket", 2: "pin"},
             probe_pts=np.array([[0, 0, 20.0], [5, 5, 20.0]]), probe_B=np.array([[0.01, 0.02, 0.3], [0.05, -0.01, 0.21]]) * k,
-            forces={1: ([0.1 * k, -0.2 * k, 12.3 * k], 0.0, 15.0, 0.0)}, B_el=np.ones((144, 10, 3), np.float32)))}
+            forces={1: ([0.1 * k, -2.0 * k, 12.3 * k], 0.0, 15.0, 0.0)}, B_el=np.ones((144, 10, 3), np.float32)))}
 
     def mean(v):
         def f(m):
@@ -661,7 +664,7 @@ def run_case(name, c):
         # (a value that one solver lacks altogether, a mode it did not find: partly cross-checked is right as well)
         ok = v[0] == "disagree" or "missing" in way and v[0] == "partial" or said(st, v, rs, word)
         check(f"falsified {name} | {way}", ok, v[0])
-    first = c.make(EPS[1])
+    first = c.make(1.23456789123e-4)                 # (all digits, as a program gives them; 1e-4 made round numbers)
     rs, v = judge(st, [first, copy.deepcopy(first)])
     check(f"falsified {name} | another solver's numbers", v[0] == "single", v[0])
 
@@ -704,22 +707,23 @@ def corner():
     """A made-up sharp corner: the movement goes like the root of the distance to an edge, so its stress has no limit. The
     solvers' fields differ by 8 % in that part alone; then the same 8 % in a smooth stress."""
     c = CASES["static"]
-    edge = np.hypot(x - 15, z - W)
+    edge = np.hypot(x - 10, z - W)
     steep = -0.012 * np.sqrt(edge / W)
+    here = np.exp(-(edge / 4) ** 2)                  # the difference stays at the corner: 0.2 % of it is left in the pin
 
-    def pair(field, k):
+    def pair(field, k, near_=1.0):
         ms = []
         for e, q in ((0.0, 1.0), (1e-4, 1 + k)):
             m = c.make(e)
             m[""].disp[:] = 0.02 * m[""].disp
-            m[""].disp[:, 0] += q * field
+            m[""].disp[:, 0] += (1 + (q - 1) * near_) * field
             m[""].disp[:, 2] += 1.0 * s                # a turn as a whole: large movement, no stress
             m[""].disp[:, 0] -= 1.0 * (z / L)
             ms.append(m)
         return judge(c.study, ms)
-    rs, v = pair(steep, 0.08)
+    rs, v = pair(steep, 0.08, here)
     text = " ".join(t for _w, t in vt.notes(c.study, v, rs)) if vt else ""
-    check("corner sharp", v[0] == "partial" and "X 15" in text and "largest stress" in text, f"{v[0]}: {text[:200]}")
+    check("corner sharp", v[0] == "partial" and "X 10" in text and "largest stress" in text, f"{v[0]}: {text[:200]}")
     rs, v = pair(0.006 * (s - 0.5) ** 2 * 4 * (x > -1), 0.08)
     check("corner smooth", v[0] == "disagree", v[0])
     rs, v = pair(steep, 0.0)
@@ -751,8 +755,8 @@ def words():
         rs, v = judge(c.study, ms)
         text = vt.shared(c.study)
         check(f"words shared {name}", "mesh" in text and "load" in text or "own mesh" in text, text)
-        check(f"words compared {name}", bool(vt.done(c.study)) and bool(vt.left(c.study, v, rs)), vt.done(c.study))
-        rs, v = judge(c.study, ms[:1])
+        check(f"words compared {name}", bool(vt.done(c.study)) and (c.study.type not in vt.LEFT or bool(vt.left(c.study, v, rs))), vt.done(c.study))
+        rs, v = judge(c.study, [c.make(EPS[0])])
         check(f"words one {name}", v[0] == "single" and vt.banner(c.study, v, rs).startswith("NOT CROSS-CHECKED"),
               f"{v[0]}: {vt.banner(c.study, v, rs)}")
 

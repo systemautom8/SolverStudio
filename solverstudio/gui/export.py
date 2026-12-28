@@ -70,11 +70,6 @@ def _fmt(v):
     return f"{v:.5g}"
 
 
-def _unconv(ws):
-    from ..modules.structural import multiphysics
-    return multiphysics.not_converged(ws.results or [])
-
-
 def _mesh_text(st, mesh):
     """The report's mesh line. A shell / frame study is solved on shell / beam elements; its display mesh (the sheet
     thickened, the members' bodies) is only a picture (review 2026-12-24: it was reported as 4-node tetrahedra)."""
@@ -119,36 +114,19 @@ def report_html(panel, image_paths):
     status, names, rows, worst = ws.verdict if ws.verdict else ("single", [r.solver for r in ws.results], [], 0.0)
     from ..modules.structural import solvers
     from . import evidence
-    tol = solvers.tol_text((getattr(ws, "_st_run", None) or st).type)     # as solved (static + contact -> contact)
-    col = {"verified": "#1e7d32", "disagree": "#c62828", "single": "#b26a00",
-           "unconverged": "#c62828"}.get(status, "#b26a00")
-    head = {"verified": f"VERIFIED - {len(names)} independent solvers agree (largest difference {worst * 100:.2g} %, "
-                        f"tolerance {tol})",
-            "disagree": f"UNVERIFIED - the solvers differ by {worst * 100:.3g} % (tolerance {tol}). "
-                        "Do not use these numbers until the cause is found.",
-            "single": "NOT CROSS-CHECKED - only one solver ran this study, or the solvers had no result in common",
-            "partial": f"PARTLY CROSS-CHECKED - the solvers agree where both gave a value (largest difference "
-                       f"{worst * 100:.2g} %, tolerance {tol}); some results came from one solver only",
-            "unconverged": ("NOT CONVERGED - the damage solution was not found at every load increment ("
-                            if st.type == "composite_damage" else
-                            "NOT CONVERGED - the two-way coupled iteration found no solution (") + "; ".join(
-                f"{s}: {msg}" for s, msg in _unconv(ws)) + "). The fields are the last iterate, not a solution."
-            }.get(status, status)
+    from ..modules.structural import compare, precheck, verdict_text
+    ran = getattr(ws, "_st_run", None) or st                 # as solved (static + contact -> contact)
+    head, col = verdict_text.headline(ran, ws.verdict, ws.results) if ws.verdict else ("Not compared.", "#b26a00")
+    beyond = list(getattr(ws, "remarks", None) or [])        # (until 2026-12-27 the page did not have them at all)
+    if any(lv == "stop" for lv, _t in beyond) and status not in ("disagree", "unconverged"):
+        head, col = "DO NOT USE: this result cannot be true. The reason stands below.", "#c62828"
     flow = next((r.flow for r in ws.results if getattr(r, "flow", None)), None)        # pressure from a Flow study
     if st.type == "fatigue":
         from ..modules.structural import fatigue as ft
-        head = ft.banner(st, status, rows, worst, tol, len(names)) or head
-    if st.type == "creep":
-        from ..modules.structural import creep
-        say = creep.banner(getattr(ws, "_st_run", None) or st, status, ws.results, worst, tol)
-        head, col = (say, "#c62828") if say else (head, col)
     if flow:
         from ..modules.structural import pfield
-        if status == "flow" or flow["level"] == "unconverged":
-            head, col = pfield.banner(flow, worst, tol), "#b26a00" if flow["level"] == "open" else "#c62828"
     e = html.escape
     m = st.material
-    ran = getattr(ws, "_st_run", None) or st
     # a shell's display mesh has faces of its own: those of the part are the ones the user picked
     part = (getattr(ws, "tess", None) if st.type == "shell" else None) or mesh
     size = ws.auto_mesh_size() if not st.mesh_size and hasattr(ws, "auto_mesh_size") else None
@@ -195,12 +173,16 @@ def report_html(panel, image_paths):
     for k, vals, sp in [(r[0], r[1], r[2]) for r in rows]:
         words = [(ft.cell(st, k, v) if st.type == "fatigue" else None) or _fmt(v) for v in vals]
         rows_html += _row(k, words, sp, not own(k))
-    if st.type == "nonlinear" and any(r.vm is not None for r in ws.results):
+    # (the verdict has rows of its own for the largest stress and the factor of safety; results solved before that have none)
+    judged = any(r[0] in (compare.VM, compare.VM_DYN) for r in rows)
+    if judged:
+        pass
+    elif st.type == "nonlinear" and any(r.vm is not None for r in ws.results):
         # (until 2026-12-25 the report of a nonlinear study named no stress at all; the solvers return it themselves)
         vms = [None if r.vm is None else float(np.max(r.vm)) for r in ws.results]
         rows_html += _row("max von Mises stress (MPa)", [_fmt(v) for v in vms], _apart(vms), not own("max von Mises stress (MPa)"))
     # peak stress and factor of safety per solver (stress recovered from each solver's own displacement field)
-    if st.type == "dynamic" and all(r.frames is not None for r in ws.results):
+    if not judged and st.type == "dynamic" and all(r.frames is not None for r in ws.results):
         # peak stress over time: the frame with the largest displacement of each solver's own history
         from ..modules.structural import stress
         vms, dfos = [], []
@@ -214,7 +196,8 @@ def report_html(panel, image_paths):
         rows_html += _row("max von Mises stress at the largest deflection (MPa)", [_fmt(v) for v in vms], _apart(vms), True)
         if any(f is not None for f in dfos):
             rows_html += _row("factor of safety on yield at that instant", [_fmt(f) for f in dfos], None, True)
-    if st.type in ("static", "thermal_stress", "contact", "fatigue") and all(r.disp is not None for r in ws.results):
+    if not judged and st.type in ("static", "thermal_stress", "contact", "fatigue") and \
+            all(r.disp is not None for r in ws.results):
         from ..modules.structural import stress
         vms, foss = [], []
         o_ = st.ortho if st.type in ("static", "fatigue") else {}          # (the solved material: see solvers)
@@ -254,6 +237,13 @@ def report_html(panel, image_paths):
             rows_html += _row(f"factor of safety on yield ({setup_text.num(sy)} MPa)",
                               [_fmt(sy / v) if v > 0 else "-" for v in vms], None, True)
     conv_html = ""
+    for level, title in (("stop", precheck.STOP), ("warn", precheck.WARN), ("note", precheck.NOTE)):
+        if any(lv == level for lv, _t in beyond):
+            conv_html += f"<h3>{title}</h3><ul>" + "".join(f"<li>{e(t)}</li>" for lv, t in beyond if lv == level) + "</ul>"
+    if ws.verdict:
+        behind = [f"<b>{e(t)}</b>" if warn else e(t) for warn, t in verdict_text.notes(ran, ws.verdict, ws.results)]
+        behind += [e(verdict_text.behind(ran, ws.verdict, ws.results))]
+        conv_html += "<h3>What stands behind the verdict</h3>" + "".join(f"<p>{t}</p>" for t in behind if t)
     cres = getattr(ws, "convergence", None)
     if cres:
         from ..modules.structural import convergence as cv
@@ -377,8 +367,8 @@ def report_html(panel, image_paths):
 <h3>How to read this</h3>
 <p>Each column of the results is one solver's own run of this study. {same} the same loads and supports, so a mistake in
 the set-up, or a mesh that is too coarse, shows in none of the differences: check the set-up above, and repeat the study
-with a finer mesh. "Difference" is the largest spread between the solvers. A result is VERIFIED only when all compared
-numbers agree within the tolerance for this study type. The plots show the solver named in their caption.</p>
+with a finer mesh. The plots show the solver named in their caption.</p>
+<p>{e(verdict_text.how(ran))}</p>
 {('<h3>Solver notes</h3><ul>' + ''.join(f'<li>{e(n)}</li>' for n in notes) + '</ul>') if notes else ''}
 </body></html>"""
 

@@ -110,9 +110,9 @@ LEFT = {
     "static": _ELSEWHERE, "contact": _ELSEWHERE, "thermal_stress": _ELSEWHERE,
     "nonlinear": "where the plastic strain sits, and the stress away from the largest spots",
     "fatigue": "the life away from the weakest spot",
-    "creep": "the movement on the way to the end, where the creep strain sits, and the stress at the start",
+    "creep": "the movement on the way to the end, where the creep strain sits, and where the stress at the start sits",
     "shock": "the stress away from the largest spots and the values of single modes",
-    "harmonic": _ELSEWHERE,
+    "harmonic": "the phase of the movement (when in a cycle it is largest), and " + _ELSEWHERE,
     "dynamic": "the pictures at other moments",
     "em_cavity": "the field pictures",
     "vibroacoustic": "the pictures of the movement and of the sound away from the probe",
@@ -120,7 +120,7 @@ LEFT = {
     "composite_damage": "which ply fails where (the pictures of the damage)",
     "manufacturing": "what happens between the probes (the pictures of temperature, stress and distortion)",
     "mag3d": "the field away from the probes (the pictures)",
-    "shell": _ELSEWHERE,
+    "shell": _ELSEWHERE + ", and points where a solver gives no stress",
 }
 
 
@@ -454,7 +454,7 @@ def limit(v, row):
 
 def how(study) -> str:
     """The report's "How to read this": what VERIFIED means here and why the limits are what they are."""
-    return ("Every number was computed by each listed solver separately; \"Difference\" is the largest difference between them, at any "
+    return ("Every listed solver ran the study by itself; \"Difference\" is the largest difference between them, at any "
             "point of the part where the whole field is compared. VERIFIED means that everything compared agrees within its limit. "
             "It does not mean that the model is right: " + shared(study) + " Why these limits: " + why(study))
 

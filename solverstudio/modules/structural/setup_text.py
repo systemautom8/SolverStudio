@@ -708,7 +708,8 @@ def study_rows(st, mesh) -> list:
 # modes, stress intensity, resistances - is worked out by SolverStudio from what the solver returned, and so is marked
 # in the report; a new kind of row is marked until it is listed here, never passed off as a solver's own.
 _ITS_OWN = ("max displacement (mm)", "max displacement at the end", "reaction force", "max creep strain",
-            "max plastic strain", "max von Mises stress at the end", "max von Mises stress on the faces", "mode ",
+            "max plastic strain", "max von Mises stress at the end", "max von Mises stress at the start",
+            "max von Mises stress on the faces", "mode ",
             "coupled mode ", "buckling factor ", "max temperature", "min temperature", "mean nodal temperature",
             "temperature at", "heat flow", "peak temperature", "liquid fraction", "potential range",
             "charge on electrode", "max potential", "min potential", "current (A)", "charge (C)", "magnetic flux",
@@ -723,4 +724,4 @@ def solvers_own(study_type, label, coupled=False) -> bool:
     the stress out themselves, with their temperature-dependent stiffness)."""
     if label.startswith("max von Mises stress (MPa)"):
         return study_type == "nonlinear" or bool(coupled)
-    return label.startswith(_ITS_OWN)
+    return label.startswith(_ITS_OWN) and not label.startswith("mode shapes: ")     # (that row compares two solvers)

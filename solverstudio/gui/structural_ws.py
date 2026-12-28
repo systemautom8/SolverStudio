@@ -22,7 +22,7 @@ from impactstudio.gui.icons import icon
 from impactstudio.gui.panels import Panel, DirectionPicker, dspin, MaterialDialog, MeshControls
 from impactstudio.gui.viewer import Viewer
 from ..core import mesher, materials
-from ..modules.structural import model as sm, solvers, stress, multiphysics
+from ..modules.structural import model as sm, solvers, stress, multiphysics, verdict_text
 from ..modules.structural.model import has_body_materials
 from . import crash
 from .cad_unit import UnitBox, ask as ask_unit, chosen_file, show_remarks
@@ -98,6 +98,22 @@ def creep_notes(ws, level):
     lab.setWordWrap(True)
     lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
     lab.setStyleSheet(style + "padding:6px;border-radius:4px;")
+    return lab
+
+
+def verdict_notes(ws):
+    """What stands behind the verdict, as a label under it: what is over its limit and where, which solver stands alone, what
+    was compared and what was not (structural/verdict_text)."""
+    import html as _html
+    st = getattr(ws, "_st_run", None) or ws.study
+    say = [f"<b>{_html.escape(t)}</b>" if warn else _html.escape(t) for warn, t in verdict_text.notes(st, ws.verdict, ws.results)]
+    rest = verdict_text.behind(st, ws.verdict, ws.results)
+    if not say and not rest:
+        return None
+    lab = QLabel("<br>".join(["&bull; " + t for t in say] + ([_html.escape(rest)] if rest else [])))
+    lab.setWordWrap(True)
+    lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
+    lab.setStyleSheet("color:#1d2733;background:#eef3f8;padding:6px;border-radius:4px;")
     return lab
 
 
@@ -3779,12 +3795,7 @@ class StructuralWorkspace(QMainWindow):
             from ..modules.structural import creep
             stop = bool(creep.banner(getattr(self, "_st_run", None) or self.study, self.verdict[0], self.results, 0.0, ""))
         r = QTreeWidgetItem(root, ["Results" + (" - do not use yet (read why)" if stop else
-                                                {"verified": " - VERIFIED", "disagree": " - UNVERIFIED (solvers disagree)",
-                                                 "single": " - single solver (not cross-checked)",
-                                                 "partial": " - partly cross-checked",
-                                                 "flow": " - flow pressure not verified",
-                                                 "unconverged": " - NOT CONVERGED (no solution)"}.get(
-                                                     self.verdict[0], "") + (
+                                                " - " + verdict_text.TREE.get(self.verdict[0], "") + (
                                                          {"stop": ", BUT IT CANNOT BE TRUE", "warn": ", with a warning"}.get(
                                                              next((lv for lv, _t in self.remarks if lv != "note"), ""), ""))
                                                 if self.verdict else
@@ -5011,6 +5022,7 @@ class StructuralWorkspace(QMainWindow):
                         first["nodes"] = len(m.nodes)
                         r.growth = fracture.grow(st, geo_run, tess_snap, wd_g, n, size, first=first,
                                                  log=log)
+            side["seen"] = solvers.look(st_s, res)
             side["remarks"] = self._look_at(st_s, m, res)          # (here: the stresses of a large model take a while)
             return (m, res, side)
         g.start(work)
@@ -5100,7 +5112,7 @@ class StructuralWorkspace(QMainWindow):
                     except Exception as e:  # noqa: BLE001 - shown in Results, the run itself is valid
                         r.fracture = None
                         self.log_note = f"Crack evaluation failed: {e}"
-        self.verdict = solvers.verdict(getattr(self, "_st_run", None) or self.study, self.results)
+        self.verdict = solvers.verdict(getattr(self, "_st_run", None) or self.study, self.results, side.pop("seen", None))
         self.remarks = side["remarks"] if "remarks" in side else \
             self._look_at(getattr(self, "_st_run", None) or self.study, self.mesh, self.results)
         self.remarks = self.remarks + [("warn", t_) for t_ in side.get("look") or []]
@@ -5345,44 +5357,25 @@ class StructResultsPanel(QWidget):
         # the tolerance of the study as it was solved (a Static study with contact connections runs as Contact)
         tol = solvers.tol_text((getattr(ws, "_st_run", None) or st).type)
         flow = next((r.flow for r in ws.results if getattr(r, "flow", None)), None)
-        txt = {"verified": f"VERIFIED by {len(names)} independent solvers (largest difference {worst * 100:.2g} %, "
-                           f"tolerance {tol})",
-               "disagree": f"UNVERIFIED: the solvers disagree by {worst * 100:.3g} % (tolerance {tol}). "
-                           f"Do not use these numbers until the cause is found.",
-               "single": ("NOT CROSS-CHECKED: only one solver gave a result." if len(names) < 2 else
-                          "NOT CROSS-CHECKED: the solvers gave no result in common to compare."),
-               "partial": f"PARTLY CROSS-CHECKED: the solvers agree where both gave a value (largest difference "
-                          f"{worst * 100:.2g} %, tolerance {tol}); some results came from one solver only (see the "
-                          "table).",
-               "unconverged": ("NOT CONVERGED: the damage solution was not found at every load increment - "
-                               if st.type == "composite_damage" else
-                               "NOT CONVERGED: the two-way coupled iteration found no solution - ") + "; ".join(
-                   f"{s.split(' ')[0]}: {msg}" for s, msg in multiphysics.not_converged(ws.results)) +
-                          ". The fields below are the last iterate, NOT a solution: do not use them.",
-               "flow": ""}[status]
-        col = {"verified": "#1e7d32", "disagree": "#c62828", "single": "#b26a00", "partial": "#b26a00",
-               "unconverged": "#c62828", "flow": "#b26a00"}[status]
-        if flow and (status == "flow" or flow["level"] == "unconverged"):
-            from ..modules.structural import pfield
-            txt, col = pfield.banner(flow, worst, tol), FLOW_COLOUR[flow["level"]]
+        # one wording for the window, the report and the tree (structural/verdict_text.py)
+        ran = getattr(ws, "_st_run", None) or st
+        txt, col = verdict_text.headline(ran, ws.verdict, ws.results)
         self.fat_lab = None
         if st.type == "fatigue":
             from ..modules.structural import fatigue as ft
-            txt = ft.banner(st, status, rows, worst, tol, len(names)) or txt
             self.fat_lab = fatigue_notes(ws)
         self.look_labs = [result_remarks(ws, k) for k in ("stop", "warn", "note")]
         if self.look_labs[0] and status not in ("disagree", "unconverged"):
             # solvers that agree on a number that cannot be true (2026-12-25: green, "VERIFIED")
             txt, col = ("DO NOT USE: " + (f"the {len(names)} solvers agree, but " if len(names) > 1 else "") +
                         "this result cannot be true. The reason stands below."), "#c62828"
-        if st.type == "creep":
-            from ..modules.structural import creep
-            say = creep.banner(getattr(ws, "_st_run", None) or st, status, ws.results, worst, tol)
-            txt, col = (say, "#c62828") if say else (txt, col)
         ban = QLabel(f"<b>{txt}</b>")
         ban.setWordWrap(True)
         ban.setStyleSheet(f"color:white;background:{col};padding:8px;border-radius:4px;")
         lay.addWidget(ban)
+        self.why_lab = verdict_notes(ws)
+        if self.why_lab:
+            lay.addWidget(self.why_lab)
         for lab in self.look_labs[:2]:
             if lab:
                 lay.addWidget(lab)
