@@ -9,6 +9,7 @@ answer, or opens the program's window and uses it. A test passes only if it ends
 | Where | What | When |
 |---|---|---|
 | **GitHub's machines** | the short tests: every test recorded at 5 minutes or less, except the few those machines cannot judge | at every push to `main`, at every pull request, and when you start it |
+| **GitHub's machines, long tests** | every longer or never timed test, and every test file that is not in `tests/run_all.py` yet: one machine for each, 5 1/2 hours at most | when a pull request gets the label `long tests` |
 | **The project's own PC** | the long tests, those that need WSL or a graphics card, those that judge speed, and new ones without a recorded time | overnight, by `tests/night.py` |
 | **Any PC** | whatever you name | when you start it |
 
@@ -30,6 +31,12 @@ contains `[skip ci]` starts none.
     python tests/run_all.py                    everything (days)
     python tests/run_all.py melting fatigue    the tests with one of these words in their name
     python tests/bench_corrosion.py            one test
+
+**The long tests on GitHub:** give the pull request the label `long tests`. For another run take the label off and put it
+on again. They use the parts that the short tests have stored, so the short tests must have run first on the same pull
+request. Which tests these are, and which few must stay on the PC and why:
+
+    python tests/ci/long.py --show
 
 ## Reading the result on GitHub
 

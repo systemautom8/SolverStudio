@@ -30,6 +30,7 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import long as L  # noqa: E402
 import merge as M  # noqa: E402
 import prepare as P  # noqa: E402
 import run_shard as J  # noqa: E402
@@ -282,7 +283,36 @@ def c5_requirements(tmp):
 
 
 def c6_workflow():
-    with open(os.path.join(P.ROOT, ".github", "workflows", "short-tests.yml"), encoding="utf-8") as fh:
+    lists = r"^( *){}: *(?:\|\n((?:\1 +\S+\n)+)|(\S+)\n)"
+    short, long_ = (workflow_rules(f) for f in ("short-tests.yml", "long-tests.yml"))
+    made, _tests, fetched = short.partition("\n  tests:\n")
+    made = {tuple((a or b).split()) for _indent, a, b in re.findall(lists.format("paths"), made, re.M)}
+    for name, text in (("short", fetched), ("long", long_)):
+        got = {tuple((a or b).split()) for _indent, a, b in re.findall(lists.format("path"), text, re.M)}
+        check(f"C6 every part is fetched as it was stored ({name})", len(made) == 4 and made <= got, f"{made} {got}")
+    names = [re.findall(r"^          ((?:BUNDLE|BASE|GEANT4|BATTMO):.*(?:\n {12,}.*)*)", t, re.M) for t in (short, long_)]
+    check("C6 both workflows give the stored parts the same names", len(names[0]) == 4 and names[0] == names[1], names)
+
+
+def c7_long():
+    m = L.matrix()["include"]
+    keys, home = [x["case"] for x in m], {S.row_key(r) for r in S.load()["home"]}
+    check("C7 every long test is on GitHub, or stays at home with a reason",
+          home <= {*keys, *L.HOME} and not set(keys) & set(L.HOME) and all(L.HOME.values()), home - {*keys, *L.HOME})
+    check("C7 no rule names a test that is gone", set(L.HOME) <= set(L.cases()), set(L.HOME) - set(L.cases()))
+    check("C7 one job each, 256 at most (GitHub's limit)", len(set(keys)) == len(keys) == len({x["id"] for x in m}) < 257)
+    check("C7 none of them runs with the short tests too", not set(keys) & {S.row_key(r) for r in S.load()["run"]})
+    files = {"tests/" + f for f in os.listdir(os.path.join(P.ROOT, "tests"))
+             if f.startswith(("bench_", "check_", "gui_", "verify_")) and f.endswith(".py")}
+    lost = sorted(f for f in files if f not in {k.split(" ")[0] for k in L.cases()})
+    check("C7 no test file is forgotten", not lost, lost)
+    names = [J.file_name(k) for k in L.cases()]
+    check("C7 every test has a log of its own", len(set(names)) == len(names))
+
+
+def workflow_rules(file):
+    """The rules of every workflow; its text without the comments."""
+    with open(os.path.join(P.ROOT, ".github", "workflows", file), encoding="utf-8") as fh:
         text = "\n".join(l.split(" #")[0].rstrip() for l in fh if not l.lstrip().startswith("#"))
     uses = re.findall(r"uses: *(\S+)", text)
     check("C6 every action is pinned to a commit", uses and all(re.search(r"@[0-9a-f]{40}$", u) for u in uses), uses)
@@ -291,15 +321,11 @@ def c6_workflow():
     # a command: what follows "run:", with the deeper lines below it
     runs = re.findall(r"^( *)(?:- )?run: *(.*\n(?:\1 +.*\n|\n)*)", text, re.M)
     check("C6 values reach commands through the environment only",
-          len(runs) >= 6 and not any("${{" in r for _indent, r in runs), runs)
+          len(runs) >= 5 and not any("${{" in r for _indent, r in runs), runs)
     files = [f for h in re.findall(r"hashFiles\(([^)]*)\)", text) for f in re.findall(r"'([^']*)'", h)]
     gone = [f for f in files if not glob.glob(os.path.join(P.ROOT, f), recursive=True)]
     check("C6 the files that name the stored parts exist", len(files) >= 8 and not gone, gone)
-    lists = r"^( *){}: *(?:\|\n((?:\1 +\S+\n)+)|(\S+)\n)"
-    made, _tests, fetched = text.partition("\n  tests:\n")
-    made = {tuple((a or b).split()) for _indent, a, b in re.findall(lists.format("paths"), made, re.M)}
-    fetched = {tuple((a or b).split()) for _indent, a, b in re.findall(lists.format("path"), fetched, re.M)}
-    check("C6 every part is fetched as it was stored", len(made) == 4 and made <= fetched, f"{made} {fetched}")
+    return text
 
 
 def main():
@@ -308,6 +334,7 @@ def main():
     try:
         c1_split()
         c6_workflow()
+        c7_long()
         for f in (c2_merge, c3_shard, c4_packbuild, c5_requirements):
             d = os.path.join(tmp, f.__name__)
             os.makedirs(d)

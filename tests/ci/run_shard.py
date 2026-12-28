@@ -132,11 +132,12 @@ def main():
     os.environ.update(environment(os.path.abspath(a.bundle), os.path.abspath(a.pack)))
     if os.name == "nt":                        # a crash ends a test at once: nobody is here to close a message box
         ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002 | 0x8000)
-    cases = S.cases()
+    import long as L                           # (here: it is only needed for the names of the long tests)
+    cases = L.cases()
     todo = a.only or [S.row_key(r) for r in S.jobs(S.load())[a.job - 1]]
     unknown = [k for k in todo if k not in cases]
     if unknown:
-        raise SystemExit(f"not a case of tests/run_all.py: {', '.join(unknown)}")
+        raise SystemExit(f"neither a case of tests/run_all.py nor a test file: {', '.join(unknown)}")
 
     no_windows = desktop = ""
     if any(is_window_test(cases[k]) for k in todo):
