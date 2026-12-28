@@ -16,11 +16,16 @@ Each solver is judged alone.
      the notch tip over the time of each break): at most 75 % of the Rayleigh speed 2803 m/s and at least half of the
      1658 to 1699 m/s of Ren et al. (arXiv:1703.05910: "All of them are within the limit of 75% of Rayleigh speed");
      reason: a crack that runs faster than sound along a surface, or creeps, is not a crack in this steel
-  B4 a glass bar 5 x 5 x 50 mm bent as in tests/bench_impact_materials.py W1 (half of a beam on two supports, its middle
-     moved steadily) with 1, 2, 3 and 5 elements through the 5 mm: load and energy at the first break against the beam
-     (Timoshenko stiffness, surface stress 6 M / t^3 = 45 MPa). Limit: with 5 elements (standard ones) the load within
-     20 %, and the error falls with every finer mesh. Reason: the strength of a real pane is known no better - half of
-     them break at 41 MPa, 8 in 1000 already at 19 MPa (Pilkington ATS-129, 04/2025, p. 1).
+  B4 a glass bar 5 x 5 x 50 mm, half of a beam on two supports 100 mm apart, under an even pressure on its top that rises
+     slowly, with 1, 2, 3 and 5 elements through the 5 mm: the pressure at the first break against the beam (surface stress
+     3 q L^2 / t^2 = 45 MPa in the middle, L = 50 mm). Limit: with 5 elements the pressure within 20 %, and the error falls
+     with every finer mesh. Reason: the strength of a real pane is known no better - half of them break at 41 MPa, 8 in
+     1000 already at 19 MPa (Pilkington ATS-129, 04/2025, p. 1). The pressure rises over three periods of the bar up to
+     the break, which leaves at most 1 / (6 pi) = 5 % of vibration.
+     Until 2026-12-28 the bar's middle section itself was moved. A section held in height and length is a clamped end: the
+     stress in its corner grows without limit with a finer mesh (two-dimensional sum: 1.05, 1.16, 1.29 and 1.46 times
+     6 M / t^3 with 5, 10, 20 and 40 elements through the thickness; under the even pressure 0.96, 0.98, 0.99, 1.00), so
+     the beam's formula was no reference for the elements that show it.
 
 Usage: bench_brittle.py [cube] [kalthoff] [bar] [fine]     (no argument: all but the 0.75 mm mesh)
 """
@@ -86,7 +91,7 @@ def first_break(st, mesh, work, own):
     txt = open(os.path.join(rw, "model_0000.rad")).read()
     assert "/FAIL/GENE1/" in txt, "no brittle card written"
     # the app's prescribed velocity drives only Z here: the pulled face is free sideways (one card)
-    assert txt.count("/IMPVEL/") == 1, txt.count("/IMPVEL/")
+    assert txt.count("/IMPVEL/") == sum(ld.kind == "velocity" for ld in st.loads), txt.count("/IMPVEL/")
     _job(rw, t_run)
     fr = results.Frames(rw)
     tb = break_times(rw)
@@ -129,37 +134,33 @@ def cube_study(tag, mesh, sign, v, t_end, glass):
 
 
 def bent_bar(n, hq=False, own=False):
-    """B4: (load at the first break, energy up to it) over the exact ones, elements, seconds."""
+    """B4: pressure at the first break over the exact one (None: no break up to twice that), where the element is that broke
+    first (its middle: mm from the middle of the beam, part of the thickness from the side in tension), elements, seconds."""
     import bench_impact_materials as B
-    from impactstudio import materials as im, mesher as imesh, model as imod, results
+    from bench_impact_b5 import box_faces
+    from impactstudio import materials as im, mesher as imesh, model as imod
     glass = im.get("Glass (soda-lime), elastic")
-    k, t1 = B.bar_rigidity(glass)
-    p_b = 45e-3 * B.WALL ** 3 / (6 * B.BAR)                                              # kN: 6 M / t^3 = 45 MPa
-    d_b = p_b / k
+    period = B.bar_rigidity(glass)[1] * 3.9266 ** 2 * 4 / math.pi ** 2     # of the beam on two supports (2 x BAR long)
+    q_b = 45.0 * B.WALL ** 2 / (3 * B.BAR ** 2)                             # MPa
     share = 1.0 if n == 1 else 0.5
     mesh = imesh.run_mesher({"kind": "box", "path": "", "dims": {"x": B.BAR, "y": B.WALL * share, "z": B.WALL},
                              "scale_to_mm": 1.0}, "mesh", B.WALL / n, 0.5, os.path.join(OUT, f"bar_{n}"))
-    rise, v = 2.5 * t1, d_b / (6 * t1)
     st = B.bend_study(f"b4_{n}", mesh, glass, 1.0, 1.0, 0.0, hq)
-    st.loads = [imod.Load(kind="velocity", faces=st.loads[0].faces, value=v, direction=[0.0, 0.0, -1.0],
-                          curve="ramp_hold", rise_ms=rise, name="bend")]
-    st.run.end_time_ms = 0.5 * rise + 3.0 * 6 * t1
+    st.loads = [imod.Load(kind="pressure", faces=[box_faces(mesh)[(mesh.bodies[0], "hi", 2)]], value=2 * q_b,
+                          curve="ramp", name="bend")]
+    st.run.end_time_ms = t_end = 6 * period
     work = os.path.join(OUT, f"b4_{n}{'_hq' if hq else ''}")
     t0 = time.time()
     tb, _vm, r = first_break(st, mesh, work, own)
     if tb is None:
-        return None, None, len(mesh.tets), time.time() - t0
+        return None, "", len(mesh.tets), time.time() - t0
     if own:
-        t, W = r["t"], r["ie"]
+        e = int(np.nanargmin(np.where(np.isfinite(r["t_fail"]), r["t_fail"], np.nan)))
     else:
-        th = results.TimeHistory.find(r)
-        t, W = th.t, th.col("EXTERNAL WORK")
-    x = np.where(t < rise, 0.5 * v * t ** 2 / rise, v * (t - 0.5 * rise))
-    sel = (t <= tb) & (t > 0.5 * tb)
-    # below the break the load is k x: the slope of the energy over x^2 / 2 is the stiffness of this mesh
-    k_n = float(np.linalg.lstsq(np.stack([0.5 * x[sel] ** 2, np.ones(sel.sum())], 1), W[sel] / share, rcond=None)[0][0])
-    x_b = float(np.interp(tb, t, x))
-    return k_n * x_b / p_b, k_n * x_b ** 2 / (p_b * d_b), len(mesh.tets), time.time() - t0
+        bt = break_times(r)
+        e = min(bt, key=bt.get) - 1
+    c = mesh.nodes[mesh.tets[e, :4]].mean(0) - mesh.nodes.min(0)
+    return 2 * tb / t_end, f"{c[0]:.1f} mm, {c[2] / B.WALL:.2f}", len(mesh.tets), time.time() - t0
 
 
 def kalthoff(size=1.5, own=False):
@@ -300,19 +301,18 @@ def main(args=()):
             err = []
             for n in (1, 2, 3, 5):
                 try:
-                    f, w, ne, secs = bent_bar(n, hq, own)
-                    err.append((f, w) if f else (float("inf"),) * 2)
+                    f, where, ne, secs = bent_bar(n, hq, own)
+                    err.append(f or float("inf"))
                     print(f"   B4 glass bar bent, {who}, {n} elements ({ne} in all): " + (
-                        f"first break at {f:.2f} x the exact load, {w:.2f} x the exact energy" if f else
-                        "no break up to three times the exact travel") + f", {secs:.0f} s", flush=True)
+                        f"first break at {f:.2f} x the exact pressure (from the middle, height: {where})" if f else
+                        "no break up to twice the exact pressure") + f", {secs:.0f} s", flush=True)
                 except Exception as e:  # noqa: BLE001
-                    err.append((float("nan"),) * 2)
+                    err.append(float("nan"))
                     print(f"   B4 {who}, {n} elements: ERROR {e}", flush=True)
-            falls = all(abs(a[0] - 1) >= abs(b[0] - 1) or abs(b[0] - 1) < 0.05 for a, b in zip(err, err[1:]))
-            tell(f"B4 glass bar bent, {who}", abs(err[-1][0] - 1) <= 0.20 and falls,
-                 "load at the first break with 1, 2, 3, 5 elements " +
-                 ", ".join(f"{(e[0] - 1) * 100:+.0f} %" for e in err) + "; energy " +
-                 ", ".join(f"{(e[1] - 1) * 100:+.0f} %" for e in err))
+            falls = all(abs(a - 1) >= abs(b - 1) or abs(b - 1) < 0.05 for a, b in zip(err, err[1:]))
+            tell(f"B4 glass bar bent, {who}", abs(err[-1] - 1) <= 0.20 and falls,
+                 "pressure at the first break with 1, 2, 3, 5 elements " +
+                 ", ".join(f"{(e - 1) * 100:+.0f} %" for e in err))
     print("ALL PASS" if ok else "SOME FAIL")
     return ok
 
