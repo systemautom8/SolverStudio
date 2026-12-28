@@ -211,7 +211,8 @@ def main():
     rp2.grab().save(os.path.join(OUT, "c5_red_box.png"))
     red = re.sub("<[^>]+>", " ", rp2.creep_labs[0].text()) if rp2.creep_labs[0] else ""
     from PySide6.QtWidgets import QLabel
-    ban = [next((q.text() for q in p_.findChildren(QLabel) if "olvers" in q.text() and "largest difference" in q.text()),
+    ban = [next((q.text() for q in p_.findChildren(QLabel) if "olvers" in q.text() and ("largest difference" in q.text()
+                 or "Closest to its limit" in q.text())),
                 "") for p_ in (rp, rp2)]
     check("C5 the red box when the bar would tear, and no green VERIFIED over it", "Do not use these numbers" in red
           and "tears" in red and "VERIFIED" in ban[0] and "DO NOT USE YET" in ban[1] and "VERIFIED" not in ban[1],

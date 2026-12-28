@@ -357,6 +357,7 @@ class GoalMonitor:
     def __init__(self, tol=1e-3, min_iter=50, window=30):
         self.tol, self.min_iter, self.window = tol, min_iter, window
         self.hist: dict[str, list] = {}
+        self.moving = ""                    # what changed most when spread() was last asked
 
     def add(self, it, goals: dict):
         for k, v in goals.items():
@@ -384,7 +385,9 @@ class GoalMonitor:
                 # 5 % (found 2026-12-13); for a liquid with the outlet at 0 this is the same as before
                 last = [t[-1] for t in tails]
                 scale = (max(last) - min(last)) or scale
-            worst = max(worst, max((max(t) - min(t)) / scale for t in tails))
+            most = max((max(t) - min(t)) / scale for t in tails)
+            if most > worst:
+                worst, self.moving = most, _GOAL_NAMES[grp]
         return worst
 
     def converged(self, it):
@@ -392,6 +395,7 @@ class GoalMonitor:
         return s is not None and s < self.tol
 
 
+_GOAL_NAMES = {"p:": "the pressures", "q:": "the flow rates", "F": "the force on the walls", "V": "the friction on the walls"}
 UNSETTLED = "unsettled.txt"         # in the study's folder while its last run ended before the goals settled
 
 
@@ -848,7 +852,8 @@ echo "##DONE"
         sp = self.monitor.spread(it)
         if sp is not None and sp < self.monitor.tol:
             return ""
-        how = f"the results were still changing by {sp * 100:.2g} %" if sp is not None else "the flow had not settled"
+        how = (f"the results were still changing by {sp * 100:.2g} % (most of all {self.monitor.moving})" if sp is not None else
+               "the flow had not settled")
         return (f"NOT SETTLED: the iteration limit was reached while {how} - raise Maximum iterations and run again "
                 "before relying on these values")
 

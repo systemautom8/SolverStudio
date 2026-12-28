@@ -1453,7 +1453,8 @@ td,th{{border:1px solid #ccd;padding:4px 8px}}th{{background:#eef1f5}}.warn{{col
                 return
             st.geometry = model.Geometry(kind="file", path=step)
             st.mesh.cell_size_mm = 1.5 if kind == "ramp" else 1.2
-            st.solve.max_iterations = 8000
+            # (the friction on the walls settles last: at 8,000 the ramp's still moved by 0.31 %, 2026-12-28)
+            st.solve.max_iterations = 16000
         else:
             st.name, st.type = "Sphere in water", "external"
             st.geometry = model.Geometry(kind="sphere", dims={"r": 10})

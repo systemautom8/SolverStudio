@@ -14,6 +14,7 @@ edges broken by hair-thin faces, water-like liquid. Pictures go to tests/_out/gu
 Exit code 0 = every check passed.      python tests/gui_smoke_flow_setup.py [norun]
 """
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -126,8 +127,10 @@ def main():
     # ---- G2
     w.edit_mesh()
     pan = w.panel
+    n = re.search(r"about ([\d.]+) cells across", pan.est.text())
+    # (this level promises fewer cells than the 10 of the warning: the window says so, below 9.5)
     check("G2 narrowest passage and cells across it", "Narrowest passage" in pan.est.text() and "times smaller there" in pan.est.text()
-          and not pan.warn.text(), pan.est.text() + pan.warn.text())
+          and n and float(n[1]) >= 8 and bool(pan.warn.text()) == (float(n[1]) < 9.5), pan.est.text() + pan.warn.text())
     shot(w, "2_mesh_level")
     pan.size.setValue(1.5)
     QApplication.processEvents()
@@ -234,7 +237,7 @@ def main():
         w.edit_mesh()
         w.panel.level.setValue(1)
         w.panel.check.setChecked(False)
-        w._panel_done(True)
+        w.panel._ok()                                   # (the OK button: it writes the values into the study)
         w.run_study()
         wait(app, lambda: not w.is_running() and w.results_panel is not None or (w._job is None and not w.is_running()))
         head = w.results_panel.mesh_lab.text() if w.results_panel else ""

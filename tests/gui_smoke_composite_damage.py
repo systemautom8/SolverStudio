@@ -95,7 +95,7 @@ def main():
         p.apply()
         return p
 
-    def run(ws, timeout=3000):                     # (GitHub's machines need more than the 900 s that were enough here)
+    def run(ws, timeout=3000):
         ws.run()
         pump(lambda: ws.results_panel is not None or any(m[0] in ("warning", "critical") for m in msgs)
              or ws.run_status == "failed", timeout)
@@ -175,6 +175,7 @@ def main():
     issues, _n = ws.preflight()
     check("G6 a part with 4-node elements: refused", any("10-node" in x for x in issues), str(issues)[:200])
     st.quadratic = True
+    st.mesh_size = 0.8              # (at the automatic size, 8,000 elements, 10 nodes each took longer than 50 minutes)
     ws._changed()
     issues, names = ws.preflight()
     check("G2 ready", not issues and len(names) == 2, f"{issues} {names}")
