@@ -627,7 +627,7 @@ def verdict(study, results, seen=None):
         status = "flow"
     out = Verdict((status, list(outs), rows, worst))
     out.look = o
-    if status == "disagree" and os.environ.get("SOLVERSTUDIO_SAY_WHY"):      # (the logs of the tests on GitHub)
+    if status in ("disagree", "partial") and os.environ.get("SOLVERSTUDIO_SAY_WHY"):      # (the logs of the tests on GitHub)
         print("  why:", {k: (round(o.spreads[k], 4), o.limits[k], {a: b for a, b in (o.gaps.get(k) or {}).items()
                                                                   if a in ("body", "node", "mode", "pair", "apart", "why", "at", "seen", "meet", "moved",
                                                                            "axis")})

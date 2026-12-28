@@ -14,11 +14,13 @@ Limits and their reasons, written down before the first run of the test. A faili
       it changes the total movement by 0.1 % at most (sqrt(1 + 0.05^2)). A factor of two is still seen down to 1/1000.
   STRESS 5 %  largest von Mises stress of each body and the factor of safety. The solvers share the mesh and (static,
       contact, thermal stress, dynamics) the way stress is read from the movement, so also at a sharp corner, where the
-      true stress is infinite, they must get the same number on the same mesh. What may differ is how a curved face is
-      described: scikit-fem works on flat facets, and at the default 12 elements per circle a chord cuts the radius by
-      1 - cos(15 deg) = 3.4 %; with the 2 % of the movement that makes 5 %.
+      true stress is infinite, they must get the same number on the same mesh. The 5 % were set when scikit-fem still
+      worked on flat facets: at the default 12 elements per circle a chord cuts the radius by 1 - cos(15 deg) = 3.4 %;
+      with the 2 % of the movement that makes 5 %. Since 2026-12-28 it follows the curved edges as the others do, and
+      FEniCSx solves bricks with the 20-node element of CalculiX: the limit now has room to spare and stays.
   Fair at a sharp corner: where the stresses of two solvers differ by more than that, but by less than the elements that
-      meet at the spot differ among themselves IN BOTH solvers, the mesh is at fault and not a solver. The result is then
+      meet at the spot differ among themselves IN BOTH solvers, the mesh is at fault and not a solver (both differences
+      on the same stress, the larger of the two solvers': on its own small stress a spot excuses anything). The result is then
       "partly cross-checked", the place is named and the user is told not to use that stress. Anything larger is a
       disagreement. (Both: a solver that is wrong at one point has a rough field there and would excuse itself.)
   PLACE 1/2   where every solver reads the stress in its own way (nonlinear, creep, shells) the largest values are
@@ -163,10 +165,22 @@ def _apart(p, disp):
     to it (as fatigue.spot_error, for one body's elements and for bricks too). It falls with a finer mesh, except at a
     sharp corner. Where a single element meets (a corner of the part, usual with bricks) nothing can disagree; until
     2026-12-28 that counted as no error at all. There it is the largest such difference at the element's other corners."""
-    mean, off = _jump(p, disp)
-    for q in p.get("near", ()):
-        off = max(off, _jump(q, disp)[1])
+    mean, off = _spread(p, disp)
     return off / max(mean, 1e-300)
+
+
+def _spread(p, disp):
+    mean, off = _jump(p, disp)
+    return mean, max([off] + [_jump(q, disp)[1] for q in p.get("near", ())])
+
+
+def _excuse(p, u, w):
+    """What the mesh explains of the difference of two movements' stresses at one spot: the smaller of their differences
+    between elements, on the larger of their stresses there. Until 2026-12-28 each was taken on its own stress: where one
+    solver had 116 MPa and the other 13.7 the second one's elements differed by more than 13.7 MPa among themselves, and
+    that excused a factor of eight."""
+    (a, da), (b, db) = _spread(p, u), _spread(p, w)
+    return min(da, db) / max(a, b, 1e-300)
 
 
 def _jump(p, disp):
@@ -455,7 +469,7 @@ def _stress(A, B, whole):
                 gap = abs(mine["value"] - other["value"]) / size
             else:                                    # one function reads it for all, or it is not there at all
                 gap = abs(mine["value"] - there) / size
-            apart = min(_apart(mine, A["u"]), _apart(mine, B["u"])) if gap > STRESS and A["u"] is not None \
+            apart = _excuse(mine, A["u"], B["u"]) * mine["value"] / size if gap > STRESS and A["u"] is not None \
                 and B["u"] is not None else 0.0
             best = _worse(best, {"gap": gap, "node": mine["node"], "body": mine["name"], "apart": apart,
                                  "at": mine["at"], "seen": (mine["value"], there), "meet": len(mine["conn"]),

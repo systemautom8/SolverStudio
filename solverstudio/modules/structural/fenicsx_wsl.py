@@ -41,9 +41,10 @@ def main(job_path, mesh_path, out_path):
         # 27-node bricks (Gmsh node order -> DOLFINx order), Q2 geometry; boundary facets matched to our quads
         hexes = z["hexes"]
         quad = True
+        brick = _Brick20(hexes, np.asarray(z["hex_ref"], float)) if st["type"] in ("static", "frequency") else None
         cells = hexes[:, cpp.io.perm_gmsh(dmesh.CellType.hexahedron, 27)].astype(np.int64)
         domain_el = basix.ufl.element("Lagrange", "hexahedron", 2, shape=(3,))
-        msh = dmesh.create_mesh(MPI.COMM_SELF, cells, domain_el, X)
+        msh = dmesh.create_mesh(MPI.COMM_SELF, cells, domain_el, X if brick is None else brick.fill(X))
         tdim = 3
         msh.topology.create_connectivity(tdim - 1, tdim)
         bfac = dmesh.exterior_facet_indices(msh.topology)
@@ -73,7 +74,7 @@ def main(job_path, mesh_path, out_path):
     def area(faces):
         return fem.assemble_scalar(fem.form(1.0 * dsum(faces)))
 
-    out = {"solver": f"FEniCSx {dolfinx.__version__} " + ("Q2 hexahedra" if is_hex else "P2"), "nodes": X}
+    out = {"solver": f"FEniCSx {dolfinx.__version__} " + ("P2" if not is_hex else "Q2 hexahedra" if brick is None else "20-node hexahedra"), "nodes": X}
     deg = 2 if quad else 1
     # a different material per body: per element E, nu, rho, k, alpha, density (file from the Windows side) as
     # piecewise-constant (DG0) functions; the forms below take them in place of the study's constants
@@ -342,7 +343,11 @@ def main(job_path, mesh_path, out_path):
         mu = dg0(Ee / (2 * (1 + nue)))
         rho = dg0(cellmat[:, 2])
         alpha = dg0(cellmat[:, 4])
-    V = fem.functionspace(msh, ("Lagrange", deg, (3,)))
+    if is_hex and brick is not None:
+        V = fem.functionspace(msh, basix.ufl.blocked_element(brick.element(), shape=(3,)))
+        _BRICKS[id(V)] = (V, brick)
+    else:
+        V = fem.functionspace(msh, ("Lagrange", deg, (3,)))
     u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
 
     def eps(w):
@@ -639,6 +644,56 @@ _SUB8 = ((0, 4, 6, 7), (1, 5, 4, 8), (2, 6, 5, 9), (3, 7, 8, 9),
          (4, 9, 5, 6), (4, 9, 6, 7), (4, 9, 7, 8), (4, 9, 8, 5))
 _SUB4 = ((0, 3, 5), (1, 4, 3), (2, 5, 4), (3, 4, 5))
 _EDGES = ((0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3))
+
+
+class _Brick20:
+    """The 20-node brick, the element CalculiX uses (C3D20), on the mesher's 27-node bricks. Two solvers must get the same
+    stress on the same mesh, at a clamped corner too, where the true one is infinite: with tetrahedra they do, because
+    both have the same shape functions. Until 2026-12-28 bricks had 27 nodes here and 20 in CalculiX, which gives two
+    different stresses there (10 % at the root of tests/bench_hex.py X1) though neither solver is wrong."""
+
+    def __init__(self, hexes, ref):
+        import basix
+        on = np.abs(ref) > 0.5                                # which of its three coordinates are at +-1
+        self.hexes, self.own = hexes, np.flatnonzero(on.sum(axis=1) >= 2)      # corners and middles of the edges
+        self.rest = np.setdiff1d(np.arange(27), self.own)     # middles of the faces and of the brick
+        self.at = np.sign(np.where(on, ref, 0.0))[self.own]
+        self.N_rest = self.shapes(np.where(on, ref, 0.0)[self.rest])
+        self.basix = basix
+
+    def shapes(self, p):
+        """The shape functions of the nodes `at` at the points p (n, 3) of the brick -1 ... 1: (n, 20)."""
+        N = []
+        for q in self.at:
+            s = 1.0 + p * q
+            if (q != 0).all():
+                N.append(s.prod(axis=1) * ((p * q).sum(axis=1) - 2.0) / 8.0)
+            else:
+                k = int(np.flatnonzero(q == 0)[0])
+                N.append((1.0 - p[:, k] ** 2) * np.delete(s, k, axis=1).prod(axis=1) / 4.0)
+        return np.stack(N, axis=1)
+
+    def fill(self, vals):
+        """Nodal values with those at the middles of faces and bricks worked out from the 20 nodes around them."""
+        out = np.array(vals, float)
+        out[self.hexes[:, self.rest]] = np.einsum("xa,ma...->mx...", self.N_rest, out[self.hexes[:, self.own]])
+        return out
+
+    def element(self):
+        """The same as a Basix element (one value per node, no unknowns on faces and in the brick)."""
+        bx = self.basix
+        cell = bx.CellType.hexahedron
+        X, topo = bx.geometry(cell), bx.topology(cell)
+        pts, w = bx.make_quadrature(cell, 6)
+        P = bx.tabulate_polynomials(bx.PolynomialType.legendre, cell, 2, pts)               # orthonormal, (27, n)
+        x = [[X[e].mean(axis=0)[None] for e in topo[d]] for d in (0, 1)] + [[np.zeros((0, 3))] * 6, [np.zeros((0, 3))]]
+        one, none = np.ones((1, 1, 1, 1)), np.zeros((0, 1, 0, 1))
+        return bx.ufl.custom_element(cell, (), (self.shapes(2.0 * pts - 1.0) * w[:, None]).T @ P.T, x,
+                                     [[one] * 8, [one] * 12, [none] * 6, [none]], 0, bx.MapType.identity,
+                                     bx.SobolevSpace.H1, False, 1, 2, bx.PolysetType.standard)
+
+
+_BRICKS = {}                                               # id(V) -> (V, its _Brick20)
 
 
 def phase_change(st, X, tets, tris, tri_face, out):
@@ -1150,6 +1205,12 @@ def _node_maps(V, X):
 def _to_nodes(V, arr, comps, X):
     """Values at our mesh nodes: the dof on each node (_node_maps, by the cell connectivity)."""
     a = np.asarray(arr).reshape(-1, comps) if comps > 1 else np.asarray(arr)
+    hit = _BRICKS.get(id(V))
+    if hit is not None and hit[0] is V:
+        geo, cd = _geo_dofmap(V.mesh), np.asarray(V.dofmap.list)          # (corners and edges first in both)
+        full = np.zeros((len(X),) + a.shape[1:])
+        full[np.asarray(V.mesh.geometry.input_global_indices, np.int64)[geo[:, :20]]] = a[cd]
+        return hit[1].fill(full)
     return a[_node_maps(V, X)[0]]
 
 
