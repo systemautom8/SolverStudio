@@ -90,7 +90,7 @@ WET = (("pressure_field", "+x", 1.0),)
 def messages():
     """(geometry, study, words the message must hold[, change of the window])"""
     A, S, D = "acoustic_harm", "static", "dynamic"
-    lay = dict(PLY, layup=[[0, 1.0], [90, 1.0]], stack_dir=[0, 0, 1])
+    lay = dict(PLY, layup=[[1.0, 0], [1.0, 90]], stack_dir=[0, 0, 1])
     return [
         ("stack", study("nonlinear", body_materials=TWO), "different materials per body"),
         ("stack", study(S, body_materials=TWO, element="hex"), "tetrahedral elements"),
@@ -115,7 +115,7 @@ def messages():
          "end frequency"),
         ("bar", study(S, ()), "add at least one fixture"),
         ("rest", study("contact", SIDE2), "add a contact pair"),
-        ("rest", study("contact", contact_pairs=PAIR), "have no fixture"),
+        ("rest", study("contact", contact_pairs=PAIR), "is not held", "part 2"),
         ("bar", study(D, t_end=0.0), "duration", "2 time steps"),
         ("bar", study("harmonic", dyn_probe=[0, 0, 99]), "response point"),
         ("bar", study(S, load=()), "add at least one external load"),
@@ -142,7 +142,7 @@ def messages():
         ("bar", study("thermal_stress", load=(("heat_flux", "+z", 5.0),)), "temperature or convection condition"),
         ("bar", study("thermal_stress", load=(("current", "+z", 5.0),) + T20), "voltage to at least one face"),
         ("bar", study("thermal_stress", load=(("voltage", "+z", 1.0), ("voltage", "-z", 0.0))), "carries the heat away"),
-        ("bar", study("thermal_stress", load=()), "nothing to solve"),
+        ("bar", study("thermal_stress", load=(), t_uniform=20.0), "nothing to solve"),
         ("bar", study("thermal", (), (("heat_flux", "+z", 5.0),)), "a thermal study needs"),
         ("stack", study("buckling", connections=link("contact")), "contact connections are solved in static"),
         ("stack", study(S, connections=link("resistance")), "contact resistance"),
@@ -234,6 +234,8 @@ def mistakes():
         ("half of the force on the held face", "bar", study(load=((F, ["-z", "+z"], 100.0),)), "warn", ("50 %", "support")),
         ("the same force twice", "bar", study(load=((F, "+z", 100.0), (F, "+z", 100.0))), "warn", ("twice",)),
         ("one face with two fixtures", "bar", study(fix=(("fixed", "-z"), ("roller", "-z"))), "warn", ("two fixtures",)),
+        ("contact across a gap, both parts held", "gap", study("contact", (("fixed", "-z"), ("fixed", "2+x")), (
+            ("force", "2-x", 50.0, (1, 0, 0)),), contact_pairs=PAIR, quadratic=False), "warn", ("0.5 mm apart",)),
         ("a face the part does not have", "bar", study(fix=(("fixed", "-z"), ("fixed", 99))), "refuse", ("99", "pick")),
         ("pressure on the joint between two parts", "stack", study(load=(("pressure", JOINT, 1.0),)), "refuse",
          ("between two parts",)),
@@ -311,7 +313,7 @@ def mistakes():
 # ------------------------------------------------------------------------------------------------ 3 right set-ups
 def right():
     up = (("force", "2+z", 100.0),)
-    lay = dict(PLY, layup=[[0, 1.0], [90, 1.0]], stack_dir=[0, 0, 1])
+    lay = dict(PLY, layup=[[1.0, 0], [1.0, 90]], stack_dir=[0, 0, 1])
     push = (("force", "2+z", 100.0),)
     return [
         ("a held bar", "bar", study()),
@@ -332,8 +334,6 @@ def right():
                                                          quadratic=False)),
         ("contact, pressed by weight", "rest", study("contact", SIDE2, (("gravity", "", 9.81),), contact_pairs=PAIR,
                                                      quadratic=False)),
-        ("contact, the upper part held by itself", "gap", study("contact", (("fixed", "-z"), ("fixed", "2+x")), (
-            ("force", "2-x", 50.0, (1, 0, 0)),), contact_pairs=PAIR, quadratic=False)),
         ("frequency", "bar", study("frequency", load=())),
         ("frequency, pre-stressed", "bar", study("frequency", prestress=True)),
         ("buckling", "bar", study("buckling")),
@@ -381,7 +381,7 @@ def results():
         return lambda x: dict(disp=np.stack([0 * x[:, 0], 0 * x[:, 0], top / E * 3 * (1 - np.exp(-x[:, 2] / 3))], 1),
                               reaction=np.array([0.0, 0.0, -1000.0]))
 
-    def tip(d):                                                # a bent bar: the tip moves by d
+    def tip(d):                                                # a bent bar: the tip moves by d (with its turn by 1.014 d)
         return lambda x: dict(disp=np.stack([d * (x[:, 2] / 60) ** 2, 0 * x[:, 2], -d * 2 * (x[:, 0] - 5) * x[:, 2] / 3600],
                                             1))
 
@@ -405,9 +405,9 @@ def results():
     dyn = dict(t_end=0.1, n_steps=200)
     return [
         ("an ordinary result", study(load=draw), pull(100.0), "note", ("factor of safety", "2.1"), None),
-        ("a movement larger than the part", study(load=one), tip(400.0), "stop", ("400 mm", "own size"), R),
-        ("a movement of 13 % of the part", study(load=one, mat=dict(STEEL, yield_mpa=1e4)), tip(8.0), "warn",
-         ("13 %", "large deflection"), None),
+        ("a movement larger than the part", study(load=one), tip(400.0), "stop", ("406 mm", "own size"), R),
+        ("a movement of 14 % of the part", study(load=one, mat=dict(STEEL, yield_mpa=1e4)), tip(8.0), "warn",
+         ("14 %", "large deflection"), None),
         ("the same with Large deflection on", study("nonlinear", load=one, plastic=False, nlgeom=True), tip(8.0), "quiet",
          (), None),
         ("stress of 1000 times the yield strength", study(load=(("force", "+z", 2.1e7, (0, 0, 1)),)), pull(1000 * sy),
@@ -416,7 +416,7 @@ def results():
          ("300 mpa", "210 mpa"), R),
         ("a small spot above the yield strength", study(load=one), spot(400.0), "warn", ("above the yield strength",
                                                                                          "210 mpa"), None),
-        ("a material without yield strength", study(load=draw, mat=IRON), pull(50.0, {}), "note",
+        ("a material without yield strength", study(load=draw, mat=IRON), pull(100.0, {}), "note",
          ("yield strength", "not known", "gray"), None),
         ("the supports carry half of the load", study(load=draw), lambda x: dict(pull(100.0)(x), reaction=np.array(
             [0.0, 0.0, -5000.0])), "stop", ("supports", "5,000 n", "10,000 n"), R),

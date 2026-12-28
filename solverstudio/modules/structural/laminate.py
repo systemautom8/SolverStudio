@@ -465,7 +465,11 @@ AUTO_PLIES = 2.0              # automatic element size of a layup: this many tim
 
 def auto_size(o, size) -> float:
     """The automatic element size (mm) of a layup, from the automatic size of a plain part."""
-    return min(size, AUTO_PLIES * min(t for t, _a in plies(o))) if has_layup(o) else size
+    try:
+        lay = plies(o)
+    except ValueError:                     # a ply without a thickness: issues() says so, before any mesh is made
+        return size
+    return min(size, AUTO_PLIES * min(t for t, _a in lay)) if lay else size
 
 
 def estimate_tets(o, tess, size) -> float:

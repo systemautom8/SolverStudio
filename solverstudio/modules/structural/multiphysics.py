@@ -93,8 +93,8 @@ def issues(st) -> list:
     if has_body_materials(st):
         out.append("Two-way coupling needs one material for all bodies.")
     if st.ortho or st.element == "hex" or st.tcr or st.contact_pairs or st.fsi or st.adaptive:
-        out.append("Two-way coupling runs on plain tetrahedra with one isotropic material (no composite, hexahedra, "
-                   "contact, contact resistance, flow coupling or adaptive refinement).")
+        out.append("Two-way coupling runs on plain tetrahedra with one isotropic material: switch composite, hexahedra, "
+                   "contact, contact resistance, flow coupling and adaptive refinement off.")
     if any(l.kind == "pressure_field" for l in st.loads):
         out.append("Two-way coupling: a flow pressure field is not taken - use forces / pressures.")
     if c.get("deform") and st.transient:
