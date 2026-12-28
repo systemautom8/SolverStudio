@@ -334,17 +334,25 @@ def parse_history(text):
 
 
 # ------------------------------------------------------------------ damage
+def _torn(sar, sm, curve):
+    """A steady pull at the tensile strength breaks the part at once, whatever the method makes of it: Smith-Watson-Topper
+    and "none" do not know the strength. (Until 2026-12-28 they gave a safety factor of 1.59 and 3.17 where 1.52 is the
+    end.) Without a tensile strength in the material nothing can be said."""
+    sut = float(curve.get("Sut") or 0.0)
+    return np.where(sm >= sut, np.inf, sar) if sut > 0 else sar
+
+
 def equivalent_amplitude(sa, sm, curve, method="goodman"):
     """Equivalent fully reversed stress amplitude (MPa); inf = static failure by the mean stress."""
     sa = np.asarray(sa, float)
     sm = np.asarray(sm, float)
     if method == "swt":
         smax = sm + sa
-        return np.sqrt(np.maximum(smax, 0.0) * sa)
+        return _torn(np.sqrt(np.maximum(smax, 0.0) * sa), sm, curve)
     if method not in METHODS:
         raise ValueError(f"Unknown mean-stress correction '{method}'")
     if method == "none" or not np.any(sm > 0):              # (no tensile mean: no strength needed)
-        return sa.copy()
+        return _torn(sa.copy(), sm, curve)
     lim = float(curve.get("Sy" if method == "soderberg" else "Sut") or 0.0)
     if lim <= 0:
         raise ValueError(f"{METHODS[method].split(' (')[0]} needs the "

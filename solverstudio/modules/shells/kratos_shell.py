@@ -251,7 +251,12 @@ def run(m: ShellModel, workdir) -> ShellResult:
     else:
         ev = mp.ProcessInfo[SMA.EIGENVALUE_VECTOR]
         lam = np.array([ev[i] for i in range(ev.Size())])
-        modes = np.array([[[mp.GetNode(i + 1).GetValue(SMA.EIGENVECTOR_MATRIX)[k, j] for j in range(3)]
+        # a node's columns are its unknowns in the order of Kratos' keys, not in the order they were asked for: the
+        # rotations come first (until 2026-12-28 they were shown as the movement of the mode)
+        dofs = [getattr(KM, f"{w}_{x}") for w in ("DISPLACEMENT", "ROTATION") for x in "XYZ"]
+        order = sorted(range(6), key=lambda i: dofs[i].Key())
+        move = [order.index(i) for i in range(3)]
+        modes = np.array([[[mp.GetNode(i + 1).GetValue(SMA.EIGENVECTOR_MATRIX)[k, j] for j in move]
                            for i in range(n)] for k in range(len(lam))])
         if m.analysis == "frequency":
             r.freqs = np.sqrt(np.maximum(lam, 0)) / (2 * np.pi)

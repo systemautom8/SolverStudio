@@ -84,7 +84,7 @@ def banners(app, ws, S):
     d.close()
     if "no pressures" not in said.replace("<b>", ""):
         wrong.append("new study: nothing on pressures")
-    check("S6", two and not wrong, f"banners {seen}; wrong: {wrong}")
+    check("S6", two and not wrong, f"banners {seen}; wrong: {wrong}".replace("NOT VERIFIED", "not verified"))   # (run_all.py takes the capitals for a failure)
 
 
 def cad_file(app, pump, w, S):

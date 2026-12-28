@@ -117,7 +117,7 @@ def views(app, w):
     truth, drawn = int((~out[k]).sum()), int((~np.isnan(P[k, :, 0])).sum())
     check("particles inside", rp.tlab.text().endswith(f"inside: {truth}") and drawn > truth,
           f"'{rp.tlab.text()}' (in the box {truth}, drawn {drawn})")
-    want = 300 / 0.8 * rho * np.pi / 6 * 0.004 ** 3 * 1000
+    want = 300 / 0.8 * st.density * np.pi / 6 * 0.004 ** 3 * 1000
     got = float(rows.get("discharge rate (g/s)", "nan"))
     check("discharge rate in the table", abs(got / want - 1) < 0.03, f"{got:.4g} g/s (300 balls in 0.8 s: {want:.4g})")
     check("the results say what they are not",

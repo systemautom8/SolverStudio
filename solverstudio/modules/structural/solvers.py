@@ -578,7 +578,7 @@ def verdict(study, results, seen=None):
                     # zero are judged on the scale of what they are part of (springback.verdict_scale)
                     from ..manufacturing import springback as _sb
                     ref = max(ref, _sb.verdict_scale(study, k, list(outs.values())))
-            spread = _spread(v, compare.ref_of(study, k, ref, o.span))
+            spread = _spread(v, compare.ref_of(study, k, ref, o.span, o.hot))
             g = o.gaps.get(k)
             if g:                           # the whole field: a movement to the wrong side has the same largest value
                 spread = max(spread, g["gap"])
@@ -630,5 +630,5 @@ def verdict(study, results, seen=None):
     if status == "disagree" and os.environ.get("SOLVERSTUDIO_SAY_WHY"):      # (the logs of the tests on GitHub)
         print("  why:", {k: (round(o.spreads[k], 4), o.limits[k], {a: b for a, b in (o.gaps.get(k) or {}).items()
                                                                   if a in ("body", "node", "mode", "pair", "apart", "why")})
-                         for k in o.bad}, "lost", o.lost, "dead", o.dead, "copies", o.copies, flush=True)
+                         for k in o.bad}, {k: x for k, x, _sp in rows if k in o.bad}, "lost", o.lost, "dead", o.dead, "copies", o.copies, flush=True)
     return out

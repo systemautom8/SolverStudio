@@ -346,11 +346,27 @@ def span(study, results):
     return max(max(v) - min(v) if v else 0.0, SPAN_MIN if heat else 1e-300)
 
 
-def ref_of(study, row, ref, wide):
+def hot_stress(study, results):
+    """E alpha dT (MPa), the stress of a part that is held while its temperature changes by the most it does here; 0 for
+    other studies. The solvers work out a thermal stress as the difference of two strains of this size: a part that
+    expands freely has none, and what is left is round-off. It is judged on the FLOOR of this stress, as a movement is."""
+    if study.type != "thermal_stress":
+        return 0.0
+    dT = [float(np.nanmax(np.abs(np.asarray(r.temp, float) - study.t_ref))) for r in results
+          if getattr(r, "temp", None) is not None and np.isfinite(r.temp).any()]
+    from .model import body_expansion, body_material
+    tags = {0} | {int(b) for b in (getattr(study, "body_materials", None) or {})}
+    mats = [body_material(study, b) for b in tags]
+    return max((float(m["E"]) * 1000.0 * abs(body_expansion(study, m)) for m in mats), default=0.0) * max(dT, default=0.0)
+
+
+def ref_of(study, row, ref, wide, hot=0.0):
     """The size a single number's difference is judged on (SPAN above); `ref`: its own size."""
     if study.type in ("thermal", "thermal_stress") and "temperature" in row or \
             study.type == "electric" and "potential" in row:
         return min(wide, max(ref, FLOOR * wide))
+    if row == VM:
+        return max(ref, FLOOR * hot)
     return ref
 
 
@@ -501,6 +517,7 @@ class Look:
     def __init__(self):
         self.gaps, self.near, self.cut, self.copies, self.dead, self.meshes, self.span = {}, {}, [], {}, False, True, 1.0
         self.spreads, self.limits, self.bad, self.soft, self.lost = {}, {}, [], [], []
+        self.hot = 0.0
 
     def add(self, row, a, b, g):
         if g is None:
@@ -548,8 +565,11 @@ def _pair(study, A, B, o, whole, tol):
             row = VOLT_I if k == "volt" and any(l.kind == "current" for l in study.loads) else VOLT
             o.add(row, a, b, _level(u, w, s, max(np.ptp(np.nan_to_num(u)), np.ptp(np.nan_to_num(w)), 1e-300)))
     if kind in ("thermal", "thermal_stress") and both("frames") and both("times") and len(A.frames) > 2:
+        # (without t = 0, which is given and not computed: a face that is set to 100 degC at that moment has its start
+        # temperature in one solver's first frame and 100 degC in the next one's)
+        i = 1 if A.times[0] <= 0 and len(A.frames) == len(B.frames) else 0
         o.add(f"max temperature at t = {A.times[len(A.frames) // 2]:g} s (°C)", a, b,
-              _level(A.frames, B.frames, s, o.span))
+              _level(A.frames[i:], B.frames[i:], s, o.span))
     if kind == "dynamic" and both("hist_u"):
         o.add("peak displacement at the probe (mm)", a, b, _over_time(A, B, s))
     if kind == "harmonic" and both("harm"):
@@ -590,7 +610,9 @@ def look(study, results, tol) -> Look:
     if kind in ("thermal", "thermal_stress", "electric"):
         o.span = span(study, results)
     checks = [getattr(r, "check", None) or {} for r in counted]
-    whole = max([p["value"] for c in checks for p in c.get("peaks", []) if math.isfinite(p["value"])] + [0.0])
+    o.hot = hot_stress(study, counted)
+    whole = max([p["value"] for c in checks for p in c.get("peaks", []) if math.isfinite(p["value"])] +
+                [o.hot])
     if kind in FIELDS:
         for i, A in enumerate(counted):
             for B in counted[i + 1:]:
