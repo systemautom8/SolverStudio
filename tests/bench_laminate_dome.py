@@ -124,12 +124,12 @@ _EDGES = [(0, 1), (1, 2), (0, 2), (0, 3), (2, 3), (1, 3)]
 _GL = np.array([[-1.0, -1, -1], [1, 0, 0], [0, 1, 0], [0, 0, 1]])
 
 
-def resultants(o, m, disp, stations, straight=False):
+def resultants(o, m, disp, stations):
     """Through-the-wall resultants around each station by volume integration at the elements' own integration points
     (all azimuths; weight = a hat of half-width BAND in the inner radius): N = T int w sigma dV / int w dV. Averaged
     NODAL stresses near one normal line, used here until 2026-12-15, read N_phi 1.3-1.6 % high on all three solvers
-    alike. The strain and stress are the solver's own: its element shape (straight = the edges' midpoints, scikit-fem's
-    geometry; CalculiX and FEniCSx use the curved 10-node one) and its stiffness, one tensor per element. Returns per
+    alike. The strain and stress are the solvers' own: their element shape (the curved 10-node one; scikit-fem's had
+    straight edges until 2026-12-28) and their stiffness, one tensor per element. Returns per
     station (N_phi, N_theta, mean meridional stress of each ply, mean hoop stress of each ply)."""
     t = m.tets
     edges = min((_EDGES, _EDGES[:4] + [(1, 3), (2, 3)]), key=lambda E: np.abs(
@@ -137,9 +137,6 @@ def resultants(o, m, disp, stations, straight=False):
     nk = len(LAY)
     acc = np.zeros((len(stations), nk, 3))
     xe, ue, Ce = m.nodes[t], disp[t], laminate.element_tensors(m, o)
-    if straight:
-        xe = xe.copy()
-        xe[:, 4:] = 0.5 * np.stack([xe[:, a] + xe[:, c] for a, c in edges], 1)
     for L in _GP:
         N = np.array([L[a] * (2 * L[a] - 1) for a in range(4)] + [4 * L[a] * L[c] for a, c in edges])
         G = np.array([(4 * L[a] - 1) * _GL[a] for a in range(4)]
@@ -280,7 +277,7 @@ def run_dome(o, tag, stations, which):
         else:
             r = solvers.run(name, st, m, os.path.join(OUT, tag, name))
             disp, reaction = r.disp, r.reaction
-        got[name] = resultants(o, m, disp, stations, straight=name == "scikit-fem")
+        got[name] = resultants(o, m, disp, stations)
         REACT[(tag, name)] = float(reaction[2]) if reaction is not None else float("nan")
         print(f"     {name}: {time.time() - t1:.0f} s", flush=True)
     return got, names

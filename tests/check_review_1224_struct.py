@@ -327,7 +327,7 @@ def curved_loads(tmp):
     CalculiX' total without the heat put in on held nodes).
 
     Displacements of all solvers, on a fine mesh: a quarter of the tube between symmetry planes. On the coarse mesh the
-    five do not solve quite the same problem - scikit-fem's adapter takes straight-edged elements, CalculiX' spreads
+    five do not solve quite the same problem - scikit-fem's adapter took straight-edged elements then, CalculiX' spreads
     the force by the flat corner triangles - and the mesh itself is too coarse. All of that goes with the element size.
     Largest displacement off the exact ring, in % (2026-12-25; 52 and 64: the quarter):
         elements around the bore      17     26     36     52     64

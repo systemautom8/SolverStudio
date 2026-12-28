@@ -22,17 +22,24 @@ SHELL_EL = {(3, 1): "S3", (4, 1): "S4", (6, 2): "S6", (8, 2): "S8R"}
 BEAM_EL = {(2, 1): "B31", (3, 2): "B32R"}
 
 
+def _nums(*v):
+    """Numbers for a CalculiX card. It reads 20 characters of each: a direction taken from the geometry can hold a
+    rounding remainder like -2.7755575615628914e-17, which lost the end of its exponent there and stopped the run, on
+    some meshes and not on others (found 2026-12-28)."""
+    return ",".join(f"{float(x):.12e}" for x in v)
+
+
 def _sec_line(sec):
     k = sec["shape"]
     if k == "rect":
-        return "RECT", f"{sec['b']},{sec['h']}"
+        return "RECT", _nums(sec["b"], sec["h"])
     if k == "circ":
-        return "CIRC", f"{sec['d'] / 2},{sec['d'] / 2}"
+        return "CIRC", _nums(sec["d"] / 2, sec["d"] / 2)
     if k == "pipe":
-        return "PIPE", f"{sec['D'] / 2},{sec['t']}"
+        return "PIPE", _nums(sec["D"] / 2, sec["t"])
     if k == "box":
         t = sec["t"]
-        return "BOX", f"{sec['b']},{sec['h']},{t},{t},{t},{t}"
+        return "BOX", _nums(sec["b"], sec["h"], t, t, t, t)
     raise ValueError(k)
 
 
@@ -130,7 +137,7 @@ def write_inp(m: ShellModel, path):
         kind, dims = _sec_line(sec)
         o = g.get("orient", [0, 0, 1])
         # ccx: line 2 = dimensions in the local 1 and 2 directions, line 3 = the local 1 direction
-        sets.append(f"*BEAM SECTION, ELSET=BM{bi}, MATERIAL=M1, SECTION={kind}\n{dims}\n{o[0]},{o[1]},{o[2]}")
+        sets.append(f"*BEAM SECTION, ELSET=BM{bi}, MATERIAL=M1, SECTION={kind}\n{dims}\n{_nums(*o[:3])}")
     L += sets + normals_cards
     L[L.index("@NODES@")] = "\n".join(f"{i + 1},{p[0]:.12e},{p[1]:.12e},{p[2]:.12e}" for i, p in enumerate(P))
     held_d = {}
