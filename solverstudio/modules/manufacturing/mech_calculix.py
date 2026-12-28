@@ -29,6 +29,17 @@ import time
 import numpy as np
 
 N_SUB = 4          # increments per load step at most 1/4 (the temperature ramps linearly within a step)
+# NLGEOM is there for the hardening, not for large movements: without it CalculiX 2.24 takes its small-strain plasticity,
+# which moves the back stress of kinematic hardening the wrong way (one element in tension, exact 259.4 MPa: 259.4 in one
+# increment, 246.5 in four, 240.7 in eighty). With it the finite-strain routine gives 259.4 at any number of increments
+# (2026-12-27; tests/check_review_1224_mfg.py M15, M27).
+STEP = "*STEP, INC=1000, NLGEOM"
+# The study's theory is small strain (scikit-fem, the exact cases), and at 820 degC the finite-strain routine is off by the
+# size of the thermal strain, 1 % (A4: 258 to 281 MPa against 266.5 next to a layer born hot). So the job is solved as a
+# similar one: E / SMALL, H / SMALL, expansion x SMALL. Every stress stays the same, strains and movements come out SMALL
+# times theirs and are divided by it again below; what is left of the finite strain is 1 % x SMALL. (A4 comes out the same
+# to five digits from 1e-3 to 1e-5; at 0.01 the stress of a held bar was still 4e-5 off.)
+SMALL = 1e-4
 
 
 def _set(L, kind, name, ids):
@@ -47,6 +58,7 @@ def solve(job, workdir):
     frames = np.asarray(z["frames"], float)
     times = np.asarray(z["times"], float)
     E, nu, al, sy, H = (np.asarray(z[k], float) for k in ("E", "nu", "alpha", "sy", "H"))
+    E, H, al = E / SMALL, H / SMALL, al * SMALL
     t_on = np.asarray(z["t_on"], float)
     T_ref = float(job["T_ref"])
     N = len(P)
@@ -62,7 +74,7 @@ def solve(job, workdir):
     L += [f"{e + 1}, " + ", ".join(str(int(n) + 1) for n in t) for e, t in enumerate(np.concatenate([tets, tets[old]]))]
     _set(L, "NSET", "NALL", range(N))
     keyv = np.stack([E, nu, al, sy, H, hid], axis=1)
-    uniq, inv = np.unique(np.round(keyv, 12), axis=0, return_inverse=True)
+    uniq, inv = np.unique(np.round(keyv, 15), axis=0, return_inverse=True)
     inv = np.concatenate([inv.ravel(), inv.ravel()[old]])
     for j, (e_, n_, a_, s_, h_, i_) in enumerate(uniq):
         _set(L, "ELSET", f"EM{j}", np.nonzero(inv == j)[0])
@@ -98,7 +110,7 @@ def solve(job, workdir):
             _set(L, "ELSET", f"EB{k}", np.concatenate([np.nonzero(born)[0], ne + again]))
             if len(again):
                 _set(L, "ELSET", f"EX{k}", old[again])
-            L += ["*STEP, INC=1000", "*STATIC", "1.0, 1.0", "*MODEL CHANGE, TYPE=ELEMENT, ADD", f"EB{k}"]
+            L += [STEP, "*STATIC", "1.0, 1.0", "*MODEL CHANGE, TYPE=ELEMENT, ADD", f"EB{k}"]
             if len(again):
                 L += ["*MODEL CHANGE, TYPE=ELEMENT, REMOVE", f"EX{k}"]
             L.append("*TEMPERATURE")
@@ -106,7 +118,7 @@ def solve(job, workdir):
             L += ["*NODE FILE", "U", "*END STEP"]
             added |= born
             t_tot += 1.0
-        L += ["*STEP, INC=1000", "*STATIC", f"{1.0 / N_SUB}, 1.0, 1e-8, {1.0 / N_SUB}"]
+        L += [STEP, "*STATIC", f"{1.0 / N_SUB}, 1.0, 1e-8, {1.0 / N_SUB}"]
         if k == 1 and (late.any() or len(old)):
             _set(L, "ELSET", "ELATE", np.concatenate([np.nonzero(late)[0], ne + np.arange(len(old))]))
             L += ["*MODEL CHANGE, TYPE=ELEMENT, REMOVE", "ELATE"]
@@ -129,9 +141,10 @@ def solve(job, workdir):
         raise RuntimeError("CalculiX (manufacturing, thermo-plastic) failed:\n" + tail)
     fr_all, tt = parse_frd_history(frd, N)
     # the U of every load step's end (not the increments, not the birth steps)
-    fr = np.array([fr_all[np.nonzero(np.abs(tt - t_) < 1e-6 * max(t_, 1.0))[0][-1]] for t_ in keep_t])
+    fr = np.array([fr_all[np.nonzero(np.abs(tt - t_) < 1e-6 * max(t_, 1.0))[0][-1]] for t_ in keep_t]) / SMALL
     S = parse_frd_last(frd, N, "STRESS", 6)
     pe = parse_frd_last(frd, N, "PE", 1)
+    pe = pe / SMALL if pe is not None else None
     os.remove(os.path.join(workdir, "mfg.inp"))  # (the C: drive: no large files kept)
     s = S
     vm = np.sqrt(0.5 * ((s[:, 0] - s[:, 1]) ** 2 + (s[:, 1] - s[:, 2]) ** 2 + (s[:, 2] - s[:, 0]) ** 2)
