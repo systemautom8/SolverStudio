@@ -4,7 +4,9 @@ W1 3-D magnetostatics, Materials: a linear body (mu_r 1000) stepped to B-H curve
    recoil permeability (1.05); back to linear it has its 1000 again.
 W2 Design Study left open while its load is deleted: opened again, and also when Run is pressed without that, it no longer
    offers the deleted load, and the run is held until a parameter is chosen again.
-W3 A study whose CAD file cannot be read: Replace CAD File takes a good file."""
+W3 A study whose CAD file cannot be read: Replace CAD File takes a good file.
+W4 File > Exit with a running, never saved Flow study (a stand-in that saves only when it knows it is being closed): "No" to
+   stopping keeps it running and asks nothing more; "Yes" lets it be saved, stops it and closes the window."""
 import os
 import sys
 import time
@@ -130,6 +132,38 @@ def main():
     loaded = wait(lambda: w3.tess is not None, 60)
     check("W3 Replace CAD File after a failed load", failed and loaded and w3.geometry["path"] == good,
           f"failed first {failed}, loaded {loaded}, said {[m[:80] for m in msgs[n0:]]}")
+    # ---- W4
+    from PySide6.QtWidgets import QWidget
+
+    class Flow(QWidget):
+        project_path, on, _closing, asked = None, True, False, 0
+
+        def is_running(self):
+            return self.on
+
+        def _maybe_save(self):
+            self.asked += 1
+            if self.on and not self._closing:
+                return False                            # as FlowStudio's Save As during a run
+            self.project_path = "new.flow"
+            return True
+
+        def stop_run(self, reason=""):
+            self.on = False
+    while w.tabs.count():
+        w.tabs.removeTab(0)
+    fl = Flow()
+    w.tabs.addTab(fl, "Flow 1")
+    w._user_exit = True
+    QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.No)
+    no = w.close()
+    check("W4 'No' to stopping: still running, not asked to save", not no and fl.on and fl.asked == 0,
+          f"closed {no}, running {fl.on}, save asked {fl.asked}")
+    fl.asked = 0
+    QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.Yes)
+    yes = w.close()
+    check("W4 'Yes': saved, stopped, closed", yes and fl.project_path == "new.flow" and not fl.on and fl.asked == 1,
+          f"closed {yes}, path {fl.project_path}, running {fl.on}")
     check("no crashes", not crashes, "; ".join(crashes)[:300])
     print("ALL PASS" if ok else "SOME FAIL", flush=True)
     os._exit(0 if ok else 1)

@@ -61,8 +61,9 @@ def run_optiland(st: OpticsStudy, n_rings=12):
     bfl = float(L.surfaces[len(st.surfaces)].thickness)
     # real rays over the pupil (uniform rings) at the study's field angle - the same field point ray-optics traces
     # (found 2026-12-13: Optiland traced on axis, ray-optics at field_deg, so an off-axis spot was compared with an
-    # on-axis one). Normalised field: the only field is field_deg, so Hy = 1 there (0 on axis).
-    Hy = 1.0 if abs(st.field_deg) > 0 else 0.0
+    # on-axis one). Normalised field: Optiland divides by the largest field's size, so Hy is the sign of field_deg (2026-12-27:
+    # with Hy = 1 a field of -5 degrees was traced at +5, and the picture's incoming rays met it with a kink).
+    Hy = float(np.sign(st.field_deg))
     hy, hx = [], []
     for k in range(1, n_rings + 1):
         rr = k / n_rings

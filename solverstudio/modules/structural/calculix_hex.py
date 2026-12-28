@@ -83,6 +83,27 @@ def body_load_nodal(X20, rho, g):
     return out
 
 
+def capacity(X20, H, n, rc):
+    """Function(dT) -> J taken up by each of n nodes when their temperatures rise by dT: int rho c N_i (sum N_j dT_j) dV
+    over 20-node bricks (3 x 3 x 3 Gauss, as the element). H (K, 20): node numbers from 0, X20 (K, 20, 3)."""
+    h = 1e-6
+    N, dV = [], []
+    for gx, wx in _G3:
+        for gy, wy in _G3:
+            for gz, wz in _G3:
+                p = np.array([gx, gy, gz])
+                N.append(n20(p))
+                dN = np.stack([(n20(p + h * e) - n20(p - h * e)) / (2 * h) for e in np.eye(3)], axis=1)
+                dV.append(wx * wy * wz * np.abs(np.linalg.det(np.einsum("kai,aj->kij", X20, dN))) * rc)
+    N, dV = np.array(N), np.array(dV).T                                # (27, 20), (K, 27)
+
+    def stored(dT):
+        out = np.zeros(n)
+        np.add.at(out, H, np.einsum("kq,qa->ka", dV * (dT[H] @ N.T), N))
+        return out
+    return stored
+
+
 def face_integrals(mesh, faces):
     """For the boundary quads of `faces`: 8-node connectivity (K, 8), per-node area weights (K, 8) and per-node
     integrals of N * outward-area-vector (K, 8, 3). Sum of the weights = face area."""
@@ -144,21 +165,44 @@ def run(st, mesh, out):
         ids = [int(cid[i]) for i in ids if cid[i] > 0]
         for k in range(0, len(ids), 12):
             L.append(", ".join(str(i) for i in ids[k:k + 12]))
-    bc, loads, prints = [], [], []
+    bc, loads, prints, tail = [], [], [], []
     held = np.zeros((len(P), 3), bool)
     if thermal:
+        from . import run_calculix as rc
+        rc.HELD_HEAT.clear()
+        rc.HELD_FILM.clear()
+        rc.HELD_CAP.clear()
+        # the nodes whose heat each held face reports: one on the edge of two held faces counts once (run_calculix)
+        own, seen = {}, np.zeros(len(P), bool)
+        for i, ld in reversed(list(enumerate(st.loads))):
+            if ld.kind == "temperature":
+                ids = mesh.face_all_nodes(ld.faces)
+                own[i] = ids[~seen[ids] & (cid[ids] > 0)]
+                seen[ids] = True
         sets = []
         fl = np.zeros(len(P))
         for i, ld in enumerate(st.loads):
             if ld.kind == "temperature":
                 nset(f"T{i}", mesh.face_all_nodes(ld.faces))
                 bc.append(f"T{i}, 11, 11, {ld.value:.9e}")
-                sets.append(f"T{i}")
+                if len(own[i]):
+                    nset(f"Q{i}", own[i])
+                    sets.append(f"Q{i}")
             elif ld.kind == "heat_flux":
                 q8, w, _ = face_integrals(mesh, ld.faces)
                 np.add.at(fl, q8, ld.value / w.sum() * w)
             else:
                 raise SystemExit("Hex meshes: convection is not supported (use temperatures / heat power, or tetrahedra)")
+        # CalculiX's RFL leaves out what is applied directly on a held node, and in a transient run what the held nodes'
+        # share of the bricks takes up (as on tetrahedra: run_calculix.write_inp; 2026-12-24)
+        for i, ids in own.items():
+            rc.HELD_HEAT[f"Q{i}"] = float(fl[ids].sum())
+        if st.transient and own:
+            e = seen[H20].any(axis=1)
+            rc.HELD_CAP.update(sets={f"Q{i}": cid[ids] - 1 for i, ids in own.items()},
+                               stored=capacity(P[H20[e]], cid[H20[e]] - 1, len(used),
+                                               st.material["density"] * st.cp * 1e-9),
+                               dt=st.t_end / max(int(st.n_steps), 1), t_init=st.t_init)
         if np.abs(fl).sum() > 0:
             loads.append("*CFLUX")
             loads += [f"{cid[n]}, 11, {fl[n]:.12e}" for n in np.nonzero(fl)[0]]
@@ -173,6 +217,10 @@ def run(st, mesh, out):
             fq = f", FREQUENCY={max(nst // 60, 1)}"     # only the frames kept, and the last (as run_calculix)
         prints = [f"*NODE PRINT, NSET=NALL{fq}", "NT"] + sum(([f"*NODE PRINT, NSET={s_}, TOTALS=ONLY{fq}", "RFL"]
                                                               for s_ in sets), [])
+        if st.transient and nst // 60 > 1:                  # the last increment as a step of its own (run_calculix)
+            dt = st.t_end / nst
+            step[2] = f"{dt:.9e}, {st.t_end - dt:.9e}"
+            tail = ["*END STEP", "*STEP, INC=10", "*HEAT TRANSFER, DIRECT", f"{dt:.9e}, {dt:.9e}"] + prints
     else:
         for i, fx in enumerate(st.fixtures):
             ids = mesh.face_all_nodes(fx.faces)
@@ -226,7 +274,7 @@ def run(st, mesh, out):
             loads = []
         else:
             raise SystemExit(f"Hex meshes: study type {st.type} is not available in CalculiX")
-    L += (["*BOUNDARY"] + bc if bc else []) + step + loads + prints + ["*END STEP"]
+    L += (["*BOUNDARY"] + bc if bc else []) + step + loads + prints + tail + ["*END STEP"]
     with open("job.inp", "w", encoding="ascii") as fh:
         fh.write("\n".join(L) + "\n")
     from .run_calculix import run_ccx

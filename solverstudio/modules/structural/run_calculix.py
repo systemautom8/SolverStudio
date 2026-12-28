@@ -3,8 +3,8 @@
 ccx runs natively on Windows when the Windows solver pack has it (conda-forge calculix 2.24, core/native.py), else
 in WSL (Ubuntu's calculix-ccx 2.21). Independent of the other adapters where it matters: pressure, gravity and
 convection use CalculiX's own *DLOAD / *FILM element-face loads; reactions and heat flows are CalculiX's own
-*NODE PRINT totals. A uniform traction ("force" load) is applied as consistent nodal loads of the quadratic
-surface triangles (corner nodes 0, mid-side nodes A/3 each), which is exact for flat faces.
+*NODE PRINT totals. A uniform traction ("force" load) or face heat is applied as consistent nodal loads: the integrals
+of the shape functions over the 6-node (curved) surface triangles (mesher.tri6_integrals).
 
     python -m solverstudio.modules.structural.run_calculix job.json
 """
@@ -105,6 +105,7 @@ HELD = {}      # "mask": (N,3) bool - dofs held by fixtures (filled by write_inp
 #                "load": (3,) the part of the applied loads that acts directly on held dofs (see _load_on_held)
 HELD_HEAT = {}  # thermal: held set name -> W applied directly on its nodes (filled by write_inp, used by the reader)
 HELD_FILM = []  # thermal: (held set name, its nodes, face triangles, h W/(mm^2 K), ambient) of convection faces there
+HELD_CAP = {}   # transient thermal: "sets" = {held set name: its nodes}, "stored" = function(dT) -> J of every node
 HARM = {}      # harmonic: "model" = deck lines up to the steps, "loads" = the load lines (filled by write_inp)
 
 
@@ -166,11 +167,12 @@ def _load_on_held(st, mesh, held, nf):
 
 def _film_heat(P, t, T, h, amb):
     """W entering each node through the convection faces t (6-node, curved, or 3-node): int N_i h (amb - T) dA with
-    the 7-point rule of degree 5."""
-    a, b, wa, wb = 0.059715871789770, 0.797426985353087, 0.132394152788506, 0.125939180544827
-    c, d = 0.470142064105115, 0.101286507323456
-    L = np.array([[1 / 3] * 3, [a, c, c], [c, a, c], [c, c, a], [b, d, d], [d, b, d], [d, d, b]])
-    w = 0.5 * np.array([0.225, wa, wa, wa, wb, wb, wb])
+    CalculiX's own points on such a face (three; one on a 3-node face), so that it is the share it solved with (the
+    7-point rule left the balance of a coarse linear mesh open; 2026-12-24)."""
+    if t.shape[1] == 6:
+        L, w = np.full((3, 3), 1 / 6) + 0.5 * np.eye(3), np.full(3, 1 / 6)
+    else:
+        L, w = np.full((1, 3), 1 / 3), np.array([0.5])
     out = np.zeros(len(P))
     D = np.array([[-1.0, 1, 0], [-1, 0, 1]])                       # dL/dxi, dL/deta
     for l_, w_ in zip(L, w):
@@ -188,7 +190,40 @@ def _film_heat(P, t, T, h, amb):
     return out
 
 
+def _capacity(st, mesh, near):
+    """Function(dT) -> J taken up by every node when the nodal temperatures rise by dT: int rho c N_i (sum N_j dT_j) dV
+    over the elements that touch the nodes `near`. At CalculiX's own integration points (4 in a 10-node element, 1 in a
+    4-node one; its printed flows give them to 1e-7), so that it is the share it solved with: the exact integral left
+    0.5 % of the heat of a suddenly heated face open on a coarse linear mesh (2026-12-25)."""
+    from .model import element_materials
+    m_ = element_materials(st, mesh)
+    P, T = mesh.nodes, mesh.tets
+    hit = np.zeros(len(P), bool)
+    hit[near] = True
+    e = np.nonzero(hit[T].any(axis=1))[0]
+    T, rc = T[e], (m_["dens"] * m_["cp"])[e] * 1e-9                    # J/(mm^3 K)
+    dL = np.array([[-1, -1, -1], [1, 0, 0], [0, 1, 0], [0, 0, 1]], float)
+    if T.shape[1] == 10:
+        from ...core.mesher import TET10_EDGES
+        a = (5 - 5 ** 0.5) / 20
+        L, W = np.full((4, 4), a) + (1 - 4 * a) * np.eye(4), 1 / 24
+        N = np.array([L[:, i] * (2 * L[:, i] - 1) for i in range(4)] +
+                     [4 * L[:, i] * L[:, j] for i, j in TET10_EDGES]).T
+        dN = np.array([(4 * L[:, i] - 1)[:, None] * dL[i] for i in range(4)] +
+                      [4 * (L[:, i][:, None] * dL[j] + L[:, j][:, None] * dL[i]) for i, j in TET10_EDGES])
+    else:
+        N, dN, W = np.full((1, 4), 0.25), dL[:, None, :], 1 / 6
+    dV = np.abs(np.linalg.det(np.einsum("nqa,enx->eqax", dN, P[T]))) * W * rc[:, None]
+
+    def stored(dT):
+        out = np.zeros(len(P))
+        np.add.at(out, T, np.einsum("eq,qn->en", dV * (dT[T] @ N.T), N))
+        return out
+    return stored
+
+
 def write_inp(st, mesh, path):
+    from ...core.mesher import tri6_integrals
     P = mesh.nodes
     quad = mesh.quadratic
     E, nu, rho = mm_units(st.material)
@@ -308,28 +343,33 @@ def write_inp(st, mesh, path):
         for k in range(0, len(ids), 12):
             L.append(", ".join(str(i) for i in ids[k:k + 12]))
 
-    step, bc, loads, prints = [], [], [], []
+    step, bc, loads, prints, tail = [], [], [], [], []
     if st.type == "thermal":
         fixed_sets = []
         HELD_HEAT.clear()
         HELD_FILM.clear()
+        HELD_CAP.clear()
+        # a node on the edge of two held faces: the later one's temperature is the one it gets, and its heat counts
+        # there only (in both totals it made the heat of two adjacent held faces too large; 2026-12-24)
+        own, seen = {}, np.zeros(len(P), bool)
+        for i, ld in reversed(list(enumerate(st.loads))):
+            if ld.kind == "temperature":
+                ids = face_node_ids(mesh, ld.faces)
+                own[i] = ids[~seen[ids]]
+                seen[ids] = True
         onto = np.zeros(len(P))                          # W applied on each node (face heat, volume source)
         for i, ld in enumerate(st.loads):
             if ld.kind == "temperature":
                 nset(f"T{i}", face_node_ids(mesh, ld.faces))
                 bc.append(f"T{i}, 11, 11, {ld.value:.9e}")
-                fixed_sets.append(f"T{i}")
+                if len(own[i]):
+                    nset(f"Q{i}", own[i])                     # the nodes whose heat is this face's
+                    fixed_sets.append(f"Q{i}")
             elif ld.kind == "heat_flux":
                 tris = face_tri6(mesh, ld.faces)
-                q = ld.value / mesh.face_area(ld.faces)            # W/mm^2
+                w = tri6_integrals(P, tris)              # per node of each (curved) triangle, as the force below
                 fl = np.zeros(len(P))
-                a = 0.5 * np.linalg.norm(np.cross(P[tris[:, 1]] - P[tris[:, 0]], P[tris[:, 2]] - P[tris[:, 0]]), axis=1)
-                if quad:
-                    for j in (3, 4, 5):
-                        np.add.at(fl, tris[:, j], q * a / 3)
-                else:
-                    for j in (0, 1, 2):
-                        np.add.at(fl, tris[:, j], q * a / 3)
+                np.add.at(fl, tris, w / w.sum() * ld.value)
                 onto += fl
                 loads.append("*CFLUX")
                 loads += [f"{n + 1}, 11, {fl[n]:.12e}" for n in np.nonzero(fl)[0]]
@@ -351,14 +391,17 @@ def write_inp(st, mesh, path):
                 np.add.at(onto, T_[:, j], w * (0.25 if T_.shape[1] == 4 else -0.05 if j < 4 else 0.2))
         # CalculiX's RFL at a held node is the conducted heat only: what is applied directly on it (the edge where a
         # heated face meets a held one) goes into the support unseen - 10 W into a tube's bore read 9.66 W (2026-12-24)
-        for i, ld in enumerate(st.loads):
-            if ld.kind == "temperature":
-                ids = face_node_ids(mesh, ld.faces)
-                HELD_HEAT[f"T{i}"] = float(onto[ids].sum())
-                for c in st.loads:                       # convection there: needs the temperatures, done by the reader
-                    if c.kind == "convection":
-                        HELD_FILM.append((f"T{i}", ids, P, face_tri6(mesh, c.faces) if quad else mesh.face_tris(c.faces),
-                                          c.value * 1e-6, c.value2))
+        for i, ids in own.items():
+            HELD_HEAT[f"Q{i}"] = float(onto[ids].sum())
+            for c in st.loads:                           # convection there: needs the temperatures, done by the reader
+                if c.kind == "convection":
+                    HELD_FILM.append((f"Q{i}", ids, P, face_tri6(mesh, c.faces) if quad else mesh.face_tris(c.faces),
+                                      c.value * 1e-6, c.value2))
+        if st.transient and own:
+            # nor has RFL the heat the held nodes' share of the elements takes up (the last step's; 2026-12-24)
+            HELD_CAP["sets"] = {f"Q{i}": ids for i, ids in own.items()}
+            HELD_CAP["stored"] = _capacity(st, mesh, np.nonzero(seen)[0])
+            HELD_CAP["dt"], HELD_CAP["t_init"] = st.t_end / max(int(st.n_steps), 1), st.t_init
         for i, tc in enumerate(getattr(st, "tcr", None) or []):
             # thermal contact resistance: the two sides of the split interface as a tied surface-to-surface pair
             # with a gap conductance (CalculiX 2.21 manual 7.65: with a TIED pressure-overclosure "a contact spring
@@ -376,12 +419,18 @@ def write_inp(st, mesh, path):
         if st.transient:
             nst = max(int(st.n_steps), 1)
             L += ["*INITIAL CONDITIONS, TYPE=TEMPERATURE", f"NALL, {st.t_init:.9e}"]
-            step = [f"*STEP, INC={nst + 10}", "*HEAT TRANSFER, DIRECT", f"{st.t_end / nst:.9e}, {st.t_end:.9e}"]
+            dt = st.t_end / nst
+            step = [f"*STEP, INC={nst + 10}", "*HEAT TRANSFER, DIRECT", f"{dt:.9e}, {st.t_end:.9e}"]
             # the temperatures of the ~60 frames kept (main), not of every increment: CalculiX prints every N-th
             # increment and always the last one (review 2026-12-24: N nodes x every step went into the .dat)
             fq = f", FREQUENCY={max(nst // 60, 1)}"
         prints = [f"*NODE PRINT, NSET=NALL{fq}", "NT"] + sum(
             ([f"*NODE PRINT, NSET={s}, TOTALS=ONLY{fq}", "RFL"] for s in fixed_sets), [])
+        if st.transient and nst // 60 > 1:
+            # the last increment as a step of its own: the one before it, the end of the first step, is printed too
+            # (the heat stored over the last step needs both)
+            step[2] = f"{dt:.9e}, {st.t_end - dt:.9e}"
+            tail = ["*END STEP", "*STEP, INC=10", "*HEAT TRANSFER, DIRECT", f"{dt:.9e}, {dt:.9e}"] + prints
     else:
         held = np.zeros((len(P), 3), bool)
         for i, fx in enumerate(st.fixtures):
@@ -421,10 +470,11 @@ def write_inp(st, mesh, path):
             elif ld.kind == "force":
                 tris = face_tri6(mesh, ld.faces)
                 d = np.asarray(ld.direction, float)
-                tr = d / np.linalg.norm(d) * ld.value / mesh.face_area(ld.faces)
-                a = 0.5 * np.linalg.norm(np.cross(P[tris[:, 1]] - P[tris[:, 0]], P[tris[:, 2]] - P[tris[:, 0]]), axis=1)
-                for j in ((3, 4, 5) if quad else (0, 1, 2)):
-                    np.add.at(nf, tris[:, j], (a / 3)[:, None] * tr[None, :])
+                # the shape functions' integrals over the 6-node triangles themselves: a third of the flat corner
+                # triangle on each mid-side node is right for straight edges only (a flat face with a curved rim: +1.7 %
+                # largest displacement of a tube pulled at its end, 21 elements around it; 2026-12-24)
+                w = tri6_integrals(P, tris)
+                np.add.at(nf, tris, (w / w.sum())[:, :, None] * (d / np.linalg.norm(d) * ld.value)[None, None, :])
         HELD["load"] = _load_on_held(st, mesh, held, nf)
         if np.abs(nf).sum() > 0:
             loads.append("*CLOAD")
@@ -516,7 +566,7 @@ def write_inp(st, mesh, path):
         # the end of the first increment (loads on, nothing crept yet: the elastic state), then 60 equal times
         tp = st.creep_hours * np.concatenate([[2e-6], [x for x in CREEP["frames"] if x > 1e-5]])
         L += ["*TIME POINTS, NAME=TP"] + [", ".join(f"{x:.9e}" for x in tp[i:i + 6]) for i in range(0, len(tp), 6)]
-    L += step + loads + prints + ["*END STEP"]
+    L += step + loads + prints + tail + ["*END STEP"]
     with open(path, "w", encoding="ascii") as fh:
         fh.write("\n".join(L) + "\n")
 
@@ -626,14 +676,17 @@ def parse_dat(path, n_nodes, held=None):
             if len(v) >= 4:
                 u[int(v[0]) - 1] = [float(x) for x in v[1:4]]
         out["disp"] = u
-    m = re.search(r"temperatures for set NALL.*?\n\s*\n(.*?)(?:\n\s*\n|\Z)", txt, re.S)
-    if m:
+    # the last printed temperatures (a transient run prints many) and the ones before them
+    Ts = []
+    for m in list(re.finditer(r"temperatures for set NALL.*?\n\s*\n(.*?)(?:\n\s*\n|\Z)", txt, re.S))[-2:]:
         T = np.zeros(n_nodes)
         for line in m.group(1).splitlines():
             v = re.findall(_NUM, line)
             if len(v) >= 2:
                 T[int(v[0]) - 1] = float(v[1])
-        out["temp"] = T
+        Ts.append(T)
+    if Ts:
+        out["temp"] = Ts[-1]
     # reactions: per-node table of the union fixture set, last time; only the dofs a node is actually held in
     # count (CalculiX's RF at a free dof of a loaded node is minus the applied load, not a reaction)
     fb = list(re.finditer(r"forces \(fx,fy,fz\) for set FALL and time.*?\n\s*\n(.*?)(?:\n\s*\n|\Z)", txt, re.S))
@@ -660,6 +713,11 @@ def parse_dat(path, n_nodes, held=None):
         for nm, ids, P_, t_, h_, amb in HELD_FILM:
             HELD_HEAT[nm] = HELD_HEAT.get(nm, 0.0) + float(_film_heat(P_, t_, out["temp"], h_, amb)[ids].sum())
         HELD_FILM.clear()
+        if HELD_CAP:
+            r = HELD_CAP["stored"](Ts[-1] - (Ts[0] if len(Ts) > 1 else HELD_CAP["t_init"])) / HELD_CAP["dt"]
+            for nm, ids in HELD_CAP["sets"].items():
+                HELD_HEAT[nm] = HELD_HEAT.get(nm, 0.0) - float(r[ids].sum())
+            HELD_CAP.clear()
     hg = [(m.group(2), float(m.group(3)) - HELD_HEAT.get(m.group(1).upper(), 0.0)) for m in re.finditer(
         r"heat generation for set (\w+) and time\s+(" + _NUM + r").*?\n\s*\n\s*(" + _NUM + ")", txt, re.S)]
     flows = [v for t_, v in hg if t_ == hg[-1][0]] if hg else []

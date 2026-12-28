@@ -1305,20 +1305,29 @@ class MainWindow(QMainWindow):
                                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 ev.ignore()
                 return
+        # the runs first, then the save questions (2026-12-27: a running Flow study that was never saved refused Save, because its
+        # folder may not move under a run, and the exit was cancelled). Nothing is stopped before every question is answered.
+        running = [self.tabs.tabText(i) for i in range(self.tabs.count())
+                   if self._running(getattr(self.tabs.widget(i), "inner", self.tabs.widget(i)))]
+        if running:
+            if QMessageBox.question(self, APP, f"{len(running)} stud{'y is' if len(running) == 1 else 'ies are'} "
+                                               f"running ({', '.join(running[:4])}). Stop and exit?\n\nOnly the "
+                                               "solver processes this program started are ended.") \
+                    != QMessageBox.Yes:
+                ev.ignore()
+                return
         # unsaved changes (found 2026-12-13: Exit discarded them without a word and then removed the autosave too):
         # Flow / Impact studies have project files - their own Save / Discard / Cancel; the other studies live only in
         # this session - they can be kept for the next start (the autosave stays and is offered back)
         keep = False
-        plain = []
+        plain, files = [], []
         asked = ev.spontaneous() or getattr(self, "_user_exit", False)   # the user's close (not a close() from code)
         for i in range(self.tabs.count() if asked else 0):
             inner = getattr(self.tabs.widget(i), "inner", self.tabs.widget(i))
             if self._session_only(inner):          # (parametric studies too: found 2026-12-21, they were not asked about)
                 plain.append(self.tabs.tabText(i))
             elif hasattr(inner, "_maybe_save"):
-                if not inner._maybe_save():
-                    ev.ignore()
-                    return
+                files.append(inner)
         if plain:
             a = QMessageBox.question(
                 self, APP, f"{len(plain)} open stud{'y has' if len(plain) == 1 else 'ies have'} no project file "
@@ -1329,15 +1338,18 @@ class MainWindow(QMainWindow):
                 ev.ignore()
                 return
             keep = a == QMessageBox.Yes
-        running = [self.tabs.tabText(i) for i in range(self.tabs.count())
-                   if self._running(getattr(self.tabs.widget(i), "inner", self.tabs.widget(i)))]
+        for inner in files:                    # last: after these nothing else can cancel but another one of them
+            was, path = self._running(inner), getattr(inner, "project_path", None)
+            inner._closing = was               # (it is about to be stopped, so it may be saved under a new name)
+            try:
+                if not inner._maybe_save():
+                    ev.ignore()
+                    return
+            finally:
+                inner._closing = False
+            if was and getattr(inner, "project_path", None) != path:
+                inner.stop_run()               # its folder has moved: it ends now, also if the next question is cancelled
         if running:
-            if QMessageBox.question(self, APP, f"{len(running)} stud{'y is' if len(running) == 1 else 'ies are'} "
-                                               f"running ({', '.join(running[:4])}). Stop and exit?\n\nOnly the "
-                                               "solver processes this program started are ended.") \
-                    != QMessageBox.Yes:
-                ev.ignore()
-                return
             self.stop_all(quiet=True)
             from ..core import runctl
             self.statusBar().showMessage("Stopping the runs...")
