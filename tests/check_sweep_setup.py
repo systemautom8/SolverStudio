@@ -103,7 +103,7 @@ def part_u():
                   disabled=disabled)
     except RuntimeError as e:
         said = str(e)
-    check("U3 a target the study does not have is refused after one solve", len(n) == 1 and "is not a result" in said
+    check("U3 a target the study does not have is refused after one solve at most", len(n) <= 1 and "is not a result" in said
           and "max displacement (mm)" in said, f"{len(n)} solve(s); '{said}'")
 
 

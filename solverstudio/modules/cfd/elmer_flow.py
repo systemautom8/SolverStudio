@@ -139,6 +139,7 @@ def run(study, plan, workdir, surf, size=SIZE) -> float:
     su2.make_mesh(study, plan, workdir, h_surf=size * plan["cell_mm"])
     path = os.path.join(workdir, "mesh.su2")
     P, T, marks = read_mesh(path)
+    marks = _flat_parts(study, P, marks)
     write_mesh(os.path.join(workdir, "mesh"), P, T, marks)
     fl, names = study.fluid_obj(), list(marks)
     walls = ["walls"] if "walls" in marks else []
@@ -155,6 +156,7 @@ def run(study, plan, workdir, surf, size=SIZE) -> float:
     for i, name in enumerate(names):
         S += [f'Boundary Condition {i + 1}', f'  Target Boundaries(1) = {i + 1}'] + (
             [f'  Velocity {k} = 0' for k in (1, 2, 3)] if name in walls
+            else [f'  Velocity {int(name.split(":")[1]) + 1} = 0'] if ":" in name          # an Ideal wall: no flow through it
             else _opening(study.boundaries[int(name[2:])], surf, plan, path, name, walls, fl)) + ['End', '']
     os.makedirs(os.path.join(workdir, "out"), exist_ok=True)
     vtu, log = elmer_run(workdir, "\n".join(S) + "\n")
@@ -166,7 +168,7 @@ def run(study, plan, workdir, surf, size=SIZE) -> float:
     U, p = _fields(vtu)
     row = {"Inner_Iter": float(len(steps))}
     for name in names:
-        if name in walls or study.boundaries[int(name[2:])].kind == "slip_wall":
+        if name in walls or ":" in name:
             continue
         t = marks[name]
         a = 0.5 * np.cross(P[t[:, 1]] - P[t[:, 0]], P[t[:, 2]] - P[t[:, 0]])
@@ -183,17 +185,32 @@ def run(study, plan, workdir, surf, size=SIZE) -> float:
     return time.time() - t0
 
 
+def _flat_parts(study, P, marks) -> dict:
+    """The boundary triangles with each Ideal wall split by the axis its faces look along: a quarter of a pipe has two cut
+    planes that belong to one Ideal wall ("b_2" becomes "b_2:0" and "b_2:1"). (Until 2026-12-28 the mean direction of its
+    faces was taken and such a wall refused.)"""
+    out = {}
+    for name, t in marks.items():
+        if name == "walls" or study.boundaries[int(name[2:])].kind != "slip_wall":
+            out[name] = t
+            continue
+        n = np.cross(P[t[:, 1]] - P[t[:, 0]], P[t[:, 2]] - P[t[:, 0]])
+        n = np.abs(n) / np.linalg.norm(n, axis=1)[:, None]
+        ax = n.argmax(1)
+        if n.max(1).min() < 0.99999:
+            raise RuntimeError("Elmer's part of the check needs flat Ideal walls that face X, Y or Z.")
+        for k in np.unique(ax):
+            out[f"{name}:{k}"] = t[ax == k]
+    return out
+
+
 def _opening(b, surf, plan, mesh, name, walls, fl) -> list:
-    """Boundary-condition lines of one opening or Ideal wall."""
+    """Boundary-condition lines of one opening."""
     from flowstudio import case
     from . import su2
     n = case.face_normal(surf, b.faces, np.asarray(plan["inside_mm"]))
     ax = int(np.argmax(np.abs(n)))
     square = abs(n[ax]) > 0.99999 and case.is_flat(surf, b.faces)
-    if b.kind == "slip_wall":
-        if not square:
-            raise RuntimeError("Elmer's part of the check needs flat Ideal walls that face X, Y or Z.")
-        return [f"  Velocity {ax + 1} = 0"]
     if b.kind == "outlet_pressure":
         # the flow leaves straight; a normal traction of minus the pressure
         return [f"  Velocity {k + 1} = 0" for k in range(3) if square and k != ax] + [

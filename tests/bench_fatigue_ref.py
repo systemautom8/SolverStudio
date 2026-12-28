@@ -490,7 +490,11 @@ def case_S():
                 want, got = hand_life(hand_sar(method, s, R)), result(st, r)
                 fos, n = result(st, r, "smallest factor"), n + 1
                 sar1 = hand_sar(method, s * fos, R) if fos < 1e6 else 250.0
-                if not same(got, want, 0.01) or abs(sar1 - 250.0) > 0.01 * 250.0:
+                torn = 500.0 / (s * (1 + R) / 2) if s * (1 + R) > 0 else math.inf
+                right = abs(sar1 - 250.0) <= 0.01 * 250.0       # the endurance limit, or before it the steady part of the
+                if fos < 1e6 and abs(fos / torn - 1) <= 0.01:   # load reaches the tensile strength (500 MPa)
+                    right = sar1 <= 250.0 * 1.01
+                if not same(got, want, 0.01) or not right:
                     bad.append(f"{method} {s:g} MPa R {R:.3g}: {got:.5g}, hand {want:.5g}, factor {fos:.4g}")
         r.vm = full
         check("S2", not bad, f"{r.solver}: {n} load cycles and methods, life and factor of safety by hand"

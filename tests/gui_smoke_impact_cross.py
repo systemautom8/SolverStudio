@@ -85,7 +85,12 @@ def main():
         print("X1 skipped: tests/_out/impact/drop_radioss absent (run tests/bench_impact.py drop)", flush=True)
 
     # ---- X2 loads and fixtures (L1)
-    mesh = mesher.MeshData(os.path.join(b5.OUT, "bar_mesh", "mesh.npz"))
+    npz = os.path.join(b5.OUT, "bar_mesh", "mesh.npz")
+    if os.path.isfile(npz):
+        mesh = mesher.MeshData(npz)
+    else:                       # (the bar of bench_impact_b5.py: made here when that one has not run on this machine)
+        mesh = mesher.run_mesher({"kind": "box", "path": "", "dims": {"x": 10, "y": 10, "z": b5.L_BAR}, "scale_to_mm": 1.0},
+                                 "mesh", 2.5, 0.5, os.path.dirname(npz))
     fc = b5.box_faces(mesh)
     bb = mesh.bodies[0]
     st = model.Study(name="L1", type="dynamic")

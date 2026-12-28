@@ -68,7 +68,7 @@ def main(args):
         done, t0 = [], time.time()
         w._queue_cb = lambda *a: done.append(a)
         w.run_study()
-        wait(lambda: done, 2400)
+        wait(lambda: done, 7200)                    # (GitHub's machines have 4 processors)
         w._queue_cb = None
         wait(lambda: False, 0.5)
         fr, th = w.frames, w.th

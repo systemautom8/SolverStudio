@@ -126,6 +126,8 @@ def solve(name, f, U, geo, length, level):
     shutil.rmtree(wd, ignore_errors=True)
     st = model.Study(name="duct", type="internal", geometry=model.Geometry(**geo), fluid=f.to_dict())
     st.mesh.level = level
+    if f.tau0:              # as the window advises after 1000: "raise Maximum iterations and run again"
+        st.solve.max_iterations = 5000
     t = pipeline.tessellate(st, wd)
     st.boundaries = [model.Boundary("inlet_velocity", [t.find_face([0, 0, 0])], U, "Inlet"),
                      model.Boundary("outlet_pressure", [t.find_face([0, 0, length])], 0.0, "Outlet")]

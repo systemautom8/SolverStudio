@@ -84,12 +84,19 @@ def slsqp(f, g, lo, hi, starts=24):
     # where the designs that keep the limits fill a small part of the box, no start may lie near the best one
     # (published problem G08: a valley beside it was returned, 2026-12-28)
     scan = [u for u in _starts(1000, d) if s.good(u)]
-    pts += sorted(scan, key=s.f)[:5]
-    ends = []
-    for u0 in pts:
-        r = minimize(s.f, u0, method="SLSQP", bounds=[(0.0, 1.0)] * d, constraints=[{"type": "ineq", "fun": s.g}],
-                     options={"ftol": 1e-13, "maxiter": 300})
-        ends.append(r.x)
+    near = sorted(scan, key=s.f)[:5]
+    pts += near
+    def climb(u0, box):
+        return minimize(s.f, u0, method="SLSQP", bounds=box, constraints=[{"type": "ineq", "fun": s.g}],
+                        options={"ftol": 1e-13, "maxiter": 300}).x
+    whole = [(0.0, 1.0)] * d
+    ends = [climb(u0, whole) for u0 in pts]
+    # the first step of the method may leap out of a small region of good designs: from the scan it also starts inside
+    # a box of 5 % around the point, then goes on from there without the box
+    for u0 in near:
+        u1 = climb(u0, [(max(0.0, v - 0.05), min(1.0, v + 0.05)) for v in u0])
+        if s.good(u1):
+            ends += [u1, climb(u1, whole)]
     u = s.best(ends)
     if u is None:
         raise NoDesign(NOTHING)
