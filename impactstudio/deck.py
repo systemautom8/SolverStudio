@@ -190,8 +190,9 @@ def is_brittle(body) -> bool:
 
 
 def high_accuracy(study: Study, body) -> bool:
-    """Does this body get the high-accuracy element (rotations, 4 integration points)? Not a brittle one: the largest
-    principal stress the solver compares with the breaking stress there is wrong. A glass cube pulled evenly broke at
+    """Does this body get the high-accuracy element (rotations, 4 integration points)? Not a brittle one: its
+    stress scatters from element to element (10.5 to 39.5 MPa in a cube pulled evenly to 32.4), and a brittle body breaks at
+    the first peak. A glass cube pulled evenly broke at
     35.1 instead of 45 MPa, a bent bar at 0.81 of the exact pressure on every mesh; the standard element breaks at 44.9
     MPa and comes within 7 % in the bar (tests/bench_brittle.py, 2026-12-28)."""
     return bool(study.mesh.quadratic) and not (BRITTLE_STANDARD and is_brittle(body))
