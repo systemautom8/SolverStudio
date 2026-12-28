@@ -11,6 +11,7 @@
 X2-X4 need tests/bench_impact_b5.py (loads contact erosion) first, X6 tests/bench_brittle.py cube.
 """
 import os
+import subprocess
 import sys
 import time
 
@@ -85,12 +86,11 @@ def main():
         print("X1 skipped: tests/_out/impact/drop_radioss absent (run tests/bench_impact.py drop)", flush=True)
 
     # ---- X2 loads and fixtures (L1)
-    npz = os.path.join(b5.OUT, "bar_mesh", "mesh.npz")
-    if os.path.isfile(npz):
-        mesh = mesher.MeshData(npz)
-    else:                       # (the bar of bench_impact_b5.py: made here when that one has not run on this machine)
-        mesh = mesher.run_mesher({"kind": "box", "path": "", "dims": {"x": 10, "y": 10, "z": b5.L_BAR}, "scale_to_mm": 1.0},
-                                 "mesh", 2.5, 0.5, os.path.dirname(npz))
+    need = [os.path.join(b5.OUT, d, "radioss", "model_0001.out") for d in ("l1", "c1", "e1")]
+    if not all(os.path.isfile(p) for p in need):        # X2 to X4 check runs of that benchmark: made here when absent
+        print("running tests/bench_impact_b5.py first (its results are not on this machine)", flush=True)
+        subprocess.run([sys.executable, os.path.join(HERE, "bench_impact_b5.py")], cwd=os.path.dirname(HERE), stdout=subprocess.DEVNULL)
+    mesh = mesher.MeshData(os.path.join(b5.OUT, "bar_mesh", "mesh.npz"))
     fc = b5.box_faces(mesh)
     bb = mesh.bodies[0]
     st = model.Study(name="L1", type="dynamic")
