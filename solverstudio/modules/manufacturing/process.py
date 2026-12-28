@@ -352,7 +352,10 @@ def issues(st, mesh=None) -> list:
         if mesh is not None:
             # the fusion zone is where the peak reached the liquidus, and the melt takes its latent heat (review
             # 2026-12-24: without melting data the run went on with no liquidus - no fusion zone, no word said)
-            lack = list(dict.fromkeys(str(body_material(stp, int(b)).get("name", "?")) for b in mesh.bodies
+            # Only where the weld is: a backing bar or a clamp away from the path need not have them (2026-12-27: any body
+            # without them stopped the run, 435 of the 455 library materials); how hot it got is said with the results.
+            near = weld_bodies(c, mesh)
+            lack = list(dict.fromkeys(str(body_material(stp, int(b)).get("name", "?")) for b in near
                                       if phase_data(stp, body_material(stp, int(b))) is None))
             if lack:
                 out.append(f"The material{'s' if len(lack) > 1 else ''} {', '.join(repr(x) for x in lack)} "
@@ -779,6 +782,15 @@ def remarks(st, mesh, m) -> list:
         if k < FREEZE_STEPS:
             out.append(f"The casting was solid after only {k} time step{'s' if k != 1 else ''}: its solidification times are not "
                        f"accurate. Use more time steps or a shorter process time, so that it takes {FREEZE_STEPS} or more.")
+    if c["process"] == "welding" and m.get("Tpeak") is not None:
+        tb, no = np.asarray(mesh.tet_body), {}
+        for b in mesh.bodies:
+            x = body_material(st, int(b))
+            if phase_data(stp, x) is None:
+                n, T = str(x.get("name", "?")), float(np.asarray(m["Tpeak"])[np.unique(np.asarray(mesh.tets)[tb == b])].max())
+                no[n] = max(no.get(n, T), T)
+        out += [f"No melting data for {n}: it was taken as solid throughout and reached {T:.0f} °C. If it melts below that, "
+                "the results near it are wrong." for n, T in no.items()]
     if c["process"] == "am":
         no = [n for n, x in mats.items() if phase_data(stp, x) is None]
         if no:
@@ -918,9 +930,24 @@ def _surface(mesh, bodies=None):
     return np.asarray(mesh.nodes, float)[t]
 
 
-def surface_distance(mesh, pts):
-    """Distance (mm) of each point to the part's outer surface."""
-    tri = _surface(mesh)
+def weld_bodies(c, mesh) -> list:
+    """The bodies the weld can melt: with a surface within three source sizes of the path (the source's heat has fallen to
+    e^-27 of its middle there). Every body when the path or the surface is not known yet."""
+    P = np.asarray(c["path"], float).reshape(-1, 3)
+    size = max(float(c["a"]), float(c["b"]))
+    if len(P) < 2 or size <= 0 or not len(getattr(mesh, "tris", [])) or len(mesh.bodies) < 2:
+        return [int(b) for b in mesh.bodies]
+    pts = [P[-1:]]
+    for p, q in zip(P[:-1], P[1:]):
+        n = min(max(int(np.ceil(np.linalg.norm(q - p) / size)), 1), 500)
+        pts.append(p + (q - p) * (np.arange(n) / n)[:, None])
+    pts = np.concatenate(pts)
+    return [int(b) for b in mesh.bodies if surface_distance(mesh, pts, [int(b)]).min() <= 3.0 * size]
+
+
+def surface_distance(mesh, pts, bodies=None):
+    """Distance (mm) of each point to the part's outer surface (to the whole surface of some bodies)."""
+    tri = _surface(mesh, bodies)
     A, B, C = tri[:, 0], tri[:, 1], tri[:, 2]
     n = np.cross(B - A, C - A)
     n = n / np.maximum(np.linalg.norm(n, axis=1), 1e-300)[:, None]

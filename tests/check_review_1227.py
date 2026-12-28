@@ -12,6 +12,8 @@ Z1 Piezo, two blocks with a Free interface at 0 V and 100 V: every coincident no
    (exact: the electrodes' own values), FEniCSx and scikit-fem.
 A1 Arrows on a cube given with inward triangles and on a scrambled one: all point out.
 A2 The arrows of 96 held faces on 100,000 triangles take under 1.5 s of processor time (it was 6 s; the window waits).
+M1 Weld on a 316 plate over a steel bar without melting data: taken when the bar is away from the path (the run says how hot the
+   bar got), refused when the path runs along the bar.
 O1 Lens at field angles +5 and -5 degrees: the image lands at +/- focal length x tan 5 (1 %: the lens is thick), same spot size.
 Usage: python tests/check_review_1227.py [--quick]   (--quick: A1, A2, O1 only)."""
 import os
@@ -171,13 +173,43 @@ def piezo_interface(tmp):
     check("Z1", {"FEniCSx", "scikit-fem"} <= set(solvers.available_for(est)), "both piezo solvers were run")
 
 
+def weld_bar(tmp):
+    from solverstudio.core import mesher, materials
+    from solverstudio.modules.manufacturing import process
+    from solverstudio.modules.structural import model
+    geo = {"kind": "parts", "path": "", "scale_to_mm": 1.0, "fragment": True, "dims": {"parts": [
+        {"kind": "box", "p0": [-10, -6, 0], "size": [20, 12, 6], "name": "Plate"},
+        {"kind": "box", "p0": [-10, -6, -4], "size": [20, 12, 4], "name": "Bar"}]}}
+    m = mesher.run_mesher(geo, "mesh2", 2.5, 0.5, os.path.join(tmp, "weld"))
+    names = dict(zip(m.body_names, m.bodies))
+    st = model.StructStudy(name="M1", type="manufacturing",
+                           material=materials.get("AISI 316 Stainless, annealed").to_dict())
+    st.body_materials = {str(names["Bar"]): materials.Material("Steel X", 7800, 200.0, 0.3, 250.0, 0, 0, k_wmk=30.0,
+                                                               cp=500.0).to_dict()}
+    st.t_end, st.n_steps = 6.0, 60
+    st.loads = [model.Load("convection", [m.find_face([0, 0, -4])], 10.0, value2=20.0)]
+    cfg = {"process": "welding", "power": 300.0, "speed": 5.0, "depth_dir": [0.0, 0.0, -1.0], "a": 1.5, "b": 1.5, "cf": 1.5,
+           "cr": 3.0, "mech": False}
+    st.mfg = dict(cfg, path=[[-6, 0, 6], [6, 0, 6]])
+    far = process.issues(st, m)
+    st.mfg = dict(cfg, path=[[-6, -6, 0], [6, -6, 0]], depth_dir=[0.0, 1.0, 0.0])
+    near = [i for i in process.issues(st, m) if "Steel X" in i and "melting data" in i]
+    check("M1", not far and near, f"bar 6 mm from the path: {far or 'taken'}; path along the bar: refused {bool(near)}")
+    st.mfg = dict(cfg, path=[[-6, 0, 6], [6, 0, 6]])
+    r = process.run("scikit-fem", st, m, os.path.join(tmp, "m1"))
+    said = [x for x in r.mfg["said"] if "Steel X" in x]
+    bar = float(r.mfg["Tpeak"][np.unique(m.tets[m.tet_body == names["Bar"]])].max())
+    check("M1", len(said) == 1 and f"{bar:.0f} °C" in said[0] and 20 < bar < r.mfg["Tmax"],
+          f"bar reached {bar:.0f} degC, plate {r.mfg['Tmax']:.0f} degC; said: {said}")
+
+
 def main():
     arrows()
     lens_sign()
     if "--quick" not in sys.argv:
         tmp = tempfile.mkdtemp(prefix="rv1227_")
         try:
-            for fn in (brick_heat, transient_film, piezo_interface):
+            for fn in (weld_bar, brick_heat, transient_film, piezo_interface):
                 try:
                     fn(tmp)
                 except Exception as e:  # noqa: BLE001 - one broken check must not hide the others
