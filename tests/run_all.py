@@ -436,6 +436,10 @@ CASES = [
     ("Structural solvers (code review 2026-12-24, S1-S12): split interface, a material per body in dynamics, loads on "
      "coarse curved faces, a heat sink as the only held face, nonlinear reactions, pre-stress by a pressure field",
      "tests/check_review_1224_struct.py", [], ROOT, 1800),
+    ("Ledger check of 2026-12-25: CalculiX heat on bricks and in transient runs by energy balance, piezo Free interface, "
+     "fixture arrows (side and speed), lens at a negative field angle", "tests/check_review_1227.py", [], ROOT, 900),
+    ("GUI: ledger check of 2026-12-25: magnet permeability, Design Study list, Replace CAD after a failed load, Exit with "
+     "a running Flow study", "tests/gui_check_review_1227.py", [], ROOT, 600),
     ("Composites, piezo, cracks, coupling (code review 2026-12-24, T1-T8): driven end value below zero, crack-band "
      "start of load control, a driven face touching a fixture, electrode charge sign, crack set-ups refused, Joule heat "
      "without a heat path refused, Roller on faces that are not one plane", "tests/check_review_1224_struct2.py", [],
