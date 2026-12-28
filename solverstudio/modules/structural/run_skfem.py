@@ -1,8 +1,9 @@
 """scikit-fem adapter: static, frequency, linear buckling, steady thermal (quadratic tetrahedra).
 
 Independent of the other adapters: scikit-fem builds its own P2 element on the corner nodes of the
-mesh (straight-edged), assembles with its own quadrature and applies loads with its own facet
-integration. Mid-node results are taken from scikit-fem's edge degrees of freedom.
+mesh, with curved edges through the mesh's mid-side nodes (curved, below), assembles with its own
+quadrature and applies loads with its own facet integration. Mid-node results are taken from
+scikit-fem's edge degrees of freedom.
 
     python -m solverstudio.modules.structural.run_skfem job.json
 """
@@ -604,6 +605,28 @@ def assembly_threads() -> int:
     return max(1, min(8, (os.cpu_count() or 2) // 2))
 
 
+def curved(m1, P, corners, mids):
+    """The straight-edged mesh m1 (its vertices: the nodes `corners` of P) with every edge through its own mid-side node;
+    mids: rows (node, edge of m1). m1 itself where no edge is curved: the mapping of a straight element is constant and
+    quicker. Until 2026-12-28 this solver worked on the straight edges everywhere, but the stress is read from its
+    movement on the curved part: at a hole of 10 mm (tests/gui_smoke_cadmap.py, K1) that made 116 MPa where the four
+    other solvers have 54.6."""
+    import skfem as fe
+    if not len(mids):
+        return m1
+    at = np.full(m1.edges.shape[1], -1, np.int64)
+    at[mids[:, 1]] = mids[:, 0]
+    if (at < 0).any():
+        raise SystemExit("internal: an edge of the mesh has no mid-side node")
+    X, M = P[corners], P[at]
+    if np.abs(M - 0.5 * (X[m1.edges[0]] + X[m1.edges[1]])).max() <= 1e-9 * float(np.ptp(P, axis=0).max()):
+        return m1
+    m = fe.MeshTet2(np.ascontiguousarray(np.vstack([X, M]).T), np.ascontiguousarray(m1.t))
+    if not (np.array_equal(m.edges, m1.edges) and np.array_equal(m.facets, m1.facets)):
+        raise SystemExit("internal: the curved mesh numbers its edges or faces differently")
+    return m
+
+
 def main(job_path):
     import functools
     import skfem as fe
@@ -640,6 +663,7 @@ def main(job_path):
             for ca, cb, mn in zip(cmap[mesh.tets[:, a]], cmap[mesh.tets[:, b]], mesh.tets[:, 4 + k]):
                 mids.append((mn, ekey[tuple(sorted((ca, cb)))]))
     mids = np.unique(np.array(mids, np.int64).reshape(-1, 2), axis=0)
+    m1, m = m, m if st.type == "em_cavity" else curved(m, P, corners, mids)     # (edge elements: straight, as before)
 
     def to_nodes(basis, x, comps):
         """Field values at every node of our mesh from a P2 solution vector."""
@@ -725,7 +749,8 @@ def main(job_path):
         D = [b.get_dofs(facets=facets_of(fx.faces)).all() for fx in st.fixtures if fx.kind == "open"]
         D = np.unique(np.concatenate(D)) if D else np.array([], np.int64)
         free = np.setdiff1d(np.arange(b.N), D)
-        Pm = b.probes(np.asarray(st.probe, float).reshape(3, 1))
+        # (found on the straight edges: scikit-fem's search for a point does not converge in curved elements)
+        Pm = fe.Basis(m1, el).probes(np.asarray(st.probe, float).reshape(3, 1))
         freqs = np.linspace(st.f_start, st.f_end, int(st.n_freq)) if int(st.n_freq) > 1 else np.array([st.f_start])
         pp, fields = [], []
         for f in freqs:
@@ -815,8 +840,7 @@ def main(job_path):
                 groups.append(dofs)
                 Tval[dofs] = ld.value
             elif ld.kind == "heat_flux":
-                area = mesh.face_area(ld.faces)
-                q = ld.value / area                      # W/mm^2
+                q = ld.value / float(np.sum(fb.dx))                      # W/mm^2
 
                 @fe.LinearForm
                 def flux(v, w, q=q):
@@ -1013,8 +1037,8 @@ def main(job_path):
             # nodal pressure field (MPa) -> P2 interpolation on the loaded facets, pushing into the face
             pn = np.asarray(st.pfield, float) * ld.value
             if mesh.quadratic:
-                # over the part's own curved faces, as the other solvers do: on the flat faces of these straight-edged
-                # elements the push of still water on half a ball (radius 10 mm, elements of 2.5 mm) came out 1.0 % and
+                # over the part's own curved faces, as the other solvers do: on the flat faces of straight-edged
+                # elements (all of them, until 2026-12-28) the push of still water on half a ball (radius 10 mm, elements of 2.5 mm) came out 1.0 % and
                 # its lift 1.6 % too small (tests/bench_flow_pressure.py "ball", until 2026-12-25)
                 from .common import face_tri6
                 from ...core.mesher import tri6_integrals
@@ -1036,7 +1060,7 @@ def main(job_path):
             continue
         if ld.kind == "force":
             d = np.asarray(ld.direction, float)
-            tr = d / np.linalg.norm(d) * ld.value / mesh.face_area(ld.faces)
+            tr = d / np.linalg.norm(d) * ld.value / float(np.sum(fb.dx))
 
             @fe.LinearForm
             def trac(v, w, tr=tr):

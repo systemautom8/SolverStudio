@@ -1,6 +1,6 @@
 """Two-way coupled electric current + heat + structure on scikit-fem (SolverStudio's own staggered iteration).
 
-P2 tetrahedra on the corner nodes of the mesh (as run_skfem). Every property is evaluated at the integration points
+P2 tetrahedra with the mesh's curved edges (as run_skfem). Every property is evaluated at the integration points
 from the interpolated temperature (sigma(T), k(T), E(T), eps_th(T) - multiphysics.py), so the Joule heat
 sigma(T) |grad V|^2 enters the heat equation exactly where it is computed (no nodal projection).
 
@@ -40,7 +40,7 @@ class Stop(Exception):
 def main(job_path):
     import skfem as fe
     from skfem.helpers import dot, grad, sym_grad, trace, ddot
-    from .run_skfem import assembly_threads, solve_static
+    from .run_skfem import assembly_threads, curved, solve_static
     nt = assembly_threads()
     BF = functools.partial(fe.BilinearForm, nthreads=nt)
     LF = functools.partial(fe.LinearForm, nthreads=nt)
@@ -65,6 +65,7 @@ def main(job_path):
             for ca, cb, mn in zip(cmap[mesh.tets[:, a]], cmap[mesh.tets[:, b_]], mesh.tets[:, 4 + k]):
                 mids.append((mn, ekey[tuple(sorted((ca, cb)))]))
     mids = np.unique(np.array(mids, np.int64).reshape(-1, 2), axis=0)
+    m0 = curved(m0, P, corners, mids)
     el = fe.ElementTetP2()
     ev = fe.ElementVector(el)
     b0 = fe.Basis(m0, el, intorder=INTORDER)
@@ -114,10 +115,11 @@ def main(job_path):
         return fe.solve(*fe.condense(K, f, x=val, D=D)) if len(D) else fe.solve(K, f)
 
     def basis_on(u_nodes):
-        """P2 basis on the mesh moved by the nodal displacement (corners; straight edges) - or the undeformed one."""
+        """P2 basis on the mesh moved by the nodal displacement - or the undeformed one."""
         if u_nodes is None:
             return b0
-        m = fe.MeshTet((P[corners] + u_nodes[corners]).T.copy(), T4)
+        Pu = P + u_nodes
+        m = curved(fe.MeshTet(Pu[corners].T.copy(), T4), Pu, corners, mids)
         return fe.Basis(m, el, intorder=INTORDER)
 
     def facet_basis(basis, faces):
@@ -212,7 +214,7 @@ def main(job_path):
         elif ld.kind == "force":
             fb = fe.FacetBasis(m0, ev, facets=facets_of(ld.faces))
             d = np.asarray(ld.direction, float)
-            tr = d / np.linalg.norm(d) * ld.value / mesh.face_area(ld.faces)
+            tr = d / np.linalg.norm(d) * ld.value / float(np.sum(fb.dx))
             fmech += LF(lambda v, w, tr=tr: tr[0] * v[0] + tr[1] * v[1] + tr[2] * v[2]).assemble(fb)
         elif ld.kind == "pressure":
             fb = fe.FacetBasis(m0, ev, facets=facets_of(ld.faces))
