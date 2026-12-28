@@ -535,7 +535,7 @@ def _run_children(sp, tasks, nproc, workdir, variant="scalar_rgb", mode="ptracer
         for p, out in procs:
             _o, e = p.communicate()
             if p.returncode != 0 or not os.path.exists(out):
-                errs.append([f"it ended with code {p.returncode}"] + (e or b"").decode("utf-8", "replace").strip().splitlines()[-14:])
+                errs.append([f"it ended with code {p.returncode}" + (" after writing its results" if os.path.exists(out) else "")] + (e or b"").decode("utf-8", "replace").strip().splitlines()[-14:])
                 continue
             with np.load(out) as z:
                 for name in z.files:
@@ -570,6 +570,23 @@ def _child(spec_path, tasks_path, out_path, variant="scalar_rgb", mode="ptracer"
         imgs = render_tasks(sp, tasks, os.path.dirname(spec_path), variant)
     np.savez(out_path, **{(f"img_{key[0]}_{key[1]}" if len(key) == 2 else f"img{key[0]}_{key[1]}_{key[2]}"): v
                           for key, v in imgs.items()})
+    _leave()
+
+
+def _leave():
+    """End this worker now, its results written and closed. Mitsuba's thread pool and Python's own clean-up do not get along
+    at the end of a process: on some computers it ended there with an access violation (0xC0000005) after a complete
+    calculation, which counted as a failed run (every light test on GitHub until 2026-12-28; available() has the same
+    in the window's process). An error before this point still ends the worker with its message."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if os.name == "nt":
+        import ctypes
+        k = ctypes.windll.kernel32
+        k.GetCurrentProcess.restype = ctypes.c_void_p
+        k.TerminateProcess.argtypes = (ctypes.c_void_p, ctypes.c_uint)
+        k.TerminateProcess(k.GetCurrentProcess(), 0)        # (os._exit still runs the libraries' own clean-up)
+    os._exit(0)
 
 
 def _gpu_check():
