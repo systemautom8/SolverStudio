@@ -277,6 +277,15 @@ def _face_normal(mesh: MeshData, faces):
     return _unit(n)
 
 
+def flat_code(axis: int, rotations: bool) -> str:
+    """/BCS code of a flat face whose normal is `axis` and which slides without friction: that direction is held. With the
+    high-accuracy element (its nodes can rotate) also the two rotations that would tilt the face: they are zero there, as the
+    face stays flat and carries no shear. Left free, an even pull twisted the nodes of the face, and the stress of the elements
+    scattered from 10.5 to 39.5 MPa around 32.4 (tests/bench_brittle.py, 2026-12-28)."""
+    hold = "".join("1" if a == axis else "0" for a in range(3))
+    return hold + " " + ("".join("0" if a == axis else "1" for a in range(3)) if rotations else "000")
+
+
 def roller_axes(mesh: MeshData, faces, name="") -> dict:
     """{axis 0..2: [faces]} of a Roller/Slider: each face holds the direction normal to it, which must be X, Y or Z
     (review 2026-12-24: the normals of all its faces were summed - two opposite faces cancelled to "a direction vector
@@ -584,7 +593,7 @@ def write(study: Study, mesh: MeshData, workdir: str, job: str = "model"):
             for ax, fcs in sorted(roller_axes(mesh, fx.faces, fx.name or k).items()):
                 ns = [n for n in mesh.face_nodes(fcs) if n in used_set]
                 if ns:
-                    groups.append((["100 000", "010 000", "001 000"][ax], ns))
+                    groups.append((flat_code(ax, bool(study.mesh.quadratic)), ns))
         else:
             code = dof_codes.get(fx.kind)
             if code is None:
@@ -672,6 +681,14 @@ def write(study: Study, mesh: MeshData, workdir: str, job: str = "model"):
             axis = int(np.argmax(np.abs(d)))
             if abs(abs(d[axis]) - 1.0) < 1e-9:
                 skew, ax, scale = 0, "XYZ"[axis], ld.value * float(np.sign(d[axis]))
+                if study.mesh.quadratic:            # a flat face driven along its normal stays flat (flat_code)
+                    try:
+                        flat = list(roller_axes(mesh, ld.faces)) == [axis]
+                    except DeckError:               # a round or oblique face: its nodes may rotate
+                        flat = False
+                    if flat:
+                        w.add(f"/BCS/{200000 + k}", f"{name}_stays_flat", "#  Tra rot   skew_ID  grnod_ID",
+                              "   000 " + flat_code(axis, True)[4:] + _i(0) + _i(gid))
             else:
                 skew, ax, scale = 9000 + k, "X", ld.value
                 e2 = np.cross(d, np.eye(3)[int(np.argmin(np.abs(d)))])

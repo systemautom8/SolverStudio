@@ -145,6 +145,8 @@ def other_element(glass):
     deck.BRITTLE_STANDARD = False
     try:
         tb, _vm, rw = cube("b1_other", +1, 0.02, 0.45, glass, False, True, True)
+        for n in (2, 3):
+            print(f"   B4 for information, the high-accuracy element, {n} through the thickness: {bent_bar(n, True)}", flush=True)
     finally:
         deck.BRITTLE_STANDARD = True
     s = glass["E"] * 1e3 * math.log1p(0.02 * tb / 10.0) if tb else float("nan")
