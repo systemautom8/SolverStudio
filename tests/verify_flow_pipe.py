@@ -2,10 +2,12 @@
 
 D = 10 mm, L = 200 mm, rho = 1000 kg/m^3, mu = 0.01 Pa s, U = 0.05 m/s  ->  Re = 50.
 Entrance length ~ 0.06 Re D = 30 mm, so the flow is fully developed for z > 60 mm.
-Closed form for developed flow:
+Closed form for developed flow (D. Wheeler, "Non-Newtonian Fluid Math", Brigham Young University 2019, equations 5 to 8 with n = 1,
+https://www2.et.byu.edu/~wheeler/Non-Newtonian_Fluid_Math.pdf):
     dp/dz = -32 mu U / D^2 = -160 Pa/m      centreline velocity = 2 U = 0.100 m/s
-Checks: the pressure gradient between z = 80 and 180 mm, the centreline velocity at z = 150 mm,
-and mass conservation (outlet flow = inlet flow).
+Checks: the pressure gradient between z = 80 and 180 mm (a line through all cells there), the centreline velocity at z = 150 mm,
+and mass conservation (outlet flow = inlet flow). Limit 5 %, what the window calls agreement of two solvers. The same pipe on
+several mesh levels, and other cross-sections: tests/bench_flow_mesh.py.
 """
 import math
 import os
@@ -13,6 +15,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from flowstudio import model, fluids, pipeline, results  # noqa: E402
+from bench_flow_mesh import foam_slope  # noqa: E402
 
 WORK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_out", "flow_pipe")
 
@@ -37,9 +40,8 @@ def main():
     r = results.Results(WORK, st)
     D, mu = 0.010, 0.01
     g_theory = 32 * mu * U / D ** 2
-    p1 = r.section_average("p", [0, 0, 80], [0, 0, 1])
-    p2 = r.section_average("p", [0, 0, 180], [0, 0, 1])
-    g = (p1 - p2) / 0.100
+    # (from two cuts through cell values until 2026-12-25: each is up to half a cell off)
+    g = foam_slope(r, 2, 80.0, 180.0)
     uc = r.probe("U", [0, 0, 150])
     ucl = float(uc[2])
     q_in, q_out = r.flow_rate("bc0"), r.flow_rate("bc1")

@@ -115,10 +115,10 @@ def main():
     check("V5a", w.tabs.count() == n and not SAID, "an untouched study closes at once")
     SAID.clear()
     w.user_close_tab(w.tabs.indexOf(ws))
-    check("V5b", w.tabs.count() == n and any("no project file" in s for s in SAID), "a changed study asks first; Cancel keeps it")
-    answer[0] = QMessageBox.Close
+    check("V5b", w.tabs.count() == n and any("before closing it" in s for s in SAID), "a changed study asks first; Cancel keeps it")
+    answer[0] = QMessageBox.Discard
     w.user_close_tab(w.tabs.indexOf(ws))
-    check("V5c", w.tabs.count() == n - 1, "Close closes it")
+    check("V5c", w.tabs.count() == n - 1, "Discard closes it")
 
     a = os.path.join(tmp, "m.bin")
     open(a, "wb").write(b"1")

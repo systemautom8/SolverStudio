@@ -12,6 +12,19 @@ The finite-strain J2 material is the class FiniteStrainJ2 below; the springback 
 import numpy as np
 
 
+def _node_geo(msh, X):
+    """The geometry node (row of msh.geometry.x) of every node of our mesh (row of X), by the mesh's own input
+    numbering (msh.geometry.input_global_indices): two nodes at one place - the faces of a crack, the sides of a split
+    interface - keep their own values; the nearest-coordinate search used before merged them (review 2026-12-24)."""
+    igi = np.asarray(msh.geometry.input_global_indices, np.int64)
+    g = np.full(len(X), -1, np.int64)
+    g[igi] = np.arange(len(igi))
+    if (g < 0).any():                                # a node on no cell (none in our meshes): the one at its place
+        from scipy.spatial import cKDTree
+        g[g < 0] = cKDTree(msh.geometry.x).query(np.asarray(X)[g < 0])[1]
+    return g
+
+
 def fupdate(F, Cpi, al, mu, K, sy, H, ftol=0.0):
     """Finite-strain J2 at a batch of points: deformation gradients F (n, 3, 3), committed inverse plastic right
     Cauchy-Green tensors Cpi (n, 3, 3) and equivalent plastic log strains al (n,) -> (P first Piola-Kirchhoff, tau
@@ -279,10 +292,13 @@ def solve_nonlinear(st, msh, tags, dsum, area, bcs, bdofs, V, out, X, to_nodes):
             constitutive(True)
     print(f"Newton total {_time.time() - t_start:.1f} s (material {t_mat:.1f}, assembly {t_asm:.1f}, "
           f"linear solves {t_lin:.1f})", flush=True)
-    # reactions = internal nodal forces at the constrained dofs, at full load
+    # reactions = residual (internal minus external nodal forces) at the constrained dofs, at full load: a load that
+    # sits on held nodes (a loaded face meeting a fixed one, self-weight) goes straight into the support, as in the
+    # linear path K u - f (review 2026-12-24: fint alone left it out of the reaction)
     if constitutive:
         constitutive(False)
-    r = assemble_vector(fem.form(fint)).array
+    lf.value = 1.0
+    r = assemble_vector(Rf).array
     Rsum = np.zeros(3)
     seen = set()
     for c, dofs in bdofs:
@@ -294,7 +310,6 @@ def solve_nonlinear(st, msh, tags, dsum, area, bcs, bdofs, V, out, X, to_nodes):
     out["reaction"] = Rsum
     if cauchy is not None:
         # von Mises of the Cauchy (true) stress at the cell centres -> node average
-        from scipy.spatial import cKDTree
         dev = cauchy - ufl.tr(cauchy) / 3 * I
         ncell = msh.topology.index_map(3).size_local
         ex = fem.Expression(ufl.sqrt(1.5 * ufl.inner(dev, dev)), np.array([[0.25, 0.25, 0.25]]))
@@ -306,7 +321,7 @@ def solve_nonlinear(st, msh, tags, dsum, area, bcs, bdofs, V, out, X, to_nodes):
             np.add.at(acc, geo[:, k], vm_c)
             np.add.at(cnt, geo[:, k], 1)
         cnt[cnt == 0] = 1
-        out["vm"] = (acc / cnt)[cKDTree(xg).query(X)[1]]
+        out["vm"] = (acc / cnt)[_node_geo(msh, X)]
     if fplastic:
         # von Mises of the Cauchy stress sigma = tau / J and the equivalent plastic logarithmic strain,
         # cell means over the quadrature points -> node average
@@ -317,8 +332,7 @@ def solve_nonlinear(st, msh, tags, dsum, area, bcs, bdofs, V, out, X, to_nodes):
         pe_c = fmat.alpha.reshape(-1, nq).mean(1)
         geo = msh.geometry.dofmap[:ncell]
         xg = msh.geometry.x
-        from scipy.spatial import cKDTree
-        idx = cKDTree(xg).query(X)[1]
+        idx = _node_geo(msh, X)
         acc_v, acc_p, cnt = np.zeros(len(xg)), np.zeros(len(xg)), np.zeros(len(xg))
         for k in range(geo.shape[1]):
             np.add.at(acc_v, geo[:, k], vm_c)
@@ -335,8 +349,7 @@ def solve_nonlinear(st, msh, tags, dsum, area, bcs, bdofs, V, out, X, to_nodes):
         pe_c = al_c.reshape(-1, nq).mean(1)
         geo = msh.geometry.dofmap
         xg = msh.geometry.x
-        from scipy.spatial import cKDTree
-        d, idx = cKDTree(xg).query(X)
+        idx = _node_geo(msh, X)
         acc_v = np.zeros(len(xg))
         acc_p = np.zeros(len(xg))
         cnt = np.zeros(len(xg))

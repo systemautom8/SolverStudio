@@ -17,7 +17,7 @@ from ..modules import sweep as sw
 from .runguard import RunGuard, stop_button
 
 VERDICT = {"verified": "VERIFIED", "disagree": "DISAGREE", "single": "single solver", "partial": "partly checked",
-           None: "failed"}
+           "unconverged": "NOT CONVERGED", "flow": "flow not verified", None: "failed"}
 
 
 def _values(text):
@@ -64,8 +64,7 @@ class DesignStudyDialog(QDialog):
         self.list = QLineEdit()
         self.list.setPlaceholderText("or type the values (they replace the range): 1, 1.5, 2, 3")
         f.addRow("Values", self.list)
-        self.output = QComboBox()
-        self.output.setEditable(True)
+        self.output = QComboBox()               # (only names the study returns: a typed one failed after two solves)
         for o in self._outputs():
             self.output.addItem(o)
         self.target = dspin(0.0, -1e12, 1e12, 6)
@@ -74,6 +73,11 @@ class DesignStudyDialog(QDialog):
         r3.addWidget(QLabel("target"))
         r3.addWidget(self.target)
         f.addRow("Output", r3)
+        self.out_note = QLabel("")
+        self.out_note.setWordWrap(True)
+        self.out_note.setStyleSheet("color:#555;")
+        f.addRow(self.out_note)
+        self.output.currentIndexChanged.connect(self._vis)
         v.addLayout(f)
         self.param.currentIndexChanged.connect(self._range)
         self.mode_sweep.toggled.connect(self._vis)
@@ -121,7 +125,7 @@ class DesignStudyDialog(QDialog):
         outs = []
         for r in (self.ws.results or [])[:1]:
             outs = list(key_outputs(getattr(self.ws, "_st_run", None) or self.ws.study, r))
-        return outs or ["max displacement (mm)", "max von Mises stress (MPa)"]
+        return outs or sw.output_names(self.ws.study)
 
     def _range(self, *_):
         key, _l, cur = self.params[self.param.currentIndex()]
@@ -135,14 +139,41 @@ class DesignStudyDialog(QDialog):
         self.list.setEnabled(s)
         self.output.setEnabled(not s)
         self.target.setEnabled(not s)
+        names = [self.output.itemText(i) for i in range(self.output.count())]
+        why = "the largest stress often sits at a clamped edge or a sharp corner and keeps growing with a finer mesh"
+        if "von Mises" in self.output.currentText():
+            self.out_note.setText(f"Take care: {why}. Look at the stress picture before you rely on the value found.")
+        elif self.ws.study.type in ("static", "thermal_stress") and not any("von Mises" in n for n in names):
+            self.out_note.setText(f"Stress is not offered as a target: {why}. Look at the stress picture of the design "
+                                  "found.")
+        else:
+            self.out_note.setText("")
+        self.out_note.setVisible(not s and bool(self.out_note.text()))
 
     def values(self):
         if self.list.text().strip():
             return _values(self.list.text())
         return list(np.linspace(self.lo.value(), self.hi.value(), self.steps.value()))
 
+    def _controls(self):
+        return (self.param, self.mode_sweep, self.mode_find, self.lo, self.hi, self.steps, self.list, self.output,
+                self.target, self.run_b, self.csv_b)
+
+    def _lock(self, running):
+        """While it runs, the set-up of the run cannot be changed (review 2026-12-24: the controls stayed enabled and
+        were read at the end - a summary and a CSV under another parameter's name)."""
+        for w_ in self._controls():
+            w_.setEnabled(not running)
+        if not running:
+            self._vis()
+            self.csv_b.setEnabled(bool(self.rows))
+
     def run(self):
         if self.guard is not None and self.guard.running:
+            return
+        if self.ws.is_running():
+            QMessageBox.information(self, "SolverStudio", "The study is running - wait for it to end (or stop it) "
+                                                          "first.")
             return
         key = self.param.currentData()
         st, geo = self.ws.study, self.ws.geometry
@@ -151,6 +182,10 @@ class DesignStudyDialog(QDialog):
         issues, _names = self.ws.preflight()
         if issues:
             QMessageBox.warning(self, "SolverStudio", "Fix these in the study first:\n\n- " + "\n- ".join(issues))
+            return
+        why = sw.refusal(st)
+        if why:
+            QMessageBox.warning(self, "SolverStudio", why)
             return
         wd = os.path.join(self.ws.workdir, "design_study")
         disabled = tuple(getattr(self.ws, "disabled", ()) or ())
@@ -161,16 +196,21 @@ class DesignStudyDialog(QDialog):
             QMessageBox.warning(self, "SolverStudio", "The values must be numbers separated by commas.")
             return
         if not find and len(vals) < 1:
+            # (review 2026-12-24: it returned without a word)
+            QMessageBox.information(self, "SolverStudio", "Give the values to run: a range (from, to, number of "
+                                                          "values) or a list such as 1, 1.5, 2.")
             return
         out_name, target = self.output.currentText(), self.target.value()
         label = self.param.currentText().split("  (now")[0]
         lo, hi = self.lo.value(), self.hi.value()
+        # the run's own set-up, as the summary, the table, the chart and the CSV name it
+        self._ran = {"key": key, "label": label, "output": out_name, "target": target}
         self.rows = []
         self.table.setRowCount(0)
         self.log.clear()
         self.summary.setText("Running...")
-        self.run_b.setEnabled(False)
         g = self.guard = RunGuard(self, f"{self.ws.study.name}: design study", "sweep")
+        self._lock(True)
         g.line.connect(self.log.appendPlainText)
         g.ended.connect(self._ended)
 
@@ -182,10 +222,14 @@ class DesignStudyDialog(QDialog):
         g.start(work)
 
     def _ended(self, payload, status, msg):
-        self.run_b.setEnabled(True)
+        try:
+            self._lock(False)
+        except RuntimeError:                         # the dialog is being deleted (its study was closed)
+            return
         if payload is None:
             self.summary.setText(f"The design study {status}: {msg.splitlines()[0] if msg else ''}")
             return
+        ran = self._ran
         self.rows = payload["rows"]
         self.fill()
         n_ok = sum(r["verdict"] == "verified" for r in self.rows)
@@ -196,15 +240,19 @@ class DesignStudyDialog(QDialog):
                                                             for r in bad) + ") - do not use those rows")
         if "found" in payload:
             txt = (f"{'Found' if payload['converged'] else 'NOT converged - last value'} "
-                   f"{self.param.currentText().split('  (')[0]} = {payload['found']:.6g} for "
-                   f"{self.output.currentText()} = {self.target.value():g}. " + txt)
+                   f"{ran['label']} = {payload['found']:.6g} for {ran['output']} = {ran['target']:g}. " + txt)
         self.summary.setText(txt)
-        self.csv_b.setEnabled(True)
+        self.csv_b.setEnabled(bool(self.rows))
+
+    def _run_label(self):
+        """The swept parameter's name as the last run had it (the combo may show another one now)."""
+        ran = getattr(self, "_ran", None)
+        return ran["label"] if ran else self.param.currentText().split("  (")[0]
 
     def fill(self):
         outs = sorted({k for r in self.rows for k in r["outputs"]})
         solvers = sorted({s for r in self.rows for o in r["outputs"].values() for s in o})
-        cols = [self.param.currentText().split("  (")[0], "verdict"] + [f"{o}\n{s}" for o in outs for s in solvers]
+        cols = [self._run_label(), "verdict"] + [f"{o}\n{s}" for o in outs for s in solvers]
         self.table.setColumnCount(len(cols))
         self.table.setHorizontalHeaderLabels(cols)
         self.table.setRowCount(len(self.rows))
@@ -238,7 +286,7 @@ class DesignStudyDialog(QDialog):
         bad = [r for r in rows if r["verdict"] != "verified"]
         for r in bad:
             ax.axvline(r["value"], color="red", alpha=0.3)
-        ax.set_xlabel(self.param.currentText().split("  (")[0])
+        ax.set_xlabel(self._run_label())
         ax.set_ylabel(o)
         if solvers:
             ax.legend(fontsize=8)
@@ -248,5 +296,37 @@ class DesignStudyDialog(QDialog):
     def save_csv(self):
         path, _ = QFileDialog.getSaveFileName(self, "Save the design study", os.path.join(
             self.ws.workdir, "design_study.csv"), "CSV (*.csv)")
-        if path:
-            sw.write_csv(self.rows, self.param.currentData(), path)
+        if not path:
+            return None
+        ran = getattr(self, "_ran", None)
+        try:
+            sw.write_csv(self.rows, ran["key"] if ran else self.param.currentData(), path)
+        except OSError as e:
+            # e.g. the file is open in Excel (review 2026-12-24: the error reached the crash dialog)
+            QMessageBox.warning(self, "Save the design study", f"The file could not be written (is it open in another "
+                                                               f"program, such as Excel?):\n{e}")
+            return None
+        return path
+
+    # ------------------------------------------------------------------ closing while it runs
+    def _may_close(self):
+        """Closing the dialog while the design study runs: stop it first, or keep the dialog (review 2026-12-24:
+        the dialog was deleted and its solvers ran on, unseen by Stop All and Exit)."""
+        g = self.guard
+        if g is None or not g.running:
+            return True
+        if QMessageBox.question(self, "SolverStudio", "The design study is still running. Stop it and close?",
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return False
+        g.stop("Stopped: the design study was closed")
+        return True
+
+    def reject(self):
+        if self._may_close():
+            super().reject()
+
+    def closeEvent(self, e):
+        if self._may_close():
+            super().closeEvent(e)
+        else:
+            e.ignore()

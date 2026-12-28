@@ -51,8 +51,18 @@ def solve(st, msh, tags, dsum, area, deg, X, out):
         if fx["kind"] == "fixed":
             comps = (0, 1, 2)
         elif fx["kind"] == "roller":
-            f2v = msh.topology.connectivity(tdim - 1, 0)
-            raise SystemExit("piezo study (FEniCSx): use Fixed X / Y / Z instead of Roller")
+            # review 2026-12-24: a Roller stopped this solver while scikit-fem took it - its axis from the facets'
+            # own corners, sign-free as common.roller_axis (flat and normal to X, Y or Z)
+            from dolfinx import mesh as dmesh
+            Pf = msh.geometry.x[dmesh.entities_to_geometry(msh, tdim - 1, fac)[:, :3]]
+            nv = np.cross(Pf[:, 1] - Pf[:, 0], Pf[:, 2] - Pf[:, 0])
+            na = np.linalg.norm(nv, axis=1)
+            each = nv / np.maximum(na, 1e-300)[:, None]
+            nn = np.linalg.eigh(np.einsum("i,ij,ik->jk", na, each, each))[1][:, -1]
+            ax = int(np.argmax(np.abs(nn)))
+            if abs(nn[ax]) < 0.999 or float(np.abs(each @ nn).min()) < 0.999:
+                raise SystemExit("Roller fixtures are supported on flat axis-aligned faces only")
+            comps = (ax,)
         else:
             comps = ("xyz".index(fx["kind"][-1]),)
         for c in comps:
@@ -74,8 +84,9 @@ def solve(st, msh, tags, dsum, area, deg, X, out):
                        petsc_options={"ksp_type": "preonly", "pc_type": "lu", "pc_factor_mat_solver_type": "mumps"}).solve()
     wh = wh[0] if isinstance(wh, tuple) else wh
     r = assemble_vector(fem.form(ufl.action(a, wh) - L)).array
-    # same definition as the scikit-fem solver: residual of the electric equation summed over the electrode
-    charges = [float(r[g].sum()) * 1e-3 for g in groups]
+    # the residual of the electric equation summed over the electrode = the integral of D . n_out there; the free
+    # charge on the electrode is its negative (review 2026-12-24: the +V electrode of a capacitor showed -C V)
+    charges = [-float(r[g].sum()) * 1e-3 for g in groups]
     R = np.zeros(3)
     seen = set()
     for c, dofs in ubc:

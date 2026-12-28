@@ -8,8 +8,11 @@ Engines (two run; the first two of available() that are not switched off):
 Study: rectangular tank (length x height, m) with a block of water released from rest at t = 0 (dam break /
 column collapse / sloshing start). Both engines get the same geometry, particle spacing and end time.
 Outputs compared: surge-front position history (front = farthest fluid particle that has at least two
-neighbours within 1.5 dp, so a lone splash droplet does not count), time the front reaches the far wall.
-Reference (tests/bench_sph.py): Martin & Moyce (1952) Table 2, n^2 = 2.
+neighbours within 1.5 dp, so a lone splash droplet does not count), time the front reaches the far wall - to every side
+on which the column has room to run -, and the water: as much of it at the start as the column drawn holds, and none
+lost on the way. Not compared: what happens once the front has hit a wall, the height of the water, pressures (none
+are given).
+Reference (tests/bench_sph.py): Martin & Moyce (1952) Tables 1, 2 and 6, columns as high as wide and twice as high.
 """
 from __future__ import annotations
 
@@ -19,6 +22,7 @@ import os
 import subprocess
 import sys
 import time
+import zipfile
 from dataclasses import dataclass, asdict
 
 import numpy as np
@@ -141,7 +145,9 @@ _XML = """<?xml version="1.0" encoding="UTF-8" ?>
 PACK_PY = r"""import glob
 import re
 import numpy as np
-fs = sorted(f for f in glob.glob('out/csv/Fluid_*.csv') if re.search(r'Fluid_[0-9]+[.]csv$', f))
+# in frame order: by number (as text Fluid_10000 came before Fluid_1001; review 2026-12-24)
+fs = sorted((f for f in glob.glob('out/csv/Fluid_*.csv') if re.search(r'Fluid_[0-9]+[.]csv$', f)),
+            key=lambda f: int(re.search(r'Fluid_([0-9]+)[.]csv$', f).group(1)))
 X, Z, T = [], [], []
 for f in fs:
     L = open(f).read().splitlines()
@@ -166,30 +172,39 @@ def run_dualsphysics(st: SphStudy, workdir, log=None, threads=0):
                       bh=st.block_h, tl=st.tank_l, th=st.tank_h, tf=st.tf, out_dt=st.out_dt)
     open(os.path.join(workdir, "Case_Def.xml"), "w").write(xml)
     w = wsl.path(workdir)
+    q = __import__('shlex').quote
     # run in the Linux file system (output through /mnt/c is very slow), pack the fluid frames into one npz
     run = "~/ss_runs/" + "".join(c if c.isalnum() else "_" for c in os.path.abspath(workdir))[-80:]
     omp = f"export OMP_NUM_THREADS={threads or max(_nproc() - 2, 1)}; "
     pack = PACK_PY
     open(os.path.join(workdir, "pack.py"), "w").write(pack)
-    # a finished simulation with the identical case file is reused (only the conversion is redone)
-    cmd = (f"set -e; {omp} mkdir -p {run}; "
-           f"if ! (cmp -s {__import__('shlex').quote(w + '/Case_Def.xml')} {run}/Case_Def.xml && grep -q 'Finished execution' {run}/dsph.log); then "
-           f"rm -rf {run}; mkdir -p {run}; cp {__import__('shlex').quote(w + '/Case_Def.xml')} {run}/; cd {run}; "
-           f"export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:{DSPH}; "
-           f"{DSPH}/GenCase_linux64 Case_Def out/Case -save:all > gencase.log 2>&1; "
-           f"{DSPH}/DualSPHysics5.4CPU_linux64 out/Case out -svres > dsph.log 2>&1; fi; "
-           f"cp {__import__('shlex').quote(w + '/pack.py')} {run}/; cd {run}; export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:{DSPH}; rm -rf out/csv; "
-           f"{DSPH}/PartVTK_linux64 -dirdata out/data -savecsv out/csv/Fluid -onlytype:-all,+fluid -vars:-all "
-           f"> partvtk.log 2>&1; python3 pack.py; cp frames.npz *.log {__import__('shlex').quote(w + '/')}")
+    # a finished run of the identical case (and packer) is reused from its frames.npz here. The run folder in WSL -
+    # every particle of every frame, bi4 + csv - goes when the command ends, finished or failed (its logs are copied
+    # out first): until review 2026-12-24 it was kept for the reuse, forever, inside the WSL disk image on C:
+    job = {"case": xml, "pack": hashlib.sha1(pack.encode()).hexdigest()[:12], "engine": "DualSPHysics 5.4 CPU"}
     t0 = time.time()
-    rc, out = _sh(cmd, 24 * 3600)
-    if rc != 0:
-        tail = out[-1500:]
-        for f in ("dsph.log", "gencase.log", "partvtk.log"):
-            p_ = os.path.join(workdir, f)
-            if os.path.exists(p_):
-                tail += f"--- {f}" + chr(10) + "".join(open(p_, errors="replace").readlines()[-15:])
-        raise RuntimeError(f"DualSPHysics failed (rc {rc}): " + tail)
+    if not _reuse(workdir, job):
+        for f in ("dsph.log", "gencase.log", "partvtk.log"):          # (no older run's log in an error message)
+            if os.path.exists(os.path.join(workdir, f)):
+                os.remove(os.path.join(workdir, f))
+        cmd = (f"set -e; {omp} done_() {{ cp {run}/*.log {q(w + '/')} 2>/dev/null || true; rm -rf {run}; }}; "
+               f"trap done_ EXIT; rm -rf {run}; mkdir -p {run}; "
+               f"cp {q(w + '/Case_Def.xml')} {q(w + '/pack.py')} {run}/; cd {run}; "
+               f"export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:{DSPH}; "
+               f"{DSPH}/GenCase_linux64 Case_Def out/Case -save:all > gencase.log 2>&1; "
+               f"{DSPH}/DualSPHysics5.4CPU_linux64 out/Case out -svres > dsph.log 2>&1; "
+               f"{DSPH}/PartVTK_linux64 -dirdata out/data -savecsv out/csv/Fluid -onlytype:-all,+fluid -vars:-all "
+               f"> partvtk.log 2>&1; python3 pack.py; "
+               # (under a temporary name, then renamed: a copy cut short is never taken for a finished run)
+               f"cp frames.npz {q(w + '/frames.part.npz')}; mv -f {q(w + '/frames.part.npz')} {q(w + '/frames.npz')}")
+        rc, out = _sh(cmd, 24 * 3600)
+        if rc != 0:
+            tail = out[-1500:]
+            for f in ("dsph.log", "gencase.log", "partvtk.log"):
+                p_ = os.path.join(workdir, f)
+                if os.path.exists(p_):
+                    tail += f"--- {f}" + chr(10) + "".join(open(p_, errors="replace").readlines()[-15:])
+            raise RuntimeError(f"DualSPHysics failed (rc {rc}): " + tail)
     z = np.load(os.path.join(workdir, "frames.npz"), allow_pickle=True)
     xs, zs = list(z["x"]), list(z["z"])
     ts = list(z["t"])                       # each frame's own time from DualSPHysics
@@ -219,14 +234,9 @@ def run_pysph(st: SphStudy, workdir, log=None, threads=0):
     code = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "pysph_case.py"), "rb").read()
     job = dict(st.to_dict(), outdir=wsl.path(workdir), code=hashlib.sha1(code).hexdigest()[:12])
     jp = os.path.join(workdir, "job.json")
-    fr = os.path.join(workdir, "frames.npz")
-    old = json.load(open(jp)) if os.path.exists(jp) else None
-    if old == job and os.path.exists(fr):           # identical finished run: reuse
-        z = np.load(fr, allow_pickle=True)
-        return {"solver": "PySPH 1.0b2 (WCSPH)", "t": z["t"], "x": list(z["x"]), "z": list(z["y"]), "seconds": 0.0}
-    if os.path.exists(fr):
-        os.remove(fr)
-    json.dump(job, open(jp, "w"))
+    # identical finished run: reuse (through _reuse: a frames.npz cut short is no cache - review 2026-12-24)
+    if _reuse(workdir, job):
+        return _frames(workdir, "PySPH 1.0b2 (WCSPH)", 0.0)
     script = wsl.path(os.path.join(os.path.dirname(os.path.abspath(__file__)), "pysph_case.py"))
     omp = f"export OMP_NUM_THREADS={threads or max(_nproc() - 2, 1)}; "
     cmd = (f"set -e; {omp} cd {wsl.q(workdir)}; rm -rf pysph_db; "
@@ -259,7 +269,14 @@ def _reuse(workdir, job):
     except ValueError:
         old = None
     if old == job and os.path.exists(fr):
-        return True
+        # a frames.npz that does not open (cut short by a run killed while writing it, before the engines wrote it
+        # under a temporary name) is no cache: it made every later run fail at np.load (review 2026-12-24)
+        try:
+            with np.load(fr, allow_pickle=True) as z:
+                z["t"]
+            return True
+        except (OSError, ValueError, EOFError, KeyError, zipfile.BadZipFile):
+            pass
     if os.path.exists(fr):
         os.remove(fr)
     json.dump(job, open(jp, "w", encoding="utf-8"))
@@ -342,10 +359,10 @@ def _wsl_engines():
     out = []
     try:
         d = _distro()
-        if wsl.remembered(f"{d}:dualsphysics", lambda: _sh(f"test -x {DSPH}/DualSPHysics5.4CPU_linux64 && test -x "
-                                                           f"{DSPH}/GenCase_linux64", 60)[0] == 0):
+        if wsl.remembered(f"{d}:dualsphysics", lambda: wsl.yes(wsl.run(
+                d, f"test -x {DSPH}/DualSPHysics5.4CPU_linux64 && test -x {DSPH}/GenCase_linux64", timeout=60))):
             out.append("DualSPHysics")
-        if wsl.remembered(f"{d}:pysph", lambda: _sh(f"{PYSPH_PY} -c 'import pysph'", 120)[0] == 0):
+        if wsl.remembered(f"{d}:pysph", lambda: wsl.yes(wsl.run(d, f"{PYSPH_PY} -c 'import pysph'", timeout=120))):
             out.append("PySPH")
     except Exception:  # noqa: BLE001 - no WSL on this PC
         pass
@@ -410,55 +427,87 @@ def front(x, z, dx, x0=0.0):
     return float(x[ok].max() - x0) if np.any(ok) else float("nan")
 
 
-def front_history(r, st: SphStudy, relative=True):
+def sides(st: SphStudy):
+    """The sides a column has room to run to: False to the right, True to the left. (Until 2026-12-25 only the front to
+    the right was followed: a column in the middle of the tank was called VERIFIED with half of the flow unseen, and one
+    that stands at the right-hand wall ended the comparison in a division by zero.)"""
+    return ([False] if st.tank_l - st.block_x0 - st.block_w > 2 * st.dx else []) + (
+        [True] if st.block_x0 > 2 * st.dx else [])
+
+
+def front_history(r, st: SphStudy, relative=True, left=False):
     """Front position measured from the block's left edge, as block width + distance travelled since t = 0
-    (removes the engines' different initial particle layouts - they differ by one spacing at the block edge)."""
-    fr = np.array([front(x, z, st.dx, st.block_x0) for x, z in zip(r["x"], r["z"])])
+    (removes the engines' different initial particle layouts - they differ by one spacing at the block edge). left: the
+    front that runs to the left, measured from the block's right edge."""
+    s, x0 = (-1.0, -(st.block_x0 + st.block_w)) if left else (1.0, st.block_x0)
+    fr = np.array([front(s * np.asarray(x), z, st.dx, x0) for x, z in zip(r["x"], r["z"])])
     return fr - fr[0] + st.block_w if relative else fr
 
 
-def wall_time(t, fr, st: SphStudy):
+def reach(st: SphStudy, left=False):
+    """How far a front can run: from the block's edge behind it to 2 dx before the wall ahead of it."""
+    return (st.block_x0 + st.block_w if left else st.tank_l - st.block_x0) - 2 * st.dx
+
+
+def wall_time(t, fr, st: SphStudy, left=False):
     """First time the front reaches the far wall (within 2 dx)."""
-    reach = st.tank_l - st.block_x0 - 2 * st.dx
-    hit = np.nonzero(fr >= reach)[0]
+    end = reach(st, left)
+    hit = np.nonzero(fr >= end)[0]
     if not len(hit):
         return float("nan")
     i = hit[0]
     if i == 0:
         return float(t[0])
-    return float(np.interp(reach, [fr[i - 1], fr[i]], [t[i - 1], t[i]]))
+    return float(np.interp(end, [fr[i - 1], fr[i]], [t[i - 1], t[i]]))
 
 
-TOL = {"front": 0.05, "wall": 0.05}
+# (water, lost: the exact answers are the area of the column drawn and nothing; set 2026-12-25)
+TOL = {"front": 0.05, "wall": 0.05, "water": 0.05, "lost": 0.01}
 
 
 def compare(results, st: SphStudy):
-    """Front positions at common times (t > 0.05 s) and wall-arrival time. Returns (status, rows, histories)."""
-    hist = {r["solver"]: (np.asarray(r["t"]), front_history(r, st)) for r in results}
-    absol = {r["solver"]: front_history(r, st, relative=False) for r in results}
-    rows, worst = [], 0.0
-    if len(hist) >= 2:
-        (na, (ta, fa)), (nb, (tb, fb)) = list(hist.items())[:2]
+    """Front positions at common times (t > 0.05 s) and wall-arrival time, to each side the column can run to, and the
+    amount of water. Returns (status, rows, histories)."""
+    hist, rows, worst = {}, [], 0.0
+    two = sides(st)
+    for left in two:
+        kw = {"left": True} if left else {}
+        to = " to the left" if left else " to the right" if len(two) > 1 else ""
+        now = {r["solver"]: (np.asarray(r["t"]), front_history(r, st, **kw)) for r in results}
+        absol = {r["solver"]: front_history(r, st, relative=False, **kw) for r in results}
+        hist.update({n + (to if len(two) > 1 else ""): h for n, h in now.items()})
+        if len(now) < 2:
+            continue
+        (na, (ta, fa)), (nb, (tb, fb)) = list(now.items())[:2]
         tt = np.arange(0.05, min(ta[-1], tb[-1]) + 1e-9, st.out_dt)
         A, B = np.interp(tt, ta, fa), np.interp(tt, tb, fb)
-        reach = st.tank_l - st.block_x0 - 2 * st.dx
-        sel = (A < reach) & (B < reach)
+        sel = (A < reach(st, left)) & (B < reach(st, left))
         if np.any(sel):
             sp = float(np.max(np.abs(A[sel] - B[sel]) / np.maximum(A[sel], B[sel])))
             worst = max(worst, sp / TOL["front"])
-            rows.append(("Surge front at the last time both are before the wall (m)", float(A[sel][-1]), float(B[sel][-1]),
-                         sp, TOL["front"]))
-        wa, wb = wall_time(ta, absol[na], st), wall_time(tb, absol[nb], st)   # true positions at the wall
+            rows.append((f"Surge front{to} at the last time both are before the wall (m; difference: the largest until "
+                         "then)", float(A[sel][-1]), float(B[sel][-1]), sp, TOL["front"]))
+        wa, wb = wall_time(ta, absol[na], st, **kw), wall_time(tb, absol[nb], st, **kw)     # true positions at the wall
+        wall = "Front reaches the " + ("left" if left else "far" if len(two) < 2 else "right") + " wall (s)"
         if np.isfinite(wa) and np.isfinite(wb):
-            sp = abs(wa - wb) / max(wa, wb)
+            sp = abs(wa - wb) / max(wa, wb, 1e-12)
             worst = max(worst, sp / TOL["wall"])
-            rows.append(("Front reaches the far wall (s)", wa, wb, sp, TOL["wall"]))
+            rows.append((wall, wa, wb, sp, TOL["wall"]))
         elif np.isfinite(wa) != np.isfinite(wb):
             # one engine's front reached the wall, the other's did not: they disagree (it was skipped; 2026-12-13)
             worst = max(worst, 2.0)
-            rows.append(("Front reaches the far wall (s)", wa, wb, None, TOL["wall"]))
-        # nothing compared (a run shorter than 0.05 s, no front reached the wall): not cross-checked, never verified
-        status = ("verified" if worst <= 1 else "disagree") if rows else "single"
-    else:
-        status = "single"
-    return status, rows, hist
+            rows.append((wall, wa, wb, None, TOL["wall"]))
+    # nothing compared (a run shorter than 0.05 s, no front reached the wall): not cross-checked, never verified
+    if not rows:
+        return "single", rows, hist
+    # against exact answers, each engine on its own: the difference is that of the worse one
+    area, n = st.block_w * st.block_h, [[len(r["x"][k]) for k in (0, -1)] for r in results[:2]]
+    v = [q[0] * st.dx ** 2 for q in n]
+    lost = [1.0 - q[1] / max(q[0], 1) for q in n]
+    for key, label, a, sp in (("water", WATER, v, max(abs(x / area - 1) for x in v)), ("lost", LOST, lost, max(lost))):
+        worst = max(worst, sp / TOL[key])
+        rows.append((label, a[0], a[1], sp, TOL[key]))
+    return "verified" if worst <= 1 else "disagree", rows, hist
+
+
+WATER, LOST = "Water at the start (m2 of the slice)", "Share of the water lost by the end"

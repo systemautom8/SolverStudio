@@ -6,6 +6,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
@@ -108,16 +109,13 @@ def main():
           f"{'PASS' if good else 'FAIL'}")
     w.grab().save(os.path.join(OUT, "results.png"))
     # ---- flow -> structure: chooser, Flow Pressure panel (bad folder refused), run from a synthetic Flow result
-    import pyvista as pv
+    import flow_folder
     d3 = gm.NewStudyDialog(w)
     d3._phys["flow"].setChecked(True)
     d3._phys["stress"].setChecked(True)
     d3._pick_coupled()
-    fdir = os.path.join(OUT, "flow_result")
-    os.makedirs(os.path.join(fdir, "VTK"), exist_ok=True)
-    g = pv.ImageData(dimensions=(9, 9, 41), spacing=(0.0025, 0.0025, 0.003), origin=(-0.01, -0.01, -0.01))
-    g["p"] = (1.0e6 * (1.0 - g.points[:, 2] / 0.1)) / 998.0
-    g.save(os.path.join(fdir, "VTK", "case_250.vtk"))
+    fdir = flow_folder.write(os.path.join(OUT, "flow_result"), flow_folder.box([-5, 5, 0], [5, 15, 100], 2.5),
+                             lambda X: 1.0e6 * (1.0 - X[:, 2] / 100.0))
     stp = sm.StructStudy(name="Wetted beam", type="static", material=mat)
     wsp = sw.StructuralWorkspace(stp, geo, os.path.join(OUT, "wet"))
     w._add(wsp, stp.name, "load")

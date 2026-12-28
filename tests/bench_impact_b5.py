@@ -25,6 +25,8 @@ the same case as tests/bench_jc_failure.py), debris off. Plastic strain at which
      reference rate 1/s) as the deck writes it: damage integrated along the run's own strain-rate history
   Scored: OpenRadioss - the exact value inside [last frame before deletion, extrapolated next frame] widened 2 %
   (as bench_jc_failure); check solver - the median plastic strain of its deleted elements within 2 %.
+  And the time of the first deletion (added 2026-12-25), exact L0 / V (exp(eps) - 1) with the total strain eps at the
+  failure strain (failure_time below): 3 % in both solvers, because 2 % more strain, the limit above, is 2.5 % more time.
 Every case: crosscheck.evaluate(OpenRadioss, check) must say "verified".
 
 Usage: bench_impact_b5.py [loads] [contact] [erosion] [debris]    (no argument: loads contact erosion)
@@ -282,24 +284,14 @@ def exact_ti(D, eps0_s, mat):
     """E3: sum(d eps_p / eps_f) along uniaxial tension at constant end speed (as bench_jc_failure J4): L = L0 + V t,
     eps_p = ln(L / L0) - sigma / E, rate = V / L, eps_f = (D1 + D2 exp(D3 / 3)) (1 + D4 ln max(rate / ref, 1)),
     T* = 0 (the deck writes no heating for this set), floored at EPSF_MIN."""
-    E = mat.E * 1e3
-    A, B, n = mat.jc_params()
-    fmin = jc.epsf_min(D)
-    dmg, ep_prev = 0.0, 0.0
-    for t in np.linspace(1e-6, 3.0, 300001):
-        L = L0 + V_PULL * t
-        eps = math.log(L / L0)
-        ep = max(eps - A / E, 0.0)
-        for _ in range(5):
-            ep = max(eps - (A + B * max(ep, 1e-12) ** n) / E, 0.0)
-        if ep > ep_prev:
-            rate_s = V_PULL / L * 1e3
-            ef = max((D[0] + D[1] * math.exp(D[2] / 3.0)) * (1.0 + D[3] * math.log(max(rate_s / eps0_s, 1.0))), fmin)
-            dmg += (ep - ep_prev) / ef
-            if dmg >= 1.0:
-                return ep
-        ep_prev = ep
-    return float("nan")
+    L = L0 + V_PULL * np.linspace(0.0, 3.0, 300001)
+    q = np.linspace(0.0, 3.0, 300001)
+    ep = np.interp(np.log(L / L0), q + mat.hardening().stress(q) / (mat.E * 1e3), q)       # eps = eps_p + sigma / E
+    rate_s = V_PULL / L * 1e3
+    ef = np.maximum((D[0] + D[1] * math.exp(D[2] / 3.0)) * (1.0 + D[3] * np.log(np.maximum(rate_s / eps0_s, 1.0))),
+                    jc.epsf_min(D))
+    dmg = np.cumsum(np.diff(ep, prepend=0.0) / ef)
+    return float(ep[np.argmax(dmg >= 1.0)]) if dmg[-1] >= 1.0 else float("nan")
 
 
 def radioss_deletion_strains(fr):
@@ -322,13 +314,22 @@ def radioss_deletion_strains(fr):
     return lo, lo + (last[gone] - prev[gone])
 
 
+def failure_time(plane, mat, eps_p):
+    """When the evenly stretched cube reaches the plastic strain eps_p (ms): L0 + V t = L0 exp(eps); uniaxial tension
+    eps = eps_p + s / E; plane strain eps = sqrt(3) / 2 eps_p + (1 - nu^2) 2 / sqrt(3) s / E (s: flow stress, the
+    largest stress is 2 / sqrt(3) s)."""
+    e = float(mat.hardening().stress(np.array([eps_p]))[0]) / (mat.E * 1e3)
+    k = 2.0 / math.sqrt(3.0)
+    return L0 / V_PULL * (math.exp(eps_p / k + (1 - mat.nu ** 2) * k * e if plane else eps_p + e) - 1.0)
+
+
 def erosion_case(tag, plane, t_end, D, exact_fn, debris=False):
     work = os.path.join(OUT, "cube_mesh")
     mesh = mesher.run_mesher({"kind": "box", "path": "", "dims": {"x": L0, "y": L0, "z": L0}, "scale_to_mm": 1.0},
                              "mesh", 2.5, 0.5, work)
     name = f"B5 test metal ({tag})"
     jc.FAIL[name] = dict(D=D, eps0=1.0, src="B5 benchmark constants")
-    # hardening n = 0.9 keeps uniaxial tension stable (no neck) beyond the failure strains (as bench_jc_failure)
+    # a tensile strength reached at a strain of 0.9 keeps the tension uniform (no neck) beyond the failure strains
     mat = materials.Material(name, 7850, 200.0, 0.3, 300.0, 450.0, 0.9, 1.0)
     exact = exact_fn(mat)
     st = cube_study(tag, mesh, plane, t_end, mat, debris=debris)
@@ -365,6 +366,11 @@ def erosion_case(tag, plane, t_end, D, exact_fn, debris=False):
                       f"{pf[np.nanargmin(r['t_fail'][np.isfinite(r['peeq_fail'])])]:.4f}, range {pf.min():.4f} .. "
                       f"{pf.max():.4f}), exact {exact:.4f} ({abs(med / exact - 1) * 100:.2f} %), {t_o:.0f} s")
     print(f"   check: {r['info']}", flush=True)
+    t_ex = failure_time(plane, mat, exact)
+    for who, t_f in (("OpenRadioss", crosscheck.radioss_first_erosion(rw)),
+                     ("check", float(np.nanmin(r["t_fail"])) if len(pf) else None)):
+        ok &= verdict(f"{tag} {who} first deletion", t_f is not None and abs(t_f / t_ex - 1) <= 0.03, "none" if t_f is
+                      None else f"{t_f:.5f} ms, exact {t_ex:.5f} ms ({(t_f / t_ex - 1) * 100:+.2f} %)")
     ok &= show_cross(tag, r, rw) if not debris else True
     return ok, r, rw
 

@@ -18,8 +18,9 @@ import sys
 
 import numpy as np
 
-from .common import load_job, face_tri6, face_node_ids
+from .common import load_job, face_tri6, face_node_ids, throughput
 from .model import mm_units, body_material
+from ...core.mesher import tri6_integrals
 
 NOWIN = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 TYPES = ("static", "frequency", "thermal")
@@ -177,14 +178,16 @@ def _sif(st, mesh, groups, roles, n_bodies):
             ld = item
             if ld.kind == "force":
                 d = np.asarray(ld.direction, float)
-                tr = d / np.linalg.norm(d) * ld.value / mesh.face_area(ld.faces)     # uniform traction, total F
+                # over the faces' own (curved, 6-node) area, which Elmer integrates on: total F (review 2026-12-24:
+                # the flat corner-triangle area made it 1.1 % high at 12 elements per circle)
+                tr = d / np.linalg.norm(d) * ld.value / mesh.face_area_curved(ld.faces)     # uniform traction
                 L += [f'  Force {i + 1} = {_num(tr[i])}' for i in range(3)]
             elif ld.kind == "pressure":
                 L += [f'  Normal Force = {_num(-ld.value)}']                        # outward traction = -p
             elif ld.kind == "temperature":
                 L += [f'  Temperature = {_num(ld.value)}']
             elif ld.kind == "heat_flux":
-                L += [f'  Heat Flux = {_num(ld.value / mesh.face_area(ld.faces))}']
+                L += [f'  Heat Flux = {_num(ld.value / mesh.face_area_curved(ld.faces))}']     # (as Force)
             elif ld.kind == "convection":
                 L += [f'  Heat Transfer Coefficient = {_num(ld.value * 1e-6)}',
                       f'  External Temperature = {_num(ld.value2)}']
@@ -201,16 +204,15 @@ def _roller_axis(mesh, f):
 
 
 def _face_nodal(mesh, faces, per_area):
-    """Consistent nodal values of a uniform per-area quantity on the faces (6-node faces: a third on each mid-side
-    node, none on the corners; 3-node faces: a third on each corner). per_area: scalar or (3,) vector."""
+    """Consistent nodal values of a uniform per-area quantity on the faces: int N_i dA of every node over the faces'
+    own triangles, curved on a 10-node mesh, as Elmer integrates them (flat 6-node faces: a third on each mid-side
+    node, none on the corners; 3-node faces: a third on each corner; review 2026-12-24: the flat thirds were used on
+    curved faces too). per_area: scalar or (3,) vector."""
     P = mesh.nodes
     t6 = face_tri6(mesh, faces)
-    t3 = mesh.face_tris(faces)
-    a = 0.5 * np.linalg.norm(np.cross(P[t3[:, 1]] - P[t3[:, 0]], P[t3[:, 2]] - P[t3[:, 0]]), axis=1)
     v = np.asarray(per_area, float)
     out = np.zeros((len(P),) + v.shape)
-    for j in ((3, 4, 5) if mesh.quadratic else (0, 1, 2)):
-        np.add.at(out, t6[:, j], np.multiply.outer(a / 3.0, v))
+    np.add.at(out, t6, np.multiply.outer(tri6_integrals(P, t6), v))
     return out
 
 
@@ -220,15 +222,12 @@ M3 = np.array([[2, 1, 1], [1, 2, 1], [1, 1, 2]], float) / 12.0
 
 
 def _face_mass_times(mesh, faces, T):
-    """Nodal vector  int N_i T dA  over the faces (T interpolated by the face's own shape functions)."""
+    """Nodal vector  int N_i T dA  over the faces (T interpolated by the face's own shape functions, on the faces' own
+    curved triangles as Elmer integrates them; on flat ones the same as the triangle mass matrices M6 / M3)."""
     P = mesh.nodes
     t6 = face_tri6(mesh, faces)
-    t3 = mesh.face_tris(faces)
-    a = 0.5 * np.linalg.norm(np.cross(P[t3[:, 1]] - P[t3[:, 0]], P[t3[:, 2]] - P[t3[:, 0]]), axis=1)
-    Mx = M6 if mesh.quadratic else M3
-    loc = a[:, None] * (T[t6] @ Mx.T)
     out = np.zeros(len(P))
-    np.add.at(out, t6, loc)
+    np.add.at(out, t6, tri6_integrals(P, t6, values=np.asarray(T, float)))
     return out
 
 
@@ -349,7 +348,8 @@ def main(job_path):
             for l_ in st.loads:
                 if l_.kind == "force":
                     d = np.asarray(l_.direction, float)
-                    nf += _face_nodal(mesh, l_.faces, d / np.linalg.norm(d) * l_.value / mesh.face_area(l_.faces))
+                    nf += _face_nodal(mesh, l_.faces, d / np.linalg.norm(d) * l_.value /
+                                      mesh.face_area_curved(l_.faces))          # (the traction of the sif)
             import copy
             bnd = copy.copy(st)           # body forces stay in Elmer's nodal loads (gravity: exact without correction)
             bnd.loads = [l_ for l_ in st.loads if l_.kind != "gravity"]
@@ -387,12 +387,12 @@ def main(job_path):
             fq = np.zeros(len(P))
             for l_ in st.loads:
                 if l_.kind == "heat_flux":
-                    fq += _face_nodal(mesh, l_.faces, l_.value / mesh.face_area(l_.faces))
+                    fq += _face_nodal(mesh, l_.faces, l_.value / mesh.face_area_curved(l_.faces))   # (as the sif)
                 elif l_.kind == "convection":
                     h = l_.value * 1e-6
                     fq += _face_nodal(mesh, l_.faces, h * l_.value2) - h * _face_mass_times(mesh, l_.faces, T)
             flows = [float((tl - fq)[face_node_ids(mesh, f)].sum()) for f in tfaces]
-            res["heat"] = float(sum(x for x in flows if x > 0))     # W entering the body through held faces
+            res["heat"] = throughput(flows)        # W through the held faces (entering, or leaving when all are sinks)
     np.savez_compressed(out, **res)
 
 

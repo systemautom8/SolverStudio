@@ -15,9 +15,9 @@ rho_s dv/dt - div(F S) = rho_s g,  du/dt = v,  S = lambda tr(E) I + 2 mu E (plan
 Mesh motion: harmonic extension  div(alpha grad u) = 0  with alpha = 1/J (stiffer where cells are squeezed), its rows
 taken out at the wetted interface - there u is the structure's (its kinematic equation), and the test functions of
 the velocity are continuous, so the interface tractions balance in the weak form by themselves (the monolithic
-coupling). Time: theta scheme on the first-order system, theta = 1/2 + dt (time-shifted Crank-Nicolson), pressure
-fully implicit. Newton with the exact Jacobian (UFL derivative); a factorisation is reused while Newton still
-contracts fast (simplified Newton), and renewed when it does not.
+coupling). Time: theta scheme on the first-order system, theta a little over 1/2 (time-shifted Crank-Nicolson; the job
+gives it, flutter.time_weight), pressure fully implicit. Newton with the exact Jacobian (UFL derivative); a
+factorisation is reused while Newton still contracts fast (simplified Newton), and renewed when it does not.
 Steady (FSI1 / CFD1 / CSM1): the same system without time derivatives (v = 0 in the solid), the inflow (or gravity)
 raised in steps, Newton to convergence at each.
 Forces on cylinder + flap: the fluid momentum residual at the wetted velocity dofs (the reaction of the boundary on
@@ -34,6 +34,20 @@ import numpy as np
 
 def log(msg):
     print(msg, flush=True)
+
+
+def stop(msg):
+    """End the run with a sentence for the user (flutter.run_fenicsx looks for the word STOP)."""
+    print("STOP " + msg, flush=True)
+    raise SystemExit(1)
+
+
+def check_mesh(jmin, when):
+    """The flow's mesh follows the flap; a cell that has turned inside out (det F <= 0) makes every later number
+    worthless. Newton still converges on such a mesh, and until 2026-12-25 the value was only written to the log."""
+    if not jmin > 0:
+        stop(f"The flow mesh folded over next to the flap at {when}: the flap moves too far for this study. Make it "
+             "stiffer or the flow slower.")
 
 
 def factorize(A):
@@ -148,7 +162,7 @@ def main(job_path):
     U, H = float(P["U"]), float(P["H"])
     g = float(P.get("g", 0.0))
     dt = float(P.get("dt", 0.0) or 0.0)
-    theta = float(job.get("theta", 0.5 + dt)) if not steady else 1.0
+    theta = float(job.get("theta", 0.5 + min(dt, 0.01))) if not steady else 1.0
     k = fem.Constant(msh, dt if dt > 0 else 1.0)
     th = fem.Constant(msh, theta)
     gvec = fem.Constant(msh, np.array([0.0, -g]))
@@ -440,6 +454,11 @@ def main(job_path):
             r = row_scale * r
         return r
 
+    def no_solution(tag):
+        return f"FEniCSx found no solution at {tag}. " + (
+            "The flow or the load is too strong for a steady state: choose Over time." if steady else
+            "Halve the Time step; if that does not help, the flap moves too far for this study.")
+
     def newton(tag, tol=1e-9, max_it=40):
         """Solve R(w) = 0 for the current held values; returns the iteration count."""
         r, _ = assemble(False)
@@ -479,7 +498,8 @@ def main(job_path):
             r_new, _ = assemble(False)
             rn_new = np.linalg.norm(r_new)
             if not np.isfinite(rn_new):
-                raise SystemExit(f"{tag}: Newton diverged (residual not finite)")
+                log(f"{tag}: Newton diverged (residual not finite)")
+                stop(no_solution(tag))
             ratio = rn_new / max(rn, 1e-300)
             r, rn = r_new, rn_new
             step = np.abs(dx_).max()
@@ -490,7 +510,8 @@ def main(job_path):
             # old one (level 1: 0.5 s against 0.05 s), so an old Jacobian that still halves the residual is kept.
             if ratio > 0.5 or (it >= 8 and ratio > 0.2):
                 lu["bad"] = True
-        raise SystemExit(f"{tag}: Newton did not converge in {max_it} iterations (residual {rn / r0:.2e} of its start)")
+        log(f"{tag}: Newton did not converge in {max_it} iterations (residual {rn / r0:.2e} of its start)")
+        stop(no_solution(tag))
 
     def set_held(t):
         """put the held values into w: zeros, and the inflow profile x the smooth start factor"""
@@ -518,6 +539,13 @@ def main(job_path):
         frames["u"].append(np.c_[a[uxi], a[uyi]].astype(np.float32))
         frames["vmag"].append(np.hypot(a[vxi], a[vyi]).astype(np.float32))
 
+    def squeezed():
+        """(smallest det F of the flow mesh, where): 1 = its cells as they were, 0 = one folded flat"""
+        jv = np.asarray(J_expr.eval(msh, fl_cells)).reshape(len(fl_cells), -1).min(axis=1)
+        i = int(np.argmin(jv))
+        cg = msh.geometry.x[msh.geometry.dofmap[fl_cells[i], :3], :2].mean(axis=0)
+        return float(jv[i]), f"@({cg[0]:.3f},{cg[1]:.3f}) "
+
     series = []
     out_path = job["out"]
     csv_path = os.path.splitext(out_path)[0] + "_series.csv"
@@ -535,9 +563,11 @@ def main(job_path):
             job["_scale"] = s_
             gvec.value = np.array([0.0, -g * s_])
             set_held(0.0)
-            nit = newton(f"load {s_:g}")
+            nit = newton(f"{100 * s_:g} % of the load")
             log(f"PROGRESS load {s_:g}: {nit} Newton iterations, {stats['factorizations']} factorisations "
                 f"(last {stats['last_nnz'] / 1e6:.1f} M entries, {stats['last_tf']:.1f} s)")
+        if mode == "fsi":
+            check_mesh(squeezed()[0], "the full flow")
         rec = record(0.0)
         emit(rec, nit)
         frame(0.0)
@@ -564,7 +594,7 @@ def main(job_path):
             for row in rows:
                 emit(dict(t=row[0], ux=row[1], uy=row[2], drag=row[3], lift=row[4]), int(row[5]))
             log(f"PROGRESS restarted at t={(n_first - 1) * dt:.5g} s from {os.path.basename(ck_path)}")
-        n_done = 0
+        n_done, jleast = 0, 1.0
         nits = [s_.get("nit", 0) for s_ in series]
         for n in range(n_first, n_steps + 1):
             t = n * dt
@@ -580,6 +610,9 @@ def main(job_path):
             nits.append(nit)
             w0.x.array[:] = w.x.array
             n_done += 1
+            jmin, jwhere = squeezed() if mode == "fsi" else (1.0, "")
+            jleast = min(jleast, jmin)
+            check_mesh(jmin, f"t = {t:.4g} s")
             if t >= frame_from - 1e-12 and (n % frame_every == 0 or n == n_steps):
                 frame(t)
             if ck_every > 0 and n % ck_every == 0:
@@ -589,13 +622,6 @@ def main(job_path):
                 os.replace(ck_path + ".tmp.npz", ck_path)
             if n % report == 0 or n == n_steps:
                 el = time.time() - t_wall
-                jmin, jwhere = 1.0, ""
-                if fluid:
-                    jv = np.asarray(J_expr.eval(msh, fl_cells)).reshape(len(fl_cells), -1).min(axis=1)
-                    kmin = int(np.argmin(jv))
-                    jmin = float(jv[kmin])
-                    cg = msh.geometry.x[msh.geometry.dofmap[fl_cells[kmin], :3], :2].mean(axis=0)
-                    jwhere = f"@({cg[0]:.3f},{cg[1]:.3f}) "
                 log(f"PROGRESS t={t:.5g} of {t_end:g} s ({n}/{n_steps}) ux={rec['ux']:.4e} uy={rec['uy']:.4e} "
                     f"drag={rec['drag']:.5g} lift={rec['lift']:.5g} newton={nit} factorizations="
                     f"{stats['factorizations']} (last {stats['last_nnz'] / 1e6:.1f} M entries, {stats['last_tf']:.1f} s) "
@@ -606,6 +632,8 @@ def main(job_path):
     wall = time.time() - t_start
     info = dict(cells=int(ncell), fluid_cells=int(len(fl_cells)), flap_cells=int(len(so_cells)), nodes=int(len(X)),
                 unknowns=int(ndof), steps=len(series), theta=theta, wall_s=wall, **stats)
+    if not steady:
+        info["smallest_cell"] = jleast               # smallest det F of the flow mesh over the run (1 = not squeezed)
     out = {k: [s[k] for s in series] for k in ("t", "ux", "uy", "drag", "lift")}
     out["info"] = info
     out["frames"] = os.path.splitext(out_path)[0] + "_frames.npz"

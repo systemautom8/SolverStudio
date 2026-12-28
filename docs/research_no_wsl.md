@@ -693,6 +693,12 @@ and the same for the walls with the wall's e and mu.
 | GUI (tests/gui_smoke_dem.py) 400 beads, 0.5 s | COM 5.8782 mm, 400 retained | 6.0346 mm, 400 | VERIFIED (2.6 % / 5 %) |
 | D4 silo, 2500 beads, 2 s (`bench_dem_wall.py d4`) | 1115 out, 573.7 /s, half in 1.060 s [534 s] | 1144 out, 570.2 /s, half in 1.020 s [6349 s] | rates agree 0.6 % (10 %); Beverloo for the hole as meshed 638.0 /s: -10.1 / -10.6 % (25 %) |
 
+D4, corrected 2026-12-25: the finding below had it the wrong way round. A 12 mm hole that reaches the engines as a
+heptagon is a fault of the program, not a reason to change the reference. Round walls now get 36 sides (the hole: 0.5 %
+less area). LAMMPS, three starts each: 586 beads/s with the old walls, 758 with the new ones, 766 with 72 sides. For the
+drawn hole Beverloo's law gives 824, the newer law of Sharma et al. 791 (tests/bench_dem_wall.py D4). The bed of D4 is
+shallower than both laws ask for; tests/bench_dem_ref.py R6 keeps to their conditions.
+
 D4 finding (2026-12-11): the wall triangulation (run_dem.wall_mesh, few triangles on purpose) makes the 12 mm orifice a
 heptagon of 98.51 mm^2 (area-equivalent diameter 11.199 mm), so the Beverloo reference of the simulated hole is 638.0 /s,
 not the 823.6 /s of the nominal circle the benchmark used before - against which every engine reads far low (LAMMPS

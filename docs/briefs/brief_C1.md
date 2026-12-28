@@ -50,16 +50,14 @@ win-64 packages are the way for some solver).
 ## Rules (the owner's, binding)
 * Work in your git worktree/branch; commit with
   `git -c user.name="SolverStudio (pending author)" -c user.email="pending@localhost" commit` and end every message with
-  the two lines:
-  Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-  Claude-Session: https://claude.ai/code/session_01BciBz4v63rHt9fUFeUMiXR
+  the co-author line of the assistant that wrote it
 * Never kill or touch processes you did not start (the owner may have SOLIDWORKS, Altium etc. open); never touch
   `Documents\SolverStudio_release` or its test processes.
 * No admin rights: nothing that needs an elevation prompt; no system-wide installs; no changes to WSL distros you did
   not create. Never `pip install` the PyPI package "pychrono". Do not build Elmer from source (the owner refused).
-* The C: SSD is failing (SMART warning): keep downloads and installs to what the task needs, delete installers and
-  archives after unpacking, no large scratch files. Check free RAM / commit before heavy runs (the PC has 31 GB RAM;
-  other jobs run at the same time) and run at most one heavy solver job at a time yourself.
+* Keep downloads and installs to what the task needs, delete installers and archives after unpacking, no large scratch
+  files. Check free RAM / commit before heavy runs (other jobs run at the same time) and run at most one heavy solver
+  job at a time yourself.
 * Source-check: no archives (web.archive.org), no user-agent tricks, no licensed downloads; if a site refuses
   automated reading, drop it.
 * After GUI edits: py_compile, import every GUI module, run the GUI smoke tests you touched, and launch the real app

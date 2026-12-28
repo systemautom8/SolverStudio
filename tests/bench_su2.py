@@ -47,7 +47,7 @@ if __name__ == "__main__" and not (len(sys.argv) > 1 and sys.argv[1] == "pipe"):
     sys.exit(0 if abs(_cd - 1.087) / 1.087 < 0.02 else 1)
 
 
-def pipe(h=0.4, threads=8):        # 0.4 mm = 0.55 x the OpenFOAM cell (the GUI setting); 0.6 mm gives +7.3 %
+def pipe(h=0.4, threads=8):        # 0.57 x OpenFOAM's cell, coarser than the window's 0.40 x; 0.6 mm gives +7.3 %
     import pyvista as pv
     st = fm.Study(name="pipe", type="internal")
     st.geometry = fm.Geometry(kind="cylinder", dims={"r": 5, "h": 200})

@@ -16,10 +16,12 @@ and the displacement is faded out linearly over that distance so the moved wall 
 The wall pressure is sampled at the DEFORMED position of the structure's nodes.
 
 What it is and is not: steady state only (no added-mass effects, no flutter, no vibration); small-strain linear
-structure. The flow on the final deformed wall is cross-checked by SU2: SU2 meshes the CAD shape as usual, its mesh
-is then moved onto the deformed wall with the same displacement field OpenFOAM's surface got (su2.morph, harmonic
-extension inside), and the goals of the two flow solvers are compared (cross_check()). The final structural solve
-is cross-checked on every structural solver as usual.
+structure; fluids of constant density (a gas study is refused: its pressures are absolute and this loop was never
+tested with one). The density is the Flow study's own (until 2026-12-25 it was the panel's, 998 kg/m^3 at first).
+The flow on the final deformed wall is cross-checked by SU2: SU2 meshes the CAD shape as usual, its mesh is then moved
+onto the deformed wall with the same displacement field OpenFOAM's surface got (su2.morph, harmonic extension inside),
+and the goals of the two flow solvers are compared (cross_check()). The final structural solve is cross-checked on
+every structural solver as usual.
 Benchmark: tests/bench_fsi.py (flow through an elastic tube: analytic pressure drop of Poiseuille flow in a tube
 whose radius grows with the local pressure).
 """
@@ -37,9 +39,17 @@ def settings(study) -> dict | None:
         return None
     out = dict(flow_project=str(f["flow_project"]), iterations=int(f.get("iterations", 8) or 8),
                relax=float(f.get("relax", 0.7) or 0.7), tol=float(f.get("tol", 0.01) or 0.01),
-               match_mm=float(f.get("match_mm", 0) or 0), rho=float(f.get("rho", 0) or 0))
+               match_mm=float(f.get("match_mm", 0) or 0))
     if not os.path.isfile(out["flow_project"]):
         raise ValueError(f"Two-way coupling: the Flow study file was not found: {out['flow_project']}")
+    from flowstudio import model as fmodel
+    try:
+        fst = fmodel.Study.load(out["flow_project"])
+    except Exception as e:  # noqa: BLE001 - whatever is wrong with the file: said by name, before the run
+        raise ValueError(f"Two-way coupling: {os.path.basename(out['flow_project'])} is not a Flow study file "
+                         f"({e}).") from None
+    if fst.gas.enabled:
+        raise ValueError(NO_GAS)
     if not (1 <= out["iterations"] <= 40) or not (0.05 <= out["relax"] <= 1.0) or not (1e-5 <= out["tol"] <= 0.5):
         raise ValueError("Two-way coupling: use 1-40 iterations, a relaxation factor between 0.05 and 1 and a "
                          "tolerance between 0.001 % and 50 %.")
@@ -86,7 +96,13 @@ def quasi_steady_check(study, mesh, workdir, solver, plan, fluid, history):
     from .model import StructStudy
     dt = min(b[0] - a[0] for a, b in zip(history, history[1:]))
     R = 0.5 * float(plan.get("D_in_m") or plan.get("lref_m") or 0.0)
-    nu = float(fluid.viscosity) / float(fluid.density)
+    # The slowest layer of the liquid is the one with the lowest viscosity: where it depends on the shear rate, the
+    # lowest between the middle of the passage and its wall, at any flow of the history. (Until 2026-12-25 the number
+    # `viscosity` was taken, which such a liquid does not use: a paste passed with any time step.)
+    fac = [x for _t, x in history if x > 0] or [1.0]
+    rate = max(abs(float(plan.get("U", 0.0))), 1e-12) / max(R, 1e-12)
+    rates = rate * np.geomspace(0.01 * min(fac), 10.0 * max(fac), 40)
+    nu = min(float(fluid.apparent_viscosity(g)) for g in rates) / float(fluid.density)
     tau_v = R * R / nu if nu > 0 else 0.0
     lo, hi = plan["bbox"]
     Lf = float(np.max(np.asarray(hi) - np.asarray(lo))) * 1e-3
@@ -131,7 +147,8 @@ def couple_series(study, mesh, workdir, solver, log=None, run_flow=None):
         d0 = c["disp"]
         last = c
         h = c["history"]
-        pts.append(dict(t=t, factor=fac, converged=c["converged"], iterations=len(h), max_disp=h[-1]["max_disp"],
+        pts.append(dict(t=t, factor=fac, converged=c["converged"], unsettled=c["unsettled"], iterations=len(h),
+                        max_disp=h[-1]["max_disp"],
                         goals=h[-1]["goals"], pfield=c["pfield"]))
     text = (f"Coupling over time (quasi-steady): {len(pts)} time points, "
             f"{sum(p['converged'] for p in pts)} converged; " + chk["text"] + ".")
@@ -193,12 +210,14 @@ def couple(study, mesh, workdir, solver, log=None, run_flow=None, flow_scale=1.0
     scale = next(l.value for l in study.loads if l.kind == "pressure_field")
     if not wet:
         raise ValueError("Two-way coupling needs the wetted faces (Flow Pressure).")
+    if abs(scale - 1.0) > 1e-9:
+        raise ValueError(SCALE_ONE)
     ids = face_node_ids(mesh, wet)
     Xw = np.asarray(mesh.nodes, float)[ids]
     fst = fmodel.Study.load(s["flow_project"])
     if flow_scale != 1.0:
         fst = scaled_flow(fst, flow_scale)
-    rho = s["rho"] or float(fst.fluid_obj().density)
+    rho = float(fst.fluid_obj().density)        # of the flow that is solved here: its result holds p / rho
     ext = Xw.max(0) - Xw.min(0)
     match = s["match_mm"] or 0.05 * float(np.linalg.norm(ext))
     if run_flow is None:
@@ -217,7 +236,8 @@ def couple(study, mesh, workdir, solver, log=None, run_flow=None, flow_scale=1.0
         d_flow = d.copy()
         pl, fres = run_flow(copy.deepcopy(fst), flow_dir, make_deform(fst, Xw, d, match) if k > 1 or np.abs(d).max() > 0 else None)
         goals = {n: float(v) for n, v, _u in fres.goal_table(pl)}
-        p = pfield.sample_flow_pressure(flow_dir, Xw + d, rho, 0.0)
+        # (the part's place is checked on the wall as drawn; later the flow's wall follows the part)
+        p = pfield.sample_flow_pressure(flow_dir, Xw + d, rho, 0.0, check=k == 1 and d0 is None)
         p_nodes = np.zeros(len(mesh.nodes))
         p_nodes[ids] = p
         st = copy.deepcopy(study)
@@ -240,9 +260,46 @@ def couple(study, mesh, workdir, solver, log=None, run_flow=None, flow_scale=1.0
             f"{hist[-1]['change'] / max(hist[-1]['max_disp'], 1e-30) * 100:.2g} % of {hist[-1]['max_disp']:.4g} mm). "
             "The flow on the deformed wall is then solved again by SU2 on its own mesh, moved onto the same wall, "
             "for the cross-check.")
-    return dict(history=hist, converged=converged, flow_dir=flow_dir, pfield=p_nodes, disp=d, result=r, solver=solver,
-                settings=s, text=text, scale=scale, flow_study=fst, flow_plan=pl, flow_res=fres,
-                deform=make_deform(fst, Xw, d_flow, match), wall_move=float(np.abs(d_flow).max()))
+    return dict(history=hist, converged=converged, unsettled=str(getattr(fres, "unsettled", "") or ""),
+                flow_dir=flow_dir, pfield=p_nodes, disp=d, result=r, solver=solver, settings=s, text=text, scale=scale,
+                flow_study=fst, flow_plan=pl, flow_res=fres, deform=make_deform(fst, Xw, d_flow, match),
+                wall_move=float(np.abs(d_flow).max()))
+
+
+NO_GAS = ("Two-way coupling works with liquids, and with air slow enough to keep its density (below about 100 m/s). "
+          "This Flow study is solved as a gas (compressible). Switch its gas model off, or run it by itself and use "
+          "its pressure one-way: untick the coupling and choose its results folder.")
+SCALE_ONE = ("Two-way coupling needs the scale factor 1: the flow and the wall must feel the same pressure. For a "
+             "safety margin compare the stress with a lower allowable stress instead.")
+
+
+def state(info) -> dict:
+    """What the structural results carry of the coupling (StructResult.flow): did it converge, and are the two flow
+    solvers agreed on the flow over the deformed wall? (Until 2026-12-25 both were written on a label of their own, and
+    the banner above it said VERIFIED whatever they were: the structural solvers agree on any pressure they are all
+    given.)"""
+    from . import pfield
+    path = (info.get("settings") or {}).get("flow_project")
+    rec = pfield.flow_record(info.get("flow_dir"), setup=pfield._dict(pfield._text(path or "")).get("study"))
+    fc = info.get("flow_cross") or (None, [], 0.0, "")
+    rec.update(cross=fc[0], worst=float(fc[2] or 0.0), message=str(fc[3]), known=True,
+               unsettled=str(info.get("unsettled") or "") or rec["unsettled"])
+    # (its remarks on itself in full: this flow was solved here, there is no window to read them in)
+    said, rec["notes"] = rec["said"], 0
+    level, why = pfield.verdict_of(rec, "The flow over the deformed wall")
+    if not info.get("converged"):
+        h, tol = (info.get("history") or [{}])[-1], (info.get("settings") or {}).get("tol", 0.01)
+        big = float(h.get("max_disp") or 0.0)
+        ser = [q["t"] for q in (info.get("series") or {}).get("points", []) if not q.get("converged")]
+        level, why = "unconverged", (
+            f"The flow and the wall did not come to rest together within {h.get('iteration', 0)} iterations"
+            + (f" (at time {', '.join(f'{t:g} s' for t in ser)})" if ser else
+               f": the wall still moved by {float(h.get('change') or 0.0) / big * 100:.2g} % of its deflection "
+               f"(allowed: {tol * 100:.2g} %)" if big > 0 else "")
+            + ". Allow more iterations; if the values in the table below swing to and fro, lower the relaxation factor "
+              "(Flow Pressure).")
+    return dict(level=level, why=why, lines=pfield.facts(rec) + [f"About the flow itself: {s}" for s in said],
+                files=pfield.project_stamps(path or ""))
 
 
 def cross_check(out, workdir, log=None, threads=None):
@@ -282,13 +339,10 @@ def cross_check(out, workdir, log=None, threads=None):
     msg = f"SU2 on its mesh moved onto the deformed wall (largest wall movement {moved:.4g} mm), {t:.0f} s"
     # An SU2 run that stalled (e.g. after the limiter retry in su2.run) can still land within the tolerance; its
     # answer only counts when SU2 stopped on its residual target, not on its iteration limit. (Inflow vs outflow is
-    # no test here: SU2's vertex-based inlet loses ~1.3 % at the rim even in a converged run.)
-    _h, it = su2.history(wd)
-    limit = next((int(l.split("=", 1)[1]) for l in open(os.path.join(wd, "su2.cfg"))
-                  if l.startswith("ITER=")), None)
-    if limit and it >= limit - 1:
-        return ("unconverged", rows, worst,
-                msg + f"; SU2 did not converge (stopped at its limit of {limit} iterations)")
+    # no test here: SU2's vertex-based inlet loses ~1.3 % at the rim even in a converged run.) That, and what else
+    # speaks against counting an agreement, is found in one place for all flow checks: crosscheck.unfinished.
+    if status == "unconverged":
+        msg = crosscheck.unfinished(fres, wd)
     return status, rows, worst, msg
 
 
@@ -308,11 +362,12 @@ def run_coupling(study, mesh_path, workdir, solver, log=None):
     else:
         c = couple(study, m, workdir, solver, log=log)
     say(c["text"])
-    info = {k: c[k] for k in ("history", "converged", "flow_dir", "solver", "text", "settings")}
+    info = {k: c[k] for k in ("history", "converged", "unsettled", "flow_dir", "solver", "text", "settings")}
     if series is not None:
         info["series"] = {"text": series["text"], "points": [
             {k: v for k, v in pt.items() if k != "pfield"} for pt in series["points"]]}
         info["converged"] = all(pt["converged"] for pt in series["points"])
+        info["unsettled"] = next((pt["unsettled"] for pt in series["points"] if pt["unsettled"]), "")
     try:
         fc = cross_check(c, workdir, log=log)
         info["flow_cross"] = (fc[0], [tuple(r) for r in fc[1]], float(fc[2]), str(fc[3]))

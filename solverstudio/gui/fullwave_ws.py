@@ -446,6 +446,13 @@ class FullwaveWorkspace(StructuralWorkspace):
         r.setData(0, Qt.UserRole, ("results", None))
         t.expandAll()
 
+    def show_panel(self, p):
+        super().show_panel(p)
+        # the base closes the previous panel after this one was built, which clears the highlight its add_faces() set:
+        # show its faces again (review 2026-12-24: an existing port's / boundary's faces were not highlighted)
+        if self.panel is p and p.faces is not None:
+            self.viewer.set_selection(p.faces.faces)
+
     def _edit_item(self, item, _c=0):
         d = item.data(0, Qt.UserRole)
         if not d:
@@ -523,7 +530,7 @@ class FullwaveWorkspace(StructuralWorkspace):
                 n /= np.maximum(np.linalg.norm(n, axis=1), 1e-30)[:, None]
                 self.viewer.add_pressure_glyph(c, n)
         for b in fw.get("boundaries") or []:
-            self.viewer.add_fixture_glyph(t.nodes[t.face_nodes(b["faces"])])
+            self.viewer.add_fixture_glyph(t, b["faces"])
         if fw.get("plane_wave"):
             P = t.nodes
             ctr = 0.5 * (P.max(0) + P.min(0))
@@ -664,12 +671,18 @@ def touchstone(res, path):
         fh.write("# GHZ S RI R 50\n")
         for i in range(len(f)):
             s = S[i]
-            if n == 2:      # Touchstone 2-port order: S11 S21 S12 S22
-                zs = (s[0, 0], s[1, 0], s[0, 1], s[1, 1])
-            else:           # row by row
-                zs = [s[a, b] for a in range(n) for b in range(n)]
-            vals = [f"{x:.9g}" for z in zs for x in (z.real, z.imag)]
-            fh.write(f"{f[i] / GHZ:.9g} " + " ".join(vals) + "\n")
+            if n <= 2:      # one line; the 2-port order: S11 S21 S12 S22
+                zs = (s[0, 0], s[1, 0], s[0, 1], s[1, 1]) if n == 2 else (s[0, 0],)
+                vals = [f"{x:.9g}" for z in zs for x in (z.real, z.imag)]
+                fh.write(f"{f[i] / GHZ:.9g} " + " ".join(vals) + "\n")
+                continue
+            # 3 ports or more (Touchstone 1.1): the matrix row by row, each row on a new line, at most 4 pairs a line
+            # (review 2026-12-24: the whole matrix was written on one line per frequency)
+            lines = []
+            for a in range(n):
+                pairs = [f"{s[a, b].real:.9g} {s[a, b].imag:.9g}" for b in range(n)]
+                lines += [" ".join(pairs[c:c + 4]) for c in range(0, n, 4)]
+            fh.write(f"{f[i] / GHZ:.9g} " + lines[0] + "\n" + "".join(f"  {ln}\n" for ln in lines[1:]))
     return path
 
 
@@ -695,6 +708,8 @@ class FullwaveResultsPanel(QWidget):
         self.banner.setWordWrap(True)
         self.banner.setStyleSheet(f"color:white;background:{col};padding:8px;border-radius:4px;")
         lay.addWidget(self.banner)
+        from . import evidence
+        self.evidence = evidence.add(lay, "fullwave", ws.study)
         from .structural_ws import solver_notes
         nt = solver_notes(ws)
         if nt is not None:

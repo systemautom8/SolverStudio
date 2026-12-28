@@ -1,9 +1,10 @@
-"""Compressible flow of an ideal gas (inviscid: Euler equations) - sub- to supersonic, with shocks.
+"""Compressible flow of an ideal gas - sub- to supersonic, with shocks. Frictionless (Euler equations) unless the study
+switches "Viscous gas" on (laminar Navier-Stokes).
 
 Solver: OpenFOAM v2412 rhoCentralFoam (density-based, Kurganov-Tadmor central scheme, van Leer limiter), marched
 in time until the goals stop changing. The independent second solver is SU2 (steady implicit, Roe upwind;
-solverstudio.modules.cfd.su2). Friction and heat transfer at walls are NOT modelled: the results are pressures,
-shock positions, Mach numbers, mass flows and pressure (wave) forces.
+solverstudio.modules.cfd.su2). The results are pressures, shock positions, Mach numbers, mass flows and pressure (wave)
+forces.
 
 Pressures are absolute (Pa), temperatures in K.
 
@@ -11,9 +12,11 @@ Boundary conditions in gas mode
     inlet_velocity     supersonic inlet: speed (m/s) normal to the face, static pressure and temperature of the gas
                        state; everything is fixed, which is only correct when the inlet Mach number is above 1
     inlet_total        reservoir inlet: total pressure (the value), total temperature = gas temperature
-    outlet_pressure    subsonic outlet: static pressure (absolute)
+    outlet_pressure    static pressure (absolute) where the gas leaves slower than sound; where it leaves faster nothing
+                       is imposed, as in SU2 and in reality (a nozzle blowing into the open)
     outlet_supersonic  supersonic outlet: nothing is imposed
-    walls / slip_wall  frictionless
+    walls              frictionless; viscous gas: no slip, adiabatic
+    slip_wall          always frictionless (cut planes of a half or quarter model)
 External flow: free stream (speed, static pressure and temperature) on the upstream face, non-reflecting pressure
 on the other outer faces.
 
@@ -39,6 +42,11 @@ MAX_CO_WALL_RESOLVED = 0.1
 MAX_CO_EXTERNAL = 0.15               # external flow: see the note at fluxScheme in write_esi_case
 MIN_FLOW_THROUGHS = 3.0              # no "converged" stop before about this many flow-through times
 START_VACUUM = 0.01                  # far-field pressure of a supersonic outlet / reservoir pressure
+MIN_MACH_EXTERNAL = 1.1              # flow around a part: slower, a frictionless gas gives no drag worth having
+# "Maximum iterations" a gas study gets at least (explicit marching: thousands of cheap steps; flow around a part runs at
+# half the Courant number). SU2's own limit grows with it when the user raises it (su2.gas_iterations).
+ITERATIONS = {"internal": 8000, "external": 16000}
+OUTLET_BLEND = 0.02                  # static-pressure outlet: imposed below Mach 0.98, released at Mach 1 (see outlet_p)
 
 
 def state(study) -> dict:
@@ -107,6 +115,16 @@ def layer_spec(study, pl) -> dict | None:
     return dict(n=n, first_m=first, total_m=total, yplus=LAYER_YPLUS, tau_est=tau, mach=M, re_x=re_x)
 
 
+def too_slow(study, speed) -> str:
+    """Why flow around a part at this speed is refused ('' = it is fast enough). The window's panel and check() ask here."""
+    a = state(study)["a"]
+    if speed >= MIN_MACH_EXTERNAL * a:
+        return ""
+    return (f"Compressible gas flow around a part needs Mach {MIN_MACH_EXTERNAL:g} or more, {MIN_MACH_EXTERNAL * a:.0f} m/s here (Flow Around "
+            "the Part > Speed): slower, a gas without friction gives a drag near zero. Below about Mach 0.3 switch Compressible "
+            "gas off (Fluid); speeds between are not covered.")
+
+
 def check(study, surf=None):
     """Raise ValueError with a message for the user when the gas set-up cannot be solved."""
     g = study.gas
@@ -123,8 +141,11 @@ def check(study, surf=None):
     if turbulent(study) and not (0.0 < float(getattr(g, "turb_intensity", 0.01)) <= 0.2):
         raise ValueError("Turbulent gas flow: the free-stream turbulence intensity must be between 0 and 20 %.")
     if study.type == "external":
-        if study.external.speed <= 0:
-            raise ValueError("External flow: the free-stream speed must be positive.")
+        # (until 2026-12-25 only the window asked for this Mach number: a study run from a script got a subsonic flow without
+        # friction, whose drag is an error of the mesh)
+        slow = too_slow(study, study.external.speed)
+        if slow:
+            raise ValueError(slow)
         return
     kinds = [b.kind for b in study.boundaries]
     for b in study.boundaries:
@@ -204,6 +225,17 @@ def write_esi_case(study, pl, groups, case_dir, threads, surf):
         return (f"        type waveTransmissive;\n        field p;\n        psi thermo:psi;\n        gamma {g:.9g};\n"
                 f"        fieldInf {pinf:.9g};\n        lInf {linf:.6g};\n        value uniform {pinf:.9g};")
 
+    def outlet_p(pout):
+        """Static-pressure outlet: the pressure is imposed where the gas leaves slower than sound. Where it leaves faster,
+        nothing outside can act on the flow inside and the pressure is the one that arrives. Until 2026-12-25 the value was
+        fixed at any speed: a nozzle blowing into the open at Mach 2 showed the outside pressure in its opening (101 kPa
+        instead of 38), and the second solver, which does it right, "disagreed" with a correct set-up."""
+        c2 = f"{g * s['R']:.9g}"
+        out = f"(internalField(U) & face()) / area() / sqrt({c2} * internalField(T))"
+        return (f"        type exprMixed;\n        valueExpr \"{pout:.9g}\";\n        gradientExpr \"0\";\n"
+                f"        fractionExpr \"min(1, max(0, (1 - {out}) / {OUTLET_BLEND:g}))\";\n"
+                f"        value uniform {pout:.9g};")
+
     bc = {"U": [], "p": [], "T": [], "k": [], "omega": [], "nut": [], "alphat": []}
     # turbulence (k-omega SST): free-stream k from the intensity, omega from an eddy-viscosity ratio of 10
     U_turb = max(float(np.linalg.norm(U_int)), U_ref, 1e-6)
@@ -252,7 +284,7 @@ def write_esi_case(study, pl, groups, case_dir, threads, surf):
                 f"        type totalTemperature;\n        T0 uniform {T0:.9g};\n        gamma {g:.9g};\n"
                 f"        psi thermo:psi;\n        value uniform {T0:.9g};", "in")
         elif kind == "outlet_pressure":
-            add(name, zg, fixed(f"{val:.9g}"), io(f"{T0:.9g}"), "out")
+            add(name, zg, outlet_p(val), io(f"{T0:.9g}"), "out")
         elif kind == "outlet_supersonic":
             add(name, zg, wave(p_low, L_flow) if p_low else zg, zg, "out")
         else:
@@ -339,7 +371,7 @@ solvers
     "(rho|rhoU|rhoE)" { solver diagonal; }
     "(U|e|k|omega)" { solver smoothSolver; smoother GaussSeidel; nSweeps 2; tolerance 1e-10; relTol 0; }
 }""")
-    fo = _gas_functions(pl, groups, ext, p0, visc)
+    fo = _gas_functions(pl, groups, ext, p0, visc, _behind(pl, groups, ext, surf))
     # Local time stepping: every cell advances with its own time step (Courant number MAX_CO), so one
     # "iteration" moves information about MAX_CO cells. Time-accurate marching is limited by the smallest
     # snapped cell (5 x smaller than the nominal size on the Laval nozzle: 30 000 steps instead of 3 000).
@@ -368,15 +400,63 @@ maxDeltaT       1;
 functions
 {{
 """ + "\n".join(fo) + "\n}")
-    run = dict(app="rhoCentralFoam", min_iter=int(max(MIN_FLOW_THROUGHS * n_flow, 200)))
+    run = dict(app="rhoCentralFoam", min_iter=int(max(MIN_FLOW_THROUGHS * n_flow, 200)), viscous=visc)
     with open(os.path.join(case_dir, "gas_run.json"), "w", encoding="utf-8") as fh:
         json.dump(run, fh)
     return run
 
 
-def _gas_functions(pl, groups, ext, p0, visc):
-    """Function objects of a gas run: patch averages and flows, forces on the walls, wall shear stress, stop file."""
-    fo = []
+def _behind(pl, groups, ext, surf) -> dict:
+    """{patch: up to five points (m) one and a half cells behind it}: every supersonic inlet of a duct and the upstream face of
+    the box. A gas slower than sound there means that a shock stands in the inlet (gas_notes.behind_inlets)."""
+    if ext:
+        (dlo, dhi), ax, h0 = pl["domain"], int(pl["axis"]), float(pl["h0_mm"])
+        at = 0.5 * (np.asarray(pl["bbox"][0], float) + np.asarray(pl["bbox"][1], float)) + 0.013 * h0
+        at[ax] = dlo[ax] + 0.5 * h0 if pl["sign"] > 0 else dhi[ax] - 0.5 * h0
+        return {"inlet": [at * 1e-3]}
+    from . import case as C
+    P, T, F = np.asarray(surf.nodes, float), np.asarray(surf.tris, int)[:, :3], np.asarray(surf.tri_face)
+    out = {}
+    for name, grp in groups.items():
+        if grp["kind"] != "inlet_velocity":
+            continue
+        mine = np.isin(F, grp["faces"])
+        c = P[T[mine]].mean(axis=1)
+        rim = P[np.intersect1d(np.unique(T[mine]), np.unique(T[~mine]))]
+        far = np.array([np.linalg.norm(rim - x, axis=1).min() for x in c]) if len(rim) else np.ones(len(c))
+        pick = [int(np.argmax(far))]                      # the middle of the opening, then points far from it and from the rim
+        while len(pick) < min(5, len(c)):
+            d = np.min([np.linalg.norm(c - c[k], axis=1) for k in pick] + [2.0 * far], axis=0)
+            pick.append(int(np.argmax(d)))
+        n_in = -np.asarray(C.face_normal(surf, grp["faces"], np.asarray(pl["inside_mm"])), float)
+        out[name] = [(c[k] + 1.5 * float(pl["cell_mm"]) * n_in) * 1e-3 for k in dict.fromkeys(pick)]
+    return out
+
+
+def _gas_functions(pl, groups, ext, p0, visc, behind=None):
+    """Function objects of a gas run: patch averages and flows, forces on the walls, wall shear stress, the lowest and highest
+    pressure and temperature, the state behind supersonic inlets, stop file."""
+    fo = ["""    limits
+    {
+        type            fieldMinMax;
+        libs            (fieldFunctionObjects);
+        fields          (p T);
+        location        true;
+        writeControl    timeStep;
+        writeInterval   20;
+        log             false;
+    }"""]
+    for name, pts in (behind or {}).items():
+        fo.append(f"""    behind_{name}
+    {{
+        type            probes;
+        libs            (sampling);
+        fields          (p T U);
+        interpolationScheme cell;
+        probeLocations  ({" ".join(_v(q) for q in pts)});
+        writeControl    timeStep;
+        writeInterval   20;
+    }}""")
     for name, grp in groups.items():
         if grp["kind"] in ("wall", "slip_wall"):
             continue
@@ -392,18 +472,43 @@ def _gas_functions(pl, groups, ext, p0, visc):
         writeFields     false;
         log             true;
     }}""")
-    walls = [n for n, grp in groups.items() if grp["kind"] in ("wall", "slip_wall")]
-    if walls:
-        cofr = _v((pl["bbox"][0] + pl["bbox"][1]) * 0.5e-3)
-        fo.append(f"""    forces_walls
+    # The force on the part, and apart from it the force on Ideal walls: those are the cut planes of a half or quarter model,
+    # and until 2026-12-25 the pressure on them was added to "Force on walls" (SU2's sum never had it).
+    walls = [n for n, grp in groups.items() if grp["kind"] == "wall"]
+    ideal = [n for n, grp in groups.items() if grp["kind"] == "slip_wall"]
+    opens = ["inlet", "outlet", "farfield"] if ext else [n for n, grp in groups.items()
+                                                         if grp["kind"] not in ("wall", "slip_wall")]
+    cofr = _v((pl["bbox"][0] + pl["bbox"][1]) * 0.5e-3)
+    for name, patches in (("forces_walls", walls), ("forces_ideal", ideal), ("balance_open", opens)):
+        if not patches:
+            continue
+        log = name == "forces_walls" or (name == "forces_ideal" and not walls)      # the run's force goal (foam.GoalMonitor)
+        fo.append(f"""    {name}
     {{
         type            forces;
         libs            (forces);
-        patches         ({' '.join(walls)});
+        patches         ({' '.join(patches)});
         rho             rho;
         pRef            {p0 if ext else 0.0:.9g};
         CofR            {cofr};
-        log             true;
+        log             {"true" if log else "false"};
+    }}""")
+    # what crosses the openings (balance.py): the mass flow (phi of this solver, kg/s), its amount in both directions, and
+    # the momentum it carries. Around a part the sides of the box are open too: waves leave through them.
+    sums = [("mom", "weightedSum;\n        weightField     phi", "U"), ("abs", "sumMag", "phi")] + (
+        [("flow", "sum", "phi")] if ext else [])
+    for name in opens:
+        for tag, op, field in sums:
+            fo.append(f"""    balance_{tag}_{name}
+    {{
+        type            surfaceFieldValue;
+        libs            (fieldFunctionObjects);
+        regionType      patch;
+        name            {name};
+        operation       {op};
+        fields          ({field});
+        writeFields     false;
+        log             false;
     }}""")
     if visc and walls:
         # wall shear stress (Pa) on the walls, written with the results - the turbulent model's wall functions
@@ -508,10 +613,48 @@ runTimeModifiable true;
 functions
 {{
 """ + "\n".join(fo) + "\n}")
-    run = dict(app="rhoPimpleFoam", min_iter=int(max(MIN_FLOW_THROUGHS * n_flow, 200)))
+    run = dict(app="rhoPimpleFoam", min_iter=int(max(MIN_FLOW_THROUGHS * n_flow, 200)), viscous=visc)
     with open(os.path.join(case_dir, "gas_run.json"), "w", encoding="utf-8") as fh:
         json.dump(run, fh)
     return run
+
+# ------------------------------------------------------------------------------------------- reading results
+def mach_isentropic(pt_over_p, g=1.4):
+    """Mach number at which total pressure / pressure has this value (NACA Report 1135, eq. 44)."""
+    return math.sqrt(2.0 / (g - 1.0) * (max(pt_over_p, 1.0) ** ((g - 1.0) / g) - 1.0))
+
+
+def part_drag(parts, direction, p_inf):
+    """(front, rear, highest possible rear) pressure drag in N of a part in a gas flow, from its surfaces (pyvista, in m, with
+    the pressure of their faces): what pushes on the faces that meet the flow, what the low pressure on the faces behind
+    pulls, and what it would pull with a vacuum there. None without the pressure."""
+    P, tri, p, n0 = [], [], [], 0
+    for m in parts:
+        t = m.triangulate()
+        if "p" not in t.cell_data:
+            return None
+        P.append(np.asarray(t.points, float))
+        tri.append(np.asarray(t.faces).reshape(-1, 4)[:, 1:] + n0)
+        p.append(np.asarray(t.cell_data["p"], float))
+        n0 += t.n_points
+    if not P:
+        return None
+    P, tri, p = np.vstack(P), np.vstack(tri), np.concatenate(p)
+    return (*facing_drag(P, tri, p, direction, p_inf), facing_drag(P, tri, np.zeros(len(p)), direction, p_inf)[1])
+
+
+def facing_drag(P, tri, p, direction, p_inf):
+    """(front, rear) pressure drag in N on a closed surface: the force of p - p_inf along the flow on the faces that meet
+    the flow, and on those that look away from it. P: points (m), tri: triangles, p: pressure on each of them (Pa)."""
+    a, b, c = P[tri[:, 0]], P[tri[:, 1]], P[tri[:, 2]]
+    S = 0.5 * np.cross(b - a, c - a)
+    if np.einsum("ij,ij->", S, a + b + c) < 0:         # out of the part: its volume must come out positive
+        S = -S
+    d = np.asarray(direction, float)
+    s = S @ (d / np.linalg.norm(d))
+    f = -(np.asarray(p, float) - p_inf) * s
+    return float(f[s < 0].sum()), float(f[s > 0].sum())
+
 
 # ------------------------------------------------------------------------------------------- exact relations
 def normal_shock(M1, g=1.4):
@@ -611,8 +754,10 @@ def cone_shock(M1, half_angle_deg, g=1.4):
 
 
 # ------------------------------------------------------------------------------------------- example geometry
-def flat_plate_laminar(M, Pr=0.71, g=1.4):
-    """Laminar compressible boundary layer on an adiabatic flat plate, constant viscosity (as the solvers use).
+def flat_plate_laminar(M, Pr=0.71, g=1.4, law=None):
+    """Laminar compressible boundary layer on an adiabatic flat plate, constant viscosity (as the solvers use); law:
+    mu / mu_e as a function of T / T_e, for the comparison with E. R. van Driest, NACA TN 2597, 1952, fig. 7
+    (https://ntrs.nasa.gov/citations/19930083425), which tests/check_gas.py makes: within 0.005 from Mach 0 to 12.
 
     Similarity solution (Levy-Lees variables; White, Viscous Fluid Flow, sec. 7-3), f' = u / u_e, G = T / T_e,
     C = rho mu / (rho_e mu_e) = 1 / G for constant viscosity:
@@ -620,14 +765,17 @@ def flat_plate_laminar(M, Pr=0.71, g=1.4):
         (C G' / Pr)' + f G' + (g - 1) M^2 C f''^2 = 0
         f(0) = f'(0) = 0, G'(0) = 0, f'(inf) = 1, G(inf) = 1
     solved as a boundary-value problem. Returns dict(cf_sqrt_re = C_f sqrt(Re_x) (= 0.664 at M = 0),
-    taw = T_wall / T_e, eta, fp = u / u_e, G, y_scale = y sqrt(rho_e u_e / (2 mu_e x)) at each eta)."""
+    taw = T_wall / T_e, eta, fp = u / u_e, G, y_scale = y sqrt(rho_e u_e / (2 mu_e x)) at each eta,
+    d_star = displacement thickness / x * sqrt(Re_x) (= 1.7208 at M = 0))."""
     from scipy.integrate import solve_bvp, cumulative_trapezoid
     k = (g - 1.0) * M * M
+    mu = law or (lambda t: 1.0)
 
     def rhs(eta, y):
-        f, fp, s, G, q = y                       # s = C f'', q = C G' / Pr, C = 1 / G
-        fpp = s * G
-        return np.vstack([fp, fpp, -f * fpp, q * Pr * G, -f * q * Pr * G - k * fpp * fpp / G])
+        f, fp, s, G, q = y                       # s = C f'', q = C G' / Pr, C = mu / G
+        C = mu(np.maximum(G, 0.2)) / G
+        fpp = s / C
+        return np.vstack([fp, fpp, -f * fpp, q * Pr / C, -f * q * Pr / C - k * fpp * fpp * C])
 
     def bc(a, b):
         return np.array([a[0], a[1], a[4], b[1] - 1.0, b[3] - 1.0])
@@ -641,7 +789,25 @@ def flat_plate_laminar(M, Pr=0.71, g=1.4):
     e = np.linspace(0.0, 10.0, 2001)
     f, fp, s, G, q = sol.sol(e)
     return dict(cf_sqrt_re=float(np.sqrt(2.0) * s[0]), taw=float(G[0]), eta=e, fp=fp, G=G,
-                y_scale=cumulative_trapezoid(G, e, initial=0.0))
+                y_scale=cumulative_trapezoid(G, e, initial=0.0),
+                d_star=float(np.sqrt(2.0) * cumulative_trapezoid(G - fp, e)[-1]))
+
+
+def plate_friction(M, re_x, Pr=0.71, g=1.4, sol=None):
+    """(C_f, wall pressure / free-stream pressure) of a laminar supersonic flat plate at the length Reynolds number re_x, with
+    the pressure that the growing layer makes itself. The layer pushes the outer flow aside like a thin wedge; the pressure
+    that follows falls along the plate and adds to the friction what S. H. Maslen, "Second Approximation to Laminar
+    Compressible Boundary Layer on Flat Plate in Slip Flow", NACA TN 2818, 1952, gives in eq. (4) p. 6 with the table on p. 8
+    (https://ntrs.nasa.gov/citations/19930083597):
+        C_f sqrt(Re_x) = C_0 + D^2 / (2 sqrt(M^2 - 1) sqrt(Re_x)),   D = displacement thickness / x * sqrt(Re_x)
+    (the same follows from the layer's momentum balance, so it holds for an insulated wall too). First order in
+    M / sqrt(Re_x): not for the leading edge. sol: the result of flat_plate_laminar, if it is there already.
+    Added 2026-12-25: at Re_x = 7 425 and Mach 2 it is 4.6 % of the friction, which the plate tests had booked as an error of
+    the solvers."""
+    r = sol or flat_plate_laminar(M, Pr, g)
+    b, root = math.sqrt(M * M - 1.0), np.sqrt(re_x)
+    return ((r["cf_sqrt_re"] + 0.5 * r["d_star"] ** 2 / (b * root)) / root,
+            1.0 + g * M * M / b * 0.5 * r["d_star"] / root)
 
 
 RAMP = dict(theta=10.0, x0=20.0, lx=100.0, ly=70.0, lz=10.0)                  # mm, degrees

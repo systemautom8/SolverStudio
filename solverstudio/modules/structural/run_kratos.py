@@ -28,37 +28,47 @@ def write_mdpa(st, mesh, path):
         ("SmallDisplacementElement3D10N" if quad else "SmallDisplacementElement3D4N")
     ramped = st.type == "nonlinear"          # loads applied by time-ramped processes, not as constant data
     cname = "SurfaceLoadCondition3D6N" if quad else "SurfaceLoadCondition3D3N"
+    # pressure: Kratos' own, with the normal of every integration point of the (curved) face. One traction vector per
+    # triangle, its mean -p int n dA / A, has the right total but not the right distribution: a tube under internal
+    # pressure, 17 elements around its bore, moved 0.47 % too little (2026-12-24). In the small-displacement condition,
+    # because the other one adds the stiffness of a pressure that turns with the surface, also to a linear study.
+    pname = "SmallDisplacement" + cname
     L = ["Begin ModelPartData", "End ModelPartData", "Begin Properties 1", "End Properties", "Begin Nodes"]
     L += [f" {i + 1} {_fmt(p[0])} {_fmt(p[1])} {_fmt(p[2])}" for i, p in enumerate(P)]
     L += ["End Nodes", f"Begin Elements {ename}"]
     # Kratos Tetrahedra3D10: corners, then edges (0-1)(1-2)(2-0)(0-3)(1-3)(2-3) = mesher's canonical order
     L += [f" {k + 1} 1 " + " ".join(str(int(x) + 1) for x in t) for k, t in enumerate(mesh.tets)]
     L += ["End Elements"]
-    conds, tractions, groups = [], [], []
+    conds, tractions, pconds, pressures, groups = [], [], [], [], []
     cid = 1
     for i, ld in enumerate(st.loads):
         if ld.kind == "gravity":
             continue
         tris = face_tri6(mesh, ld.faces)
-        a = P[tris[:, 0]]
-        nrm = 0.5 * np.cross(P[tris[:, 1]] - a, P[tris[:, 2]] - a)
-        area = np.linalg.norm(nrm, axis=1).sum()
+        if ld.kind == "force":
+            # Kratos integrates the conditions over the 6-node (curved) triangles: the traction is spread over their own
+            # area (review 2026-12-24: over the flat corner triangles' area the total was 1.1 % high at 12 elements per
+            # circle, more on coarser meshes)
+            d = np.asarray(ld.direction, float)
+            tr = d / np.linalg.norm(d) * ld.value / mesh.face_area_curved(ld.faces)
         ids = []
-        for t, nv in zip(tris, nrm):
+        for t in tris:
+            row = f" {cid} 1 " + " ".join(str(int(x) + 1) for x in t)
             if ld.kind == "force":
-                d = np.asarray(ld.direction, float)
-                tr = d / np.linalg.norm(d) * ld.value / area             # uniform traction, total = F
-            else:                                                       # pressure into the face
-                tr = -ld.value * nv / np.linalg.norm(nv)
-            conds.append(f" {cid} 1 " + " ".join(str(int(x) + 1) for x in t))
-            tractions.append(f" {cid} [3] ({_fmt(tr[0])},{_fmt(tr[1])},{_fmt(tr[2])})")
+                conds.append(row)
+                tractions.append(f" {cid} [3] ({_fmt(tr[0])},{_fmt(tr[1])},{_fmt(tr[2])})")
+            else:
+                pconds.append(row)
+                pressures.append(f" {cid} {_fmt(ld.value)}")
             ids.append(cid)
             cid += 1
         groups.append((f"LOAD_{i}", np.unique(tris.ravel()) + 1, ids))
-    if conds:
-        L += [f"Begin Conditions {cname}"] + conds + ["End Conditions"]
-        if not ramped:
-            L += ["Begin ConditionalData SURFACE_LOAD"] + tractions + ["End ConditionalData"]
+    for name, rows, var, data in ((cname, conds, "SURFACE_LOAD", tractions),
+                                  (pname, pconds, "POSITIVE_FACE_PRESSURE", pressures)):
+        if rows:
+            L += [f"Begin Conditions {name}"] + rows + ["End Conditions"]
+            if not ramped:
+                L += [f"Begin ConditionalData {var}"] + data + ["End ConditionalData"]
     for i, f in enumerate(st.fixtures):
         groups.append((f"FIX_{i}", face_node_ids(mesh, f.faces) + 1, []))
     for name, nodes, cids in groups:
@@ -125,9 +135,7 @@ def main(job_path):
         if st.type == "nonlinear" and ld.kind == "force":
             d = np.asarray(ld.direction, float)
             d = d / np.linalg.norm(d)
-            P = mesh.nodes
-            t3 = mesh.face_tris(ld.faces)
-            area = 0.5 * np.linalg.norm(np.cross(P[t3[:, 1]] - P[t3[:, 0]], P[t3[:, 2]] - P[t3[:, 0]]), axis=1).sum()
+            area = mesh.face_area_curved(ld.faces)     # the conditions' own (curved) area: total = F (as write_mdpa)
             loads.append({"python_module": "assign_vector_by_direction_to_condition_process",
                           "kratos_module": "KratosMultiphysics",
                           "Parameters": {"model_part_name": f"Structure.LOAD_{i}", "variable_name": "SURFACE_LOAD",
@@ -137,9 +145,12 @@ def main(job_path):
         if ld.kind == "gravity":
             g = np.asarray(ld.direction, float)
             g = g / np.linalg.norm(g) * ld.value * 1000.0
+            # nonlinear: ramped with the forces ("*t", as kratos_contact); it was applied in full from the first
+            # increment (review 2026-12-24)
+            val = [f"{float(x):.12e}*t" for x in g] if st.type == "nonlinear" else [float(x) for x in g]
             loads.append({"python_module": "assign_vector_variable_process", "kratos_module": "KratosMultiphysics",
                           "Parameters": {"model_part_name": "Structure", "variable_name": "VOLUME_ACCELERATION",
-                                         "constrained": [False] * 3, "value": [float(x) for x in g],
+                                         "constrained": [False] * 3, "value": val,
                                          "interval": [0.0, "End"]}})
     settings = {"solver_type": "Static", "model_part_name": "Structure", "domain_size": 3, "echo_level": 0,
                 "analysis_type": "linear", "time_stepping": {"time_step": 1.0},

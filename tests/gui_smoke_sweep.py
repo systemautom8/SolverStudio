@@ -6,6 +6,9 @@ D2 sweep the end force 100, 200 N of a box cantilever: two rows, both VERIFIED, 
 D3 find mode on a shell strip: the thickness for a 1 mm tip deflection under 1 N, within 0.5 % of the exact value,
    'Found' in the summary
 D4 the dialog refuses to run a study with issues (no fixture), naming the issue
+review 2026-12-24: while it runs the study counts as running, the dialog's set-up is locked, Design Study shows the same
+dialog, and closing it asks (No keeps it running); the table and chart keep the run's parameter name; a CSV that
+cannot be written says so; an empty value list says so
 """
 import os
 import sys
@@ -91,9 +94,18 @@ def main():
     d.param.setCurrentIndex(d.param.findData("load:0"))
     d.list.setText("100, 200")
     d.run()
+    running_seen = ws.is_running() and w._running(ws)
+    locked = not d.param.isEnabled() and not d.list.isEnabled() and not d.run_b.isEnabled()
+    same = ws.design_study() is d
+    d.close()                                   # asks; the test answers "not Yes": it stays open and running
+    pump(0.2)
+    kept = d.isVisible() and d.guard is not None and d.guard.running
     t0 = time.time()
     while d.guard is not None and d.guard.running and time.time() - t0 < 900:
         pump(0.3)
+    check("review: running counts as the study running; set-up locked; one dialog; close asks first",
+          running_seen and locked and same and kept and d.param.isEnabled() and not ws.is_running(),
+          f"running {running_seen}, locked {locked}, same {same}, kept {kept}")
     rows = d.rows
     u = [sum(r["outputs"]["max displacement (mm)"].values()) / len(r["outputs"]["max displacement (mm)"])
          for r in rows] if len(rows) == 2 and all(not r["error"] for r in rows) else []
@@ -103,6 +115,23 @@ def main():
           len(u) == 2 and all(r["verdict"] == "verified" for r in rows) and abs(u[1] / u[0] - 2) < 1e-6
           and lines >= 2 and os.path.exists(csv_path) and d.table.rowCount() == 2,
           f"{u}, {[r['verdict'] for r in rows]}, {lines} curves; '{d.summary.text()[:120]}'")
+    head0 = d.table.horizontalHeaderItem(0).text()
+    d.param.setCurrentIndex(d.param.findData("geometry:dims:z"))
+    d.fill()
+    keeps = d.table.horizontalHeaderItem(0).text() == head0 and "Force" in head0
+    QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (OUT, "CSV"))        # a folder: cannot be written
+    n0 = len(msgs)
+    bad_csv = d.save_csv()
+    QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (csv_path, "CSV"))
+    said_csv = " ".join(m[1] for m in msgs[n0:])
+    d.list.setText(",")
+    n1 = len(msgs)
+    d.run()
+    said_empty = " ".join(m[1] for m in msgs[n1:])
+    check("review: the run's parameter name stays; a CSV that cannot be written says so; an empty list says so",
+          keeps and bad_csv is None and "could not be written" in said_csv and "Give the values" in said_empty
+          and not d.guard.running and sweep_gui.VERDICT.get("unconverged") == "NOT CONVERGED",
+          f"header '{head0}', csv '{said_csv[:80]}', empty '{said_empty[:60]}'")
     d.close()
     mat0 = materials.Material("Steel nu 0", 7850, 210.0, 0.0, 0, 0, 0).to_dict()
     sts = sm.StructStudy(name="Strip", type="shell", material=mat0, mesh_size=2.0)

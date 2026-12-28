@@ -520,7 +520,7 @@ class MainWindow(QMainWindow):
                                         QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Yes) != QMessageBox.Yes:
                     return ""
                 q, _ = _FD.getOpenFileName(self, "Locate the CAD file", os.path.dirname(path),
-                                           "CAD (*.step *.stp *.iges *.igs *.brep *.stl *.sldprt *.sldasm);;All (*)")
+                                           "CAD (*.step *.stp *.iges *.igs *.brep *.stl)")
                 return q
             ws = projects.open_into(self, path, ask_cad=ask_cad)
         except ValueError as e:
@@ -829,7 +829,7 @@ class MainWindow(QMainWindow):
         self._add_flow_window(w)
 
     def _add_flow_window(self, w):
-        from flowstudio import foam as _foam
+        from flowstudio import checks as _checks, foam as _foam
         _inst = _foam.find_install()
         if _inst and _inst.get("native"):
             wrap = Banner(w, "Flow: meshed and solved by OpenFOAM v2412 for Windows (Windows solver pack, one process) "
@@ -842,10 +842,9 @@ class MainWindow(QMainWindow):
                              "Benchmarks on this solver: pipe -0.2 %, power-law pipe -0.3 %, sphere drag Re 100 +3 %, "
                              "lid-driven cavity Re 100 within 0.005 of Ghia. Trust results marked VERIFIED.", "#2e7d32")
         else:
-            wrap = Banner(w, "Flow: OpenFOAM 13 + SU2 cross-check. Warning: this OpenFOAM build is inaccurate for "
-                             "convection-dominated flows (cavity Re 100 -7 %, sphere drag +13 %); pipe pressure drops "
-                             "are exact. Install OpenFOAM v2412 (Help > Solvers) to fix this. Every result is "
-                             "compared with SU2 - trust only results marked VERIFIED.", "#c62828")
+            # (until 2026-12-25 OpenFOAM 13 alone solved behind this banner; now it is refused: checks.ONLY_13)
+            wrap = Banner(w, "Flow: no study can be solved yet. " + (
+                _checks.ONLY_13 if _inst else "OpenFOAM was not found (Help > Solvers shows how to install it)."), "#c62828")
         self._add(wrap, "Flow", "velocity")
         return wrap
 
@@ -933,8 +932,10 @@ class MainWindow(QMainWindow):
              "single": "not cross-checked (one solver)", "unsupported": "not cross-checked (not supported)",
              "failed": "not cross-checked (second solver failed)", "error": "failed",
              "noisy": "UNVERIFIED - too few rays to check", "stopped": "stopped",
-             "partial": "partly cross-checked (some results from one solver)",
+             "partial": "partly cross-checked (the study says what is not)",
              "unconverged": "NOT CONVERGED - no solution found",
+             "flow": "the flow pressure behind it is not verified",
+             "unfinished": "NOT FINISHED - the run was too short or its time step too large",
              "same_package": "consistent (two models of one package)", "standard": "the standard's model"}
 
     @staticmethod
@@ -983,7 +984,10 @@ class MainWindow(QMainWindow):
 
     def _queue_start_other(self, ws, kind, finish):
         """Start a Flow / Impact / DEM / SPH study; finish(status, detail) is called once when it has ended
-        (for Flow and Impact: when the second solver's comparison has ended too)."""
+        (for Flow and Impact: when the second solver's comparison has ended too). Returns None when it started (or
+        already ended), else why it did not start - then finish is never called (review 2026-12-24: a run() that
+        returned without starting left Run All waiting for good)."""
+        not_started = "it did not start (open the study to see why)"
         if kind in ("flow", "impact"):
             def cb(status, detail):
                 ws._queue_cb = None
@@ -994,10 +998,15 @@ class MainWindow(QMainWindow):
             except Exception:
                 ws._queue_cb = None
                 raise
-            return
+            if ws._queue_cb is cb and not self._running(ws):     # not ended, not running: it never started
+                ws._queue_cb = None
+                return not_started
+            return None
         ws._quiet = True
+        fired = []
 
         def done(*a):
+            fired.append(1)
             try:
                 ws.bridge.done.disconnect(done)
             except (RuntimeError, TypeError):
@@ -1019,11 +1028,20 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, later)
         ws.bridge.done.connect(done)
         try:
-            ws.run()
+            started = ws.run()
         except Exception:
             ws._quiet = False
             ws.bridge.done.disconnect(done)
             raise
+        # (None = a workspace that does not say: it is running, or its end was already signalled, or it did not start)
+        if not fired and (started is False or (started is None and not self._running(ws))):
+            ws._quiet = False
+            try:
+                ws.bridge.done.disconnect(done)
+            except (RuntimeError, TypeError):
+                pass
+            return getattr(ws, "not_run", None) or not_started
+        return None
 
     def _queue_status(self):
         q = self._queue
@@ -1083,9 +1101,12 @@ class MainWindow(QMainWindow):
             def finish(status, detail, i=i, name=name, t0=t0):
                 self._queue_finished(i, (name, self.WORDS.get(status, status), detail, time.time() - t0))
             try:
-                self._queue_start_other(ws, kind, finish)
+                why = self._queue_start_other(ws, kind, finish)
             except Exception as e:  # noqa: BLE001
                 q["rows"][i] = (name, "failed", str(e), 0.0)
+                return False
+            if why:                                 # it did not start: nothing will end it
+                q["rows"][i] = (name, "not run", why, 0.0)
                 return False
             return True
         name = ws.study.name
@@ -1104,7 +1125,10 @@ class MainWindow(QMainWindow):
         self._queue_show(ws)
         t0 = time.time()
 
+        fired = []
+
         def done(payload, err, ws=ws, t0=t0, i=i):
+            fired.append(1)
             try:
                 ws.bridge.done.disconnect(done)
             except (RuntimeError, TypeError):
@@ -1113,8 +1137,9 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, lambda: self._queue_record(i, ws, payload is not None, err, time.time() - t0))
         ws.bridge.done.connect(done)
         ws._quiet = True                      # a failed run is listed in the summary, not shown as a pop-up
+        ws.not_run = None
         try:
-            ws.run()
+            started = ws.run()
         except Exception as e:  # noqa: BLE001
             ws._quiet = False
             try:
@@ -1122,6 +1147,18 @@ class MainWindow(QMainWindow):
             except (RuntimeError, TypeError):
                 pass
             q["rows"][i] = (name, "failed", str(e), 0.0)
+            return False
+        if not fired and (started is False or (started is None and not self._running(ws))):
+            # it returned without starting (a panel's change reloads the geometry, a new issue ...): its end never
+            # comes - listed now, the queue goes on (review 2026-12-24: Run All waited for good, Stop All could not
+            # end it, and the study stayed quiet). None = a workspace that does not say: it is running or not.
+            ws._quiet = False
+            try:
+                ws.bridge.done.disconnect(done)
+            except (RuntimeError, TypeError):
+                pass
+            q["rows"][i] = (name, "not run", getattr(ws, "not_run", None) or "it did not start (open the study to "
+                                                                              "see why)", 0.0)
             return False
         return True
 
@@ -1208,7 +1245,10 @@ class MainWindow(QMainWindow):
         import json
         from . import recovery
         try:
-            return json.dumps(recovery.to_record(inner, ""), sort_keys=True, default=str)
+            # key-normalised: through JSON once, so a dict with int keys (a fingerprint made now) and the same dict
+            # with str keys (read back from a file) give the same text (review 2026-12-24: sorted differently, every
+            # reopened CAD study looked changed)
+            return json.dumps(json.loads(json.dumps(recovery.to_record(inner, ""), default=str)), sort_keys=True)
         except Exception:  # noqa: BLE001
             return ""
 
@@ -1327,7 +1367,8 @@ class MainWindow(QMainWindow):
     def run_current(self):
         """Study > Run This Study (F5): the Run button of the study shown."""
         ws = self._current_ws()
-        f = getattr(ws, "run", None)
+        # Flow and Impact windows have run_study, not run (review 2026-12-24: F5 there said "Open a study first")
+        f = getattr(ws, "run", None) if callable(getattr(ws, "run", None)) else getattr(ws, "run_study", None)
         if ws is None or not callable(f):
             self.statusBar().showMessage("Open a study first (File > New Study or Open Study)", 10000)
             return
@@ -1689,6 +1730,8 @@ def main():
     QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
     app = QApplication(sys.argv)
     app.setApplicationName(APP)
+    from ..core import runctl
+    runctl.window_first()
     from impactstudio.gui.main import apply_light_theme
     apply_light_theme(app)
     if sys.platform == "win32":

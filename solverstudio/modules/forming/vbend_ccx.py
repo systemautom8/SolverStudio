@@ -2,17 +2,17 @@
 *RIGID BODY slabs, surface-to-surface penalty contact with Coulomb friction, *PLASTIC (isotropic J2, the flow table).
 
     step 1: the punch's reference node moves down by the stroke (punch force each increment)
-    step 2: it moves back up; one node on the symmetry plane is held where it is (*BOUNDARY, FIXED) -> springback
+    step 2: it moves back up until it has left the sheet (vbend.release_travel); one node where the sheet rests on the
+            die is held where it is (*BOUNDARY, FIXED) -> springback
 """
 from __future__ import annotations
 
-import math
 import os
 import re
 
 import numpy as np
 
-from .vbend import VBend, sheet_mesh, tool_profile, die_profile, punch_profile, bend_angle
+from .vbend import VBend, sheet_mesh, tool_profile, die_profile, punch_profile, bend_angle, release_travel
 
 _NUM = r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?"
 CONTACT_TYPE = os.environ.get("SS_VB_CONTACT", "NODE TO SURFACE")
@@ -59,7 +59,6 @@ def write(p: VBend, path, n_inc=200):
     for h in Hs:
         e += 1
         L.append(f"{e}, " + ", ".join(str(int(n) + 1) for n in h))
-    e_sheet = e
     L.append("*ELEMENT, TYPE=C3D8, ELSET=PUNCH")
     e_p0 = e + 1
     for h in Hp:
@@ -120,10 +119,12 @@ def write(p: VBend, path, n_inc=200):
           "*NODE PRINT, NSET=RPN, FREQUENCY=1", "U, RF",
           "*NODE PRINT, NSET=MID", "U", "*END STEP"]
     # release: a small first increment (the contact with the punch opens; at full size the frictionless release
-    # diverged in its first increment)
-    L += [f"*STEP, NLGEOM, INC={20 * n_inc}", "*STATIC", f"{dt0 * 0.02:.6e}, 1.0, {dt0 * 1e-7:.6e}, {dt0:.6e}",
+    # diverged in its first increment), then increments no longer than the loading's
+    back = release_travel(p)
+    dt2 = 1.0 / max(int(np.ceil(n_inc * back / p.stroke)), 40)
+    L += [f"*STEP, NLGEOM, INC={20 * n_inc}", "*STATIC", f"{dt2 * 0.02:.6e}, 1.0, {dt2 * 1e-7:.6e}, {dt2:.6e}",
           "*BOUNDARY, FIXED", "ANCHOR, 3, 3",
-          "*BOUNDARY", "RPN, 3, 3, 0.0",
+          "*BOUNDARY", f"RPN, 3, 3, {back - p.stroke:.9e}",
           "*NODE PRINT, NSET=RPN, FREQUENCY=1", "U, RF",
           "*NODE PRINT, NSET=MID", "U", "*END STEP"]
     with open(path, "w", encoding="ascii") as fh:
@@ -167,12 +168,18 @@ def run(p: VBend, workdir, n_inc=200, timeout=None):
     def shape(blk):
         u = blk[1][:, 1:4]
         return X0 + u
-    # (CalculiX's print frequency is one setting for every print request: the shapes come every increment too)
-    loaded, released = shape(M[n1 - 1]), shape(M[-1])
+    # the punch must have left the sheet (an elastic sheet lies flat again when the punch is back at its start)
+    left = abs(float(F[-1][1][0, 3])) * scale
+    if left > 1e-3 * force.max():
+        raise RuntimeError(f"the punch still pushes with {left:.3g} N after it was drawn back: the sheet was not "
+                           "released")
     x_from = p.W / 2 + p.Rd                                  # the flange beyond the die shoulder
     sel = X0[:, 0] >= x_from
-    ang_l = bend_angle(loaded[sel][:, [0, 2]], x_from)
+    # (CalculiX's print frequency is one setting for every print request: the shapes come every increment too)
+    angle = np.array([bend_angle(shape(b)[sel][:, [0, 2]], x_from) for b in M[:n1]])
+    loaded, released = shape(M[n1 - 1]), shape(M[-1])
+    ang_l = float(angle[-1])
     ang_r = bend_angle(released[sel][:, [0, 2]], x_from)
-    return {"stroke": stroke, "force": force, "angle_loaded": ang_l, "angle_released": ang_r,
+    return {"stroke": stroke, "force": force, "angle": angle, "angle_loaded": ang_l, "angle_released": ang_r,
             "springback": ang_r - ang_l, "shape_loaded": loaded, "shape_released": released, "x0": X0[:, 0].copy(),
             "solver": "CalculiX (implicit, C3D8I, penalty contact)"}

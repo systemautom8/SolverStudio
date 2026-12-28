@@ -50,15 +50,24 @@ zz = np.concatenate([np.linspace(-gap / 2, gap / 2, max(int(round(gap / fine)), 
 mesh.AddLine("z", zz)
 mesh.SmoothMeshLines("all", lam_min / float(job.get("cells_per_lambda", 20)), 1.3)
 
+import shutil  # noqa: E402
 work = tempfile.mkdtemp(prefix="oems_dipole_", dir=os.path.expanduser("~"))
 nth = int(job.get("threads", 0)) or min(6, os.cpu_count() or 4)      # small grids: more threads only add overhead
-FDTD.Run(work, verbose=0, cleanup=True, numThreads=nth)
-freqs = np.linspace(f_lo, f_hi, n_f)
-port.CalcPort(work, freqs)
+here = os.getcwd()
+try:
+    FDTD.Run(work, verbose=0, cleanup=True, numThreads=nth)
+    freqs = np.linspace(f_lo, f_hi, n_f)
+    port.CalcPort(work, freqs)
+    nx, ny, nz = (len(mesh.GetLines(d)) for d in "xyz")     # (here: the reset below frees the CSX and its mesh)
+finally:
+    # the probe files go whether the run worked or not. Windows deletes neither an open file nor a process's working
+    # directory: the engine is reset first (it holds the probe files open until then), and FDTD.Run made the folder
+    # the working directory - every run left its folder with the two probe files in the home folder (18 found, and
+    # 112 of openems_wall.py; review 2026-12-24 - until then a failed run skipped the delete as well)
+    FDTD.Reset()
+    os.chdir(here)
+    shutil.rmtree(work, ignore_errors=True)
 Z = port.uf_tot / port.if_tot
-nx, ny, nz = (len(mesh.GetLines(d)) for d in "xyz")
 json.dump({"f": freqs.tolist(), "R": np.real(Z).tolist(), "X": np.imag(Z).tolist(), "cells": int(nx * ny * nz),
            "gap_mm": gap, "fine_mm": fine}, open(OUT_PATH, "w"))
-import shutil  # noqa: E402
-shutil.rmtree(work, ignore_errors=True)
 print("done", nx * ny * nz, "cells")

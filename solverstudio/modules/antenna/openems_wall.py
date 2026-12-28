@@ -56,12 +56,21 @@ def run(with_wall):
         p = CSX.AddProbe(nm, p_type=2)
         p.AddBox([0, 0, zp], [0, 0, zp])
     work = tempfile.mkdtemp(prefix="oems_wall_", dir=os.path.expanduser("~"))
-    FDTD.Run(work, verbose=0, cleanup=True, numThreads=int(job.get("threads", 0)) or 2)
-    out = {}
-    for nm in ("e_ref", "e_tra"):
-        a = np.loadtxt(os.path.join(work, nm), comments="%")
-        out[nm] = (a[:, 0], a[:, 2])                     # time (s), Ey
-    shutil.rmtree(work, ignore_errors=True)
+    here = os.getcwd()
+    try:
+        FDTD.Run(work, verbose=0, cleanup=True, numThreads=int(job.get("threads", 0)) or 2)
+        out = {}
+        for nm in ("e_ref", "e_tra"):
+            a = np.loadtxt(os.path.join(work, nm), comments="%")
+            out[nm] = (a[:, 0], a[:, 2])                 # time (s), Ey
+    finally:
+        # gone whether the run worked or not. Windows deletes neither an open file nor a process's working directory:
+        # the engine is reset first (it holds the probe files open until then), and FDTD.Run made the folder the
+        # working directory - 112 oems_wall_* folders were left in the home folder (review 2026-12-24; until then a
+        # failed run skipped the delete as well)
+        FDTD.Reset()
+        os.chdir(here)
+        shutil.rmtree(work, ignore_errors=True)
     return out, len(z)
 
 

@@ -144,26 +144,39 @@ def _mat_cards(w: _W, mid: int, m: Material, brittle=True, raw=None):
         A, B, n = full["A"], full["B"], full["n"]
         c, eps0, vp = full["C"], full["eps0"] * 1e-3, 1                          # 1/s -> 1/ms
         mt, t_melt, rcp, t_r = full["m"], full["T_melt"], full["rho"] * full["cp"] * 1e-9, full["T_room"]
+        eps_max = 1e30          # failure is the /FAIL card below: law 2's own limit would only zero a solid's shear
+        w.add(f"/MAT/PLAS_JOHNS/{mid}", _title(m.name),
+              "#              RHO_I", _f(rho) + _f(0),
+              "#                  E                  Nu     Iflag    flagVP", _f(m.E) + _f(m.nu) + _i(0) + _i(vp),
+              "#                  a                   b                   n           EPS_p_max            SIG_max0",
+              _f(A * MPA_TO_GPA) + _f(B * MPA_TO_GPA) + _f(n) + _f(eps_max) + _f(0),
+              "#                  c           EPS_DOT_0       ICC   Fsmooth               F_cut               Chard",
+              _f(c) + _f(eps0) + _i(0) + _i(0) + _f(0) + _f(0),
+              "#                  m              T_melt              rhoC_p                 T_r",
+              _f(mt) + _f(t_melt) + _f(rcp) + _f(t_r))
     else:
-        A, B, n = m.jc_params()
-        c = eps0 = mt = t_melt = rcp = t_r = 0.0
-        vp = 0
-    eps_max = 1e30          # failure is the /FAIL card below: law 2's own limit would only zero a solid's shear
-    w.add(f"/MAT/PLAS_JOHNS/{mid}", _title(m.name),
-          "#              RHO_I", _f(rho) + _f(0),
-          "#                  E                  Nu     Iflag    flagVP", _f(m.E) + _f(m.nu) + _i(0) + _i(vp),
-          "#                  a                   b                   n           EPS_p_max            SIG_max0",
-          _f(A * MPA_TO_GPA) + _f(B * MPA_TO_GPA) + _f(n) + _f(eps_max) + _f(0),
-          "#                  c           EPS_DOT_0       ICC   Fsmooth               F_cut               Chard",
-          _f(c) + _f(eps0) + _i(0) + _i(0) + _f(0) + _f(0),
-          "#                  m              T_melt              rhoC_p                 T_r",
-          _f(mt) + _f(t_melt) + _f(rcp) + _f(t_r))
+        # the material's own three numbers: the hardening curve through them, point by point, without rate or
+        # temperature terms (hardening.py; 2026-12-25: it was law 2 with a fit that did not give the numbers back)
+        fid = HARDENING_ID + mid
+        w.add(f"/MAT/LAW36/{mid}", _title(m.name),
+              "#              RHO_I", _f(rho),
+              "#                  E                  Nu           Eps_p_max               Eps_t               Eps_m",
+              _f(m.E) + _f(m.nu) + _f(0) + _f(0) + _f(0),
+              "#  N_funct  F_smooth              C_hard               F_cut               Eps_f                  VP",
+              _i(1) + _i(0) + _f(0) + _f(0) + _f(0) + " " * 10 + _i(0),
+              "#  fct_IDp              Fscale   Fct_IDE                EInf                  CE",
+              _i(0) + _f(0) + _i(0) + _f(0) + _f(0),
+              "# func_ID1", _i(fid), "#           Fscale_1", _f(MPA_TO_GPA), "#          Eps_dot_1", _f(0))
+        w.funct(fid, f"hardening of {m.name}: true stress (MPa) over plastic strain", m.hardening().table())
     if m.fail_strain > 0:
         _fail_cards(w, mid, m.fail_strain, fail_pub)
 
 
-DEBRIS_ID = 100              # body part k: debris part / SPH property / material DEBRIS_ID + k, solid property
-                             # 2 DEBRIS_ID + k
+DEBRIS_ID = 100000           # body part k: debris part / SPH property / material DEBRIS_ID + k, solid property
+                             # 2 DEBRIS_ID + k (review 2026-12-24: it was 100 - from 101 bodies on, body ids met the
+                             # debris ids; results written before then carry 100 + k, results.Frames.debris reads both)
+DEBRIS_ID_OLD = 100
+HARDENING_ID = 500000        # /FUNCT of material k's hardening curve: HARDENING_ID + k (the loads' curves count from 1)
 
 
 def _solid_prop(w: _W, pid: int, quadratic: bool, ndir: int = 0, sph_part: int = 0):
@@ -240,6 +253,31 @@ def _face_normal(mesh: MeshData, faces):
     return _unit(n)
 
 
+def roller_axes(mesh: MeshData, faces, name="") -> dict:
+    """{axis 0..2: [faces]} of a Roller/Slider: each face holds the direction normal to it, which must be X, Y or Z
+    (review 2026-12-24: the normals of all its faces were summed - two opposite faces cancelled to "a direction vector
+    is zero", a face normal to X with one normal to Y was refused). The axis comes from |n| of the face's triangles,
+    so it does not depend on their orientation."""
+    out = {}
+    p = mesh.nodes
+    for f in faces:
+        t = mesh.face_tris([f])
+        if not len(t):
+            continue
+        n = np.cross(p[t[:, 1]] - p[t[:, 0]], p[t[:, 2]] - p[t[:, 0]])
+        a = float(np.linalg.norm(n, axis=1).sum())
+        if a <= 0:
+            continue
+        nn = np.abs(n).sum(axis=0) / a                  # area-weighted |normal| (a flat face: its normal, unsigned)
+        ax = int(np.argmax(nn))
+        if nn[ax] < math.cos(math.radians(2.0)):
+            raise DeckError(f"Roller/Slider '{name}': a face is not normal to X, Y or Z (its normal is "
+                            f"{np.round(nn, 3).tolist()}, sign aside). Use Fixed instead, or select only flat faces "
+                            "normal to an axis.")
+        out.setdefault(ax, []).append(int(f))
+    return out
+
+
 def resolve_drop(study: Study, mesh: MeshData):
     """Floor plane, impact speed (m/s) and the unit gravity vector for a drop test."""
     d = study.drop
@@ -268,10 +306,25 @@ def resolve_drop(study: Study, mesh: MeshData):
     # the part starts `gap` above the target and falls that bit under gravity too: it starts slower by exactly that,
     # so it HITS at v (found 2026-12-13: it hit at sqrt(2 g (h + gap)) - +4.9 % for 100 mm with a 10 mm gap)
     if d.use_velocity and v * v < 2.0 * 9.80665 * gap / 1000.0:
-        raise DeckError(f"An impact speed of {v:g} m/s is less than the fall across the {gap:.3g} mm start gap gives "
-                        f"({math.sqrt(2.0 * 9.80665 * gap / 1000.0):.3g} m/s): make the gap smaller.")
+        # what the user can change: the speed (review 2026-12-24: "make the gap smaller" - there is no gap control in
+        # the window, and the 0.01 mm the part always starts above the target set the limit, so 0 m/s got it too)
+        vmin = math.sqrt(2.0 * 9.80665 * gap / 1000.0)
+        raise DeckError(f"An impact speed of {v:g} m/s is too low: the part starts {gap:.3g} mm above the target and "
+                        f"falling that far already gives it {vmin:.3g} m/s. Enter at least "
+                        f"{math.ceil(vmin * 1000) / 1000:.3f} m/s (Drop Test Setup > Velocity at impact), or give a "
+                        "drop height instead.")
     v = math.sqrt(max(v * v - 2.0 * 9.80665 * gap / 1000.0, 0.0))
     return point, -g, v, g
+
+
+def check_floor(study: Study, mesh: MeshData, used, point, normal):
+    """Refuse a rigid floor that cuts through a part at the start (2026-12-25: such a study ran; the nodes behind the
+    floor were stopped or thrown back in the first step and the result meant nothing)."""
+    deep = float((np.asarray(point, float) - mesh.nodes[used]).dot(normal).max())
+    if deep > 0.05 * study.mesh.size_mm:
+        raise DeckError(f"The rigid floor cuts through the part: its lowest point lies {deep:.4g} mm behind the floor "
+                        "at the start. Use \"Place under lowest point\" (Initial Velocity & Rigid Floor), or turn the "
+                        "floor's normal to the side the part is on.")
 
 
 def drop_fall_ms(study: Study, mesh: MeshData):
@@ -323,13 +376,28 @@ def element_timesteps(study: Study, mesh: MeshData):
     return DT_CAL * h / cw, rho * V, P.mean(1)
 
 
-def timestep_plan(study: Study, mesh: MeshData) -> dict:
-    """Natural time step, the automatic mass-scaling target and the cycle count.
+def element_masses(study: Study, mesh: MeshData):
+    """Mass (kg) of every element in the order of the deck's element numbers 1, 2, ... (body by body)."""
+    bodies = active_bodies(study, mesh)
+    m, tb = element_timesteps(study, mesh)[1], mesh.tet_body[np.isin(mesh.tet_body, bodies)]
+    return np.concatenate([m[tb == b] for b in bodies])
 
-    Target: the largest time step whose added mass (sum m_e((dt_t/dt_e)^2 - 1) over the
+
+def timestep_plan(study: Study, mesh: MeshData) -> dict:
+    """Natural time step, the time step the run uses and the cycle count.
+
+    Automatic target: the largest time step whose added mass (sum m_e((dt_t/dt_e)^2 - 1) over the
     elements below it) stays within MAX_ADDED_MASS, never above the 2nd-percentile
     element (bulk of the model is never scaled). Scaling only switches on when it gains
     at least 1.5x.
+
+    The step used is the one write() applies (review 2026-12-24: the plan always assumed automatic scaling - with it
+    switched off, or a manual minimum time step, the run dialog still claimed it and the cycle count and the long-run
+    warning used the scaled step): a manual minimum time step (run.mass_scaling_dt_ms > 0: the solver never steps
+    below it), else the automatic target when run.auto_mass_scaling is on and it gains, else the natural step.
+    "dt_min" is the element time step write() holds the model to (0: none), "mode" "manual", "auto" or "off".
+    "added_mass_frac" is an upper bound: the solver scales nodes (/DT/NODA/CST), whose own step is longer than their
+    elements' (tests/bench_impact_ref.py scaling: 6.0 % added where 10 % was planned, 2026-12-25).
     """
     dt, m, cen = element_timesteps(study, mesh)
     o = np.argsort(dt)
@@ -343,9 +411,18 @@ def timestep_plan(study: Study, mesh: MeshData) -> dict:
     added = dts[k] ** 2 * w[k - 1] - msum[k - 1]
     ok = (added <= MAX_ADDED_MASS * total) & (dts[k] <= cap)
     target = float(dts[k][ok].max()) if ok.any() else float(dts[0])
-    scaled = target > 1.5 * dts[0]
-    if not scaled:
-        target = float(dts[0])
+    gains = target > 1.5 * dts[0]
+    run = study.run
+    manual = float(getattr(run, "mass_scaling_dt_ms", 0.0) or 0.0)
+    if manual > 0:
+        # the solver's time step is 0.9 x the element step: never below `manual` means an element step of manual / 0.9
+        mode, dt_min = "manual", manual / 0.9
+    elif getattr(run, "auto_mass_scaling", True) and gains:
+        mode, dt_min = "auto", target
+    else:
+        mode, dt_min = "off", 0.0
+    target = max(dt_min, float(dts[0]))
+    scaled = target > float(dts[0])                    # mass is added
     below = dts < target
     add = float((ms[below] * (target ** 2 / dts[below] ** 2 - 1)).sum()) if scaled else 0.0
     eff = 0.9 * target
@@ -356,9 +433,26 @@ def timestep_plan(study: Study, mesh: MeshData) -> dict:
         except Exception:
             pass
     return {"dt_natural": float(dts[0]) * 0.9, "dt_target": target, "dt_run": eff, "scaled": bool(scaled),
+            "dt_min": float(dt_min), "mode": mode, "dt_manual": manual,
             "added_mass_frac": add / total if total else 0.0, "n_scaled": int(below.sum()) if scaled else 0,
             "cycles": int(np.ceil(t_end / eff)), "cycles_natural": int(np.ceil(t_end / (0.9 * dts[0]))),
             "worst_point": cen[o[0]].tolist(), "n_elements": int(len(dt)), "t_end": float(t_end)}
+
+
+def step_for_mass(study: Study, mesh: MeshData, share: float) -> float:
+    """The manual minimum time step (ms) that adds `share` of the model's mass."""
+    dt, m, _c = element_timesteps(study, mesh)
+
+    def added(d):
+        b = dt < d
+        return float((m[b] * (d ** 2 / dt[b] ** 2 - 1.0)).sum()) / float(m.sum())
+    lo, hi = float(dt.min()), float(dt.min())
+    while added(hi) < share:
+        hi *= 2.0
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (mid, hi) if added(mid) < share else (lo, mid)
+    return 0.9 * lo
 
 
 def write(study: Study, mesh: MeshData, workdir: str, job: str = "model"):
@@ -402,6 +496,7 @@ def write(study: Study, mesh: MeshData, workdir: str, job: str = "model"):
     _solid_prop(w, 1, study.mesh.quadratic)
     w.sep("MATERIALS / PARTS")
     part_of = {}
+    breaks_of = {}
     debris_parts = []
     eid = 0
     for k, b in enumerate(bodies, start=1):
@@ -411,6 +506,7 @@ def write(study: Study, mesh: MeshData, workdir: str, job: str = "model"):
         prop = 1
         breaks = (m.fail_strain > 0 and m.yield_mpa > 0) or (m.yield_mpa <= 0 and
                                                              jc.brittle_strength(m.name, bs.material) is not None)
+        breaks_of[b] = breaks
         if getattr(study.run, "debris", True) and breaks:
             # debris: each element that fails turns into one particle with its mass and speed (Sol2SPH, Ndir 1),
             # in a debris part of its own whose material is the same without the failure card (a particle inherits
@@ -456,20 +552,24 @@ def write(study: Study, mesh: MeshData, workdir: str, job: str = "model"):
         nodes = [n for n in mesh.face_nodes(fx.faces) if n in used_set]
         if not nodes:
             continue
-        code = dof_codes.get(fx.kind)
         if fx.kind == "roller":
-            n = _face_normal(mesh, fx.faces)
-            ax = int(np.argmax(np.abs(n)))
-            if abs(n[ax]) < math.cos(math.radians(2.0)):
-                raise DeckError(f"Roller/Slider '{fx.name or k}': the face must be normal to X, Y or Z "
-                                f"(its normal is {np.round(n, 3).tolist()}). Use Fixed instead.")
-            code = ["100 000", "010 000", "001 000"][ax]
-        if code is None:
-            raise DeckError(f"unknown fixture type {fx.kind}")
-        gid += 1
-        w.add(f"/BCS/{k}", _title(fx.name or f"fixture_{k}"), "#  Tra rot   skew_ID  grnod_ID",
-              "   " + code + _i(0) + _i(gid))
-        w.grnod(gid, f"fixture_{k}", [nid(n) for n in nodes])
+            # one card per direction held: each face holds its own normal (roller_axes, review 2026-12-24)
+            groups = []
+            for ax, fcs in sorted(roller_axes(mesh, fx.faces, fx.name or k).items()):
+                ns = [n for n in mesh.face_nodes(fcs) if n in used_set]
+                if ns:
+                    groups.append((["100 000", "010 000", "001 000"][ax], ns))
+        else:
+            code = dof_codes.get(fx.kind)
+            if code is None:
+                raise DeckError(f"unknown fixture type {fx.kind}")
+            groups = [(code, nodes)]
+        for j, (code, ns) in enumerate(groups):
+            gid += 1
+            bid = k if j == 0 else 100000 + 10 * k + j          # a second / third direction: ids of their own
+            w.add(f"/BCS/{bid}", _title(fx.name or f"fixture_{k}"), "#  Tra rot   skew_ID  grnod_ID",
+                  "   " + code + _i(0) + _i(gid))
+            w.grnod(gid, f"fixture_{k}" if j == 0 else f"fixture_{k}_{j}", [nid(n) for n in ns])
 
     # ---------------------------------------------------------------- loads
     w.sep("LOADS")
@@ -481,11 +581,12 @@ def write(study: Study, mesh: MeshData, workdir: str, job: str = "model"):
     for k, ld in enumerate(study.loads, start=1):
         if not ld.faces:
             continue
-        if ld.kind in ("pressure", "force") and face_owner:
+        if face_owner:
             off = [f_ for f_ in ld.faces if not (face_owner.get(int(f_), set()) & act)]
             if off:
-                # a force / pressure on a body that is not in the study would name nodes the deck does not have
-                # (found 2026-12-13: written anyway)
+                # a load on a body that is not in the study would name nodes the deck does not have (found
+                # 2026-12-13: written anyway); a prescribed velocity / displacement too (review 2026-12-24: its nodes
+                # were dropped and the motion silently not applied, or the starter failed on an empty group)
                 raise DeckError(f"Load {ld.name or ld.kind}: {len(off)} of its faces belong to a body that is not "
                                 "included in the study - remove those faces or include the body.")
         pts = _curve_points(ld.curve, ld.rise_ms, t_end)
@@ -529,6 +630,9 @@ def write(study: Study, mesh: MeshData, workdir: str, job: str = "model"):
         elif ld.kind in ("velocity", "displacement"):
             d = _unit(ld.direction)
             nodes = [n for n in mesh.face_nodes(ld.faces) if n in used_set]
+            if not nodes:
+                raise DeckError(f"Load {ld.name or ld.kind}: its faces have no nodes in the study (they belong to a "
+                                "body that is not included) - select faces of an included body.")
             gid += 1
             w.grnod(gid, f"{ld.kind}_{k}", [nid(n) for n in nodes])
             card = "IMPVEL" if ld.kind == "velocity" else "IMPDISP"
@@ -585,6 +689,7 @@ def write(study: Study, mesh: MeshData, workdir: str, job: str = "model"):
                       "#             tstart   sens_ID", _f(0) + _i(0))
         if study.floor.enabled:
             floor = (np.asarray(study.floor.point, float), _unit(study.floor.normal), study.floor.friction)
+            check_floor(study, mesh, used, floor[0], floor[1])
     if use_gravity:
         fid = new_funct("gravity_constant", [(0, 1), (t_end * 2 + 1, 1)])
         for j, (ax, comp) in enumerate(zip("XYZ", gvec)):
@@ -606,8 +711,24 @@ def write(study: Study, mesh: MeshData, workdir: str, job: str = "model"):
     # ---------------------------------------------------------------- contact
     if study.run.self_contact:
         w.sep("CONTACT")
-        ids = [_i(part_of[b]) for b in bodies]        # ten ids per line, as every other list (2026-12-13: one line)
-        w.add("/SURF/PART/EXT/9001", "all_external", *["".join(ids[k:k + 10]) for k in range(0, len(ids), 10)])
+
+        def lines(bs_):                               # ten ids per line, as every other list (2026-12-13: one line)
+            ids = [_i(part_of[b]) for b in bs_]
+            return ["".join(ids[k:k + 10]) for k in range(0, len(ids), 10)]
+        # a part that can fail takes ALL its faces, the inside ones too: an inside face joins the contact when an
+        # element beside it erodes (review 2026-12-24, checked on the solver: with the outside faces only - EXT - a
+        # steel ball went through an eroding plate with intact plate nodes up to 0.7 mm inside it, and left at 458
+        # m/s instead of 441). The other parts keep EXT: ALL costs ~35 % more memory on a solid part (same cycle time)
+        whole = [b for b in bodies if not breaks_of[b]]
+        failing = [b for b in bodies if breaks_of[b]]
+        if whole and failing:
+            w.add("/SURF/PART/EXT/9002", "external_faces", *lines(whole))
+            w.add("/SURF/PART/ALL/9003", "all_faces_of_parts_that_can_fail", *lines(failing))
+            w.add("/SURF/SURF/9001", "contact_faces", _i(9002) + _i(9003))
+        elif failing:
+            w.add("/SURF/PART/ALL/9001", "all_faces", *lines(failing))
+        else:
+            w.add("/SURF/PART/EXT/9001", "all_external", *lines(whole))
         w.add("/INTER/TYPE25/1", "general_contact",
               "# Surf_ID1  Surf_ID2      Istf      Ithe      Igap   Irem_i2                Idel     Iedge",
               _i(9001) + _i(0) + _i(0) + _i(0) + _i(0) + _i(0) + " " * 10 + _i(1) + _i(0),
@@ -642,12 +763,14 @@ def write(study: Study, mesh: MeshData, workdir: str, job: str = "model"):
     frames = max(int(run.frames), 2)
     dt_anim = t_end / frames
     plan = timestep_plan(study, mesh)
-    dt_min = run.mass_scaling_dt_ms
-    if dt_min <= 0 and getattr(run, "auto_mass_scaling", True) and plan["scaled"]:
-        dt_min = plan["dt_target"]
+    # the element time step the model is held to: the manual minimum (as manual / 0.9, so the solver's own step is
+    # never below the value entered - review 2026-12-24: it was written as 0.9 x the value, against its label), else
+    # the automatic target, else none (timestep_plan picks it: the run dialog states the same step)
+    dt_min = plan["dt_min"]
     # the engine writes a frame at the first cycle at or after each frame time and stops at the end time, so the
-    # frame at t_end itself was never written (results ended one frame early): run two steps past t_end
-    t_run = t_end + 2.0 * (0.9 * dt_min if dt_min > 0 else plan["dt_natural"])
+    # frame at t_end itself was never written (results ended one frame early): run two steps past t_end - two of
+    # the steps the run takes (review 2026-12-24: a manual minimum below the natural step gave less than one step)
+    t_run = t_end + 2.0 * plan["dt_run"]
     eng = ["#RADIOSS ENGINE", f"/RUN/{job}/1", _f(t_run),
            "/ANIM/DT", _f(0) + _f(dt_anim),
            "/ANIM/VECT/DISP", "/ANIM/VECT/VEL", "/ANIM/VECT/ACC", "/ANIM/VECT/CONT",

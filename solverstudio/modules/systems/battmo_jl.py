@@ -14,8 +14,7 @@ set differs from PyBaMM's (docs/research_battmo_b7.md, "Same parameter set"):
     3 eps / R = 382184 1/m;
   * positive active volume fraction: 3292 / 4950 = 0.66505 in BattMo's file, 0.665 in PyBaMM;
   * reaction rate constants: BattMo k = PyBaMM m_ref / F, rounded to 4 digits in BattMo's file;
-  * the stoichiometry window (SOC 0 and 100 %): BattMo's file has Chen 2020's table values, PyBaMM's initial state of
-    charge uses its own window from the 2.5 - 4.2 V open-circuit limits -> BattMo gets PyBaMM's window;
+  * the stoichiometry window (0 and 100 % charge): window() below, for both solvers;
   * the current: BattMo's C-rate refers to its own computed capacity -> the job gives the current in amperes
     (C-rate x PyBaMM's nominal 5 Ah), and the driver checks the current BattMo applies;
   * BattMo's default model settings ramp the current up over 10 s; PyBaMM applies a step -> the ramp is switched off.
@@ -123,9 +122,23 @@ def exchange_coefficient(pv, dom):
 
 
 def window(pv):
-    """PyBaMM's stoichiometry window from its open-circuit voltage limits: (x_0, x_100, y_100, y_0)."""
+    """The electrodes' states of charge at 0 and 100 %: (x_0, x_100, y_100, y_0). 0 %: at rest at the set's lowest
+    voltage (2.5 V, PyBaMM's own limit). 100 %: the parameter set's initial state, Chen et al. 2020's full cell, at rest
+    at 4.181 V. Real cells rest at 4.172 to 4.180 V two hours after a full charge to 4.2 V (16 cells, data of Brosa
+    Planella et al. 2021, tests/make_lgm50_rates_data.py). Until 2026-12-25 100 % was PyBaMM's upper limit, 4.2 V at
+    rest, which no charger reaches: every discharge from 100 % gave 1 % too much."""
     import pybamm
-    return tuple(float(v) for v in pybamm.lithium_ion.get_min_max_stoichiometries(pv))
+    x0, _x, _y, y0 = pybamm.lithium_ion.get_min_max_stoichiometries(pv)
+    x100, y100 = (float(pv[f"Initial concentration in {d} electrode [mol.m-3]"])
+                  / float(pv[f"Maximum concentration in {d} electrode [mol.m-3]"]) for d in ("negative", "positive"))
+    return float(x0), x100, y100, float(y0)
+
+
+def pybamm_charge(pv, soc):
+    """PyBaMM's initial_soc for our state of charge soc (0 to 1): its own scale ends at 4.2 V at rest."""
+    import pybamm
+    x0, x42, _y42, _y0 = (float(v) for v in pybamm.lithium_ion.get_min_max_stoichiometries(pv))
+    return soc * (window(pv)[1] - x0) / (x42 - x0)
 
 
 def pybamm_overrides(pv, win=None):
@@ -319,7 +332,8 @@ def result_of(case_out, case, nominal_Ah, name=None):
             "capacity_Ah": float(q_end), "time_h": float(t_end / 3600.0), "energy_Wh": energy,
             "V_avg": energy / q_end if q_end > 0 else float("nan"),
             "_plot": (QQ, VV, "Voltage [V] vs discharged capacity [Ah]"),
-            "_series": {"t_h": tt / 3600.0, "V": VV, "Q_Ah": QQ, "nominal_Ah": float(nominal_Ah)},
+            "_series": {"t_h": tt / 3600.0, "V": VV, "Q_Ah": QQ, "nominal_Ah": float(nominal_Ah),
+                        "cell_Ah": (case_out.get("effective") or {}).get("cell_capacity_Ah")},
             "_battmo": {"seconds": case_out.get("seconds"), "steps": case_out.get("steps"), "end": how,
                         "current_A": case_out.get("I_set"), "effective": case_out.get("effective", {})}}
 

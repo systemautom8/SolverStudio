@@ -175,6 +175,17 @@ def forget_cached_solvers():
         if c2 != c:
             with open(p, "w", encoding="utf-8") as fh:
                 json.dump(c2, fh, indent=2)
+    # ... and what the running program remembers in memory: a "not installed" answered before the install kept the new
+    # solvers missing until a restart, although the window says they are available now (review 2026-12-24). A module
+    # that is not loaded has nothing remembered.
+    from . import wsl
+    wsl.forget()
+    for mod, attr in (("solverstudio.modules.structural.solvers", "_wsl_cache"),
+                      ("solverstudio.core.solver_table", "_CACHE"), ("solverstudio.modules.sph.core", "_WSL_CACHE"),
+                      ("flowstudio.foam", "_NO_ESI")):
+        cache = getattr(sys.modules.get(mod), attr, None)
+        if isinstance(cache, dict):
+            cache.clear()
 
 
 def verify(name=NAME):
@@ -213,7 +224,7 @@ def install(pack, name=NAME, target=None, progress=None, cancelled=None):
     say(0.0, "Starting the import")
     proc = subprocess.Popen(["wsl.exe", "--import", name, target, "-", "--version", "2"], stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=NOWIN)
-    err = None
+    err, broke = None, False
     try:
         dec = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
         done = 0
@@ -228,7 +239,11 @@ def install(pack, name=NAME, target=None, progress=None, cancelled=None):
                 done += len(chunk)
                 data = dec.decompress(chunk)
                 if data:
-                    proc.stdin.write(data)
+                    try:
+                        proc.stdin.write(data)
+                    except OSError as e:                # (BrokenPipeError too): wsl.exe stopped reading
+                        err, broke = f"Windows stopped the import ({e}).", True
+                        break
                 say(0.97 * done / size, f"Unpacking the solvers - {done / 1024 ** 2:,.0f} of {size / 1024 ** 2:,.0f} MB")
         if err is None and not dec.eof:
             err = "The solver pack file is incomplete (it ends too early) - copy it again."
@@ -241,16 +256,20 @@ def install(pack, name=NAME, target=None, progress=None, cancelled=None):
             proc.stdin.close()
         except OSError:
             pass
-    if err is not None:
+    if err is not None and not broke:
         proc.kill()
     out = b""
     try:
-        out = proc.communicate(timeout=1800)[0] if err is None else proc.stdout.read()
+        out = proc.communicate(timeout=1800 if err is None else 120)[0]
     except (subprocess.TimeoutExpired, ValueError, OSError):
         proc.kill()
         err = err or "Windows did not finish the import."
     if err is None and proc.returncode != 0:
         err = "Windows could not import the solver pack:\n" + (_text(out)[-600:] or f"wsl.exe returned {proc.returncode}")
+    elif broke and proc.returncode not in (0, None) and _text(out):
+        # wsl.exe ended the import itself (the pipe it reads broke): its own message says why - it was read and
+        # dropped, and the user saw "Windows stopped the import ([Errno 22] Invalid argument)" (review 2026-12-24)
+        err = "Windows could not import the solver pack:\n" + _text(out)[-600:]
     if err is not None:
         remove(name, target)
         raise PackError(err)

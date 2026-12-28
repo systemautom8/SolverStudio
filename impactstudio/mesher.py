@@ -29,9 +29,11 @@ import numpy as np
 
 # ---------------------------------------------------------------- child side
 def _build(gmsh, geom: dict):
+    from solverstudio.core import cadfile
     occ = gmsh.model.occ
     kind = geom.get("kind", "box")
     d = geom.get("dims", {})
+    notes = []
     if kind == "box":
         x, y, z = float(d.get("x", 50)), float(d.get("y", 50)), float(d.get("z", 50))
         occ.addBox(-x / 2, -y / 2, 0, x, y, z)
@@ -43,6 +45,8 @@ def _build(gmsh, geom: dict):
         occ.addSphere(0, 0, r, r)
     elif kind == "tube":
         ro, ri, h = float(d.get("ro", 25)), float(d.get("ri", 22)), float(d.get("h", 100))
+        if ri >= ro:                                   # (the cut would leave nothing - review 2026-12-24)
+            raise ValueError(f"Tube: the inner radius ({ri:g} mm) must be smaller than the outer radius ({ro:g} mm)")
         a = occ.addCylinder(0, 0, 0, 0, 0, h, ro)
         b = occ.addCylinder(0, 0, -1, 0, 0, h + 2, ri)
         occ.cut([(3, a)], [(3, b)])
@@ -50,18 +54,9 @@ def _build(gmsh, geom: dict):
         path = geom["path"]
         ext = os.path.splitext(path)[1].lower()
         if ext in (".stl",):
-            gmsh.merge(path)
-            sc_ = float(geom.get("scale_to_mm", 1.0) or 1.0)
-            if abs(sc_ - 1.0) > 1e-12:          # an STL in m / inch: scaled too (found 2026-12-13: it was not)
-                gmsh.model.mesh.affineTransform([sc_, 0, 0, 0, 0, sc_, 0, 0, 0, 0, sc_, 0])
-            gmsh.model.mesh.classifySurfaces(40 * 3.14159 / 180, True, True, 180 * 3.14159 / 180)
-            gmsh.model.mesh.createGeometry()
-            s = gmsh.model.getEntities(2)
-            sl = gmsh.model.geo.addSurfaceLoop([e[1] for e in s])
-            gmsh.model.geo.addVolume([sl])
-            gmsh.model.geo.synchronize()
-            return
-        occ.importShapes(path)
+            cadfile.merge_stl(gmsh, path, float(geom.get("scale_to_mm", 1.0) or 1.0))
+            return cadfile.stl_solids(gmsh)
+        notes = cadfile.load(gmsh, path, float(geom.get("scale_to_mm", 1.0) or 1.0))
     else:
         raise ValueError(f"unknown geometry kind {kind}")
     occ.synchronize()
@@ -70,48 +65,41 @@ def _build(gmsh, geom: dict):
         occ.dilate(gmsh.model.getEntities(3), 0, 0, 0, sc, sc, sc)
         occ.synchronize()
     if kind == "file":
-        remove_sliver_faces(gmsh)
+        cadfile.remove_slivers(gmsh, notes)
+    return notes
 
 
-SLIVER_WIDTH_MM = 0.01   # CAD faces narrower than this are export artefacts, never real features
+def separate_bodies(vols, face_body, coords, tets, tet_body, tris, tri_face, tri_body):
+    """No two bodies share a node or a face: each further one gets its own copy. Changes tets and tris in place, returns
+    (coordinates, face of each triangle, (face, body) list); the first body keeps the CAD's face number.
 
-
-def remove_sliver_faces(gmsh, width=SLIVER_WIDTH_MM):
-    """Delete hair-thin CAD faces (e.g. 0.0009 mm strips left by a STEP export).
-
-    The mesher must put nodes on every CAD edge, so one 1-micron face makes a
-    handful of 1-micron elements, and the explicit time step (set by the smallest
-    element) drops ~1000x: a 2 ms event then takes days. OpenCascade defeaturing
-    removes the faces and closes the gap. The threshold is absolute (not tied to the
-    mesh size) so the picking tessellation and the analysis mesh keep the same faces.
-    """
-    occ = gmsh.model.occ
-    thin = []
-    for _, f in gmsh.model.getEntities(2):
-        _, cs = gmsh.model.getAdjacencies(2, f)
-        per = sum(occ.getMass(1, c) for c in cs)
-        if per > 0 and 2.0 * occ.getMass(2, f) / per < width:   # strip width ~ 2A / perimeter
-            thin.append(int(f))
-    if not thin:
-        return 0
-    vols = [t for _, t in gmsh.model.getEntities(3)]
-    v0 = sum(occ.getMass(3, v) for v in vols)
-    names = [gmsh.model.getEntityName(3, v) for v in vols]
-    try:
-        occ.defeature(vols, thin)
-        occ.synchronize()
-        after = [t for _, t in gmsh.model.getEntities(3)]
-        if len(after) == len(vols):            # keep the part names from the STEP file
-            for v, nm in zip(after, names):
-                if nm:
-                    gmsh.model.setEntityName(3, v, nm)
-    except Exception as e:  # keep the original geometry; the run-time check will warn
-        print(f"Warning: could not remove {len(thin)} sliver face(s): {e}", flush=True)
-        return 0
-    v1 = sum(occ.getMass(3, v) for _, v in gmsh.model.getEntities(3))
-    print(f"Removed {len(thin)} sliver face(s) narrower than {width} mm "
-          f"(volume change {v1 - v0:+.3g} mm^3)", flush=True)
-    return len(thin)
+    Found 2026-12-25: two solids with one common CAD face (a part split in two, saved as one shape) got one set of nodes
+    there. They were glued together without a word, although the Contact panel says that bodies are never bonded, and
+    the common face belonged to both: a load or fixture on it acted on both."""
+    n0, more = len(coords), []
+    taken, n = np.zeros(n0, bool), n0
+    fresh = max((f for f, _v in face_body), default=0)
+    seen, table, tri_face = set(), [], tri_face.copy()
+    for v in vols:
+        a, b = tet_body == v, tri_body == v
+        mine = np.unique(np.concatenate([tets[a].ravel(), tris[b].ravel()]))
+        twice = mine[taken[mine]]
+        taken[mine] = True
+        if len(twice):
+            to = np.arange(n0)
+            to[twice] = np.arange(n, n + len(twice))
+            n += len(twice)
+            more.append(coords[twice])
+            tets[a], tris[b] = to[tets[a]], to[tris[b]]
+        for f in [f for f, w in face_body if w == v]:
+            k = f
+            if f in seen:
+                fresh += 1
+                k = fresh
+                tri_face[b & (tri_face == f)] = k
+            seen.add(f)
+            table.append((k, v))
+    return np.concatenate([coords] + more), tri_face, table
 
 
 def _child(job_path: str, out_path: str):
@@ -122,7 +110,7 @@ def _child(job_path: str, out_path: str):
     gmsh.option.setNumber("General.Terminal", 1)
     gmsh.option.setString("Geometry.OCCTargetUnit", "MM")
     gmsh.model.add("m")
-    _build(gmsh, job["geometry"])
+    notes = _build(gmsh, job["geometry"])
 
     vols = [t for (_, t) in gmsh.model.getEntities(3)]
     if not vols:
@@ -190,8 +178,8 @@ def _child(job_path: str, out_path: str):
     tets = np.concatenate(tets) if tets else np.zeros((0, 4), np.int64)
     tet_body = np.concatenate(tet_body) if tet_body else np.zeros(0, np.int64)
 
-    tris, tri_face = [], []
-    for f, _v in face_body:
+    tris, tri_face, tri_body = [], [], []
+    for f, v in face_body:
         etypes, _, enodes = gmsh.model.mesh.getElements(2, f)
         for et, en in zip(etypes, enodes):
             if et != 2:
@@ -199,8 +187,11 @@ def _child(job_path: str, out_path: str):
             t = idx(en).reshape(-1, 3)
             tris.append(t)
             tri_face.append(np.full(len(t), f, dtype=np.int64))
+            tri_body.append(np.full(len(t), v, dtype=np.int64))
     tris = np.concatenate(tris) if tris else np.zeros((0, 3), np.int64)
     tri_face = np.concatenate(tri_face) if tri_face else np.zeros(0, np.int64)
+    tri_body = np.concatenate(tri_body) if tri_body else np.zeros(0, np.int64)
+    coords, tri_face, face_body = separate_bodies(vols, face_body, coords, tets, tet_body, tris, tri_face, tri_body)
 
     # Orient boundary triangles outward (volume mesh only): find the tet that
     # owns each triangle and flip when its normal points toward that tet.
@@ -226,6 +217,8 @@ def _child(job_path: str, out_path: str):
     mprops = occ_mass_props(gmsh)                # exact volume, centre of mass, inertia, area of each solid
     gmsh.finalize()
     extra = {"mass_props": mass_props_array(mprops, vols)} if mprops else {}
+    if notes:
+        extra["notes"] = np.array(json.dumps(notes))
     np.savez_compressed(
         out_path,
         nodes=coords, node_ids=np.arange(1, len(coords) + 1),
@@ -249,6 +242,7 @@ class MeshData:
         self.bodies = [int(b) for b in z["bodies"]]
         self.body_names = [str(s) for s in z["body_names"]]
         self.mass_props = z["mass_props"] if "mass_props" in z else None     # (B, 14): solverstudio mass_props_array
+        self.notes = json.loads(str(z["notes"])) if "notes" in z else []     # what the import of the CAD file changed
         self.path = path
 
     @property
@@ -320,7 +314,7 @@ def run_mesher(geometry: dict, mode: str, size: float, min_ratio: float, out_dir
         notes = [l for l in p.stdout.splitlines() if "sliver" in l]
         log("\n".join(notes + [p.stdout[-4000:]]))
     if p.returncode != 0 or not os.path.exists(out):
-        raise RuntimeError("Meshing failed: " + child_error(p.stderr or p.stdout))
+        raise RuntimeError(("" if mode == "tess" else "Meshing failed: ") + child_error(p.stderr or p.stdout))
     return MeshData(out)
 
 
@@ -329,10 +323,10 @@ def child_error(text: str) -> str:
     of a Python traceback, with any lines it wraps onto), never the traceback itself; else its last lines."""
     lines = (text or "").strip().splitlines()
     for k in range(len(lines) - 1, -1, -1):
-        m = re.match(r"^([A-Za-z_][\w.]*(?:Error|Exception)): ?(.*)$", lines[k])
+        m = re.match(r"^((?:[A-Za-z_][\w.]*)?(?:Error|Exception)): ?(.*)$", lines[k])      # (gmsh raises a plain Exception)
         if m:
             msg = "\n".join([m.group(2)] + lines[k + 1:]).strip()
-            return msg if m.group(1) in ("RuntimeError", "ValueError") else f"{m.group(1)}: {msg}"
+            return msg if m.group(1) in ("RuntimeError", "ValueError", "Exception") else f"{m.group(1)}: {msg}"
     return "\n".join(lines[-12:])
 
 

@@ -3,9 +3,11 @@ on two independent solvers: FEniCSx (monolithic ALE, Windows solver pack) and El
 ElasticSolve + MeshSolve). Published values and tolerances: docs/research_flutter.md sections 3 and 4 (tolerances
 fixed 2026-12-14 before any solver run; pinned below and compared with the module's table, never widened).
 
-P0  the evaluation (flutter.periodic: max / min of the last full period, frequency from the mean crossings) applied to
-    the authors' own reference histories (tests/data/turek_hron_fsi*_ref.csv) reproduces their table: uy amplitude,
-    lift amplitude and the frequencies within 0.5 %, drag mean within 1 %
+P0  the evaluation (flutter.periodic: max / min of the last full swing of the flap, frequency from the mean crossings)
+    applied to the authors' own reference histories (tests/data/turek_hron_fsi*_ref.csv) reproduces their table: uy
+    amplitude, lift amplitude and the frequencies within 0.5 %, drag mean within 1 %; drag amplitude and ux within 1 %
+    (FSI2) and 2 % (FSI3): that much they vary in the files themselves from swing to swing (0.9 % and 1.5 %). These
+    three were added 2026-12-25: half a swing had been taken for a period, which gave drag amplitudes 5 and 6 % low
 CSM1 the structure alone under gravity (steady): ux(A), uy(A) within 3 % on each solver
 CFD1 the fluid alone, flap rigid (steady, Re 20): drag 3 %, lift 5 % on each solver
 FSI1 steady coupled (Re 20): ux(A) 5 %, uy(A) 3 %, drag 3 %, lift 5 % on each solver
@@ -17,7 +19,8 @@ CSM3 the flap alone swinging under gravity (dt 0.005, 10 s): uy mean / amplitude
      frequency 2 % (tolerances fixed 2026-12-14 before its first run; by name)
 CFD3 the flow around the rigid flap, Re 200 (dt 0.005, 8 s): drag mean 5 %, drag amplitude 30 %, lift amplitude 10 %,
      frequency 3 % (fixed before its first run; by name)
-Every case also reports whether the two solvers agree within the same tolerances (the study's VERIFIED rule).
+Every case also reports whether the two solvers agree within the same tolerances (the study's VERIFIED rule; a run over
+time must also end in a lasting swing: its last five swings equal within 2 %).
 
     python tests/bench_flutter.py                    P0 CSM1 CFD1 FSI1, both solvers, mesh level 2 (run_all)
     python tests/bench_flutter.py FSI2               the periodic case on both solvers (long; levels / steps below)
@@ -72,9 +75,10 @@ def pinned_ok():
 
 def p0():
     """The evaluation reproduces the authors' table from their own histories."""
-    table = {"fsi2": dict(uy_amp=8.16e-2, lift_amp=237.8, uy_freq=1.93, lift_freq=1.93, drag_freq=3.86, drag_mean=215.06),
+    table = {"fsi2": dict(uy_amp=8.16e-2, lift_amp=237.8, uy_freq=1.93, lift_freq=1.93, drag_freq=3.86, drag_mean=215.06,
+                          drag_amp=77.65, ux_mean=-1.485e-2, ux_amp=1.270e-2),
              "fsi3": dict(uy_amp=3.499e-2, lift_amp=153.91, uy_freq=5.46, lift_freq=5.46, drag_freq=10.93,
-                          drag_mean=460.5)}
+                          drag_mean=460.5, drag_amp=27.74, ux_mean=-2.88e-3, ux_amp=2.72e-3)}
     tol = dict(uy_amp=0.005, lift_amp=0.005, uy_freq=0.005, lift_freq=0.005, drag_freq=0.005, drag_mean=0.01)
     for case, ref in table.items():
         z = np.loadtxt(os.path.join(HERE, "data", f"turek_hron_{case}_ref.csv"), delimiter=",", comments="#",
@@ -82,10 +86,10 @@ def p0():
         res = dict(t=z[:, 0], ux=z[:, 1], uy=z[:, 2], drag=z[:, 3], lift=z[:, 4])
         out = F.evaluate(res, dict(kind="transient"))
         for k, v in ref.items():
-            got = out.get(k)
-            good = got is not None and abs(got - v) <= tol[k] * abs(v)
+            got, lim = out.get(k), tol.get(k, 0.01 if case == "fsi2" else 0.02)
+            good = got is not None and abs(got - v) <= lim * abs(v)
             check(f"P0 {case.upper()} {k}", good, f"{got if got is None else f'{got:.6g}'} vs table {v:g} "
-                                                    f"(within {tol[k] * 100:g} %)")
+                                                    f"(within {lim * 100:g} %)")
 
 
 def run_case(case, solvers, level, dt=None, t_end=None, quick=False, outdir=None):
@@ -95,7 +99,9 @@ def run_case(case, solvers, level, dt=None, t_end=None, quick=False, outdir=None
     if t_end:
         p["t_end"] = float(t_end)
     if quick and p["kind"] == "transient":
-        level, p["dt"], p["t_end"] = 1, max(p["dt"], 0.02), min(p["t_end"], 4.0)
+        # (as large a step as the study takes: 25 in one swing of the cylinder's wake)
+        most = 2 * F.shedding_time(p) / F.STEPS_PER_SWING if p["U"] > 0 else 0.02
+        level, p["dt"], p["t_end"] = 1, min(max(p["dt"], 0.02), most), min(p["t_end"], 4.0)
     wd = os.path.join(outdir or os.path.join(HERE, "_out", "flutter"), f"{case}_L{level}" +
                       (f"_dt{p['dt']:g}" if p["kind"] == "transient" else "") + ("_quick" if quick else ""))
     print(f"\n== {case}: mesh level {level}" + (f", dt {p['dt']:g} s, to {p['t_end']:g} s" if p["kind"] == "transient"

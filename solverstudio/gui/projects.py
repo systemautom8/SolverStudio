@@ -16,6 +16,8 @@ import json
 import os
 import time
 
+from ..core import cadfile
+
 EXT = ".ssproj"
 FILTER = "SolverStudio study (*.ssproj)"
 FORMAT = 1
@@ -155,16 +157,44 @@ def attach(window, ws, path):
     ws._maybe_save = maybe_save
 
 
+def _own_workdir(wd):
+    """The work folder a study file names, if this user may use it: inside this user's projects folder, and there
+    (review 2026-12-24: a file from another user named C:\\Users\\alice\\... - no access, "could not be opened" - and
+    a crafted file can name any folder at all, a network share included). Checked by its path first, so a foreign
+    folder is never even looked at. None = the study gets a fresh work folder (its results are solved again)."""
+    if not isinstance(wd, str) or not wd.strip():
+        return None
+    base = os.path.normcase(os.path.abspath(DEFAULT_DIR))
+    p = os.path.normcase(os.path.abspath(wd))
+    try:
+        inside = p != base and os.path.commonpath([base, p]) == base
+    except ValueError:                       # another drive, or a network path
+        return None
+    return wd if inside and os.path.isdir(wd) else None
+
+
 def open_into(window, path, ask_cad=None):
     """Open a study file as a new tab. ask_cad(old_path) -> new path or '' (the user's choice when a CAD file is
     missing). Returns the workspace."""
     from . import recovery
     path = os.path.abspath(path)
     rec = read(path)
+    if "workdir" in rec and _own_workdir(rec.get("workdir")) is None:
+        rec.pop("workdir")                   # a fresh work folder (see _own_workdir)
     for g in missing_cad(rec, os.path.dirname(path)):
         new = ask_cad(g["path"]) if ask_cad else ""
         if not new:
             raise ValueError(f"The study's CAD file {g['path']} was not found - it was not opened.")
+        if cadfile.problem(new):
+            raise ValueError(cadfile.problem(new) + " The study was not opened.")
+        if cadfile.states_unit(new):
+            g["scale_to_mm"] = 1.0           # not the unit of an STL it may take the place of
+        elif cadfile.states_unit(g["path"]):
+            from .cad_unit import ask
+            sc = ask(window, new)
+            if sc is None:
+                raise ValueError(f"The unit of {os.path.basename(new)} was not chosen - the study was not opened.")
+            g["scale_to_mm"] = sc
         g["path"] = new
     ws = recovery.restore(window, rec)
     inner = getattr(ws, "inner", ws)

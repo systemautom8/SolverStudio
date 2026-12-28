@@ -15,6 +15,8 @@ import os
 import re
 import xml.etree.ElementTree as ET
 
+from impactstudio.hardening import least_strain
+
 from .materials import Material
 
 # Categories / names that are not isotropic elastic-plastic solids (or not solids):
@@ -120,11 +122,17 @@ def family_strains(cls: str, name: str, sy: float, su: float) -> tuple[float, fl
                 return 0.18, 0.35, "aluminium, O temper"
             if t.startswith("h"):
                 lvl = int(t[2]) if len(t) > 2 else 2
-                return {2: (0.08, 0.20), 4: (0.05, 0.15), 6: (0.04, 0.12)}.get(lvl, (0.02, 0.08)) + (
+                # the second digit is the hardness: H11x is 1/8 hard, softer than H12 / H32 - H111 and H112 (annealed or as
+                # fabricated) fell into the hardest bucket (0.02 / 0.08; review 2026-12-24). H116 is the marine temper
+                # of the 5xxx alloys, strength as H32 / H321. The same rule as impactstudio/sw_materials.py.
+                if t == "h116":
+                    lvl = 2
+                return {1: (0.12, 0.25), 2: (0.08, 0.20), 4: (0.05, 0.15), 6: (0.04, 0.12)}.get(lvl, (0.02, 0.08)) + (
                     f"aluminium, H temper ({t.upper()})",)
-            if re.match(r"t(3|4|31|36|37)", t):
+            elif re.match(r"t(3|4|31|36|37)", t):
                 return 0.14, 0.25, f"aluminium, {t.upper()} temper"
-            return 0.08, 0.15, f"aluminium, {t.upper()} temper"
+            else:
+                return 0.08, 0.15, f"aluminium, {t.upper()} temper"
         if r < 0.5:
             return 0.18, 0.35, "aluminium, soft"
         return (0.10, 0.20, "aluminium") if r < 0.8 else (0.05, 0.12, "aluminium, hard")
@@ -211,13 +219,19 @@ def load() -> tuple[list[Material], list[str]]:
                     bad_yield = False
                 if _BRITTLE.search(name) or _BRITTLE.search(cls) or sy_m <= 0 or su_m <= 0 or su_m < sy_m:
                     why = ("brittle material: elastic only, fracture not modelled" if (_BRITTLE.search(name) or _BRITTLE.search(cls))
+                           # (both given, the tensile below the yield: the note said there were none - review 2026-12-24)
+                           else f"the source gives a tensile strength ({su_m:g} MPa) below its yield strength ({sy_m:g} "
+                                "MPa): elastic only (enter consistent strengths to enable plasticity)" if 0 < su_m < sy_m
                            else "no yield/tensile strength in the source: elastic only (enter strengths to enable plasticity)")
                     if not bad_yield:
-                        notes.append(why.capitalize() + ".")
+                        notes.append(why[:1].upper() + why[1:] + ".")       # (capitalize() made "MPa" "mpa")
                     mat = Material(name, round(rho, 1), round(E_gpa, 3), round(nu, 4), 0.0, round(su_m, 1), 0.0, 0.0,
                                    _category(kind, fname, cls), " ".join(notes))
                 else:
                     eu, ef, fam = family_strains(cls, name, sy_m, su_m)
+                    # the strain at the tensile strength is more than stretching elastically to it takes (2026-12-25:
+                    # three soft plastics got less: Acrylic 0.02 against 73 MPa / 3 GPa = 0.024)
+                    eu = max(eu, round(least_strain(su_m, E_gpa, nu, 0.01), 3))
                     notes.append(f"Uniform elongation {eu:g} and failure strain {ef:g} are estimates for "
                                  f"'{fam}', not from the source: use certified data for design decisions.")
                     mat = Material(name, round(rho, 1), round(E_gpa, 3), round(nu, 4), round(sy_m, 1), round(su_m, 1),

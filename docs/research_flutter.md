@@ -140,16 +140,21 @@ https://wwwold.mathematik.tu-dortmund.de/~featflow/en/benchmarks/cfdbenchmarking
 > plot "file.point" u ($1):($5+$7) w l title 'fsi2'      (drag = beam + cylinder; lift: $6+$8)
 Files: .../media/fsi/data/fsi2/0p0005/ref_fsi2.point (t = 10.0 - 14.62 s, Δt 0.0005) and
 .../media/fsi/data/fsi3/0p00025/ref_fsi3.point (t = 5.0 - 6.44 s, Δt 0.00025). SolverStudio's own evaluation
-(`flutter.periodic`: max / min between the last two upward crossings of the mid-range, with hysteresis; frequency =
-1 / mean of the last three periods) applied to those files gives:
-FSI2 ux -0.015037 ± 0.012532 [3.865], uy 0.001253 ± 0.081656 [1.931], drag 215.08 ± 77.63 [3.853], lift
-0.611 ± 237.80 [1.931] - the table's level-4 / Δt 0.0005 row (-1.485e-2 ± 1.270e-2, 1.30e-3 ± 8.16e-2, 215.06 ± 77.65,
-0.61 ± 237.8) to 0.03 % for drag and lift and 0.07 % for uy; ux 1.3 % off. FSI3 ux -0.002752 ± 0.002591 [10.96],
-uy 0.001451 ± 0.034916 [5.474], drag 458.85 ± 26.04 [10.90], lift 2.53 ± 153.60 [5.474] against the level-4 /
-Δt 0.00025 row (-2.88e-3 ± 2.72e-3, 1.47e-3 ± 3.499e-2, 460.5 ± 27.74, 2.50 ± 153.91): uy and lift within 0.2 %, drag
-amplitude 6 % and ux 5 % off - the file ends at 6.44 s and the table comes from a later period; the drag also carries
-a time-step-scale ripple (beam drag 31.50, 32.41, 31.48, 30.80 at four successive steps of the FSI2 file) that moves
-its max / min. Which period is evaluated alone moves drag amplitude and ux by a few percent.
+(`flutter.periodic`: max / min over the last full swing of the flap, between two upward crossings of the mid-range
+with hysteresis; frequency = 1 / mean of the last three periods) applied to those files gives the table (level 4,
+smallest step) as follows (tests/check_flutter_rules.py E, limits 1 % and 2 %):
+
+| | ux mean | ux ampl. | uy ampl. | uy freq. | drag mean | drag ampl. | lift ampl. | lift freq. |
+|---|---|---|---|---|---|---|---|---|
+| FSI2 | +0.02 % | +0.13 % | +0.07 % | +0.03 % | 0.00 % | -0.14 % | -0.30 % | +0.03 % |
+| FSI3 | -0.51 % | -0.61 % | -0.21 % | +0.25 % | -0.05 % | -1.11 % | -0.31 % | +0.27 % |
+
+Corrected 2026-12-25: drag and ux swing twice in one swing of the flap, and the two halves differ, for the cylinder
+stands off the middle of the channel. Until then the evaluation took one half for the period: FSI2's drag amplitude
+came out 4.8 % low, ux 1.3 % off, FSI3's drag amplitude 6 % and ux 5 % off, which this page blamed on the period the
+table was taken from. The drag also carries a time-step-scale ripple (beam drag 31.50, 32.41, 31.48, 30.80 at four
+successive steps of the FSI2 file): from swing to swing its amplitude varies by 0.9 % (FSI2) and 1.5 % (FSI3) in the
+files themselves.
 
 ### 3.3 The partial tests (each half alone) - used to check each solver's fluid and structure separately
 CFD tests (https://wwwold.mathematik.tu-dortmund.de/~featflow/en/benchmarks/cfdbenchmarking/fsi_benchmark/fsi_tests/fsi_cfd_tests.html):
@@ -194,7 +199,7 @@ below; two solvers "agree" on an output when they are within the same tolerance 
 | FSI2 | frequency of uy(A) / lift | 1.93 Hz | 3 % | every level and step 1.93 |
 | FSI2 | ux(A) mean, amplitude | -1.485e-2, 1.270e-2 m | 10 % | levels: -1.401 .. -1.487 and 1.203 .. 1.273 (6 %) |
 | FSI2 | drag mean | 215.06 N/m | 5 % | levels / steps: 210.1 - 215.2 (2.4 %) |
-| FSI2 | drag amplitude | 77.65 N/m | 15 % | levels / steps: 72.6 - 77.8 (7 %); the authors' own file gives 74.80 (3.7 % off, section 3.2) |
+| FSI2 | drag amplitude | 77.65 N/m | 15 % | levels / steps: 72.6 - 77.8 (7 %); the authors' own file gives 77.5 over its last full swing (74.8 over half a swing, the rule until 2026-12-25: section 3.2) |
 | FSI2 | lift amplitude | 237.8 N/m | 10 % | levels: 227.9 - 238.0 (4.4 %) |
 | FSI3 | uy(A) amplitude | 3.499e-2 m | 5 % | levels: 3.435 - 3.573 (4 %) |
 | FSI3 | frequency of uy(A) / lift | 5.46 Hz | 3 % | levels: 5.33 - 5.47 (2.4 %) |
@@ -218,7 +223,9 @@ frequencies (twice the transverse frequency) are shown as a check.
 One system for fluid velocity v, displacement u and pressure p on one mesh (the fluid's displacement is the mesh
 motion); Taylor-Hood P2 / P1 for the fluid, P2 displacement; the fluid in ALE form on the reference mesh, the
 structure total-Lagrangian St. Venant-Kirchhoff, the mesh motion a harmonic extension stiffened by 1/J; Newton with
-the exact Jacobian (UFL derivative); time: the theta scheme with theta = 1/2 + dt ("time-shifted Crank-Nicolson").
+the exact Jacobian (UFL derivative); time: the theta scheme with theta = 1/2 + dt ("time-shifted Crank-Nicolson";
+since 2026-12-25 the shift is held between 0.05 and 0.1 x the step in the flow's own time, D / U: the published cases
+keep theirs, and a flap ten times slower no longer gets ten times the damping, `flutter.time_weight`).
 Precedents for exactly this discretisation:
 - turtleFSI (Bergersen et al., J. Open Source Software 5(50), 2089, 2020, CC BY 4.0,
   https://www.theoj.org/joss-papers/joss.02089/10.21105.joss.02089.pdf):
@@ -323,8 +330,6 @@ a solver.
   Estimate of why it matters for FSI1 ux(A): the Poiseuille pressure drop from the flap to the outflow is
   12 mu Ubar / H^2 x 1.9 m = 12 x 1 x 0.2 / 0.1681 x 1.9 = 27 Pa; a uniform 27 Pa on the plane-strain flap (bulk
   modulus lambda + mu = 2.5e6 Pa) shortens it by 27 / (2 x 2.5e6) x 0.351 m = 1.9e-6 m, 8 % of ux(A) = 2.27e-5 m.
-</content>
-</invoke>
 
 ## 7. Sources dropped
 - The 2006 proposal itself is in a Springer book (LNCSE 53); no open copy at its authors' site: the TU Dortmund

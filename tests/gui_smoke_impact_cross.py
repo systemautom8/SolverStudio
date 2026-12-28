@@ -5,9 +5,10 @@
   X3 B5 contact between two bodies: C1 two-bar impact                    -> verified, a momentum row per body
   X4 B5 erosion: E1 cube (published-style failure set, debris off)       -> verified, first-deletion row scored,
                                                                             eroded share shown as "not scored"
-  X5 still refused before any run: a brittle (glass) body; a study where nothing acts (no floor, load, gravity,
-     contact) -> NOT CROSS-CHECKED
-X2-X4 need tests/bench_impact_b5.py (loads contact erosion) first.
+  X5 still refused before any run: a study where nothing acts (no floor, load, gravity, contact) -> NOT CROSS-CHECKED
+  X6 a brittle body, the glass cube of tests/bench_brittle.py B1        -> verified, first break scored (refused until
+                                                                            2026-12-25)
+X2-X4 need tests/bench_impact_b5.py (loads contact erosion) first, X6 tests/bench_brittle.py cube.
 """
 import os
 import sys
@@ -125,22 +126,28 @@ def main():
           f"{c[0]} - {c[2]}")
 
     # ---- X5 refused up front
-    glass = model.Study(name="glass", type="impact")
-    glass.bodies = [model.BodySetup(tag=bb_.tag, name=bb_.name, material=materials.get(
-        "Glass (soda-lime), elastic").to_dict(), initial_velocity=[0, 0, -1]) for bb_ in st.bodies]
-    glass.floor = model.Floor(enabled=True)
-    w.study = glass
-    w._start_crosscheck(os.path.join(b5.OUT, "e1", "radioss"))
-    app.processEvents()
-    g1 = w.cross[0] == "unsupported" and "brittle" in w.cross[2]
     idle = model.Study(name="idle", type="impact")
     idle.bodies = [model.BodySetup(tag=bb_.tag, name=bb_.name, material=materials.get(b5.STEEL).to_dict())
                    for bb_ in st.bodies]
     w.study = idle
     w._start_crosscheck(os.path.join(b5.OUT, "e1", "radioss"))
     app.processEvents()
-    g2 = w.cross[0] == "unsupported" and "nothing acts" in w.cross[2]
-    check("X5 brittle body / nothing acting: NOT CROSS-CHECKED, never run", g1 and g2, f"{w.cross[2]}")
+    check("X5 nothing acting: NOT CROSS-CHECKED, never run",
+          w.cross[0] == "unsupported" and "nothing acts" in w.cross[2], f"{w.cross[2]}")
+
+    # ---- X6 a brittle body
+    import bench_brittle as br
+    wd = os.path.join(br.OUT, "b1_tension")
+    if os.path.isfile(os.path.join(wd, "radioss", "model_0001.out")):
+        mesh = mesher.MeshData(os.path.join(wd, "mesh", "mesh.npz"))
+        st = br.cube_study("b1_tension", mesh, +1, 0.02, 0.45, materials.get("Glass (soda-lime), elastic").to_dict())
+        c = cross(st, mesh, os.path.join(wd, "radioss"), "gui_x6_brittle.png")
+        rows = {r_[0]: r_ for r_ in c[1]}
+        check("X6 brittle body: verified, the first break scored", c[0] == "verified" and
+              rows.get("First element deleted at (ms)", [None] * 5)[4] is not None and
+              "breaks only where it is pulled" in w.results_panel.checks_lab.text(), f"{c[0]} - {c[2]}")
+    else:
+        print("X6 skipped: run tests/bench_brittle.py cube first", flush=True)
     print("ALL PASS" if ok else "SOME FAIL", flush=True)
     return 0 if ok else 1
 

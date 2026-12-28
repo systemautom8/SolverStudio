@@ -5,12 +5,12 @@ Axisymmetric nozzle 60 mm long: inlet radius 15 mm, throat radius 10 mm at x = 2
 throat and exit. Reservoir: total pressure 300 kPa, total temperature 288.15 K.
 
 N1 fully expanded (supersonic outlet). One-dimensional isentropic theory:
-      choked mass flow p0 A* sqrt(gamma / (R T0)) (2 / (gamma + 1))^((gamma + 1) / (2 (gamma - 1))) = 0.22263 kg/s,
+      choked mass flow p0 A* sqrt(gamma / (R T0)) (2 / (gamma + 1))^((gamma + 1) / (2 (gamma - 1))) = 0.22439 kg/s,
       exit Mach 2.0, exit static pressure p0 * 0.12780.
       The real (curved) sonic surface passes slightly less than the 1-D value: mass flow within 2 %,
       area-averaged exit Mach within 3 %, exit pressure within 6 %.
 N2 normal shock in the diverging part: the back pressure that puts the shock where area / throat area = 1.3
-      (x = 34.25 mm). Checks: mass flow unchanged (still choked) within 2 %, shock position on the axis within
+      (x = 39.20 mm). Checks: mass flow unchanged (still choked) within 2 %, shock position on the axis within
       3 mm, exit Mach number within 6 %.
 Both on OpenFOAM v2412 (rhoCentralFoam) and SU2; the two solvers must agree within 2 % on mass flow and 3 % on
 the exit Mach number.

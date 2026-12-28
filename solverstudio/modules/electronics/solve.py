@@ -4,10 +4,14 @@ steady-conduction solve with several load cases done by scikit-fem, CalculiX or 
 
 The problem (model.build) is a dict:
   grid      grid.Grid                       kdiag (E, 3) W/(mm K)            q (E,) W/mm^3
-  air       [{cells, sides, role, facing, L_mm, Lflow_mm, eps}]  faces cooled by the air (film coefficient computed)
+  air       [{cells, sides, role, facing, L_mm, Lflow_mm, eps}]  faces cooled by the air (film coefficient computed;
+            what else a face may say about itself - still, short_mm, wide, fins - is described at convection)
   links     [{cells, sides, h, unknown}]    faces tied to a network node (amb = the node's temperature), h W/(mm^2 K)
   held      [{cells, sides, T}]             faces held at a temperature
-  unknowns  [{name, P, G: {j: W/K}, air: None | {A_mm2, facing, L_mm, Lflow_mm, eps}}]   network nodes
+  unknowns  [{name, P, G: {j: W/K}, air: None | {A_mm2, facing, L_mm, Lflow_mm, eps} | a list of them}]   network nodes
+  rad       None (every face sees only the room) | {G (n, n), room (n,)} mm^2   exchange areas of the n surfaces - the
+            air groups, then the nodes' own faces in their order (radiate.exchange)
+  gaps      [{a, b, A_mm2, d_mm, name}]      still air between two surfaces (numbered as in rad): conduction k_air / d
   cooling   {mode: natural | forced | fixed, Ta, U, g_axis, g_sign, radiation, h_fixed}
 
 Superposition: the field is linear in the network nodes' temperatures (they enter only as the ambient of the link
@@ -36,6 +40,13 @@ SKFEM_ORDER = [0, 3, 1, 4, 2, 7, 5, 6]                  # our (VTK) corner order
 
 # ============================================================================== linear solves (several load cases)
 _SK = {}            # scikit-fem's assembled pieces of the last grid (the outer loop changes only h and the loads)
+
+
+# The matrix is symmetric and positive definite, so SuperLU may number it as such and keep its pivots on the diagonal.
+# Against SuperLU's default, which is made for any matrix, the temperatures are the same (8e-11 apart) for half the
+# memory and a third of the time: 27 against 56 MB and 0.4 against 1.2 s with 4968 nodes (2026-12-25). The grids beside
+# small packages have five to ten times as many nodes, and there the default took 2 GB.
+SYMMETRIC = {"permc_spec": "MMD_AT_PLUS_A", "diag_pivot_thresh": 0.0, "options": {"SymmetricMode": True}}
 
 
 def _sk_setup(grid, kdiag, q):
@@ -113,13 +124,13 @@ def lin_skfem(grid, kdiag, q, robin, held, qscale, workdir, flux=()):
         D_, first = np.unique(D_, return_index=True)
         Dval = Dval[:, first]
         free = np.setdiff1d(np.arange(len(P)), D_)
-        lu = spla.splu(K[free][:, free].tocsc())
+        lu = spla.splu(K[free][:, free].tocsc(), **SYMMETRIC)
         Kfd = K[free][:, D_]
         for c in range(nC):
             T[c, D_] = Dval[c]
             T[c, free] = lu.solve(F[c, free] - Kfd @ Dval[c])
     else:
-        lu = spla.splu(K.tocsc())
+        lu = spla.splu(K.tocsc(), **SYMMETRIC)
         for c in range(nC):
             T[c] = lu.solve(F[c])
     return T
@@ -342,18 +353,104 @@ NAMES = {"skfem": "scikit-fem (trilinear hexahedra)", "ccx": "CalculiX (DC3D8 he
 
 
 # ============================================================================== film coefficients
-def film(cool, Ts, facing, L_mm, Lflow_mm, eps):
-    """Film coefficient W/(m^2 K) of a face at mean temperature Ts: convection (natural or forced) + radiation."""
+def convection(cool, Ts, g):
+    """Convection film coefficient W/(m^2 K) of a cooled face at mean temperature Ts over the air at Ta. g: the face's
+    facing, L_mm, Lflow_mm, and what the model knows besides:
+      still     no air moves past it (0; its heat goes to the face across the gap)
+      short_mm  the shorter side of a face that looks up or down
+      wide      facing, L_mm, short_mm of the large face of the same part: a narrow side or a fin's tip lies in that
+                face's air layer and is cooled no better
+      fins      kind (flat: standing on a horizontal base; rise: upright channels; shelf: fins lying across the rising
+                air), between (the face looks into the gap between two fins), n, t, S (gap), H, L (along), W (across)
+                in mm. Until 2026-12-25 every fin was cooled like a plate alone in the room: up to 278 % above the film
+                measured on six sinks (tests/bench_electronics_ref.py R7). The lowest of the formulas that apply counts:
+                the mean over a whole sink (h_fins_up), what the gap can carry (Elenbaas), the plate alone."""
     Ta = float(cool["Ta"])
+    if g.get("still"):
+        return 0.0
     if cool["mode"] == "fixed":
-        h = float(cool.get("h_fixed", 10.0))
-    elif cool["mode"] == "forced":
-        h = closed.h_forced(float(cool["U"]), Ts, Ta, Lflow_mm)
-    else:
-        h = closed.h_natural(Ts, Ta, L_mm, facing)
-    if cool.get("radiation") and eps > 0:
-        h += closed.h_radiation(eps, Ts, Ta)
+        return float(cool.get("h_fixed", 10.0))
+    f = g.get("fins")
+    if cool["mode"] == "forced":
+        U = float(cool["U"])
+        h = closed.h_forced(U, Ts, Ta, g["Lflow_mm"])
+        if f and f["between"]:
+            h = min(h, closed.h_fins_forced(U, Ts, Ta, f["L"], f["W"], f["n"], f["t"], f["S"], f["H"]))
+        return h
+    h = closed.h_natural(Ts, Ta, g["L_mm"], g["facing"], g.get("short_mm"))
+    if g.get("wide"):
+        w = g["wide"]
+        h = min(h, closed.h_natural(Ts, Ta, w["L_mm"], w["facing"], w.get("short_mm")))
+    if f and f["kind"] == "flat":
+        h = min(h, closed.h_fins_up(Ts, Ta, f["L"], f["W"], f["n"], f["S"], f["H"]))
+        if f["between"]:
+            h = min(h, closed.h_channel(Ts, Ta, f["S"], f["H"]))
+    elif f and f["between"]:
+        h = min(h, closed.h_channel(Ts, Ta, f["S"], f["L"])) if f["kind"] == "rise" else 0.0
     return h
+
+
+def film(cool, Ts, facing, L_mm, Lflow_mm, eps):
+    """Film coefficient W/(m^2 K) of a face that stands alone, at mean temperature Ts: convection (natural or forced) and
+    radiation to the room."""
+    h = convection(cool, Ts, {"facing": facing, "L_mm": L_mm, "Lflow_mm": Lflow_mm})
+    if cool.get("radiation") and eps > 0:
+        h += closed.h_radiation(eps, Ts, float(cool["Ta"]))
+    return h
+
+
+def exchange(prob, surf, area, Ts):
+    """What the surfaces (area m^2) at their mean temperatures Ts give off, as W/K: (to the room (n,), between them
+    (n, n)): heat i -> room = R_i (T_i - Ta), i -> j = C_ij (T_i - T_j), C symmetric - convection, radiation, still-air
+    gaps."""
+    cool, n = prob["cooling"], len(surf)
+    Ta = float(cool["Ta"])
+    R = np.array([convection(cool, Ts[i], g) for i, g in enumerate(surf)]) * area if n else np.zeros(0)
+    C = np.zeros((n, n))
+    rad = prob.get("rad")
+    if cool.get("radiation") and n:
+        if rad is None:
+            R = R + np.array([closed.h_radiation(g["eps"], Ts[i], Ta) for i, g in enumerate(surf)]) * area
+        else:
+            K, a = np.asarray(Ts, float) + closed.T0K, Ta + closed.T0K
+            R = R + closed.SIGMA * 1e-6 * rad["room"] * (K * K + a * a) * (K + a)
+            C += closed.SIGMA * 1e-6 * rad["G"] * (K[:, None] ** 2 + K[None, :] ** 2) * (K[:, None] + K[None, :])
+    for g in prob.get("gaps") or []:
+        i, j = g["a"], g["b"]
+        c = closed.air(0.5 * (Ts[i] + Ts[j]) + closed.T0K)["k"] * g["A_mm2"] * 1e-3 / g["d_mm"]
+        C[i, j] += c
+        C[j, i] += c
+    return R, C
+
+
+# ============================================================================== the heat balance of a solved field
+_OFF = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]])
+_FACE = np.array([[4, 2, 1, 2], [2, 4, 2, 1], [1, 2, 4, 2], [2, 1, 2, 4]]) / 36.0
+
+
+def nodal_heat(grid, kdiag, q, T, robin, flux=()):
+    """Net heat (W) that leaves the solid at every node of the solved field T - conduction towards it minus its sources
+    minus what the cooled faces take there: 0 at a free node, and at a held node the heat that goes into its support.
+    Computed here from the field alone (the brick's exact matrix), whichever solver made it."""
+    same = _OFF[:, None, :] == _OFF[None, :, :]                              # (8, 8, 3)
+    f = np.zeros((len(grid.hexes), 8))
+    Te = T[grid.hexes]
+    for ax in range(3):
+        o = [a for a in range(3) if a != ax]
+        m = np.where(same[..., o[0]], 1 / 3, 1 / 6) * np.where(same[..., o[1]], 1 / 3, 1 / 6) * \
+            np.where(same[..., ax], 1.0, -1.0)
+        f += (kdiag[:, ax] * grid.volume / grid.cell_size[:, ax] ** 2)[:, None] * (Te @ m.T)
+    out = np.bincount(grid.hexes.ravel(), (-f + (q * grid.volume / 8.0)[:, None]).ravel(), len(grid.nodes))
+    for g in robin:                                                          # h W/(mm^2 K), amb: one number here
+        if len(g["cells"]):
+            Q = grid.quads(g["cells"], g["sides"])
+            w = g["h"] * grid.areas(g["cells"], g["sides"])[:, None] * (T[Q] @ _FACE.T - g["amb"] / 4.0)
+            out -= np.bincount(Q.ravel(), w.ravel(), len(out))
+    for g in flux:
+        a = grid.areas(g["cells"], g["sides"])
+        out += np.bincount(grid.quads(g["cells"], g["sides"]).ravel(),
+                           np.repeat(float(g["W"]) * a / a.sum() / 4.0, 4), len(out))
+    return out
 
 
 # ============================================================================== the outer loop
@@ -372,18 +469,32 @@ def run(prob, solver, workdir, log=print, tol=1e-4, max_iter=60):
     # face integrals need the face areas once
     for g in air + links:
         g["A"] = float(grid.areas(g["cells"], g["sides"]).sum()) if len(g["cells"]) else 0.0
-    # starting film coefficients: every face 20 K above the air
-    Tm = {i: Ta + 20.0 for i in range(len(air))}
+    # every surface that gives off heat: the groups of cell faces, then the network nodes' own faces (a package's top)
+    nA = len(air)
+    tops = [(i, a) for i, u in enumerate(unk) if u.get("air")
+            for a in (u["air"] if isinstance(u["air"], list) else [u["air"]])]
+    surf = air + [a for _, a in tops]
+    area = np.array([g["A"] for g in air] + [a["A_mm2"] for _, a in tops], float) * 1e-6
+
+    def cooling(Ts):
+        """Film coefficient (W/K) and the temperature it works against, per surface: the room and the surfaces it
+        exchanges heat with, these at the temperatures of the last round."""
+        R, C = exchange(prob, surf, area, Ts)
+        H = R + C.sum(1)
+        return H, np.where(H > 0, (R * Ta + C @ Ts) / np.where(H > 0, H, 1.0), Ta)
+    # to start with: every face 20 K above the air
+    Tm = np.full(nA, Ta + 20.0)
     Tu = np.full(nU, Ta + 20.0)
-    h_air = np.array([film(cool, Tm[i], g["facing"], g["L_mm"], g["Lflow_mm"], g["eps"]) for i, g in enumerate(air)])
+    H_s, T_s = cooling(np.full(len(surf), Ta + 20.0))
+    alone = cool["mode"] == "fixed" and not cool.get("radiation") and not tops and not prob.get("gaps")
     hist = []
     omega = 1.0
     last_change = None
     for it in range(1, max_iter + 1):
         robin = []
         for i, g in enumerate(air):
-            robin.append({"cells": g["cells"], "sides": g["sides"], "h": h_air[i] * 1e-6,
-                          "amb": [Ta] + [0.0] * len(drivers)})
+            robin.append({"cells": g["cells"], "sides": g["sides"], "h": H_s[i] / max(g["A"], 1e-300),
+                          "amb": [T_s[i]] + [0.0] * len(drivers)})
         for g in links:
             amb = [0.0] + [1.0 if g["unknown"] == d else 0.0 for d in drivers]
             robin.append({"cells": g["cells"], "sides": g["sides"], "h": float(g["h"]), "amb": amb})
@@ -402,11 +513,9 @@ def run(prob, solver, workdir, log=print, tol=1e-4, max_iter=60):
             for j, G in u.get("G", {}).items():
                 A[i, i] += G
                 A[i, int(j)] -= G
-            if u.get("air"):
-                a = u["air"]
-                G = film(cool, Tu[i], a["facing"], a["L_mm"], a["Lflow_mm"], a["eps"]) * 1e-6 * a["A_mm2"]
-                A[i, i] += G
-                rhs[i] += G * Ta
+        for k, (i, _) in enumerate(tops):
+            A[i, i] += H_s[nA + k]
+            rhs[i] += H_s[nA + k] * T_s[nA + k]
         for gi, g in enumerate(links):
             i = int(g["unknown"])
             A[i, i] += g["h"] * g["A"]
@@ -415,42 +524,49 @@ def run(prob, solver, workdir, log=print, tol=1e-4, max_iter=60):
                 A[i, d] -= g["h"] * I[gi, c + 1]
         u_new = np.linalg.solve(A, rhs) if nU else np.zeros(0)
         T = Tc[0] + sum(u_new[d] * Tc[c + 1] for c, d in enumerate(drivers)) if drivers else Tc[0]
-        Tm_new = {i: grid.face_integral(T, g["cells"], g["sides"])[0] / max(g["A"], 1e-300) for i, g in enumerate(air)}
-        change = max([abs(Tm_new[i] - Tm[i]) for i in Tm] + list(np.abs(u_new - Tu)) + [0.0])
+        Tm_new = np.array([grid.face_integral(T, g["cells"], g["sides"])[0] / max(g["A"], 1e-300) for g in air])
+        change = max([0.0] + np.abs(Tm_new - Tm).tolist() + np.abs(u_new - Tu).tolist())
         hist.append(change)
         log(f"{solver}: iteration {it}: largest change of a face / node temperature {change:.3g} K")
         if last_change is not None and change > 0.9 * last_change:
             omega = max(0.3, omega * 0.6)                # an oscillating Picard loop: relax the film update
         last_change = change
         Tm, Tu = Tm_new, u_new
-        h_calc = np.array([film(cool, Tm[i], g["facing"], g["L_mm"], g["Lflow_mm"], g["eps"]) for i, g in enumerate(air)])
-        converged = change < tol and np.allclose(h_calc, h_air, rtol=1e-6, atol=1e-9)
-        h_air = h_air + omega * (h_calc - h_air)
-        if converged or (cool["mode"] == "fixed" and not cool.get("radiation") and not any(u.get("air") for u in unk)):
+        Ts = np.r_[Tm, Tu[[i for i, _ in tops]]]
+        H_new, T_new = cooling(Ts)
+        converged = change < tol and np.allclose(H_new, H_s, rtol=1e-6, atol=1e-15) and \
+            np.allclose(T_new, T_s, rtol=0, atol=tol)
+        H_s, T_s = H_s + omega * (H_new - H_s), T_s + omega * (T_new - T_s)
+        if converged or alone:
             break
     else:
         raise RuntimeError(f"{solver}: the film coefficients did not settle in {max_iter} iterations "
                            f"(last change {hist[-1]:.3g} K)")
-    # heat flows: out of every cooled face (to the air), out of every network node's own air path
-    flows = {}
-    h_used = []
-    for i, g in enumerate(air):
-        It, Ag = grid.face_integral(T, g["cells"], g["sides"])
-        hh = film(cool, Tm[i], g["facing"], g["L_mm"], g["Lflow_mm"], g["eps"])   # = h_air at convergence
-        h_used.append(hh)
-        flows[g["role"]] = flows.get(g["role"], 0.0) + hh * 1e-6 * (It - Ta * Ag)
-    for i, u in enumerate(unk):
-        if u.get("air"):
-            a = u["air"]
-            G = film(cool, Tu[i], a["facing"], a["L_mm"], a["Lflow_mm"], a["eps"]) * 1e-6 * a["A_mm2"]
-            role = a.get("role", "components")
-            flows[role] = flows.get(role, 0.0) + G * (Tu[i] - Ta)
+    # heat flows: what every surface gives to the air and the room (what they give each other stays in the model)
+    flows, between = {}, {}
+    R, C = exchange(prob, surf, area, Ts)
+    for i, g in enumerate(surf):
+        role = g.get("role", "components")
+        flows[role] = flows.get(role, 0.0) + R[i] * (Ts[i] - Ta)
+    for g in prob.get("gaps") or []:
+        i, j = g["a"], g["b"]
+        between[g["name"]] = between.get(g["name"], 0.0) + \
+            closed.air(0.5 * (Ts[i] + Ts[j]) + closed.T0K)["k"] * g["A_mm2"] * 1e-3 / g["d_mm"] * (Ts[i] - Ts[j])
     P_tot = float(np.sum(q * grid.volume)) + sum(float(u["P"]) for u in unk) + \
         sum(float(g["W"]) for g in prob.get("fluxes", []))
     if held:
-        flows["held"] = P_tot - sum(flows.values())
-    return {"T": T, "u": Tu, "h_air": np.array(h_used), "flows": flows, "P_total": P_tot, "iterations": len(hist),
-            "history": hist, "seconds": time.time() - t0, "solver": NAMES[solver]}
+        # the heat into the held faces, from the field itself (until 2026-12-25 it was the rest of the balance, which
+        # then closed whatever the solver had done)
+        last = [{"cells": g["cells"], "sides": g["sides"], "h": H_s[i] / max(g["A"], 1e-300), "amb": T_s[i]}
+                for i, g in enumerate(air)] + [dict(g, amb=Tu[int(g["unknown"])]) for g in links]
+        nodes = np.unique(np.concatenate([grid.quads(g["cells"], g["sides"]).ravel() for g in held]))
+        flows["held"] = float(nodal_heat(grid, kdiag, q, T, last, prob.get("fluxes", []))[nodes].sum())
+    lost = P_tot - sum(flows.values())
+    if abs(lost) > 0.005 * max(abs(P_tot), 0.5 * sum(abs(v) for v in flows.values()), 1e-12):
+        raise RuntimeError(f"{solver}: the heat does not balance - {P_tot:.4g} W in, {sum(flows.values()):.4g} W out")
+    return {"T": T, "u": Tu, "h_air": R[:nA] / np.maximum(area[:nA], 1e-300), "flows": flows, "gap_flows": between,
+            "P_total": P_tot, "iterations": len(hist), "history": hist, "seconds": time.time() - t0,
+            "solver": NAMES[solver]}
 
 
 def run_child(prob, solver, workdir, log=None, timeout=None):

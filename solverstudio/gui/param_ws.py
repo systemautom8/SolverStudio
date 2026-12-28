@@ -6,6 +6,7 @@ is the window around it."""
 from __future__ import annotations
 
 import csv
+import functools
 import os
 
 import numpy as np
@@ -14,7 +15,7 @@ from PySide6.QtGui import QAction, QFont
 from PySide6.QtWidgets import (
     QMainWindow, QToolBar, QTreeWidget, QTreeWidgetItem, QSplitter, QStackedWidget, QWidget, QVBoxLayout,
     QHBoxLayout, QLabel, QComboBox, QSpinBox, QPushButton, QTableWidget, QTableWidgetItem, QAbstractItemView,
-    QHeaderView, QMessageBox, QMenu, QSlider, QCheckBox, QFileDialog, QDialog, QToolButton, QSizePolicy,
+    QHeaderView, QMessageBox, QMenu, QSlider, QCheckBox, QFileDialog, QDialog, QToolButton, QSizePolicy, QGridLayout,
 )
 
 from impactstudio.gui.icons import icon
@@ -25,7 +26,7 @@ from .runguard import RunGuard
 
 BASE = os.path.join(os.path.expanduser("~"), "Documents", "SolverStudio Projects")
 STATUS_COLOUR = {"verified": "#1e7d32", "same_package": "#b26a00", "disagree": "#c62828", "single": "#b26a00",
-                 "partial": "#b26a00",
+                 "partial": "#b26a00", "unfinished": "#b26a00",
                  "error": "#c62828", "standard": "#37474f"}
 STATUS_TEXT = {"verified": "VERIFIED: independent solvers agree.",
                "same_package": "CONSISTENT: two models of the same package agree (not fully independent).",
@@ -33,6 +34,7 @@ STATUS_TEXT = {"verified": "VERIFIED: independent solvers agree.",
                "single": "NOT CROSS-CHECKED: only one solver gave a result.",
                "partial": "PARTLY CROSS-CHECKED: the solvers agree where both gave a value; some results came from "
                           "one solver only (see the table).",
+               "unfinished": "NOT FINISHED: the run ended before the answer was there.",
                "error": "The run failed.",
                "stopped": "The run was stopped.",
                "standard": "STANDARD'S MODEL: a formula from a standard, not a simulation."}
@@ -68,6 +70,40 @@ def _cell(v):
     if v in (float("inf"), float("-inf")):
         return "never" if v > 0 else "-"
     return f"{v:.6g}"
+
+
+def about_table(spec, rows):
+    """The line under the table of results: what the Reference column is, and whether the fineness can be checked."""
+    ref = f"Reference: {spec.reference}. " if any(r[4] is not None for r in rows) else ""
+    return ref + spec.fineness
+
+
+def caveats(out):
+    """What stands under the verdict: failed solvers, solvers shown for reference only, and the study's own notes."""
+    res = out.get("res", [])
+    return ([f"{r['name']}: {r['error']}" for r in res if "error" in r] +
+            [f"{r['name']}: {r['_advisory']}" for r in res if "_advisory" in r and "error" not in r] +
+            [str(n) for n in out.get("notes", [])])
+
+
+def _writes(title):
+    """For the functions that save a file: say where it went, and say in words when it cannot be written - it is open in
+    another program (a CSV in Excel), or the folder takes no files. (Until 2026-12-25 that error ended in the crash
+    report, and a saved file was not mentioned at all.)"""
+    def wrap(save):
+        @functools.wraps(save)
+        def guarded(self, path=None):
+            try:
+                path = save(self, path)
+            except OSError as e:
+                QMessageBox.warning(self, title, "The file could not be written (is it open in another program, such "
+                                                 f"as Excel?):\n{e}")
+                return None
+            if path:
+                self.ws.statusBar().showMessage(f"Saved {path}")
+            return path
+        return guarded
+    return wrap
 
 
 class ParamPanel(Panel):
@@ -237,20 +273,22 @@ class ResultsPanel(Panel):
         self.ban = QLabel("")
         self.ban.setWordWrap(True)
         st = out.get("status", "error")
-        errs = [f"{r['name']}: {r['error']}" for r in out.get("res", []) if "error" in r]
-        errs += [f"{r['name']}: {r['_advisory']}" for r in out.get("res", []) if "_advisory" in r and "error" not in r]
-        errs += out.get("notes", [])
+        errs = caveats(out)
         self.ban.setText(f"<b>{out.get('headline') or STATUS_TEXT.get(st, st)}</b>" +
                          ("<br>" + "<br>".join(errs) if errs else ""))
         self.ban.setStyleSheet(f"color:white;background:{STATUS_COLOUR.get(st, '#546e7a')};padding:6px;"
                                "border-radius:4px;")
         self.body.addWidget(self.ban)
+        from . import evidence
+        self.evidence = evidence.add(self.body, ws.spec.key, ws.out_p)
         names = out.get("short") or out.get("names", [])
         rows = out.get("rows", [])
         has_ref = any(r[4] is not None for r in rows)            # no reference values: no Reference column
         self.tbl = QTableWidget(len(rows), len(names) + 2 + has_ref)
         self.tbl.setHorizontalHeaderLabels(["Result"] + names + ["Diff. / tol."] + (["Reference"] if has_ref else []))
         self.tbl.horizontalHeaderItem(len(names) + 1).setToolTip("Spread between the solvers / the tolerance allowed")
+        if has_ref:
+            self.tbl.horizontalHeaderItem(len(names) + 2).setToolTip(ws.spec.reference.capitalize())
         for j, full in enumerate(out.get("names", [])):                 # the full solver names on hover
             hi = self.tbl.horizontalHeaderItem(j + 1)
             if hi is not None:
@@ -277,6 +315,10 @@ class ResultsPanel(Panel):
         self.tbl.resizeRowsToContents()
         self.tbl.setMinimumHeight(min(60 + 30 * len(rows), 240))
         self.body.addWidget(self.tbl)
+        self.about = QLabel(about_table(ws.spec, rows))
+        self.about.setWordWrap(True)
+        self.about.setStyleSheet("color:#555;")
+        self.body.addWidget(self.about)
         # ---- 3-D plots
         self.views = ws.spec.views(ws.out_p, out)
         f = self.group("3-D plot")
@@ -330,17 +372,18 @@ class ResultsPanel(Panel):
         g.addRow(big)
         if not self.graphs:
             self.graph.parentWidget().setVisible(False)
-        # ---- export
-        row = QHBoxLayout()
-        for text, ic, slot in (("Save Image...", "save", self.save_image), ("Video...", "run", self.export_video),
-                               ("3-D (glTF)...", "body", self.export_gltf),
-                               ("Values (CSV)...", "graph", self.export_csv),
-                               ("Report...", "report", self.export_report)):
+        # ---- export (two in a row: five in a row made the panel 537 px wide in a column of 398, and the end of every
+        # line of the verdict and its warnings was out of sight; found 2026-12-25)
+        w = QWidget()
+        grid = QGridLayout(w)
+        grid.setContentsMargins(0, 0, 0, 0)
+        for i, (text, ic, slot) in enumerate((
+                ("Save Image...", "save", self.save_image), ("Video...", "run", self.export_video),
+                ("3-D (glTF)...", "body", self.export_gltf), ("Values (CSV)...", "graph", self.export_csv),
+                ("Report...", "report", self.export_report))):
             b = QPushButton(icon(ic), "  " + text)
             b.clicked.connect(lambda _=False, s=slot: s())
-            row.addWidget(b)
-        w = QWidget()
-        w.setLayout(row)
+            grid.addWidget(b, i // 2, i % 2)
         self.body.addWidget(w)
         self.view.currentIndexChanged.connect(self._view_changed)
         self.frame.valueChanged.connect(lambda _v: self.redraw())
@@ -460,6 +503,7 @@ class ResultsPanel(Panel):
             self.ws.viewer.screenshot(path)
         return path
 
+    @_writes("Export values")
     def export_csv(self, path=None):
         """The results table and every graph's curves, in one CSV."""
         if not path:
@@ -468,9 +512,15 @@ class ResultsPanel(Panel):
         if not path:
             return None
         out = self.ws.out
-        with open(path, "w", newline="", encoding="utf-8") as fh:
+        with open(path, "w", newline="", encoding="utf-8-sig") as fh:      # (with its mark: Excel shows ° and ² then)
             w = csv.writer(fh)
             w.writerow([self.ws.spec.title])
+            # the verdict and its caveats travel with the numbers (2026-12-25: the file held the table alone, so the
+            # numbers of solvers that disagreed looked like any others)
+            st = out.get("status", "error")
+            w.writerow(["Verdict", out.get("headline") or STATUS_TEXT.get(st, st)])
+            for text in caveats(out) + [about_table(self.ws.spec, out.get("rows", []))]:
+                w.writerow(["Note", text])
             w.writerow(["Result"] + out.get("names", []) + ["Difference", "Tolerance", "Reference"])
             for lab, vals, sp, tol, ex in out.get("rows", []):
                 w.writerow([lab] + ["" if v is None else f"{v:.8g}" for v in vals] +
@@ -485,14 +535,17 @@ class ResultsPanel(Panel):
                         w.writerow([f"{float(a):.8g}", f"{float(b):.8g}"])
         return path
 
+    @_writes("Export report")
     def export_report(self, path=None):
-        """One-page HTML report: the model's parameters, verdict, values, 3-D view and graphs."""
+        """One-page HTML report: the model's parameters, verdict, values, evidence, 3-D view and graphs."""
         import html
+        from . import evidence
         if not path:
             path, _ = QFileDialog.getSaveFileName(self, "Export report", os.path.join(self.ws.workdir, "report.html"),
                                                   "HTML (*.html)")
         if not path:
             return None
+        open(path, "a", encoding="utf-8").close()           # (one that cannot be written ends here, before any picture)
         d = os.path.dirname(os.path.abspath(path))
         stem = os.path.splitext(os.path.basename(path))[0]
         img3d = os.path.join(d, stem + "_3d.png")
@@ -523,16 +576,15 @@ class ResultsPanel(Panel):
         if hasattr(spec, "report_extra"):            # inputs that are not simple values (e.g. the lens table)
             par += "".join(f"<tr><td>{html.escape(a)}</td><td>{html.escape(b)}</td></tr>"
                            for a, b in spec.report_extra(ws.out_p))
+        # the Difference cell as the panel shows it: "x (info)" for a row without a tolerance (review 2026-12-24: blank)
         rows = "".join("<tr><td>" + html.escape(lab) + "</td>" + "".join(
             f"<td align=right>{_cell(v)}</td>" for v in vals) +
-            f"<td>{'' if sp is None else f'{sp:.2g} / {tol:g}' if tol else ''}</td>"
+            f"<td>{'' if sp is None else f'{sp:.2g} / {tol:g}' if tol else f'{sp:.2g} (info)'}</td>"
             f"<td align=right>{'-' if ex is None else f'{ex:.6g}'}</td></tr>" for lab, vals, sp, tol, ex in out.get("rows", []))
         st = out.get("status", "error")
         # the same caveats as the results banner: solver errors, reference-only solvers, notes (found 2026-12-13:
         # the report printed the headline alone)
-        errs = [f"{r['name']}: {r['error']}" for r in out.get("res", []) if "error" in r]
-        errs += [f"{r['name']}: {r['_advisory']}" for r in out.get("res", []) if "_advisory" in r and "error" not in r]
-        errs += list(out.get("notes", []))
+        errs = caveats(out)
         if out.get("detail"):
             errs.append(str(out["detail"]))
         cav = "".join(f"<br>{html.escape(str(e_))}" for e_ in errs)
@@ -546,6 +598,8 @@ class ResultsPanel(Panel):
                f"<h2>Results</h2><table><tr><th>Result</th>" +
                "".join(f"<th>{html.escape(n)}</th>" for n in out.get("names", [])) +
                f"<th>Difference / tol.</th><th>Reference</th></tr>{rows}</table>"
+               f"<p>{html.escape(about_table(spec, out.get('rows', [])))}</p>" +
+               evidence.report_section(spec.key, ws.out_p) +
                f"<h2>3-D view: {html.escape(self.view.currentText())}</h2><img src='{os.path.basename(img3d)}' width=900>" +
                "".join(f"<h2>{html.escape(lab)}</h2><img src='{os.path.basename(p)}' width=700>" for lab, p in imgs) +
                "</body></html>")
@@ -649,7 +703,7 @@ class ParamWorkspace(QMainWindow):
         st = self.out.get("status") if self.out else None
         txt = {"verified": " - VERIFIED", "disagree": " - UNVERIFIED (solvers disagree)",
                "single": " - one solver (not cross-checked)", "same_package": " - consistent (same package)",
-               "partial": " - partly cross-checked",
+               "partial": " - partly cross-checked", "unfinished": " - NOT FINISHED",
                "error": " - run failed", "standard": " - the standard's model"}.get(st, "") if self.out else (
                    " (running...)" if self._job else {"stopped": " - stopped", "error": " - run failed"}.get(
                        (self.outcome or ("",))[0], " (not run)"))

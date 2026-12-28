@@ -122,7 +122,10 @@ class ShellPanel(Panel):
 
     def apply(self):
         if self.kind.currentData() == "frame":
-            self.main.study.shell = {"kind": "frame", "faces": [], "t": 0.0, "ref": "mid",
+            # the shell picks and thickness are kept (a frame does not use them): switching back to Shell finds them
+            # again (review 2026-12-24: OK with Frame threw them away)
+            self.main.study.shell = {"kind": "frame", "faces": list(self.faces.faces) if self.faces else [],
+                                     "t": float(self.t.value()), "ref": self.ref.currentData(),
                                      "analysis": self.analysis.currentData(), "n_modes": int(self.modes.value())}
             return
         faces = list(self.faces.faces) if self.faces else []

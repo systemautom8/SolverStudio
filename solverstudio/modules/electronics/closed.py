@@ -14,13 +14,22 @@ G = 9.80665                     # standard gravity m/s^2
 T0K = 273.15
 
 # Dry air at 1 atm (research section 8, Engineering ToolBox "Dry Air Properties"): T [K], k [W/(m K)], nu [m^2/s],
-# alpha [m^2/s], Pr - linear between rows, held at the ends (250 - 400 K).
+# alpha [m^2/s] (= nu / Pr where the table gives none), Pr - linear between rows, held at the ends (175 - 600 K).
+# (2026-12-25: the rows below 250 and above 400 K added. The table ended there and its end values were used beyond
+# without a word: the viscosity 18 % too low at 450 K. The film coefficients moved by less than 2 % up to 300 degC and by
+# less than 4 % down to -100 degC: conductivity and viscosity cancel in them)
 AIR = np.array([
-    # T      k          nu          alpha       Pr
+    # T      k          nu          alpha            Pr
+    [175.0, 0.01593, 0.586e-5, 0.586e-5 / 0.744, 0.744],
+    [200.0, 0.01809, 0.753e-5, 10.23e-6, 0.736],
     [250.0, 0.02227, 1.132e-5, 15.72e-6, 0.720],
     [300.0, 0.02624, 1.568e-5, 22.18e-6, 0.707],
     [350.0, 0.03003, 2.056e-5, 29.50e-6, 0.697],
     [400.0, 0.03365, 2.591e-5, 37.66e-6, 0.688],
+    [450.0, 0.03710, 3.168e-5, 3.168e-5 / 0.684, 0.684],
+    [500.0, 0.04041, 3.782e-5, 3.782e-5 / 0.680, 0.680],
+    [550.0, 0.04357, 4.439e-5, 4.439e-5 / 0.680, 0.680],
+    [600.0, 0.04661, 5.128e-5, 5.128e-5 / 0.680, 0.680],
 ])
 
 
@@ -32,19 +41,27 @@ def air(T_K):
 
 
 # ----------------------------------------------------------------------------- printed circuit board (sections 1, 2)
+def pattern_k(f, k_cu, k_fill):
+    """Conductivity along a layer that is copper on the share f (0..1) of its area and k_fill on the rest: the most that
+    a pattern without a preferred direction can conduct, Hashin and Shtrikman's upper bound in two dimensions (research
+    section 1; reached by a copper plane with holes). Separate tracks conduct much less - down to k_fill across them."""
+    a, b = float(k_cu), float(k_fill)
+    return f * a + (1.0 - f) * b - (a - b) ** 2 * f * (1.0 - f) / (a * (1.0 - f) + b * f + max(a, b))
+
+
 def layer_k(layer, k_cu, k_diel):
-    """(in-plane, through-plane) conductivity W/(m K) of one layer: a copper layer with coverage f (0..1) is copper
-    and dielectric side by side, k = f k_cu + (1 - f) k_diel in both directions (the copper's area share; the
-    dielectric fills the gaps) - a modelling assumption of this app (research section 1: not found verbatim in a
-    readable source); a dielectric layer has its own (k_xy, k_z)."""
+    """(in-plane, through-plane) conductivity W/(m K) of one layer. A copper layer with coverage f (0..1): along the
+    layer pattern_k, through it copper and dielectric side by side, f k_cu + (1 - f) k_diel. A dielectric layer has its
+    own (k_xy, k_z).
+    (until 2026-12-25 the side-by-side mean was used along the layer, too - the bound for strips that all run with the
+    heat, which no pattern reaches in both directions: 117.6 instead of 69.4 W/(m K) at 30 % copper, and the mean rise
+    of the board under a 5 mm package 14 % too low)"""
+    kxy = float(layer.get("k_xy") or (k_diel[0] if isinstance(k_diel, (tuple, list)) else k_diel))
+    kz = float(layer.get("k_z") or (k_diel[1] if isinstance(k_diel, (tuple, list)) else k_diel))
     if layer.get("kind") == "copper":
         f = min(max(float(layer.get("coverage", 100.0)) / 100.0, 0.0), 1.0)
         kc = float(layer.get("k", k_cu) or k_cu)
-        kd = float(k_diel[1] if isinstance(k_diel, (tuple, list)) else k_diel)
-        k = f * kc + (1.0 - f) * kd
-        return k, k
-    kxy = float(layer.get("k_xy") or (k_diel[0] if isinstance(k_diel, (tuple, list)) else k_diel))
-    kz = float(layer.get("k_z") or (k_diel[1] if isinstance(k_diel, (tuple, list)) else k_diel))
+        return pattern_k(f, kc, kxy), f * kc + (1.0 - f) * kz
     return kxy, kz
 
 
@@ -136,6 +153,36 @@ def spreading_exact(a, b, c, d, t, k, h, xc=None, yc=None, terms=400):
     return {"R_mean": R_mean, "R_centre": R_cen, "R_1D": R1, "R_s": R_mean - R1}
 
 
+def spreading_layers(a, b, c, d, layers, h_bottom, h_top=0.0, xc=None, yc=None, terms=400):
+    """The same exact solution for a plate of layers [(t m, k_xy, k_z)] from top to bottom, cooled by h_bottom on its
+    bottom and, if given, h_top on its top (source area included); edges adiabatic. Per term cos(a_m x) cos(b_n y) each
+    layer is a one-dimensional wall with side loss: with g^2 = a_m^2 + b_n^2, l = g sqrt(k_xy / k_z), y = k_z l and the
+    resistance R below it, the resistance seen from its top is (R + tanh(l t) / y) / (1 + y R tanh(l t)).
+    Returns per watt (K/W): R_mean, R_centre, R_1D."""
+    xc = a / 2 if xc is None else xc
+    yc = b / 2 if yc is None else yc
+    m = np.arange(terms + 1)
+    am, bn = m * math.pi / a, m * math.pi / b
+    with np.errstate(divide="ignore", invalid="ignore"):
+        Sm = np.where(m == 0, 1.0, 2.0 / (am * c) * np.cos(am * xc) * np.sin(am * c / 2))
+        Sn = np.where(m == 0, 1.0, 2.0 / (bn * d) * np.cos(bn * yc) * np.sin(bn * d / 2))
+    em = np.where(m == 0, 1.0, 2.0)
+    g = np.sqrt(am[:, None] ** 2 + bn[None, :] ** 2)
+    g[0, 0] = 1.0                                             # (its own, one-dimensional value below)
+    R, R0 = np.full_like(g, 1.0 / h_bottom), 1.0 / h_bottom
+    for t, kxy, kz in reversed(list(layers)):
+        lam = g * math.sqrt(kxy / kz)
+        th, y = np.tanh(np.minimum(lam * t, 350.0)), kz * lam
+        R = (R + th / y) / (1.0 + y * th * R)
+        R0 += t / kz
+    R[0, 0] = R0
+    Z = 1.0 / (1.0 / R + h_top)
+    q = np.outer(em * Sm, em * Sn) / (a * b)
+    return {"R_mean": float(np.sum(Z * q * np.outer(Sm, Sn))),
+            "R_centre": float(np.sum(Z * q * np.outer(np.cos(am * xc), np.cos(bn * yc)))),
+            "R_1D": float(Z[0, 0] / (a * b))}
+
+
 def spreading_lee(a_src_m2, a_plate_m2, t, k, h):
     """Closed-form approximation of Song, Lee and Au (section 4b): circular equivalents of the source and the plate
     (radii from the areas), returns (R_s average, R_s max) in K/W. epsilon = a/b, tau = t/b, Bi = h b / k,
@@ -171,10 +218,18 @@ def nu_down(Ra):
     return 0.27 * Ra ** 0.25
 
 
-def h_natural(Ts_C, Ta_C, L_mm, facing):
+def nu_down_wide(Ra, Pr):
+    """The same face after Jaffer (section 6c), L = half the shorter side: his theory, within 4 % (rms) of two sets of
+    measurements in air at Ra 1e6 to 1e7."""
+    return 0.341 + 0.550 * (Ra / (1.0 + (0.5 / Pr) ** (3 ** -0.5)) ** (3 ** 0.5)) ** 0.2
+
+
+def h_natural(Ts_C, Ta_C, L_mm, facing, short_mm=None):
     """Natural-convection film coefficient W/(m^2 K) of a plate at Ts in still air at Ta (degC). facing: "vertical"
     (L = the height), "up" / "down" (a horizontal face looking up / down; L = area / perimeter). Air properties at
-    the film temperature, beta = 1 / T_film (ideal gas)."""
+    the film temperature, beta = 1 / T_film (ideal gas).
+    short_mm, the plate's shorter side: under a hot plate the lower of nu_down and nu_down_wide is taken (2026-12-25:
+    nu_down alone is 11 - 22 % above it for an 80 x 100 mm board, 36 - 48 % for 250 x 350 mm)."""
     dT = float(Ts_C) - float(Ta_C)
     if abs(dT) < 1e-9 or L_mm <= 0:
         return 0.0
@@ -187,6 +242,9 @@ def h_natural(Ts_C, Ta_C, L_mm, facing):
     else:
         hot_up = (facing == "up") == (dT > 0)        # a hot face looking up (or a cold one looking down)
         Nu = nu_up(Ra) if hot_up else nu_down(Ra)
+        if short_mm and not hot_up:
+            s = 0.5e-3 * float(short_mm)
+            Nu = min(Nu, nu_down_wide(Ra * (s / L) ** 3, p["Pr"]) * L / s)
     return Nu * p["k"] / L
 
 
@@ -201,6 +259,83 @@ def h_forced(U, Ts_C, Ta_C, L_mm):
     Re = U * L / p["nu"]
     Nu = 0.664 * Re ** 0.5 * p["Pr"] ** (1 / 3) if Re <= 5e5 else (0.037 * Re ** 0.8 - 871.0) * p["Pr"] ** (1 / 3)
     return Nu * p["k"] / L
+
+
+def h_channel(Ts_C, Ta_C, S_mm, H_mm):
+    """Still air rising between two plates at Ts, H high and S apart (research section 17a): Elenbaas' curve through his
+    measurements, Nu = (Ra / 24) (1 - exp(-35 / Ra))^0.75 with Ra = g beta dT S^4 / (nu alpha H), Nu and h per plate area
+    and kelvin over the entering air. Between close plates the air leaves as hot as the plates: no fin can do better."""
+    dT = abs(float(Ts_C) - float(Ta_C))
+    if dT < 1e-9 or S_mm <= 0 or H_mm <= 0:
+        return 0.0
+    Tf = 0.5 * (Ts_C + Ta_C) + T0K
+    p, S = air(Tf), S_mm * 1e-3
+    Ra = G / Tf * dT * S ** 4 / (p["nu"] * p["alpha"] * H_mm * 1e-3)
+    return Ra / 24.0 * (-math.expm1(-35.0 / Ra)) ** 0.75 * p["k"] / S
+
+
+def h_fins_up(Ts_C, Ta_C, L_mm, W_mm, n, S_mm, H_mm):
+    """Straight fins standing on a horizontal base in still air, mean over fins and base (research section 17b); L along
+    the fins, W across, n fins, gap S, height H. The air enters at the two ends only, so close and long fins do much
+    worse than plates that stand alone. The higher of two correlations, each fitted to its authors' own measurements
+    (each falls below others' measurements away from those; together they stay within -43 to +4 % of 44 points measured
+    on six more sinks, tests/bench_electronics_ref.py R7):
+    Harahap and Rudianto, l = L / 2: Nu_l = 0.203 [Gr_l Pr (n S / H)]^0.393 (S / l)^0.470 (H / l)^0.870 (L / W)^0.620
+    (low fins do worst: down to -51 %);
+    Tari and Mehrtash: Nu_S = 0.0915 [Gr_S Pr (H / L)^0.5 (S / H)^0.38]^0.436 (bases 250 and 340 mm long)."""
+    dT = abs(float(Ts_C) - float(Ta_C))
+    if dT < 1e-9 or min(L_mm, W_mm, S_mm, H_mm) <= 0:
+        return 0.0
+    Tf = 0.5 * (Ts_C + Ta_C) + T0K
+    p, l, S = air(Tf), 0.5 * L_mm, S_mm * 1e-3
+    a = G / Tf * dT / p["nu"] ** 2 * p["Pr"]                             # Gr Pr per m^3
+    hr = 0.203 * (a * (l * 1e-3) ** 3 * n * S_mm / H_mm) ** 0.393 * (S_mm / l) ** 0.470 * (H_mm / l) ** 0.870 * \
+        (L_mm / W_mm) ** 0.620 / (l * 1e-3)
+    tm = 0.0915 * (a * S ** 3 * (H_mm / L_mm) ** 0.5 * (S_mm / H_mm) ** 0.38) ** 0.436 / S
+    return max(hr, tm) * p["k"]
+
+
+def fins_loss(V, L_mm, W_mm, n, t_mm, S_mm, H_mm, nu):
+    """Pressure drop of air at V (m/s) through the gaps of straight fins, in units of rho V^2 / 2 (research section 17c,
+    Culham and Muzychka as given by Simons): entry and exit losses and the friction of the developing laminar flow."""
+    Dh, L = 2.0 * S_mm * 1e-3, L_mm * 1e-3
+    Re = V * Dh / nu
+    s = 1.0 - n * t_mm / W_mm
+    lam = min(S_mm / H_mm, H_mm / S_mm)
+    fRe = 24.0 - 32.527 * lam + 46.721 * lam ** 2 - 40.829 * lam ** 3 + 22.954 * lam ** 4 - 6.089 * lam ** 5
+    Ls = L / Dh / Re
+    fapp = math.sqrt((3.44 / math.sqrt(Ls)) ** 2 + fRe ** 2) / Re
+    return 0.42 * (1.0 - s * s) + 4.0 * fapp * L / Dh + (1.0 - s * s) ** 2
+
+
+def fins_speed(U, L_mm, W_mm, n, t_mm, S_mm, H_mm, nu):
+    """Air speed between the fins (m/s) of a sink in a free stream U (research section 17c, the bypass balance of Simons
+    and Schmidt with the stream around the sink at U): U^2 = V^2 (1 + pressure loss) - air goes round close fins."""
+    lo, hi = 0.0, float(U)
+    for _ in range(60):
+        V = 0.5 * (lo + hi)
+        loss = fins_loss(max(V, 1e-9), L_mm, W_mm, n, t_mm, S_mm, H_mm, nu)
+        lo, hi = (V, hi) if V * V * (1.0 + loss) < U * U else (lo, V)
+    return 0.5 * (lo + hi)
+
+
+def h_fins_forced(U, Ts_C, Ta_C, L_mm, W_mm, n, t_mm, S_mm, H_mm):
+    """Forced air along straight fins, per fin and base area and kelvin over the entering air (research section 17c):
+    Teertstra, Yovanovich and Culham's composite of the fully developed and the developing channel flow, Nu_S =
+    [(Re* Pr / 2)^-3 + (0.664 Re*^0.5 Pr^(1/3) (1 + 3.65 / Re*^0.5)^0.5)^-3]^(-1/3), Re* = V S / nu (S / L), at the speed
+    between the fins (fins_speed)."""
+    if U <= 0 or min(L_mm, W_mm, S_mm, H_mm) <= 0:
+        return 0.0
+    p = air(0.5 * (Ts_C + Ta_C) + T0K)
+    V = fins_speed(U, L_mm, W_mm, n, t_mm, S_mm, H_mm, p["nu"])
+    return h_fins_at(V, p, L_mm, S_mm)
+
+
+def h_fins_at(V, p, L_mm, S_mm):
+    """The film coefficient of h_fins_forced for the speed V between the fins and the air properties p."""
+    Re = V * S_mm * 1e-3 / p["nu"] * S_mm / L_mm
+    dev = 0.664 * math.sqrt(Re) * p["Pr"] ** (1 / 3) * math.sqrt(1.0 + 3.65 / math.sqrt(Re))
+    return ((Re * p["Pr"] / 2.0) ** -3 + dev ** -3) ** (-1 / 3) * p["k"] / (S_mm * 1e-3)
 
 
 def h_radiation(eps, Ts_C, Ta_C):

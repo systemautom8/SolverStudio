@@ -43,6 +43,11 @@ def _seg_closest(p0, p1, q0, q1):
     return float(s), float(t), float(np.linalg.norm((p0 + s * d1) - (q0 + t * d2)))
 
 
+def _half_depth(mm, axis):
+    """Half of what member mm's section covers along the unit vector axis (its bounding rectangle in the section)."""
+    return abs(float(mm["y"] @ axis)) * mm["half"][0] + abs(float(mm["z"] @ axis)) * mm["half"][1]
+
+
 def recognise(sp, b, h, tol=0.005):
     """A standard profile matching the measured section within 0.5 % on A and both second moments -> its CalculiX
     description {"shape": rect | circ | pipe | box, ...} (b = width along y, h = height along z), else None."""
@@ -204,7 +209,8 @@ def _child(job_path, out_path):
         mem.append({"body": v, "p0": p0, "p1": p1, "L": L, "axis": axis, "y": ydir, "z": zdir, "cen": cen,
                     "section": {"shape": "general", "A": sp["A"], "Iy": Iy, "Iz": Iz, "J": sp["J"],
                                 **({"as": shape} if shape else {})},
-                    "size": 2 * rad, "c_max": sp["c_max"], "volume": V})
+                    "size": 2 * rad, "c_max": sp["c_max"], "volume": V,
+                    "half": (0.5 * float(np.ptp(yy)), 0.5 * float(np.ptp(zz)))})
     # joints between members: pairwise contacts first ...
     nm = len(mem)
     cuts = [[0.0, 1.0] for _ in range(nm)]
@@ -228,8 +234,12 @@ def _child(job_path, out_path):
                 si = si if si is not None else float(np.round(_seg_closest(a["p0"], a["p1"], pt, pt + 1e-9)[0]))
                 sj = sj if sj is not None else float(np.round(_seg_closest(b["p0"], b["p1"], pt, pt + 1e-9)[0]))
                 raw.append((i, si, j, sj, pt, not (end_a and end_b)))
-    # ... then ONE joint per place: contacts sharing a member position (within half its section size) are merged. Made
-    # pairwise, three members at a corner got three nodes and the third member shared none (review 2026-12-24).
+    # ... then ONE joint per place. Made pairwise, three members at a corner got three nodes and the third member shared
+    # none (review 2026-12-24): contacts at the same end of a member are one place. Along a member that runs through, two
+    # contacts are one place only when the members that end there lie over each other, the middle of one within the
+    # other's half depth along the shared member, and never through a chain of neighbours. (Half the size of the SHARED
+    # member was taken, link by link: ten 40 mm slats at 60 mm pitch on two 100 mm rails became 2 joints instead of 20,
+    # the deflection 17.2 % too small in Kratos while Elmer stopped - review 2026-12-25)
     parent = list(range(len(raw)))
 
     def find(x):
@@ -237,13 +247,20 @@ def _child(job_path, out_path):
             parent[x] = parent[parent[x]]
             x = parent[x]
         return x
-    tol_s = [0.5 * mm["size"] / max(mm["L"], 1e-12) for mm in mem]
-    for a in range(len(raw)):
-        for b in range(a + 1, len(raw)):
-            pa = ((raw[a][0], raw[a][1]), (raw[a][2], raw[a][3]))
-            pb = ((raw[b][0], raw[b][1]), (raw[b][2], raw[b][3]))
-            if any(m1 == m2 and abs(s1 - s2) <= tol_s[m1] for m1, s1 in pa for m2, s2 in pb):
-                parent[find(a)] = find(b)
+    at = {}                                                # member -> [(parameter, half depth along it, contact)]
+    for a, (i, si, j, sj, _pt, _thr) in enumerate(raw):
+        for m_, s_, o_ in ((i, si, j), (j, sj, i)):
+            at.setdefault(m_, []).append((s_, _half_depth(mem[o_], mem[m_]["axis"]) / max(mem[m_]["L"], 1e-12), a))
+    for ends in at.values():
+        ends.sort()
+        first = None                                       # the contact that opened the place
+        for s_, hw, a in ends:
+            one = first is not None and (s_ - first[0] <= 1e-9 or
+                                         (1e-6 < s_ < 1 - 1e-6 and 1e-6 < first[0] and s_ - first[0] < min(hw, first[1])))
+            if one:
+                parent[find(a)] = find(first[2])
+            else:
+                first = (s_, hw, a)
     groups_ = {}
     for a in range(len(raw)):
         groups_.setdefault(find(a), []).append(a)

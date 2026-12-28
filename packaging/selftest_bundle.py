@@ -54,6 +54,15 @@ from impactstudio import solver as isolver  # noqa: E402
 
 PKG = os.path.join(os.path.abspath(pkg), "").lower()        # with the separator: a sibling "pkg2" is not inside
 inside = lambda m: os.path.abspath(m.__file__).lower().startswith(PKG)  # noqa: E731
+
+
+def under(path, root):
+    """path lies inside the folder root (a sibling "pkg2" of "pkg" does not - review 2026-12-24: the checks below
+    compared without the separator)."""
+    return bool(path) and os.path.normcase(os.path.abspath(path)).startswith(
+        os.path.normcase(os.path.join(os.path.abspath(root), "")))
+
+
 check("running the package's own Python", os.path.abspath(sys.executable).lower().startswith(PKG), sys.executable)
 check("everything is loaded from inside the package", all(inside(m) for m in (np, solverstudio, PySide6, vtk, skfem)),
       ", ".join(os.path.relpath(os.path.dirname(m.__file__), pkg) for m in (np, solverstudio, PySide6, vtk, skfem)))
@@ -76,10 +85,10 @@ if pack:
           f"{native.root()}: " + ", ".join(f"{k} {v.get('version', '')}" for k, v in
                                            (native.manifest().get("components") or {}).items()))
 from solverstudio.modules.structural.run_elmer import find_elmer  # noqa: E402
-check("Elmer inside the package", (find_elmer() or "").lower().startswith(pkg.lower()), str(find_elmer()))
+check("Elmer inside the package", under(find_elmer(), pkg), str(find_elmer()))
 from solverstudio.modules.sph3d import dsph  # noqa: E402
 from solverstudio.modules.sph3d.model import Sph3dStudy  # noqa: E402
-check("DualSPHysics inside the package", (dsph.home() or "").lower().startswith(pkg.lower()), str(dsph.home()))
+check("DualSPHysics inside the package", under(dsph.home(), pkg), str(dsph.home()))
 _t = 50.0
 _parts = [{"kind": "box", "p0": [-_t, -_t, -_t], "size": [300, 300, _t], "name": "Floor"},
           {"kind": "box", "p0": [-_t, -_t, 0], "size": [_t, 300, 200], "name": "W0"},
@@ -128,8 +137,10 @@ if pack:
 
     def dom(label, key, p, refs):
         stt, rs, _rows = D.run(key, p)
+        # every counted solver must give every checked output (a solver that found no resonance has no f_res: it was
+        # skipped, and with none giving it the check passed on nothing - review 2026-12-24)
         good = stt == "verified" and not any("error" in r for r in rs) and all(
-            abs(r[k] - v) <= t * abs(v) for k, (v, t) in refs.items() for r in rs if "_advisory" not in r and k in r)
+            k in r and abs(r[k] - v) <= t * abs(v) for k, (v, t) in refs.items() for r in rs if "_advisory" not in r)
         check(label, good, f"{stt}: " + "; ".join(r["name"] + " " + ", ".join(f"{k} {r[k]:.5g}" for k in refs if k in r)
                                                   for r in rs if "error" not in r)
               + "; " + "; ".join(r["name"] + ": " + r["error"][:200] for r in rs if "error" in r))
@@ -171,8 +182,7 @@ if pack:
             text = (f"dp/dz {g:.2f} Pa/m (exact 160.00), centreline {uc:.4f} m/s (exact 0.1000), out - in "
                     f"{(qo - qi) / qi * 100:+.3f} %; {rr.n_cells:,} cells, {time.time() - t0:.0f} s; {foam.describe(inst)}")
         check("pipe flow on OpenFOAM for Windows (pack), against Hagen-Poiseuille",
-              good and bool(inst) and inst.get("native") and fjob.ranks == 1
-              and os.path.normcase(inst["bin"]).startswith(os.path.normcase(pack)), text)
+              good and bool(inst) and inst.get("native") and fjob.ranks == 1 and under(inst["bin"], pack), text)
     if native.has("battmo"):
         # battery: PyBaMM (inside the package) + BattMo.jl (the pack's Julia), C/20 to 2.5 V: the 5.0 Ah nominal (B7)
         dom("battery on PyBaMM (package) + BattMo.jl (pack), C/20, against the 5.0 Ah nominal", "battery",
@@ -183,10 +193,9 @@ if pack:
 
 exe = su2.find_su2()
 r = subprocess.run([exe, "-h"], capture_output=True, text=True, timeout=120) if exe else None
-check("SU2 inside the package starts", bool(exe) and exe.lower().startswith(pkg.lower()) and r is not None
-      and "SU2" in (r.stdout + r.stderr), str(exe))
+check("SU2 inside the package starts", under(exe, pkg) and r is not None and "SU2" in (r.stdout + r.stderr), str(exe))
 root = isolver.find_install()
-check("OpenRadioss inside the package", bool(root) and root.lower().startswith(pkg.lower())
+check("OpenRadioss inside the package", under(root, pkg)
       and os.path.getsize(os.path.join(root, "exec", "engine_win64.exe")) > 1e6, str(root))
 table = {t: solvers.available_for(model.StructStudy(type=t, material=steel)) for t in model.STUDY_TYPES}
 two = [t for t, v in table.items() if len(v) >= 2]
@@ -219,11 +228,17 @@ try:            # a package without Mitsuba has failed the check above; the rest
 except Exception as e:  # noqa: BLE001
     check("illumination: both light tracers vs the exact 1000/6 lm", False, f"{type(e).__name__}: {str(e)[:200]}")
 
-# the window (as the launcher starts it)
-p = subprocess.Popen([os.path.join(pkg, "python", "pythonw.exe"), "-m", "solverstudio"], cwd=os.path.join(pkg, "app"))
+# the window (as the launcher starts it). A program that cannot start shows a message box titled "SolverStudio" too,
+# and it counted as the main window (review 2026-12-24): that start-up failure always writes a report first - into a
+# folder of this test's own here - and the box is far lower than the main window
+reports = os.path.join(scratch, "start_reports")
+os.makedirs(reports, exist_ok=True)
+p = subprocess.Popen([os.path.join(pkg, "python", "pythonw.exe"), "-m", "solverstudio"], cwd=os.path.join(pkg, "app"),
+                     env=dict(os.environ, SOLVERSTUDIO_REPORTS=reports))
 import ctypes  # noqa: E402
-found, t0 = False, time.time()
-while time.time() - t0 < 90 and not found and p.poll() is None:
+from ctypes import wintypes  # noqa: E402
+found, failed, t0 = False, [], time.time()
+while time.time() - t0 < 90 and not found and not failed and p.poll() is None:
     time.sleep(2)
     titles = []
 
@@ -233,11 +248,18 @@ while time.time() - t0 < 90 and not found and p.poll() is None:
         if pid.value == p.pid and ctypes.windll.user32.IsWindowVisible(h):
             b = ctypes.create_unicode_buffer(256)
             ctypes.windll.user32.GetWindowTextW(h, b, 256)
-            titles.append(b.value)
+            rc = wintypes.RECT()
+            ctypes.windll.user32.GetWindowRect(h, ctypes.byref(rc))
+            titles.append((b.value, rc.bottom - rc.top))
         return True
     ctypes.windll.user32.EnumWindows(ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(cb), 0)
-    found = any(t.startswith("SolverStudio") for t in titles)
-check("the main window opens from the package", found, f"after {time.time() - t0:.0f} s")
+    failed = sorted(os.listdir(reports))
+    found = not failed and any(t.startswith("SolverStudio") and hgt >= 300 for t, hgt in titles)
+why = ""
+if failed:
+    with open(os.path.join(reports, failed[0]), encoding="utf-8", errors="replace") as fh:
+        why = "; it reported an error: " + " | ".join(fh.read().splitlines()[:3])[:300]
+check("the main window opens from the package", found, f"after {time.time() - t0:.0f} s{why}")
 p.terminate()
 print("ALL PASS" if ok else "SOME FAIL")
 sys.exit(0 if ok else 1)

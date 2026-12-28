@@ -10,6 +10,9 @@ J5 the CAD file missing everywhere: the user is asked to locate it; the study op
 J6 a shell study (shell faces, thickness, analysis) and a parametric study (rotor) round-trip
 J7 a file that is not a study, and one from a newer version: refused with a plain message, no crash
 J8 the Start page offers Open Study and lists the recent studies; an unsaved study's close offers Save
+J9 (review 2026-12-24) a study file naming another user's work folder, or a network folder, opens at once with a fresh
+   work folder of this user's; a CAD study with ten faces is untouched after its geometry loads (nothing to save), and
+   saved, closed and opened again it closes without asking
 """
 import json
 import os
@@ -88,6 +91,19 @@ def main():
     w = gm.MainWindow()
     w.resize(1500, 900)
     w.show()
+    # a study file whose work folder lies outside the projects folder opens with a fresh one inside it (review
+    # 2026-12-24): those this test makes are removed at the end - only folders that were not there before
+    had = set(os.listdir(projects.DEFAULT_DIR)) if os.path.isdir(projects.DEFAULT_DIR) else set()
+    fresh = []
+    real_open = w.open_study
+
+    def open_study(p=None):
+        t_ = real_open(p)
+        inner_ = getattr(t_, "inner", t_)
+        if isinstance(getattr(inner_, "workdir", None), str):
+            fresh.append(inner_.workdir)
+        return t_
+    w.open_study = open_study
     mat = materials.get("AISI 316 Stainless, annealed").to_dict()
     st = sm.StructStudy(name="Bracket static", type="static", material=mat)
     ws = sw.StructuralWorkspace(st, {"kind": "box", "path": "", "dims": {"x": 100, "y": 20, "z": 10},
@@ -246,10 +262,68 @@ def main():
     check("J8 Start page: Open Study and recent studies; an unsaved study's close offers Save",
           any("Open Study" in b for b in btns) and any("bracket" in b for b in btns) and q and "Save" in q[0]
           and tab_of(ws9) >= 0, f"buttons {btns[:6]}; asked '{q[0][:80] if q else ''}'")
+    # J9 foreign work folders; an untouched CAD study (ten faces: the face numbers sort differently as text)
+    doc9 = json.load(open(p1, encoding="utf-8"))
+    fresh_wd, t_open = [], []
+    for k9, wd9 in (("alice", r"C:\Users\alice\Documents\SolverStudio Projects\Bracket_static"),
+                    ("share", r"\\nowhere.invalid\share\study")):
+        doc9["record"]["workdir"] = wd9
+        p9 = os.path.join(OUT, "studies", f"from_{k9}.ssproj")
+        with open(p9, "w", encoding="utf-8") as fh:
+            json.dump(doc9, fh)
+        t9 = time.time()
+        ws9b = w.open_study(p9)
+        t_open.append(time.time() - t9)
+        wait_tess(ws9b)
+        fresh_wd.append(ws9b is not None and os.path.normcase(ws9b.workdir).startswith(
+            os.path.normcase(projects.DEFAULT_DIR)) and ws9b.tess is not None)
+        answer["q"] = QMessageBox.Discard
+        if ws9b is not None:
+            w.user_close_tab(tab_of(ws9b))
+        pump(0.3)
+    import gmsh
+    d4 = os.path.join(OUT, "proj_d")
+    os.makedirs(d4, exist_ok=True)
+    cad10 = os.path.join(d4, "holes.step")
+    gmsh.initialize()
+    gmsh.option.setNumber("General.Terminal", 0)
+    gmsh.model.add("h")
+    b10 = gmsh.model.occ.addBox(0, 0, 0, 80, 30, 5)
+    holes = [gmsh.model.occ.addCylinder(x, 15, -1, 0, 0, 7, 3) for x in (12, 30, 50, 68)]
+    gmsh.model.occ.cut([(3, b10)], [(3, h) for h in holes])
+    gmsh.model.occ.synchronize()
+    gmsh.write(cad10)
+    gmsh.finalize()
+    st10 = sm.StructStudy(name="Holes", type="static", material=mat)
+    ws10 = sw.StructuralWorkspace(st10, {"kind": "file", "path": cad10, "scale_to_mm": 1.0}, os.path.join(OUT, "ws10"))
+    w._add(ws10, st10.name, "load")
+    wait_tess(ws10)
+    pump(0.3)
+    nf10 = len(ws10.tess.faces)
+    untouched = not w._has_work(ws10)
+    save_to["p"] = os.path.join(d4, "holes.ssproj")
+    w.save_study(ws10)
+    n0 = len(msgs)
+    w.user_close_tab(tab_of(ws10))
+    pump(0.3)
+    ws11 = w.open_study(save_to["p"])
+    wait_tess(ws11)
+    pump(0.5)
+    w.user_close_tab(tab_of(ws11))
+    pump(0.3)
+    asked = [m for m in msgs[n0:] if m[0] == "question"]
+    check("J9 foreign work folders: fresh ones, at once; an untouched CAD study has nothing to save, reopened it closes "
+          "without asking", all(fresh_wd) and max(t_open) < 20 and nf10 >= 10 and untouched and not asked
+          and ws11 is not None and tab_of(ws11) < 0, f"fresh {fresh_wd}, open {[round(x, 1) for x in t_open]} s, "
+          f"{nf10} faces, untouched {untouched}, asked {[m[1][:50] for m in asked]}")
     check("no crashes", not crashes, "; ".join(crashes)[:300])
     for i in range(w.tabs.count()):
         inner = getattr(w.tabs.widget(i), "inner", w.tabs.widget(i))
         inner.dirty = False
+    base_ = os.path.normcase(os.path.abspath(projects.DEFAULT_DIR))
+    for d_ in set(fresh):
+        if os.path.normcase(os.path.dirname(os.path.abspath(d_))) == base_ and os.path.basename(d_) not in had:
+            shutil.rmtree(d_, ignore_errors=True)
     print("ALL PASS" if ok else "SOME FAIL", flush=True)
     os._exit(0 if ok else 1)
 

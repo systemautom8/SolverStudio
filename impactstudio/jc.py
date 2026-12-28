@@ -55,17 +55,25 @@ FULL = {
 # brittle materials: an element breaks off when its largest principal stress reaches the tensile strength (MPa) -
 # /FAIL/GENE1 SigP1_max. Read 2026-12-10, quotes and URLs in docs/research_rf_brittle.md (B2).
 BRITTLE = {
-    "Glass (soda-lime), elastic": (45.0, "characteristic bending strength of annealed float glass, AGC citing "
-                                         "EN 572-1"),
+    "Glass (soda-lime), elastic": (45.0, "bending strength of annealed float glass under a slow load, characteristic "
+                                         "value: AGC citing EN 572-1"),
 }
+# what that one number leaves out: modulus of rupture of weathered, in-service annealed glass, 60 s load, surface not
+# edge: Pilkington North America, Technical Bulletin ATS-129, "Properties of soda-lime silica float glass", 04/2025, p. 1
+SCATTER = {"Glass (soda-lime), elastic": " Real panes scatter: under a slow load half of them break at 41 MPa, 8 in "
+                                         "1,000 already at 19 MPa, breaks from a cut edge not counted."}
 
 
 def brittle_strength(name: str, mat: dict | None = None):
-    """(tensile strength MPa, source) of a brittle material, or None. A material may carry its own 'brittle_mpa'."""
-    if name in BRITTLE:
-        return BRITTLE[name]
-    own = float((mat or {}).get("brittle_mpa") or 0)
-    return (own, "the material's own data") if own > 0 else None
+    """(tensile strength MPa, source) of a brittle material, or None. The material's own 'brittle_mpa' counts (0 = it
+    never breaks); the name only for a study saved before the material carried that number. (2026-12-25: the name came
+    first, so a value of one's own under the library's name was ignored, and a renamed glass did not break.)"""
+    if mat is None or mat.get("brittle_mpa") is None:
+        return BRITTLE.get(name)
+    own = float(mat["brittle_mpa"])
+    if own <= 0:
+        return None
+    return (own, BRITTLE[name][1] if name in BRITTLE and own == BRITTLE[name][0] else "the material's own data")
 
 
 SPALL_TRIAX = 1.5            # beyond this sigma* the original model holds eps_f constant

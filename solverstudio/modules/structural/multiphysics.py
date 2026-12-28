@@ -106,6 +106,21 @@ def issues(st) -> list:
     return out
 
 
+# review 2026-12-24: steady Joule heat with no way out has no steady state; without thermal loads scikit-fem then
+# skipped the current (the part at its uniform temperature) while Elmer solved it - different outputs. run() refuses
+# it before either solver starts, as the one-way chain does (solvers.run_thermal_stress); the window's preflight says
+# the same words for every Coupled study (gui/structural_ws.py), so issues() does not repeat them
+JOULE_TRAPPED = ("Joule heating needs a temperature or convection condition that carries the heat away (or solve "
+                 "over time: Thermal Properties > Over time).")
+
+
+def joule_trapped(st) -> bool:
+    """A steady study with Joule heat and no temperature / convection condition to carry it away."""
+    from .model import ELECTRIC_LOADS
+    return (any(l.kind in ELECTRIC_LOADS for l in st.loads) and not st.transient
+            and not any(l.kind in ("temperature", "convection") for l in st.loads))
+
+
 # ------------------------------------------------------------------------------------- material laws (shared)
 def resist_factor(c, T):
     """1 + beta (T - T0): rho(T) / rho0 = sigma0 / sigma(T)."""
@@ -201,6 +216,8 @@ def run(name, study, mesh, workdir, log=None):
     """One solver's coupled solve -> StructResult (temp, volt, disp, vm, reaction, joule_w, current_a, coupling)."""
     from .common import run_child
     settings(study)                                     # refuse bad values before a child is started
+    if joule_trapped(study):
+        raise ValueError(JOULE_TRAPPED)
     return run_child(MODULES[name], study, mesh.path, workdir, log=log)
 
 

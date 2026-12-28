@@ -3,7 +3,9 @@ Four structural tabs: a static cantilever and a frequency study (must run and be
 a fixture (must be listed as 'not run' with the reason, without a pop-up), and a study whose solve is made to
 fail (must be listed as 'failed' with the error, without a pop-up, and must not stop the queue). Also: the Study
 menu holds the action, a tab cannot be closed while the queue runs, a second Run All while running is refused, and
-with no structural tab open the user is told so."""
+with no structural tab open the user is told so. A fifth study passes the queue's check but its run refuses to start
+(its open panel removes the fixture): listed 'not run' with the reason, no pop-up, the queue finishes (review
+2026-12-24: Run All waited for good)."""
 import os
 import sys
 import time
@@ -48,7 +50,8 @@ def main():
     steel = materials.get(materials.DEFAULT).to_dict()
     geo = {"kind": "box", "path": "", "dims": {"x": 10, "y": 10, "z": 60}, "scale_to_mm": 1.0}
     wss = []
-    for name, typ in (("Q static", "static"), ("Q no fixture", "static"), ("Q frequency", "frequency"), ("Q broken", "static")):
+    for name, typ in (("Q static", "static"), ("Q no fixture", "static"), ("Q frequency", "frequency"), ("Q broken", "static"),
+                      ("Q refuses", "static")):
         st = sm.StructStudy(name=name, type=typ, material=steel, n_modes=3)
         ws = sw.StructuralWorkspace(st, geo, os.path.join(OUT, name.replace(" ", "_")))
         w._add(ws, name, "load")
@@ -64,6 +67,14 @@ def main():
         if ws.study.type == "static":
             ws.study.loads.append(sm.Load("force", [f([0, 0, 60])], 100.0, [0, -1, 0]))
         ws._changed()
+
+    class Drop(sw.Panel):                       # an open panel whose values take the fixture away
+        def __init__(self, main):
+            super().__init__("Test", "load", main)
+
+        def apply(self):
+            self.main.study.fixtures.clear()
+    wss[4].show_panel(Drop(wss[4]))
     real_run = solvers.run
 
     def run_or_break(name, study, mesh, workdir, log=None):
@@ -87,13 +98,16 @@ def main():
     rows = {r[0]: r for r in w.queue_rows}
     for r in w.queue_rows:
         print(f"    {r[0]:14s} {r[1]:32s} {r[2][:90]}  [{r[3]:.0f} s]")
-    check("queue finished", w._queue is None and len(w.queue_rows) == 4 and [r[0] for r in w.queue_rows] ==
-          ["Q static", "Q no fixture", "Q frequency", "Q broken"])
+    check("queue finished", w._queue is None and len(w.queue_rows) == 5 and [r[0] for r in w.queue_rows] ==
+          ["Q static", "Q no fixture", "Q frequency", "Q broken", "Q refuses"])
     check("static verified", rows["Q static"][1] == "VERIFIED" and "solver(s)" in rows["Q static"][2] and rows["Q static"][3] > 0)
     check("frequency verified", rows["Q frequency"][1] == "VERIFIED")
     check("unready study listed, not run", rows["Q no fixture"][1] == "not run" and "fixture" in rows["Q no fixture"][2].lower(),
           rows["Q no fixture"][2][:80])
     check("failure listed, queue went on", rows["Q broken"][1] == "failed" and "deliberate failure" in rows["Q broken"][2])
+    check("a run that refuses to start is listed, not waited for", rows["Q refuses"][1] == "not run"
+          and "fixture" in rows["Q refuses"][2].lower() and not getattr(wss[4], "_quiet", False)
+          and not wss[4].is_running(), rows["Q refuses"][2][:80])
     check("no pop-ups during the queue", not [m for m in msgs if m[0] != "information"], str(msgs)[:300])
     check("results are open in the finished studies", wss[0].results_panel is not None and wss[2].results_panel is not None
           and wss[3].results_panel is None and not getattr(wss[3], "_quiet", False))

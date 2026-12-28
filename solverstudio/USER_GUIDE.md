@@ -18,7 +18,12 @@ results. Its main difference from other programs: **every result is computed by 
 
 1. **File > New Study** (Ctrl+N) and pick a study type, for example **Static**.
 2. Choose the geometry: a **CAD file** (STEP, IGES, BREP or STL; from SOLIDWORKS use *Save As > STEP*) or a
-   built-in box, cylinder or tube.
+   built-in box, cylinder or tube. STEP and IGES files say which unit they are in. STL and BREP files do not: choose the
+   **Unit of the file** and check the size shown below it. Read in the wrong unit, a part in inches would be 25.4 times
+   too small and its stress 645 times too high. Export STEP when you can choose. An IGES file often holds loose faces
+   instead of a solid: the program joins them into bodies and says so in the study tree, with the volume to compare. It
+   refuses a file whose faces leave a gap or whose bodies touch along a whole face, and names the place. An STL file may
+   hold several closed surfaces: each becomes a body, one inside another becomes a cavity.
 3. **Apply Material**: pick one from the library (metals, plastics, composites... with their sources).
 4. **Fixtures**: pick the faces that are held (Fixed, Roller, Fixed X / Y / Z ...).
 5. **External Loads**: a force, a pressure or gravity on the faces it acts on.
@@ -57,7 +62,8 @@ material data); use the **Mesh Convergence Check** button in the results and you
 - **Study > Design Study**: run the study for a range of values of a load, material property, thickness,
   dimension or element size - or let it find the value that gives a target result (for example the thickness for
   1 mm deflection). Every run is cross-checked; the table shows each row's verdict.
-- **Study > Replace CAD File**: use a new version of the part. Loads, fixtures and other face picks are carried over
+- **Study > Replace CAD File**: use a new version of the part (an STL or BREP file asks for its unit). Loads, fixtures
+  and other face picks are carried over
   by matching the faces; you are told what moved and what could not be found (those must be picked again).
 - **Shells and frames** (New Study > Structural): thin parts as shells (pick the faces of one side of the sheet and
   the thickness - *Measure* finds it), weldments as beams (every straight member becomes a beam with its cross-section

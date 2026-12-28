@@ -12,39 +12,6 @@ import numpy as np
 
 
 # ======================================================================= rotor dynamics
-def _beam_fe(L, d, E, rho, n_el, disk=None, pinned=True, modes=False):
-    """Independent Euler-Bernoulli beam FE (one bending plane), pinned ends; optional disk (node, m, Id).
-    modes=True also returns the mode shapes: lateral deflection at the n_el + 1 nodes, one row per mode."""
-    A = math.pi * d ** 2 / 4
-    I = math.pi * d ** 4 / 64
-    le = L / n_el
-    k = E * I / le ** 3 * np.array([[12, 6 * le, -12, 6 * le], [6 * le, 4 * le ** 2, -6 * le, 2 * le ** 2],
-                                    [-12, -6 * le, 12, -6 * le], [6 * le, 2 * le ** 2, -6 * le, 4 * le ** 2]])
-    m = rho * A * le / 420 * np.array([[156, 22 * le, 54, -13 * le], [22 * le, 4 * le ** 2, 13 * le, -3 * le ** 2],
-                                       [54, 13 * le, 156, -22 * le], [-13 * le, -3 * le ** 2, -22 * le, 4 * le ** 2]])
-    N = 2 * (n_el + 1)
-    K, M = np.zeros((N, N)), np.zeros((N, N))
-    for e in range(n_el):
-        idx = np.arange(2 * e, 2 * e + 4)
-        K[np.ix_(idx, idx)] += k
-        M[np.ix_(idx, idx)] += m
-    if disk:
-        node, md, Id = disk
-        M[2 * node, 2 * node] += md
-        M[2 * node + 1, 2 * node + 1] += Id
-    free = [i for i in range(N) if i not in (0, N - 2)]      # pinned: lateral DOF fixed at both ends
-    from scipy.linalg import eigh
-    if not modes:
-        w2 = eigh(K[np.ix_(free, free)], M[np.ix_(free, free)], eigvals_only=True)
-        return np.sqrt(np.maximum(w2, 0)) / (2 * math.pi)
-    w2, vec = eigh(K[np.ix_(free, free)], M[np.ix_(free, free)])
-    full = np.zeros((N, vec.shape[1]))
-    full[free] = vec
-    shapes = full[0::2].T                                   # lateral DOF of each node, one row per mode
-    shapes = shapes / np.abs(shapes).max(axis=1, keepdims=True)
-    return np.sqrt(np.maximum(w2, 0)) / (2 * math.pi), shapes
-
-
 def rotor_ross(p):
     from . import rotor as R
     return R.ross_in_child({k: (float(v) if isinstance(v, (int, float)) else v) for k, v in p.items()})
@@ -52,31 +19,49 @@ def rotor_ross(p):
 
 def rotor_beam(p):
     from . import rotor as R
-    from scipy.linalg import eigh
     ly = R.layout(p)
     mats = R.fe_matrices(ly)
-    out = R.sweep("Beam FE (own)", p, lambda s: R.fe_whirl(ly, s, mats=mats))
-    # mode shapes at rest for the views: the two bending planes are uncoupled at rest, so solve the x-y plane alone
-    # (a degenerate pair's eigenvectors could otherwise lie in either plane)
-    M, _G, K, keep = mats
-    pl = np.nonzero(np.isin(keep % 4, (0, 1)))[0]
-    w2, vec = eigh(K[np.ix_(pl, pl)], M[np.ix_(pl, pl)])
-    full = np.zeros((4 * (len(ly["lens"]) + 1), vec.shape[1]))
-    full[keep[pl]] = vec
-    shapes = full[0::4].T[:2]                            # v of every node, lowest two modes
-    shapes = shapes / np.maximum(np.abs(shapes).max(axis=1, keepdims=True), 1e-300)
-    x = np.r_[0.0, np.cumsum(ly["lens"])]
-    out["_modes"] = {"x_m": x, "shapes": shapes, "f": np.sqrt(np.maximum(w2[:2], 0)) / (2 * math.pi)}
+    out = R.sweep("Beam FE (own)", p, lambda s: R.fe_whirl(ly, s, mats=mats), lambda: R.fe_criticals(ly, mats))
+    x, shapes, f = R.fe_modes(ly, mats)                  # mode shapes at rest for the views
+    out["_modes"] = {"x_m": x, "shapes": shapes, "f": f}
     return out
 
 
 def rotor_exact(p):
+    """A pinned shaft without a disk has an exact answer (beam with shear, rotary inertia and the shaft's own gyroscopic
+    effect: rotor.pinned_whirl). Until 2026-12-25 this was the slender-beam formula, as wrong for a thick shaft as the
+    two solvers were."""
     if p["disk_kg"] > 0 or float(p.get("bearing_kN_mm", 0.0)) > 0 or float(p.get("overhang_mm", 0.0)) > 0:
         return None
-    L, d = p["L_m"], p["d_mm"] / 1000
-    A, I, E = math.pi * d ** 2 / 4, math.pi * d ** 4 / 64, p["E_GPa"] * 1e9
-    f = [(k * math.pi) ** 2 / (2 * math.pi * L ** 2) * math.sqrt(E * I / (p["rho"] * A)) for k in (1, 2)]
-    return {"f1": f[0], "f2": f[1]}
+    from . import rotor as R
+    ly = R.layout(p)
+    (fw1, bw1), (fw2, _bw2) = R.pinned_critical(ly, 1), R.pinned_critical(ly, 2)
+    return {"f1": R.pinned_whirl(ly, 1, 0.0)[0] / (2 * math.pi), "f2": R.pinned_whirl(ly, 2, 0.0)[0] / (2 * math.pi),
+            "Nc1": fw1 / R.RPM, "Nc2": fw2 / R.RPM, "Nb1": bw1 / R.RPM}
+
+
+ROTOR_LINES_TOL = 0.5                                    # % - as for the frequencies at rest
+
+
+def rotor_compare(p, res):
+    """The Campbell lines of the solvers, as one more scored row of the verdict: the largest difference in % of the
+    first two forward and the first two backward whirl frequencies over the whole sweep (until 2026-12-25 the lines were
+    drawn but nobody compared them)."""
+    def lines(r):
+        return [np.asarray(r["_campbell"][k], float)[:, :2] for k in ("forward_hz", "backward_hz")]
+    have = [r for r in res if "error" not in r and "_advisory" not in r and "_campbell" in r]
+    if len(have) < 2:
+        return []
+    ref, vals = lines(have[0]), []
+    for r in res:
+        if not any(r is h for h in have):
+            vals.append(None)
+            continue
+        d = [abs(a / b - 1.0) if a.shape == b.shape else np.array([np.inf]) for a, b in zip(lines(r), ref)]
+        d = max(float(np.max(np.where(np.isfinite(x), x, np.inf))) for x in d)       # a missing line is a difference
+        vals.append(100.0 * d)
+    return [("Largest difference between the Campbell lines (first two forward and backward) [%]", vals,
+             max(v for v in vals if v is not None), ROTOR_LINES_TOL)]
 
 
 # ======================================================================= combustion
@@ -151,6 +136,50 @@ def comb_exact(p):
 BATT_PARTICLE_CELLS = ((1.0, 40), (float("inf"), 80))       # (C-rate up to, cells per particle)
 BATT_POINTS = 600            # output points over a full discharge (the voltage curves are compared point by point)
 
+# How fast the window lets a cell be discharged, and what it says about real cells (2026-12-25: 5C could be entered,
+# although at 3C BattMo stops at 2.61 V after 1.84 of PyBaMM's 2.33 Ah and at 5C it cannot take its first step, and
+# nothing said that the cell is held at 25 degC while a real one reaches 57 degC at 2C).
+BATT_MAX_RATE = 2.0
+BATT_1C = 5.0                # A: the nominal capacity of Chen 2020's parameter set, 5 Ah, in an hour
+BATT_RATED = 7.275           # A, the maker's limit at 5 to 60 degC: LG Chem, INR21700 M50 18.20Wh, 2016-08-23, item 2.9
+# Real LG M50 cells in 25 degC air, full charge to 2.5 V: rate -> number of cells, lowest / mean / highest capacity and
+# energy, highest surface temperature [degC]. Published data: tests/make_lgm50_rates_data.py; tests/bench_battery_ref.py
+# works this table out again from the data.
+BATT_MEASURED = {0.1: {"cells": 7, "Ah": (4.93, 4.97, 5.00), "Wh": (18.0, 18.2, 18.3), "T": 29},
+                 0.5: {"cells": 7, "Ah": (4.78, 4.86, 4.93), "Wh": (17.1, 17.4, 17.6), "T": 35},
+                 1.0: {"cells": 7, "Ah": (4.78, 4.87, 4.93), "Wh": (16.6, 16.9, 17.1), "T": 46},
+                 1.5: {"cells": 3, "Ah": (4.92, 4.93, 4.93), "Wh": (16.6, 16.7, 16.7), "T": 58},
+                 2.0: {"cells": 4, "Ah": (4.83, 4.85, 4.87), "Wh": (15.9, 16.0, 16.1), "T": 58}}
+BATT_SHORT = 6               # %: so much less than the calculation the weakest of these cells gave at most (0.5C)
+
+
+def batt_notes(p, status, res=()):
+    """What the user must know next to the result: what VERIFIED covers, what real cells gave, that heat is missing."""
+    c = float(p["C_rate"])
+    out = []
+    if status == "verified":
+        out.append("Both programs use the same published data of this one cell: they confirm the calculation, not "
+                   "another cell or an aged one.")
+    m = next((BATT_MEASURED[r] for r in BATT_MEASURED if abs(r - c) < 1e-9), None)
+    ok = [r for r in res if "error" not in r and "_advisory" not in r and r.get("capacity_Ah")]
+    if m and ok and abs(float(p.get("SOC0", 100.0)) - 100.0) < 1e-9 and abs(float(p["V_cut"]) - 2.5) < 1e-9:
+        def than(k, key, what):
+            d = 100.0 * (float(np.mean([r[key] for r in ok])) / m[k][1] - 1.0)
+            return f"{abs(d):.0f} % {'more' if d > 0 else 'less'} {what}" if abs(d) >= 0.5 else f"the same {what}"
+        out.append(f"Real cells at this rate gave {m['Ah'][0]:.2f} to {m['Ah'][2]:.2f} Ah and {m['Wh'][0]:.1f} to "
+                   f"{m['Wh'][2]:.1f} Wh ({m['cells']} cells, published tests). The calculation gives "
+                   f"{than('Ah', 'capacity_Ah', 'charge')} and {than('Wh', 'energy_Wh', 'energy')} than their average.")
+    else:
+        out.append(f"Real cells gave up to {BATT_SHORT} % less charge and energy than this calculation in published "
+                   "tests (full discharges at 0.1C to 2C). Keep a reserve.")
+    r = next((r for r in sorted(BATT_MEASURED) if r >= c - 1e-9), max(BATT_MEASURED))
+    out.append("Heating is not calculated: the cell is held at 25 °C. Real cells reached up to "
+               f"{BATT_MEASURED[r]['T']} °C on the surface at {r:g}C in 25 °C air; the maker's limit is 60 °C. "
+               "Plan the cooling.")
+    if c * BATT_1C > BATT_RATED:
+        out.append(f"{c * BATT_1C:g} A is more than the 7.3 A the maker allows in steady use.")
+    return out
+
 
 def batt_grid(c_rate):
     n = next(n for c, n in BATT_PARTICLE_CELLS if float(c_rate) <= c + 1e-12)
@@ -161,6 +190,17 @@ def batt_cutoff_message(p):
     return (f"At {float(p.get('SOC0', 100.0)):g} % initial charge the cell is already at or below the cut-off "
             f"voltage of {p['V_cut']:g} V under a {p['C_rate']:g}C load - raise the initial charge or lower the "
             "cut-off voltage.")
+
+
+def batt_charge(pv):
+    """Charge between the states the window calls 0 % and 100 % [Ah] (battmo_jl.window): the scale of the initial
+    charge. 5.099 Ah for Chen 2020's cell, not the nominal 5 Ah (2026-12-25: the picture of the charge used the nominal
+    value and stood too low at the end of a full discharge)."""
+    from . import battmo_jl
+    x0, x100, _y100, _y0 = battmo_jl.window(pv)
+    return float((x100 - x0) * pv["Maximum concentration in negative electrode [mol.m-3]"]
+                 * pv["Negative electrode active material volume fraction"] * pv["Negative electrode thickness [m]"]
+                 * pv["Electrode height [m]"] * pv["Electrode width [m]"] * battmo_jl.BATTMO_F / 3600.0)
 
 
 def batt_energy(t_h, V, I):
@@ -174,9 +214,10 @@ def _pybamm(p, model_name, pv=None, initial=None):
     model's voltage event), output at ~BATT_POINTS times plus every 0.25 s in the first minute - the voltage falls
     steeply in the first seconds, and the comparison with BattMo interpolates between output points (found
     2026-12-14: one point every 6 s added ~4.5 mV of interpolation error at 1C; docs/research_battmo_b7.md).
-    initial: None = the study's initial state of charge (PyBaMM's window from the 2.5-4.2 V open-circuit limits),
-    "set" = the parameter set's own initial concentrations (Chen 2020's 100 % SOC)."""
+    initial: None = the study's initial state of charge (battmo_jl.window), "set" = the parameter set's own initial
+    concentrations (Chen 2020's full cell: the window's 100 % since 2026-12-25)."""
     import pybamm
+    from . import battmo_jl
     model = {"DFN": pybamm.lithium_ion.DFN, "SPMe": pybamm.lithium_ion.SPMe, "SPM": pybamm.lithium_ion.SPM}[model_name]()
     pv = (pv or pybamm.ParameterValues("Chen2020")).copy()
     q_nom = float(pv["Nominal cell capacity [A.h]"])
@@ -188,7 +229,8 @@ def _pybamm(p, model_name, pv=None, initial=None):
     sim = pybamm.Simulation(model, parameter_values=pv, var_pts=batt_grid(p["C_rate"]))
     # the initial state of charge sets the starting electrode concentrations (PyBaMM, from the cell's OCV data)
     try:
-        sol = sim.solve(t_eval) if initial == "set" else sim.solve(t_eval, initial_soc=soc)
+        sol = (sim.solve(t_eval) if initial == "set" else
+               sim.solve(t_eval, initial_soc=battmo_jl.pybamm_charge(pv, soc)))
     except pybamm.SolverError as e:
         if "initial conditions" in str(e) or "non-positive" in str(e):
             # the voltage event already holds at the start: the cell is at or below the cut-off under the load
@@ -208,7 +250,7 @@ def _pybamm(p, model_name, pv=None, initial=None):
     return {"name": f"PyBaMM {model_name}", "capacity_Ah": float(Q[-1]), "time_h": float(t[-1]), "energy_Wh": e,
             "V_avg": e / float(Q[-1]) if Q[-1] > 0 else float("nan"),
             "_plot": (Q, V, "Voltage [V] vs discharged capacity [Ah]"),
-            "_series": {"t_h": t, "V": V, "Q_Ah": Q, "nominal_Ah": q_nom}}
+            "_series": {"t_h": t, "V": V, "Q_Ah": Q, "nominal_Ah": q_nom, "cell_Ah": batt_charge(pv)}}
 
 
 def batt_dfn(p):
@@ -365,68 +407,156 @@ def mb_exact(p):
 
 
 # ======================================================================= optimisation
-def _cant_problem(p):
-    """Minimise the mass of a solid rectangular cantilever (width b, height h) with a tip load F:
-    stress 6 F L / (b h^2) <= S, deflection 4 F L^3 / (E b h^3) <= dmax, bounds on b and h."""
-    F, L, E, S, dmax = p["F_N"], p["L_mm"], p["E_GPa"] * 1000, p["S_MPa"], p["dmax_mm"]
-    lo, hi = np.array([p["bmin"], p["hmin"]]), np.array([p["bmax"], p["hmax"]])
+# The lightest solid rectangular cantilever (width b, height h, load F down at the tip). Until 2026-12-25 only the
+# bending stress and the bending part of the deflection were limited: a 4 x 70.7 mm section was called VERIFIED that
+# tips over sideways at about half its load, and nothing said so.
+CANT_LIMITS = (("stress", "S_MPa", "the bending stress at the wall", "MPa"),
+               ("defl", "dmax_mm", "the tip deflection", "mm"), ("side", "SF_side", "sideways buckling", ""))
 
-    def mass(x):
-        return x[0] * x[1]
 
-    def g1(x):
-        return S - 6 * F * L / (x[0] * x[1] ** 2)
+def cant_values(p, b, h):
+    """What a b x h cantilever does under the tip load (numbers or arrays):
+    stress: bending stress at the wall, 6 F L / (b h^2) [MPa]
+    defl:   tip deflection [mm], bending plus shear: F L^3 / (3 E I) + F L / (kappa A G) with kappa = 5/6 (the
+            Timoshenko-Ehrenfest cantilever: https://en.wikipedia.org/wiki/Timoshenko-Ehrenfest_beam_theory)
+    side:   the load that makes it tip over sideways / the tip load: 4.013 sqrt(E Iz G J) / L^2 for a load at
+            mid-height, times 1 - (h/2) / L sqrt(E Iz / (G J)) because here it sits on the top edge - L. N. Virgin,
+            P. S. Harvey Jr., "A lateral-torsional buckling demonstration model using 3D printing", Engineering
+            Structures 280 (2023) 115682, eq. (1) and (2), https://par.nsf.gov/servlets/purl/10410704. A section wider
+            than high does not tip over; the formula still gives it a finite load, which is on the safe side.
+    J, long x short^3 (1/3 - 0.21 s (1 - s^4 / 12)) with s = short / long, errs by less than 4 % (Young and Budynas,
+    Roark's Formulas, 7th edition, as given on https://en.wikipedia.org/wiki/Torsion_constant)."""
+    F, L, E = float(p["F_N"]), float(p["L_mm"]), float(p["E_GPa"]) * 1000.0
+    b, h = np.asarray(b, float), np.asarray(h, float)
+    G = E / (2.0 * (1.0 + float(p["nu"])))
+    lng, sht = np.maximum(b, h), np.minimum(b, h)
+    s = sht / lng
+    J = lng * sht ** 3 * (1.0 / 3.0 - 0.21 * s * (1.0 - s ** 4 / 12.0))
+    Iz = h * b ** 3 / 12.0
+    top = np.maximum(1.0 - 0.5 * h / L * np.sqrt(E * Iz / (G * J)), 0.05)
+    return {"stress": 6.0 * F * L / (b * h ** 2),
+            "defl": F * L ** 3 / (3.0 * E * b * h ** 3 / 12.0) + 1.2 * F * L / (G * b * h),
+            "side": 4.013 * np.sqrt(E * Iz * G * J) / L ** 2 * top / F}
 
-    def g2(x):
-        return dmax - 4 * F * L ** 3 / (E * x[0] * x[1] ** 3)
-    return mass, [g1, g2], lo, hi
+
+def cant_margins(p, b, h):
+    """One margin per limit, 0 on the limit, 0.01 = 1 % to spare. The logarithm keeps them of one size from the
+    smallest section to the largest."""
+    v = cant_values(p, b, h)
+    return [np.log(float(p["S_MPa"]) / v["stress"]), np.log(float(p["dmax_mm"]) / v["defl"]),
+            np.log(v["side"] / float(p["SF_side"]))]
+
+
+def _cant_result(name, p, b, h, area):
+    v = cant_values(p, b, h)
+    return {"name": name, "area": float(area), "b": float(b), "h": float(h), **{k: float(x) for k, x in v.items()}}
+
+
+def _cant_optimise(p, method):
+    lo, hi = [p["bmin"], p["hmin"]], [p["bmax"], p["hmax"]]
+    x, area = method(lambda x: x[0] * x[1], lambda x: np.array(cant_margins(p, x[0], x[1])), lo, hi)
+    return x[0], x[1], area
 
 
 def opt_scipy(p):
-    from scipy.optimize import minimize
-    mass, gs, lo, hi = _cant_problem(p)
-    best = None
-    for x0 in ([hi[0], hi[1]], [0.5 * (lo[0] + hi[0]), hi[1]], [hi[0], 0.5 * (lo[1] + hi[1])]):
-        r = minimize(mass, x0, method="SLSQP", bounds=list(zip(lo, hi)),
-                     constraints=[{"type": "ineq", "fun": g} for g in gs], options={"ftol": 1e-12, "maxiter": 500})
-        if r.success and all(g(r.x) >= -1e-6 for g in gs) and (best is None or r.fun < best.fun):
-            best = r
-    return {"name": "SciPy SLSQP", "area": float(best.fun), "b": float(best.x[0]), "h": float(best.x[1])}
+    from . import optim
+    return _cant_result("SciPy SLSQP", p, *_cant_optimise(p, optim.slsqp))
 
 
 def opt_pymoo(p):
-    from pymoo.core.problem import ElementwiseProblem
-    from pymoo.algorithms.soo.nonconvex.ga import GA
-    from pymoo.optimize import minimize as pmin
-    mass, gs, lo, hi = _cant_problem(p)
+    from . import optim
+    return _cant_result("pymoo GA (+COBYLA polish)", p, *_cant_optimise(p, optim.genetic))
 
-    class Prob(ElementwiseProblem):
-        def __init__(self):
-            super().__init__(n_var=2, n_obj=1, n_ieq_constr=2, xl=lo, xu=hi)
 
-        def _evaluate(self, x, out, *a, **k):
-            out["F"] = mass(x)
-            out["G"] = [-g(x) for g in gs]
-    res = pmin(Prob(), GA(pop_size=80), ("n_gen", 300), seed=1, verbose=False)
-    # polish the GA optimum with a local search (common practice) - still a different global method
-    from scipy.optimize import minimize
-    r = minimize(mass, res.X, method="COBYLA", constraints=[{"type": "ineq", "fun": g} for g in gs] +
-                 [{"type": "ineq", "fun": (lambda x, i=i: x[i] - lo[i])} for i in range(2)] +
-                 [{"type": "ineq", "fun": (lambda x, i=i: hi[i] - x[i])} for i in range(2)], options={"tol": 1e-10})
-    x = r.x if r.success else res.X
-    return {"name": "pymoo GA (+COBYLA polish)", "area": float(mass(x)), "b": float(x[0]), "h": float(x[1])}
+def _root(f, a, b):
+    """x in [a, b] where f changes its sign (false position, Illinois rule). The panel asks for the best section at
+    every number typed: loading SciPy's root finders for that held the window for seconds (2026-12-25)."""
+    fa, fb, x, kept = f(a), f(b), a, 0
+    for _ in range(200):
+        last, x = x, (a * fb - b * fa) / (fb - fa)
+        if not a < x < b:
+            x = 0.5 * (a + b)
+        fx = f(x)
+        if fx == 0.0 or abs(x - last) <= 1e-15 * abs(x) or b - a <= 1e-15 * abs(b):
+            break
+        if (fx > 0.0) == (fa > 0.0):
+            a, fa, fb, kept = x, fx, fb * (0.5 if kept == 1 else 1.0), 1
+        else:
+            b, fb, fa, kept = x, fx, fa * (0.5 if kept == -1 else 1.0), -1
+    return x
 
 
 def opt_exact(p):
-    """Closed form when b hits its lower bound: h from the active constraint."""
-    F, L, E, S, dmax = p["F_N"], p["L_mm"], p["E_GPa"] * 1000, p["S_MPa"], p["dmax_mm"]
-    b = p["bmin"]
-    h_s = math.sqrt(6 * F * L / (b * S))
-    h_d = (4 * F * L ** 3 / (E * b * dmax)) ** (1 / 3)
-    h = max(h_s, h_d, p["hmin"])
-    if h > p["hmax"]:
-        return None
-    return {"area": b * h, "b": b, "h": h}
+    """The best section of the formulas in cant_values, without an optimiser. At a given height each limit asks for a
+    least width; the area h x b falls with h where stress or deflection rules and rises where the smallest width or
+    sideways buckling rules (b ~ h^-1/3), so the best height is where the two meet, or a bound. None: no section fits.
+    (Until 2026-12-25 this knew only optima at the smallest width and gave nothing when the largest height ruled.)"""
+    F, L, E = float(p["F_N"]), float(p["L_mm"]), float(p["E_GPa"]) * 1000.0
+    G = E / (2.0 * (1.0 + float(p["nu"])))
+
+    def b_side(h):
+        def need(lb):
+            return float(cant_margins(p, math.exp(lb), h)[2])
+        wide = math.log(1.5 * L)        # (the load it tips over at rises with the width up to 1.6 times the length)
+        if need(wide) < 0.0:
+            return 1e6 * L              # a very low beam: no width is enough
+        return math.exp(_root(need, math.log(1e-9 * h), wide))
+
+    def falling(h):
+        return h * max(6.0 * F * L / (float(p["S_MPa"]) * h ** 2),
+                       (4.0 * F * L ** 3 / (E * h ** 3) + 1.2 * F * L / (G * h)) / float(p["dmax_mm"]))
+
+    def rising(h):
+        return h * max(float(p["bmin"]), b_side(h))
+    lo, hi = float(p["hmin"]), float(p["hmax"])
+
+    def width(h):
+        return max(falling(h), rising(h)) / h
+    if width(hi) > float(p["bmax"]) * (1.0 + 1e-12):
+        return None                                     # the least width falls with the height: nothing fits
+    if width(lo) > float(p["bmax"]):
+        lo = math.exp(_root(lambda x: math.log(width(math.exp(x)) / float(p["bmax"])), math.log(lo), math.log(hi)))
+    if rising(lo) >= falling(lo):
+        h = lo
+    elif rising(hi) <= falling(hi):
+        h = hi
+    else:
+        h = math.exp(_root(lambda x: math.log(rising(math.exp(x)) / falling(math.exp(x))), math.log(lo), math.log(hi)))
+    b = width(h)
+    v = cant_values(p, b, h)
+    return {"area": b * h, "b": b, "h": h, **{k: float(x) for k, x in v.items()}}
+
+
+def cant_ruled_by(p, b, h, tol=1e-3):
+    """The limits and bounds the section b x h sits on, in plain words: they decide its size."""
+    out = [name for g, (_k, _p, name, _u) in zip(cant_margins(p, b, h), CANT_LIMITS) if abs(float(g)) <= tol]
+    for x, k, name in ((b, "bmin", "the smallest width"), (b, "bmax", "the largest width"),
+                       (h, "hmin", "the smallest height"), (h, "hmax", "the largest height")):
+        if abs(x - float(p[k])) <= tol * float(p[k]):
+            out.append(name)
+    return out
+
+
+def cant_notes(p, res):
+    """What the user must know next to the best section: what decided it, and what nobody has checked."""
+    ok = [r for r in res if "error" not in r]
+    out = []
+    if not ok:
+        return out
+    r = ok[0]
+    b, h, L = r["b"], r["h"], float(p["L_mm"])
+    ruled = cant_ruled_by(p, b, h)
+    if ruled:
+        out.append("What decides the size: " + (" and ".join(ruled) if len(ruled) < 3 else ", ".join(ruled)) + ".")
+    if max(b, h) > L / 5.0:
+        out.append("The beam is short for its section (less than five times as long as high or wide): these formulas "
+                   "lose accuracy there. Check it with a Static study.")
+    if r["defl"] > L / 10.0:
+        out.append("The tip moves more than a tenth of the length: the formulas are made for small movements. Check it "
+                   "with a Static study with large displacements.")
+    out.append("Not checked: the joint at the wall, holes and notches, loads that repeat, sideways loads and the "
+               "beam's own weight. Check the chosen section with a Static and a Buckling study before you build it.")
+    return out
 
 
 # ======================================================================= WSL helpers (antenna, radiation)
@@ -1225,8 +1355,9 @@ def _mag_run_locked(p, script, out_name, component=None):
             fh.write((r.stdout or "") + (r.stderr or ""))
     else:
         distro = wsl.distro_for("ccx") or "Ubuntu"
-        r = wsl.run(distro, f"cd {wsl.q(wd)} && python3 {wsl.q(os.path.join(here, 'magnetics', script))} "
-                            f"job.json {out_name} > {out_name}.log 2>&1", timeout=3600)
+        r = wsl.run(distro, f"{wsl.fenicsx_ready(wd)}cd {wsl.q(wd)} && python3 "
+                            f"{wsl.q(os.path.join(here, 'magnetics', script))} job.json {out_name} > {out_name}.log 2>&1",
+                    timeout=3600)
     if r.returncode != 0 or not os.path.exists(op):
         lp = op + ".log"
         tail = "".join(open(lp, errors="replace").readlines()[-10:]) if os.path.exists(lp) else ""
@@ -1279,9 +1410,11 @@ DOMAINS = {
     "rotor": {
         "title": "Rotor dynamics (bearings, speed: Campbell diagram and critical speeds)",
         "params": [("L_m", "Shaft length", 1.0, "m"), ("d_mm", "Shaft diameter", 20.0, "mm"),
-                   ("E_GPa", "Young's modulus", 200.0, "GPa"), ("rho", "Density", 7850.0, "kg/m³"),
+                   ("E_GPa", "Young's modulus", 200.0, "GPa"), ("nu", "Poisson's ratio", 0.3, ""),
+                   ("rho", "Density", 7850.0, "kg/m³"),
                    ("disk_kg", "Disk mass (0 = none)", 0.0, "kg"),
                    ("disk_d_mm", "Disk diameter", 100.0, "mm"),
+                   ("disk_w_mm", "Disk thickness (0 = from its mass)", 0.0, "mm"),
                    ("overhang_mm", "Disk overhang beyond the second bearing (0 = disk at mid-span)", 0.0, "mm"),
                    ("bearing_kN_mm", "Bearing stiffness (0 = rigid)", 0.0, "kN/mm"),
                    ("speed_max_rpm", "Highest speed of the sweep", 20000.0, "rpm"),
@@ -1289,7 +1422,10 @@ DOMAINS = {
         "solvers": [rotor_ross, rotor_beam], "exact": rotor_exact,
         "outputs": {"f1": ("First bending frequency at rest", "Hz", 0.005),
                     "f2": ("Second bending frequency at rest", "Hz", 0.005),
-                    "Nc1": ("First critical speed (forward whirl)", "rpm", 0.01)},
+                    "Nc1": ("First critical speed (forward whirl)", "rpm", 0.01),
+                    "Nc2": ("Second critical speed (forward whirl)", "rpm", 0.01),
+                    "Nb1": ("First critical speed of backward whirl", "rpm", 0.01)},
+        "compare": rotor_compare,
     },
     "combustion": {
         "title": "Combustion (premixed fuel/air: Cantera GRI-Mech 3.0 + NASA CEA)",
@@ -1328,12 +1464,18 @@ DOMAINS = {
     "optimise": {
         "title": "Design optimisation (minimum-mass rectangular cantilever)",
         "params": [("F_N", "Tip load", 1000.0, "N"), ("L_mm", "Length", 500.0, "mm"), ("E_GPa", "Young's modulus", 70.0, "GPa"),
+                   ("nu", "Poisson's ratio", 0.33, ""),
                    ("S_MPa", "Allowable stress", 150.0, "MPa"), ("dmax_mm", "Allowable tip deflection", 10.0, "mm"),
+                   ("SF_side", "Safety against sideways buckling", 2.0, ""),
                    ("bmin", "Width min", 10.0, "mm"), ("bmax", "Width max", 60.0, "mm"),
                    ("hmin", "Height min", 10.0, "mm"), ("hmax", "Height max", 120.0, "mm")],
         "solvers": [opt_scipy, opt_pymoo], "exact": opt_exact,
-        "outputs": {"area": ("Minimum section area (mass per length)", "mm²", 0.002), "b": ("Width", "mm", None),
-                    "h": ("Height", "mm", None)},
+        # width and height are scored too (2026-12-25): the best section is a sharp corner of the design space
+        # (opt_exact), so two optimisers with the same area and other widths are not both right
+        "outputs": {"area": ("Minimum section area (mass per length)", "mm²", 0.002), "b": ("Width", "mm", 0.01),
+                    "h": ("Height", "mm", 0.01), "stress": ("Bending stress at the wall", "MPa", None),
+                    "defl": ("Tip deflection", "mm", None),
+                    "side": ("Sideways buckling load / tip load", "", None)},
     },
     "antenna": {
         "title": "Antenna: dipole, monopole on a ground plane, small loop, Yagi-Uda (impedance, resonance, gain)",

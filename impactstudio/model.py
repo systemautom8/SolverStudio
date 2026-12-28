@@ -41,6 +41,14 @@ TIME_CURVES = {
 }
 
 
+def curve_label(kind: str, curve: str) -> str:
+    """The words for a load's time curve. A displacement cannot jump (that needs an infinite speed): what was offered
+    and reported as a "Constant" one is reached by a straight ramp over the run, and is called that (2026-12-25)."""
+    if kind == "displacement" and curve == "constant":
+        return "Steady motion that reaches the distance at the end of the run"
+    return TIME_CURVES[curve]
+
+
 
 def _known(cls, d):
     """cls(**d) without the fields this version does not know (a file saved by a later version opens; found
@@ -184,7 +192,9 @@ class Study:
         return Study.from_dict(d["study"])
 
     def work_dir(self, project_path: str | None) -> str:
-        base = os.path.splitext(project_path)[0] if project_path else os.path.join(
-            os.path.expanduser("~"), "Documents", "ImpactStudio Projects", self.name)
         safe = "".join(c if c.isalnum() or c in "-_ " else "_" for c in self.name).strip() or "study"
+        # an unsaved study's folder is named after the study too: the safe name (review 2026-12-24: the raw name -
+        # "Drop: 1 m" gave WinError 123 and the geometry never loaded, "5 m/s" made nested folders)
+        base = os.path.splitext(project_path)[0] if project_path else os.path.join(
+            os.path.expanduser("~"), "Documents", "ImpactStudio Projects", safe)
         return os.path.join(base + "_results", safe.replace(" ", "_"))

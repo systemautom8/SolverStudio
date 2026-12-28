@@ -11,12 +11,16 @@ Processes (study.mfg["process"]):
               thermal cycles at probe points; residual stress / distortion stage: mech.py.
   am        - additive manufacturing (part scale): the part is built in layers along the build direction, each layer's
               elements join the model at their time at the deposition temperature on the build plate; thermal history
-              and (mech.py) residual stress, distortion, the part cut from the plate.
+              and (mech.py) residual stress and distortion of the part still on its plate (cutting it off is not
+              modelled).
   springback - sheet forming: a strip of a wide sheet bent in pure bending to a bend angle, then released; bending
               moment, bend angle after release, springback angle, R_i / R_f, residual stress (springback.py) - solved
               by FEniCSx (finite-strain J2 of the Nonlinear study) and CalculiX (*PLASTIC, NLGEOM), its own strip mesh.
 The thermal stage of every other process is solved by scikit-fem (heat_skfem.py) and by FEniCSx (heat_fenicsx.py): two
 independent implementations of the same equations (each assembles its own matrices from the mesh).
+Not modelled: radiation (mfg_gui.HELP gives the convection coefficient that stands in for it), flow in the melt, boiling,
+gaps that open between casting and mould. Conductivity and specific heat change with temperature for the metals whose
+published curve is known (hot.py), else they stay at their room-temperature values.
 Units: mm, s, degC, W (as the Thermal study).
 """
 from __future__ import annotations
@@ -49,6 +53,7 @@ DEFAULTS = {
     "depth_dir": [0.0, 0.0, -1.0],
     "a": 3.0, "b": 3.0, "cf": 3.0, "cr": 6.0, "ff": 0.6, "fr": 1.4,  # mm (half width, depth, front, rear), fractions
     "t_weld0": 0.0,               # s: the source starts moving
+    "path_size": 0.0,             # mm: elements along the weld path; 0 = as small as the source needs (source_element)
     # additive manufacturing
     "plate_bodies": None,         # body tags of the build plate (None = by name 'plate' / 'base' / 'substrate')
     "layer": 1.0,                 # mm, layer thickness
@@ -102,7 +107,15 @@ def available(st=None):
         return airbend.available()
     from ..structural.solvers import available as _av
     have = set(_av("thermal"))
-    return [n for n in SOLVERS if n in have]
+    out = [n for n in SOLVERS if n in have]
+    c = settings(st) if st is not None else {}
+    if c.get("mech") and c.get("process") in ("welding", "am"):
+        # residual stress: the FEniCSx chain hands its temperatures to CalculiX - without CalculiX it failed only after
+        # the whole thermal solve (review 2026-12-24); the scikit-fem chain is its own
+        from ..structural.run_calculix import available as _ccx
+        if not _ccx():
+            out = [n for n in out if n != "FEniCSx"]
+    return out
 
 
 def _named(mesh, words):
@@ -111,6 +124,8 @@ def _named(mesh, words):
 
 MOULD_WORDS = ("mould", "mold", "sand", "die", "chill", "core")
 PLATE_WORDS = ("plate", "base", "substrate", "build")
+NO_CAST_IHTC = ("Tick the casting bodies (Process): with an interface heat transfer coefficient only the faces between "
+                "the casting and the mould get it, so the casting must be chosen.")
 
 
 def cast_bodies(st, mesh) -> list:
@@ -119,11 +134,17 @@ def cast_bodies(st, mesh) -> list:
     c = settings(st)
     if c["cast_bodies"]:
         return [int(b) for b in c["cast_bodies"] if int(b) in mesh.bodies]
-    named = _named(mesh, ("cast", "metal", "melt"))
+    # (found 2026-12-25: a "Metal mould" or a "Cast iron mould" was taken for the casting and poured. A name with mould
+    # is a mould; "Sand casting", "Die casting" stay castings, a "Metal die" or a "Metal core" does not)
+    mould = set(_named(mesh, ("mould", "mold")))
+    named = [b for b in _named(mesh, ("cast",)) if b not in mould]
+    named += [b for b in _named(mesh, ("metal", "melt")) if b not in _named(mesh, MOULD_WORDS) + named]
     if named:
         return named
     rest = [int(b) for b in mesh.bodies if int(b) not in _named(mesh, MOULD_WORDS)]
-    return rest[:1] if len(rest) != len(mesh.bodies) or len(mesh.bodies) == 1 else [int(mesh.bodies[0])]
+    # (review 2026-12-24: rest[:1] - a second casting in a named mould was taken for mould: its own metal at the mould
+    # temperature, never melting)
+    return rest if len(rest) != len(mesh.bodies) or len(mesh.bodies) == 1 else [int(mesh.bodies[0])]
 
 
 def plate_bodies(st, mesh) -> list:
@@ -148,10 +169,15 @@ def effective(study, geometry):
     if c["process"] != "casting" or float(c["ihtc"]) <= 0 or not study.connections:
         return st, geo
     cast = set(int(b) for b in (c["cast_bodies"] or []))
+    if not cast:
+        # the casting-mould faces are chosen here, before the mesh is made, and the body names are not known yet
+        # (review 2026-12-24: without the casting bodies EVERY interface was split, casting-casting and mould-mould
+        # faces too, each given the interface coefficient); issues() says the same in the run's checks
+        raise ValueError(NO_CAST_IHTC)
     split, tcr = [], []
     for cn in study.connections:
         a, b = int(cn.get("a", -1)), int(cn.get("b", -1))
-        if cast and ((a in cast) == (b in cast)):
+        if (a in cast) == (b in cast):
             continue                     # casting-casting or mould-mould: bonded
         split.append(int(cn["face"]))
         tcr.append({"a": [int(cn["face"])], "b": [int(cn["face"]) + SPLIT_OFFSET], "h": float(c["ihtc"]) * 1e-6})
@@ -159,16 +185,21 @@ def effective(study, geometry):
     return st, dict(geo, fragment=True, split_faces=split)
 
 
+def source_element(c) -> float:
+    """Size (mm) of the quadratic elements the heat source needs along its path: 0.7 of its smallest Gaussian width sigma =
+    size / sqrt 6 (Goldak's exp(-3 x^2 / c^2)). Mesh study 2026-12-14 (tests/bench_manufacturing.py W4, a = b = cf =
+    2.5 mm): peak temperature 1706.5 / 1756.3 / 1756.3 degC and fusion depth 0.996 / 1.074 / 1.057 mm at 1.0 / 0.7 /
+    0.5 mm elements (= 1.0 / 0.7 / 0.5 sigma); the earlier half the source size (1.2 sigma) left the peak about 3 % and the
+    depth about 6 % low."""
+    return 0.7 * min(float(c[k]) for k in ("a", "b", "cf") if float(c[k]) > 0) / np.sqrt(6.0)
+
+
 def weld_refinement(st):
-    """Mesh refinement balls along the weld path: quadratic elements of 0.7 of the source's smallest Gaussian width
-    sigma = size / sqrt 6 (Goldak's exp(-3 x^2 / c^2)) inside two source lengths of the path. Mesh study 2026-12-14
-    (tests/bench_manufacturing.py W4, a = b = cf = 2.5 mm): peak temperature 1706.5 / 1756.3 / 1756.3 degC and
-    fusion depth 0.996 / 1.074 / 1.057 mm at 1.0 / 0.7 / 0.5 mm elements (= 1.0 / 0.7 / 0.5 sigma); the earlier
-    half the source size (1.2 sigma) left the peak about 3 % and the depth about 6 % low."""
+    """Mesh refinement balls along the weld path: the elements of source_element, or of the size the user gives
+    (path_size), inside two source lengths of the path."""
     c = settings(st)
     P = np.asarray(c["path"], float)
-    sizes = [float(c[k]) for k in ("a", "b", "cf") if float(c[k]) > 0]
-    h = 0.7 * min(sizes) / np.sqrt(6.0)
+    h = float(c["path_size"]) if float(c["path_size"]) > 0 else source_element(c)
     R = 2.0 * max(float(c["a"]), float(c["b"]), float(c["cr"]), float(c["cf"]))
     out = []
     for p0, p1 in zip(P[:-1], P[1:]):
@@ -177,6 +208,77 @@ def weld_refinement(st):
             out.append({"center": [float(v) for v in p0 + t * (p1 - p0)], "radius": R, "thickness": R,
                         "size": h})
     return out
+
+
+def weld_elements(st, mesh) -> float:
+    """Rough number of elements that weld_refinement asks for: the part's volume within the refinement's radius of the path,
+    8.5 elements per cube of their size (as mesher.estimate_tets). The volume from lines along the depth direction at four
+    stations of every piece, twelve side by side: what of each lies inside the part and the radius. (Until 2026-12-25
+    nothing counted them: 240 mm of weld with a 3 mm source means 700,000 elements, and the run just started.)"""
+    c = settings(st)
+    ref, tri = weld_refinement(st), _surface(mesh)
+    h, R, P = ref[0]["size"], ref[0]["radius"], np.asarray(c["path"], float)
+    n0 = np.asarray(c["depth_dir"], float)
+    vol, m = 0.0, 12
+    for p, q in zip(P[:-1], P[1:]):
+        L = float(np.linalg.norm(q - p))
+        d = (q - p) / L
+        n = n0 - d * (n0 @ d)
+        n = n / np.linalg.norm(n)
+        w = np.cross(n, d)
+        a, b, z = (tri - p) @ d, (tri - p) @ w, (tri - p) @ n                    # (triangles, 3 corners)
+        for s in (np.arange(4) + 0.4871) / 4 * L:
+            for y in ((np.arange(m) + 0.5093) / m * 2 - 1) * R:
+                e = [(a[:, i] - s) * (b[:, j] - y) - (a[:, j] - s) * (b[:, i] - y) for i, j in ((1, 2), (2, 0), (0, 1))]
+                on = ((e[0] > 0) & (e[1] > 0) & (e[2] > 0)) | ((e[0] < 0) & (e[1] < 0) & (e[2] < 0))
+                t = np.sort(sum(e[i][on] * z[on, i] for i in range(3)) / sum(e[i][on] for i in range(3)))
+                r = np.sqrt(R * R - y * y)
+                for lo, hi in zip(t[::2], t[1::2]):
+                    vol += max(min(hi, r) - max(lo, -r), 0.0) * (2 * R / m) * L / 4
+    return 8.5 * vol / h ** 3
+
+
+def path_issues(c) -> list:
+    """The weld path's pieces against the depth direction: the source's frame (travel, across, depth) needs a piece
+    of some length that does not run along the depth direction. (Review 2026-12-24: a piece along it gave the frame a
+    zero normal - NaN: scikit-fem dropped the heat input without a word, FEniCSx loaded NaN.)"""
+    n0 = np.asarray(c["depth_dir"], float).reshape(-1)
+    if len(n0) != 3 or not np.linalg.norm(n0) > 0:
+        return ["Give the depth direction of the heat source: x, y, z into the part (Process)."]
+    n0 = n0 / np.linalg.norm(n0)
+    P = np.asarray(c["path"], float).reshape(-1, 3)
+    for i, (p, q) in enumerate(zip(P[:-1], P[1:])):
+        L = float(np.linalg.norm(q - p))
+        if L <= 1e-9 * max(float(np.ptp(P)), 1.0):
+            return [f"Weld path points {i + 1} and {i + 2} are the same point: remove one (Process)."]
+        if abs(float((q - p) @ n0)) / L > 0.99:
+            return [f"Weld path piece {i + 1} (points {i + 1} to {i + 2}) runs along the depth direction "
+                    f"({', '.join(f'{v:g}' for v in c['depth_dir'])}): the source travels over the surface and heats "
+                    "into the part - give a depth direction across the path (Process)."]
+    return []
+
+
+def unknown_data(st, mesh) -> list:
+    """The material values this study needs and a body's material does not have, one sentence per material. (Found
+    2026-12-25: a body without a conductivity got 0, the study's own material kept the value of the metal chosen before
+    it, and a weld in a steel without a yield strength ran on as elastic: both solvers agreed on thousands of MPa.)"""
+    from ..structural.model import body_material
+    c = settings(st)
+    stress = c["mech"] and c["process"] in ("welding", "am")
+    plate = plate_bodies(st, mesh) if c["process"] == "am" else []       # (a build plate may stay elastic)
+    lack = {}
+    for b in mesh.bodies:
+        m = body_material(st, int(b))
+        need = [("density", "density"), ("k_wmk", "thermal conductivity"), ("cp", "specific heat")]
+        if stress:
+            need += [("E", "elastic modulus"), ("alpha", "thermal expansion")]
+            if int(b) not in plate and not (m is st.material and float(st.yield_mpa or 0) > 0):
+                need.append(("yield_mpa", "yield strength"))
+        miss = [lab for k, lab in need if not float(m.get(k) or 0) > 0]
+        if miss:
+            lack.setdefault(str(m.get("name", "?")), miss)
+    return [f"The material '{n}' has no {', no '.join(miss)}: choose a metal from the library. (To change its strength, edit "
+            "the library metal's numbers and keep its name.)" for n, miss in lack.items()]
 
 
 def issues(st, mesh=None) -> list:
@@ -191,8 +293,31 @@ def issues(st, mesh=None) -> list:
     if c["process"] == "airbend":                    # the tools and the stroke are the process (airbend.py)
         from . import airbend
         return airbend.issues(st)
+    from ..structural.model import CONNECTION_TYPES, body_material, phase_data
+    stp = copy.deepcopy(st)
+    stp.phase_change = True
     if st.t_end <= 0 or int(st.n_steps) < 1:
         out.append("Set the process time and the number of time steps (Process).")
+    names = dict(zip((int(b) for b in mesh.bodies), mesh.body_names)) if mesh is not None else {}
+    for cn in st.connections:
+        # one mesh for all parts: they are joined wherever they touch (found 2026-12-25: a connection set to Free was
+        # taken as bonded without a word)
+        if cn.get("type", "bonded") != "bonded":
+            who = " - ".join(str(names.get(int(cn.get(s, -1)), f"part {cn.get(s, '?')}")) for s in ("a", "b"))
+            lab = CONNECTION_TYPES.get(cn["type"], str(cn["type"]).capitalize()).split(" (")[0]
+            out.append(f"Connection {who} is set to {lab}: this study joins the parts wherever they touch. Set it to Bonded "
+                       "(Connections)" + ("; heat that crosses badly from the casting to the mould is the interface "
+                                          "coefficient (Process)." if c["process"] == "casting" else "."))
+    if mesh is not None:
+        out += unknown_data(st, mesh)
+        if c["process"] in ("welding", "am"):
+            hot = {}
+            for b in mesh.bodies:
+                p = phase_data(stp, body_material(stp, int(b)))
+                if p and st.t_init >= p[0]:
+                    hot.setdefault(str(body_material(stp, int(b)).get("name", "?")), p[0])
+            out += [f"The initial temperature ({st.t_init:g} °C) is not below the {ts:g} °C at which '{n}' begins to melt "
+                    "(Process)." for n, ts in hot.items()]
     if not any(l.kind in ("temperature", "convection") for l in st.loads) and c["process"] != "casting":
         out.append("Add a temperature or convection condition (Thermal Loads) so that the heat can leave the part.")
     if c["process"] == "casting":
@@ -200,16 +325,19 @@ def issues(st, mesh=None) -> list:
             cb = cast_bodies(st, mesh)
             if not cb:
                 out.append("Choose the casting body (Process).")
-            from ..structural.model import body_material, phase_data
-            stp = copy.deepcopy(st)
-            stp.phase_change = True
-            for b in cb:
-                m = body_material(stp, b)
-                if phase_data(stp, m) is None:
+            for m in {str(body_material(stp, b).get("name", "?")): body_material(stp, b) for b in cb}.values():
+                p = phase_data(stp, m)
+                if p is None:
                     out.append(f"The casting material '{m.get('name', '?')}' has no melting data (solidus, liquidus, "
-                               "latent heat): choose a metal from the library or give the material these values.")
+                               "latent heat): choose a metal from the library.")
+                elif c["t_pour"] <= p[0]:
+                    # (found 2026-12-25: steel poured at the 700 degC a new study starts with ran on as a solid block)
+                    out.append(f"The pour temperature ({c['t_pour']:g} °C) is too low for '{m.get('name', '?')}': it is solid "
+                               f"below {p[0]:g} °C and fully liquid above {p[1]:g} °C (Process).")
             if len(mesh.bodies) > 1 and len(cb) == len(mesh.bodies):
                 out.append("Every body is a casting: mark the mould body (Process).")
+        if float(c["ihtc"]) > 0 and st.connections and not c["cast_bodies"]:
+            out.append(NO_CAST_IHTC)
         if c["t_pour"] <= c["t_mould"]:
             out.append("The pour temperature must be above the mould temperature.")
     if c["process"] == "welding":
@@ -219,11 +347,25 @@ def issues(st, mesh=None) -> list:
             out.append("The heat input and the travel speed must be positive.")
         if min(c["a"], c["cf"], c["cr"]) <= 0:
             out.append("The heat source sizes (width, front and rear length) must be positive.")
+        if len(c["path"]) >= 2:
+            out += path_issues(c)
+        if mesh is not None:
+            # the fusion zone is where the peak reached the liquidus, and the melt takes its latent heat (review
+            # 2026-12-24: without melting data the run went on with no liquidus - no fusion zone, no word said)
+            lack = list(dict.fromkeys(str(body_material(stp, int(b)).get("name", "?")) for b in mesh.bodies
+                                      if phase_data(stp, body_material(stp, int(b))) is None))
+            if lack:
+                out.append(f"The material{'s' if len(lack) > 1 else ''} {', '.join(repr(x) for x in lack)} "
+                           f"ha{'ve' if len(lack) > 1 else 's'} no melting data (solidus, liquidus, latent heat): a "
+                           "weld melts the part, and its fusion zone and latent heat need them - choose a metal from "
+                           "the library.")
         if not out:
             need = weld_time(c)
             if st.t_end < need * (1 - 1e-9):
                 out.append(f"The process time ({st.t_end:g} s) ends before the weld does: the source reaches the end of "
                            f"its path at {need:.4g} s (Process).")
+            else:
+                out += step_issues(st)
             if mesh is not None and len(getattr(mesh, "tris", [])):
                 # the source gives its full power to the part, wherever it is: off the surface it would heat the nearest
                 # elements as if it touched them
@@ -233,9 +375,22 @@ def issues(st, mesh=None) -> list:
                     i = int(np.argmax(dist))
                     out.append(f"Weld path point {i + 1} is {dist[i]:.3g} mm from the part's surface: the path must lie on "
                                "the surface (Process).")
-    if c["mech"] and c["process"] in ("welding", "am") and not any(
-            f.kind in ("fixed", "fix_x", "fix_y", "fix_z") for f in st.fixtures):
-        out.append("Residual stress needs fixtures that hold the part (Fixtures: Fixed, Fixed X / Y / Z).")
+                n_el, most = weld_elements(st, mesh), MAX_PATH_STRESS if c["mech"] else MAX_PATH_HEAT
+                if n_el > most:
+                    h = weld_refinement(st)[0]["size"]
+                    out.append(f"The weld path needs about {n_el:,.0f} elements of {h:.2g} mm, too many"
+                               f"{' for residual stress' if c['mech'] else ''} (at most {most:,}). Set elements of "
+                               f"{h * (n_el / most) ** (1 / 3) * 1.05:.2g} mm along the path (Process), or model a shorter "
+                               "piece or one half of the weld.")
+    if c["mech"] and c["process"] in ("welding", "am"):
+        from .mech import HOLDS, loose
+        if not any(f.kind in HOLDS for f in st.fixtures):
+            out.append("Residual stress needs fixtures that hold the part (Fixtures: Fixed, Roller/Slider, Fixed X / Y / Z).")
+        elif mesh is not None and len(getattr(mesh, "tris", [])):
+            try:
+                out += loose(st, mesh)
+            except ValueError as e:                     # a fixture this stage does not take: said by name
+                out.append(str(e))
     if c["process"] == "am":
         if c["layer"] <= 0 or c["layer_time"] <= 0:
             out.append("The layer thickness and the time per layer must be positive.")
@@ -253,11 +408,10 @@ def issues(st, mesh=None) -> list:
                 if st.t_end <= last:
                     out.append(f"The process time ({st.t_end:g} s) ends before the part is built: the last of its {n_lay} "
                                f"layers is laid at {last:.4g} s (Process).")
-                dt = st.t_end / max(int(st.n_steps), 1)
-                if dt > float(c["layer_time"]) * (1 + 1e-9):
-                    out.append(f"The time step ({dt:.3g} s) is longer than the time per layer ({c['layer_time']:g} s): several "
-                               f"layers would be laid at once. Use at least {int(np.ceil(st.t_end / float(c['layer_time'])))} "
-                               "time steps.")
+                elif not laid_one_by_one(st, n_lay):
+                    out.append(f"The time steps are longer than the time per layer ({c['layer_time']:g} s): several layers would "
+                               "be laid at once. Use at least "
+                               f"{enough(st, lambda s: laid_one_by_one(s, n_lay))} time steps (Process).")
     return out
 
 
@@ -306,12 +460,24 @@ def body_nodes(mesh, bodies):
 
 
 def nearest_nodes(mesh, pts, bodies=None):
+    """The mesh node nearest to each probe point. A point farther from it than the elements there are long lies off
+    the part and is refused (review 2026-12-24: it read the nearest node's values without a word)."""
     from scipy.spatial import cKDTree
     ids = body_nodes(mesh, bodies) if bodies else np.arange(len(mesh.nodes))
     if not len(pts) or not len(ids):
         return []
-    _d, j = cKDTree(mesh.nodes[ids]).query(np.asarray(pts, float).reshape(-1, 3))
-    return [int(x) for x in ids[np.atleast_1d(j)]]
+    P = np.asarray(pts, float).reshape(-1, 3)
+    d, j = cKDTree(mesh.nodes[ids]).query(P)
+    out = [int(x) for x in ids[np.atleast_1d(j)]]
+    tets = np.asarray(mesh.tets)
+    for i, (n, dist) in enumerate(zip(out, np.atleast_1d(d))):
+        X = mesh.nodes[tets[np.any(tets == n, axis=1), :4]]                 # the elements at that node: corners
+        h = max(float(np.linalg.norm(X[:, a] - X[:, b], axis=1).max()) for a, b in _EDGES) if len(X) else 0.0
+        if dist > h:
+            raise ValueError(f"Probe P{i + 1} ({', '.join(f'{v:g}' for v in P[i])}) is {dist:.3g} mm from the part "
+                             f"(its nearest mesh node; the elements there are {h:.2g} mm): put the probe on or inside "
+                             "the part (Process).")
+    return out
 
 
 def layer_times(st, mesh):
@@ -331,13 +497,55 @@ def layer_times(st, mesh):
     return t, lay
 
 
+def empty_layers(st, mesh) -> str:
+    """Layers of the build without an element of their own ("" when every layer has some). An element belongs to the layer
+    its centroid lies in: with elements larger than a layer some layers got none, and their metal was laid at once with a
+    neighbour's (found 2026-12-25)."""
+    t, lay = layer_times(st, mesh)
+    part = np.isfinite(t)
+    if not part.any():
+        return ""
+    have = np.unique(np.maximum(lay[part], 0))
+    c = settings(st)
+    d = np.asarray(c["build_dir"], float)
+    d = d / np.linalg.norm(d)
+    z = mesh.nodes @ d
+    tb, plate = np.asarray(mesh.tet_body), plate_bodies(st, mesh)
+    top = float(z[body_nodes(mesh, plate)].max()) if plate else float(z.min())
+    n = max(int(np.ceil((float(z[body_nodes(mesh, set(tb[part].tolist()))].max()) - top) / float(c["layer"]) - 1e-6)), 1)
+    miss = np.setdiff1d(np.arange(n), have)
+    if not len(miss):
+        return ""
+    return (f"{len(miss)} of the {n} layers have no element of their own (the first: layer {miss[0] + 1}): the elements are "
+            f"larger than a layer of {c['layer']:g} mm. Use an element size of {c['layer']:g} mm or less (Mesh), or thicker "
+            "layers (Process) - several real layers may be laid as one if their time is added up.")
+
+
 def n_layers(st, mesh):
     t, lay = layer_times(st, mesh)
     part = np.isfinite(t)
     return int(lay[part].max()) + 1 if part.any() else 0
 
 
-def interface_start(mesh, em, has, T4, parent, nodes, cb, t_pour, t_mould):
+def heat_tables(st, mesh):
+    """(per element the number of its table or -1, the tables): conductivity and specific heat that change with temperature,
+    for the metals with a published source (hot.heat)."""
+    from . import hot
+    from ..structural.model import body_conductivity, body_cp, body_material
+    tb = np.asarray(mesh.tet_body)
+    ids, tabs = -np.ones(len(tb), np.int64), []
+    for b in np.unique(tb):
+        m = body_material(st, int(b))
+        t = hot.heat(m, body_conductivity(st, m), body_cp(st, m))
+        if t:
+            t = {q: t[q] for q in ("T", "k", "c")}
+            if t not in tabs:
+                tabs.append(t)
+            ids[tb == b] = tabs.index(t)
+    return ids, tabs
+
+
+def interface_start(mesh, em, has, T4, parent, nodes, cb, t_pour, t_mould, tables=None):
     """Start temperature of the nodes a casting shares with its mould (perfect contact, one conformal mesh). Both
     thermal solvers lump capacity and latent heat at the nodes (vertex rule), so a shared node carries a quarter of
     each metal AND each mould element around it. It is given the temperature at which its lumped enthalpy holds
@@ -346,6 +554,7 @@ def interface_start(mesh, em, has, T4, parent, nodes, cb, t_pour, t_mould):
     solid, its latent heat and superheat gone at t = 0: an energy loss of order (element size / casting modulus),
     -62 % on the coarse published plate C5, -20 % on a 1-D bar with 3 mm elements.)"""
     from ..structural.run_skfem import smooth_fraction
+    from .hot import Share
     nodes = np.asarray(nodes, np.int64)
     if not len(nodes):
         return np.zeros(0)
@@ -355,23 +564,28 @@ def interface_start(mesh, em, has, T4, parent, nodes, cb, t_pour, t_mould):
     metal = np.isin(np.asarray(mesh.tet_body)[parent], cb)
     rc = (em["dens"] * em["cp"])[parent] * vol / 4.0
     rl = np.where(has, em["dens"] * np.nan_to_num(em["L"]), 0.0)[parent] * vol / 4.0
-    Cm, Cs, Lm, w, tsw, tlw = (np.zeros(N) for _ in range(6))
+    Lm, w, tsw, tlw = (np.zeros(N) for _ in range(4))
+    # sensible heat of the metal's and the mould's share: capacity at room temperature x (T, or the integral of the specific
+    # heat's share where it changes with temperature)
+    ids, tabs = tables if tables is not None else (np.full(len(mesh.tets), -1), [])
+    kinds = [(np.asarray(ids)[parent] == i, (lambda T: T) if i < 0 else Share(tabs[i]).h) for i in range(-1, len(tabs))]
+    Cm, Cs = ([np.bincount(T4[side & on].ravel(), weights=np.repeat(rc[side & on], 4), minlength=N)[nodes]
+               for on, _h in kinds] for side in (metal, ~metal))
     for j in range(4):
-        np.add.at(Cm, T4[metal, j], rc[metal])
-        np.add.at(Cs, T4[~metal, j], rc[~metal])
         np.add.at(Lm, T4[:, j], rl)
         m_ = has[parent]
         np.add.at(w, T4[m_, j], vol[m_])
         np.add.at(tsw, T4[m_, j], (np.nan_to_num(em["Ts"])[parent] * vol)[m_])
         np.add.at(tlw, T4[m_, j], (np.nan_to_num(em["Tl"])[parent] * vol)[m_])
-    Cm, Cs, Lm, w = Cm[nodes], Cs[nodes], Lm[nodes], w[nodes]
+    Lm, w = Lm[nodes], w[nodes]
     on = w > 0
     ts = np.where(on, tsw[nodes] / np.where(on, w, 1.0), 0.0)
     rng = np.maximum(np.where(on, tlw[nodes] / np.where(on, w, 1.0), 1.0) - ts, 1e-9)
-    target = Cm * t_pour + Lm * smooth_fraction(np.full(len(nodes), t_pour), ts, rng, on)[0] + Cs * t_mould
+    target = sum(a * h(t_pour) + b * h(t_mould) for a, b, (_on, h) in zip(Cm, Cs, kinds)) + Lm * smooth_fraction(
+        np.full(len(nodes), t_pour), ts, rng, on)[0]
 
     def H(T):
-        return (Cm + Cs) * T + Lm * smooth_fraction(T, ts, rng, on)[0]
+        return sum((a + b) * h(T) for a, b, (_on, h) in zip(Cm, Cs, kinds)) + Lm * smooth_fraction(T, ts, rng, on)[0]
     lo, hi = np.full(len(nodes), min(t_pour, t_mould)), np.full(len(nodes), max(t_pour, t_mould))
     for _ in range(80):                                   # H is increasing in T: bisection, exact to 1e-20 K
         mid = 0.5 * (lo + hi)
@@ -396,14 +610,19 @@ def prepare_heat(st, mesh, workdir):
     T4, parent, t3, f3 = linear_parts(mesh)
     N = len(mesh.nodes)
     T0 = np.full(N, float(st.t_init))
-    n_fr = int(c["mech_steps"]) if (c["mech"] and c["process"] in ("welding", "am")) else 60
-    job = {"t_end": float(st.t_end), "n_steps": int(st.n_steps), "n_frames": max(n_fr, 2),
+    t_steps, keep = time_grid(st, kept_frames(c), n_layers(st, mesh) if c["process"] == "am" else 0)
+    # birth_frames: the temperatures at the moment a layer is laid are kept as well - the metal is free of stress THEN, at the
+    # deposition temperature. (Until 2026-12-25 it was at the end of the load step the layer was laid in: with one load
+    # step per layer it had cooled down by then, and a finished build had next to no stress; bench_manufacturing_ref.py R5)
+    job = {"t_steps": [float(t) for t in t_steps], "frame_steps": [int(i) for i in keep],
+           "birth_frames": bool(c["mech"] and c["process"] == "am"),
            "loads": [{"kind": l.kind, "faces": [int(f) for f in l.faces], "value": float(l.value),
                       "value2": float(l.value2)} for l in st.loads if l.kind in ("temperature", "convection",
                                                                                   "heat_flux")],
            "tcr": [{"a": [int(f) for f in t["a"]], "b": [int(f) for f in t["b"]], "h": float(t["h"])}
                    for t in (st.tcr or [])]}
     t_on = np.full(len(mesh.tets), -np.inf)
+    ids, job["heat"] = heat_tables(st, mesh)
     probes_xyz = [list(map(float, p)) for p in c["probes"]]
     if c["process"] == "casting":
         cb = cast_bodies(st, mesh)
@@ -412,7 +631,8 @@ def prepare_heat(st, mesh, workdir):
         T0[nm] = float(c["t_mould"])
         T0[nc] = float(c["t_pour"])
         both = np.intersect1d(nc, nm)                       # bonded interface: shared by metal and mould at t = 0
-        T0[both] = interface_start(mesh, em, has, T4, parent, both, cb, float(c["t_pour"]), float(c["t_mould"]))
+        T0[both] = interface_start(mesh, em, has, T4, parent, both, cb, float(c["t_pour"]), float(c["t_mould"]),
+                                   (ids, job["heat"]))
         job["probes"] = nearest_nodes(mesh, probes_xyz)
     elif c["process"] == "welding":
         job["source"] = {"Q": float(c["power"]), "v": float(c["speed"]), "path": [list(map(float, p)) for p in c["path"]],
@@ -421,6 +641,9 @@ def prepare_heat(st, mesh, workdir):
                          "t0": float(c["t_weld0"])}
         job["probes"] = nearest_nodes(mesh, probes_xyz)
     elif c["process"] == "am":
+        said = empty_layers(st, mesh)
+        if said:
+            raise ValueError(said)
         t_on, _lay = layer_times(st, mesh)
         job["act"] = {"T_dep": float(c["t_dep"])}
         job["probes"] = nearest_nodes(mesh, probes_xyz)
@@ -428,7 +651,7 @@ def prepare_heat(st, mesh, workdir):
     np.savez(npz, X=mesh.nodes, T4=T4, parent=parent, t3=t3, f3=f3, k=em["k"],
              rc=em["dens"] * em["cp"] * 1e-9, rl=np.where(has, em["dens"] * np.nan_to_num(em["L"]) * 1e-9, 0.0),
              Ts=np.where(has, np.nan_to_num(em["Ts"]), 0.0), Tl=np.where(has, np.nan_to_num(em["Tl"]), 1.0), has=has,
-             T0=T0, t_on=t_on)
+             T0=T0, t_on=t_on, heat_id=ids)
     job["npz"] = npz
     job["out"] = os.path.abspath(os.path.join(workdir, "mfg_heat_out.npz"))
     jp = os.path.join(workdir, "mfg_heat.json")
@@ -484,6 +707,11 @@ def run(name, study, mesh, workdir, log=None):
     if c["process"] == "airbend":                    # its own sheet and tools; results on the whole sheet
         from . import airbend
         return airbend.run(name, study, workdir, log=log)
+    if c["mech"] and c["process"] in ("welding", "am"):
+        from . import mech                          # (before the thermal stage, which takes the most time)
+        said = mech.loose(study, mesh)
+        if said:
+            raise ValueError(" ".join(said))
     jp = prepare_heat(study, mesh, workdir)
     h = run_heat(name, jp, workdir, log)
     r = StructResult(solver=str(h["solver"]), nodes=mesh.nodes)
@@ -497,11 +725,12 @@ def run(name, study, mesh, workdir, log=None):
     r.mfg = {"process": c["process"], "t_solid": np.asarray(h["t_solid"], float), "Tpeak": np.asarray(h["Tpeak"], float),
              "was_liquid": np.asarray(h["was_liquid"], bool), "probe_t": np.asarray(h["probe_t"], float),
              "probe_T": np.asarray(h["probe_T"], float), "probe_nodes": list(job.get("probes", [])),
-             "probe_xyz": [list(map(float, p)) for p in c["probes"]]}
+             "probe_xyz": [list(map(float, p)) for p in c["probes"]], "T_left": float(np.max(h["temp"]))}
     if c["process"] == "casting":
         r.mfg.update(casting_outputs(study, mesh, r.mfg))
     elif c["process"] == "welding":
         r.mfg.update(weld_outputs(study, mesh, r.mfg))
+    r.mfg["said"] = remarks(study, mesh, r.mfg)
     r.notes = [str(x) for x in h.get("notes", [])]
     if c["mech"] and c["process"] in ("welding", "am"):
         # residual stress and distortion: scikit-fem's own J2 on scikit-fem's temperatures, CalculiX on FEniCSx's
@@ -526,57 +755,132 @@ def run(name, study, mesh, workdir, log=None):
 
 
 # ---------------------------------------------------------------------------------------------------- outputs
+# metals that owe part of their strength to a heat treatment or to cold work: lost for good where they get hot
+TREATED = ("AISI 1018 Steel, cold drawn", "AISI 4140 Steel, Q&T", "17-4PH Stainless, H900", "Aluminum 6061-T6",
+           "Aluminum 7075-T6", "Aluminum 5052-H32", "Aluminum 3004-H19 (can body)")
+
+
+def remarks(st, mesh, m) -> list:
+    """What the user has to know to read these results: short sentences under the numbers (mfg_gui.text)."""
+    from . import hot
+    from ..structural.model import body_material, phase_data
+    c = settings(st)
+    out = []
+    stp = copy.deepcopy(st)
+    stp.phase_change = True
+    mats = {str(body_material(st, int(b)).get("name", "?")): body_material(st, int(b)) for b in mesh.bodies}
+    if c["process"] == "welding" and m.get("Tmax", 0) > m.get("t_liquidus", np.inf):
+        out.append("Temperatures inside the melt are too high: metal that flows and boils is not modelled.")
+    if c["process"] == "welding" and float(c["path_size"]) > 1.01 * source_element(c):
+        out.append(f"The elements along the path ({c['path_size']:g} mm) are larger than this heat source needs "
+                   f"({source_element(c):.2g} mm): the largest temperature and the fusion zone are less accurate.")
+    if c["process"] == "casting" and "t_total" in m:
+        k = int(np.searchsorted(np.asarray(m["probe_t"]), m["t_total"]))
+        if k < FREEZE_STEPS:
+            out.append(f"The casting was solid after only {k} time step{'s' if k != 1 else ''}: its solidification times are not "
+                       f"accurate. Use more time steps or a shorter process time, so that it takes {FREEZE_STEPS} or more.")
+    if c["process"] == "am":
+        no = [n for n, x in mats.items() if phase_data(stp, x) is None]
+        if no:
+            out.append(f"No melting data for {', '.join(no)}: the layers were laid without latent heat.")
+    if c["mech"] and c["process"] in ("welding", "am"):
+        room = min([st.t_init] + [l.value2 for l in st.loads if l.kind == "convection"]
+                   + [l.value for l in st.loads if l.kind == "temperature"])
+        if m.get("T_left", -np.inf) > room + 30.0:
+            # (found 2026-12-25: the stress of a part still at 800 degC was printed as residual stress)
+            out.append(f"The part is not cold yet: its hottest point is still at {m['T_left']:.0f} °C at the end. Stress and "
+                       "distortion go on changing until it is cold: give it a longer process time.")
+        own = {n: hot.curve(x) for n, x in mats.items() if float(x.get("yield_mpa") or 0) > 0}
+        no = [n for n, t in own.items() if t is None]
+        if no:
+            out.append(f"No published strength at high temperature for {', '.join(no)}: the room-temperature strength was used "
+                       "up to melting, so the residual stress is not reliable near the hot zone.")
+        like = [f"{n} ({t['src']})" for n, t in own.items() if t and not t["own"]]
+        if like:
+            out.append(f"The strength at high temperature is that of a similar metal: {', '.join(like)}.")
+        soft = [n for n in own if n in TREATED]
+        if soft:
+            out.append(f"{', '.join(soft)}: the hot zone stays soft in reality (the heat treatment or cold work is lost); here it "
+                       "gets its strength back, so stress next to the weld is too high.")
+        out.append("Real plate is often stronger than the table's yield strength, and residual stress near a weld comes close to "
+                   "the yield strength: enter your plate's own (Apply Material).")
+    return out
+
+
 def casting_outputs(st, mesh, m):
     """Total solidification time (the last casting node to pass the solidus), where that is (the last point to
-    freeze: shrinkage risk), the fraction of the casting still liquid at the end."""
+    freeze: shrinkage risk), the share of the casting's volume still liquid or partly liquid at the end."""
     cb = cast_bodies(st, mesh)
     nc = body_nodes(mesh, cb)
     ts = m["t_solid"][nc]
     done = np.isfinite(ts)
     out = {"cast_nodes": nc}
     liq_left = (~done) & m["was_liquid"][nc]
-    out["still_liquid"] = float(liq_left.mean()) if len(nc) else 0.0
+    # by volume, each node with its quarter of the elements around it (until 2026-12-25 the share of the NODES: on a mesh
+    # refined at one end a casting half frozen read 77 %; tests/check_review_1224_mfg.py M20)
+    T4, parent, _t3, _f3 = linear_parts(mesh)
+    X = mesh.nodes[T4]
+    vol = np.abs(np.einsum("mi,mi->m", X[:, 1] - X[:, 0], np.cross(X[:, 2] - X[:, 0], X[:, 3] - X[:, 0]))) / 24.0
+    vol = np.where(np.isin(np.asarray(mesh.tet_body)[parent], cb), vol, 0.0)
+    w = np.bincount(T4.ravel(), weights=np.repeat(vol, 4), minlength=len(mesh.nodes))[nc]
+    out["still_liquid"] = float(w[liq_left].sum() / w.sum()) if len(nc) else 0.0
     if done.any() and not liq_left.any():
         i = int(np.argmax(np.where(done, ts, -np.inf)))
         out["t_total"] = float(ts[i])
+        out["last_node"] = int(nc[i])
         out["last_xyz"] = [float(v) for v in mesh.nodes[nc[i]]]
     return out
 
 
 def weld_outputs(st, mesh, m):
-    """Fusion zone: the nodes whose peak temperature reached the liquidus; its width (across the path) and depth
-    (along the depth direction) measured from the path."""
+    """Fusion zone: where the peak temperature reached the liquidus of the metal there; its width (left of the path + right
+    of it) and depth (along the depth direction) measured from the path.
+
+    Changed 2026-12-25: every body is judged by its own liquidus (the lowest one of all bodies was used: next to an
+    aluminium part a steel counted as molten from 652 degC on), and the width is left + right, not twice the larger side
+    (a pool pushed to one side came out too wide). A path along the model's edge has metal on one side only: the width is
+    then that side's reach, and fz_one_side says so."""
     c = settings(st)
     Tp = m["Tpeak"]
     from ..structural.model import body_material, phase_data
     stp = copy.deepcopy(st)
     stp.phase_change = True
-    pdat = [phase_data(stp, body_material(stp, int(b))) for b in mesh.bodies]
-    tl = min([p[1] for p in pdat if p] or [np.inf])
-    out = {"t_liquidus": float(tl), "Tmax": float(Tp.max())}
-    fz = Tp >= tl
-    out["fz_nodes"] = int(fz.sum())
+    pdat = {int(b): phase_data(stp, body_material(stp, int(b))) for b in mesh.bodies}
+    liq = {b: float(p[1]) for b, p in pdat.items() if p}
+    out = {"t_liquidus": min(liq.values()) if liq else float("inf"), "t_liquidus_all": sorted(set(liq.values())),
+           "Tmax": float(Tp.max())}
     P = np.asarray(c["path"], float)
-    if fz.any() and len(P) >= 2:
+    T4, parent, _t3, _f3 = linear_parts(mesh)
+    tb = np.asarray(mesh.tet_body)[parent]
+    molten, pts = np.zeros(len(mesh.nodes), bool), []
+    for b, tl in liq.items():
+        E4 = T4[tb == b]
+        nb = np.unique(E4)
+        nb = nb[Tp[nb] >= tl]
+        molten[nb] = True
+        pts.append(mesh.nodes[nb])
         # the fusion boundary (peak = liquidus) located on the element edges by linear interpolation of the peak
         # temperature, not at the last node inside it (that quantised the size to the element size)
-        T4 = linear_parts(mesh)[0]
-        ed = np.unique(np.sort(np.concatenate([T4[:, [a, b]] for a, b in ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3),
+        ed = np.unique(np.sort(np.concatenate([E4[:, [i, j]] for i, j in ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3),
                                                                          (2, 3))]), axis=1), axis=0)
         ta, tb_ = Tp[ed[:, 0]], Tp[ed[:, 1]]
         cut = (ta >= tl) != (tb_ >= tl)
         f_ = (tl - ta[cut]) / (tb_[cut] - ta[cut])
-        pts = mesh.nodes[ed[cut, 0]] + f_[:, None] * (mesh.nodes[ed[cut, 1]] - mesh.nodes[ed[cut, 0]])
-        side, deep = path_offsets(np.vstack([mesh.nodes[fz], pts]), P, c["depth_dir"])
-        out["fz_width"] = float(2 * np.abs(side).max())
+        pts.append(mesh.nodes[ed[cut, 0]] + f_[:, None] * (mesh.nodes[ed[cut, 1]] - mesh.nodes[ed[cut, 0]]))
+    out["fz_nodes"] = int(molten.sum())
+    if molten.any() and len(P) >= 2:
+        side, deep = path_offsets(np.vstack(pts), P, c["depth_dir"], signed=True)
+        out["fz_width"] = float(max(side.max(), 0.0) + max(-side.min(), 0.0))
         out["fz_depth"] = float(deep.max())
+        part = path_offsets(mesh.nodes, P, c["depth_dir"], signed=True)[0]
+        out["fz_one_side"] = bool(min(part.max(), -part.min()) < 1e-3 * max(part.max(), -part.min()))
     return out
 
 
-def path_offsets(X, P, depth_dir):
-    """(sideways offset, depth) of points X from the nearest piece of the weld path P, each piece in its own frame.
-    (Found 2026-12-21: one direction, last point minus first, was used for the whole path - an L-shaped or closed path
-    gave a meaningless fusion width.)"""
+def path_offsets(X, P, depth_dir, signed=False):
+    """(sideways offset, depth) of points X from the nearest piece of the weld path P, each piece in its own frame; signed:
+    the offset is positive on one side of the path and negative on the other. (Found 2026-12-21: one direction, last point
+    minus first, was used for the whole path - an L-shaped or closed path gave a meaningless fusion width.)"""
     X, P = np.asarray(X, float), np.asarray(P, float)
     n0 = np.asarray(depth_dir, float)
     n0 = n0 / (np.linalg.norm(n0) or 1.0)
@@ -596,7 +900,7 @@ def path_offsets(X, P, depth_dir):
         w = r @ np.cross(n, d)
         # past a bend the point lies beside the corner itself; past the path's own two ends only the sideways part counts
         bend = ((t < 0) & (i > 0)) | ((t > L) & (i < m - 1))
-        w_ = np.where(bend, np.hypot(w, over), np.abs(w))
+        w_ = np.where(bend, np.hypot(w, over), np.abs(w)) * (np.where(w < 0, -1.0, 1.0) if signed else 1.0)
         dist = np.linalg.norm(r - np.clip(t, 0, L)[:, None] * d, axis=1)
         k = dist < best
         best[k], side[k], deep[k] = dist[k], w_[k], (r @ n)[k]
@@ -642,6 +946,125 @@ def weld_time(c):
     return float(c["t_weld0"]) + float(np.linalg.norm(np.diff(P, axis=0), axis=1).sum()) / float(c["speed"])
 
 
+GROW = 1.1               # in the cooling every time step is at most this many times as long as the one before
+
+
+def time_grid(st, frames=60, layers=0):
+    """(end time of each of the study's time steps, the numbers (from 1) of the steps whose temperatures are kept: `frames` of
+    them, evenly spread over the steps, the last one included). Casting: equal steps. Welding: equal steps while the source
+    is on - its start and its stop are ends of steps - and then steps that grow by up to 10 % each. Additive (layers: how
+    many): the same number of equal steps for every layer but the last, then growing ones; the step before each new layer is
+    kept too.
+
+    (Until 2026-12-25 all steps were equal. A weld is done in seconds and cools for minutes: with 60 steps for 4 s of welding
+    and 600 s of cooling the source passed in half a step, both solvers agreed, and nothing was said. And a step the source
+    was on for only a part of took its full power: up to 4 % too much heat, tests/check_review_1224_mfg.py M30.)"""
+    c = settings(st)
+    n, t_end = max(int(st.n_steps), 1), float(st.t_end)
+    t = np.arange(1, n + 1) * (t_end / n)
+    t0, t1, parts = 0.0, 0.0, 1                         # equal steps up to t1 (t0: the source starts), growing ones after it
+    if c["process"] == "welding" and len(c["path"]) >= 2 and c["speed"] > 0:
+        t0, t1 = float(c["t_weld0"]), weld_time(c)
+    elif c["process"] == "am" and layers > 1:
+        t1, parts = (layers - 1) * float(c["layer_time"]), layers - 1
+    rest = t_end - t1
+    dwell = 0                                           # steps of one layer
+    if t1 > 0 and rest > -1e-9 * t_end:
+        nc = 0                                          # steps of the cooling: as few as GROW allows
+        if rest > 1e-9 * t_end:
+            nc = next((q for q in range(1, n) if t1 / (n - q) * GROW * (GROW ** q - 1) / (GROW - 1) >= rest), n)
+        nw = (n - nc) // parts * parts
+        if nw >= (2 if t0 > 0 else 1):
+            dwell, nc = nw // parts, n - nw if nc else 0
+            n0 = min(max(int(round(nw * t0 / t1)), 1), nw - 1) if t0 > 0 else 0
+            t = np.r_[np.linspace(0.0, t0, n0 + 1)[1:], np.linspace(t0, t1, nw - n0 + 1)[1:]]
+            if nc:
+                dt = (t1 - t0) / (nw - n0)
+                lo, hi = 0.0, 2.0
+                for _ in range(60):                     # the growth with which nc steps fill the cooling time exactly
+                    mid = 0.5 * (lo + hi)
+                    lo, hi = (mid, hi) if dt * float(np.sum(mid ** np.arange(1, nc + 1))) < rest else (lo, mid)
+                t = np.r_[t, t1 + np.cumsum(dt * hi ** np.arange(1, nc + 1))]
+            t[-1] = t_end
+    keep = np.round(np.linspace(0, len(t), min(max(int(frames), 1), len(t)) + 1)).astype(int)[1:]
+    if parts > 1 and dwell:
+        keep = np.r_[keep, dwell * np.arange(1, parts + 1)]
+    return t, np.unique(keep)
+
+
+def kept_frames(c) -> int:
+    """How many temperature fields the thermal stage keeps: one per load step when stresses are asked for."""
+    return max(int(c["mech_steps"]), 2) if c["mech"] and c["process"] in ("welding", "am") else 60
+
+
+def travel(st):
+    """(mm) how far the heat source moves in its longest time step and in its longest load step."""
+    c = settings(st)
+    t, keep = time_grid(st, kept_frames(c))
+    t0, t1 = float(c["t_weld0"]), weld_time(c)
+    s = float(c["speed"]) * (np.clip(np.r_[0.0, t], t0, t1) - t0)
+    return float(np.diff(s).max()), float(np.diff(s[np.r_[0, keep]]).max())
+
+
+# Elements along a weld path: what these solvers can take in hours on a workstation (measured, see report of 2026-12-25)
+MAX_PATH_HEAT = 400_000
+MAX_PATH_STRESS = 60_000
+
+# How long a step may be. Both solvers take the same steps by the same rule, so they agree however long the steps are: the
+# numbers come from the cases with an outside answer, tests/bench_manufacturing_ref.py R1, R3 and R7 (2026-12-25)
+STEP_TRAVEL = 0.5        # travel of the heat source in one time step / its front (or rear) length
+LOAD_TRAVEL = 1.0        # the same for one load step of the stress stage
+FREEZE_STEPS = 20        # time steps until a casting is solid
+
+
+def enough(st, ok, field="n_steps") -> int:
+    """The smallest number of time steps (or load steps: "mech_steps"), from the study's own on, with which ok(study) holds."""
+    s = copy.deepcopy(st)
+
+    def good(n):
+        if field == "n_steps":
+            s.n_steps = n
+        else:
+            s.mfg = dict(s.mfg, mech_steps=n)
+        return ok(s)
+    lo = max(int(st.n_steps if field == "n_steps" else settings(st)[field]), 1)
+    if good(lo):
+        return lo
+    hi = 2 * lo
+    while not good(hi) and hi < 10 ** 6:
+        lo, hi = hi, 2 * hi
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        lo, hi = (lo, mid) if good(mid) else (mid, hi)
+    return hi
+
+
+def step_issues(st) -> list:
+    """A weld whose source moves too far in one time step or in one load step."""
+    c = settings(st)
+    size = min(float(c["cf"]), float(c["cr"]))
+    out, s = [], copy.deepcopy(st)
+    step = travel(s)[0]
+    if step > STEP_TRAVEL * size * (1 + 1e-6):
+        s.n_steps = enough(s, lambda q: travel(q)[0] <= STEP_TRAVEL * size * (1 + 1e-6))
+        out.append(f"The heat source moves {step:.3g} mm in one time step, too far for a source of {size:g} mm front or rear "
+                   f"length. Use at least {s.n_steps} time steps (Process).")
+    load = travel(s)[1]
+    if c["mech"] and load > LOAD_TRAVEL * size * (1 + 1e-6):
+        # (as many load steps as time steps at most: when even those are too few, more time steps are asked for)
+        n = enough(s, lambda q: travel(q)[1] <= LOAD_TRAVEL * size * (1 + 1e-6), "mech_steps")
+        out.append(f"The heat source moves {load:.3g} mm in one load step of the residual stress stage, too far for a source of "
+                   f"{size:g} mm front or rear length. Use at least {n} load steps (Process).")
+    return out
+
+
+def laid_one_by_one(st, layers) -> bool:
+    """Does every layer after the first begin at the end of a time step of its own?"""
+    t = time_grid(st, 2, layers)[0]
+    due = np.arange(1, layers) * float(settings(st)["layer_time"])
+    return all(np.abs(t - d).min() <= 1e-6 * d for d in due)
+
+
 def key_outputs(study, r) -> dict:
     """The numbers compared between the two solvers."""
     out = {}
@@ -663,6 +1086,8 @@ def key_outputs(study, r) -> dict:
     if proc == "casting":
         if "t_total" in m:
             out["total solidification time (s)"] = float(m["t_total"])
+        if "still_liquid" in m:
+            out["share still liquid at the end (%)"] = 100.0 * float(m["still_liquid"])
         for i, n in enumerate(m.get("probe_nodes", [])):
             ts = m["t_solid"][n]
             if np.isfinite(ts):
@@ -674,12 +1099,49 @@ def key_outputs(study, r) -> dict:
             out["fusion zone depth (mm)"] = float(m["fz_depth"])
     if proc == "am" and r.temp is not None:
         out["temperature at the end, max (°C)"] = float(np.max(r.temp))
+        out["temperature at the end, min (°C)"] = float(np.min(r.temp))
     if m.get("mech_solver") and r.disp is not None:
         out["largest distortion (mm)"] = float(np.linalg.norm(r.disp, axis=1).max())
+        # (2026-12-25: shown in the window, but never compared: the README said every output was)
+        out[VM_MAX] = float(np.max(r.vm))
+        if r.peeq is not None:
+            out["largest plastic strain (%)"] = 100.0 * float(np.max(r.peeq))
         for i, n in enumerate(m.get("probe_nodes", [])):
             out[f"displacement at P{i + 1} (mm)"] = float(np.linalg.norm(r.disp[n]))
             out[f"residual von Mises at P{i + 1} (MPa)"] = float(r.vm[n])
     return out
+
+
+VM_MAX = "largest residual von Mises (MPa)"
+LAST = "solidification time at the last point to freeze (s)"
+
+
+def cross_outputs(study, results) -> dict:
+    """Outputs that need more than one result, per solver name. Casting: when does each solver see the point freeze that the
+    first solver calls the last one? The place itself cannot be compared as numbers - a symmetric casting has several last
+    points - but a solver that finds another hot spot froze this one early."""
+    out = {r.solver: {} for r in results}
+    m = [getattr(r, "mfg", None) or {} for r in results]
+    if len(results) > 1 and all(x.get("process") == "casting" for x in m) and all("t_total" in x for x in m):
+        n = m[0].get("last_node")
+        if n is not None:
+            for r, x in zip(results, m):
+                if np.isfinite(x["t_solid"][n]):
+                    out[r.solver][LAST] = float(x["t_solid"][n])
+    return out
+
+
+def verdict_scale(study, key, outs) -> float:
+    """The scale an output is judged on when its own value may lie near zero (0: its own value)."""
+    if key.startswith("displacement at P"):              # a point that hardly moves: the part's largest distortion
+        return max([0.0] + [abs(float(o.get("largest distortion (mm)") or 0)) for o in outs])
+    if key.startswith("residual von Mises at P"):        # a point with little stress: the part's largest
+        return max([0.0] + [abs(float(o.get(VM_MAX) or 0)) for o in outs])
+    if key == "share still liquid at the end (%)":       # a share of the whole casting
+        return 100.0
+    if key == "largest plastic strain (%)":              # 0.2 % is the strain yield strength is defined by
+        return 0.2
+    return 0.0
 
 
 def summary(st) -> str:

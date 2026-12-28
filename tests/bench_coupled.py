@@ -15,6 +15,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from solverstudio.core import mesher, materials  # noqa: E402
 from solverstudio.modules.structural import model, solvers  # noqa: E402
 
@@ -190,19 +191,17 @@ def flow_structure():
     """F1 pressure field on a cantilever (steel 10 x 10 x 100 mm, fixed at z = 0): triangular pressure on the y = +5 face,
        p(z) = 1 MPa x (1 - z / L). Beam theory: tip deflection q0 L^4 / (30 E I) = 0.2000 mm (q0 = p0 b = 10 N/mm),
        support reaction q0 L / 2 = 500 N. Tolerance 2 % (3-D shear / root effects), reaction 0.5 %.
-    F2 the same pressure read from a Flow result: a synthetic OpenFOAM-style VTK volume (metres, kinematic pressure
-       p / rho) is written to <folder>/VTK and sampled at the nodes -> must reproduce F1 within 0.5 %."""
-    import pyvista as pv
+    F2 the same pressure read from a Flow study's folder (written by tests/flow_folder.py: the fluid lies on the loaded
+       face, its pressure is stored per cell and divided by the density) -> must reproduce F1 within 0.5 %."""
+    import flow_folder
     ok = True
     m = mesher.run_mesher({"kind": "box", "path": "", "dims": {"x": 10, "y": 10, "z": 100}, "scale_to_mm": 1.0},
                           "mesh2", 4.0, 0.5, os.path.join(OUT, "bar"))
     root, top, tip = m.find_face([0, 0, 0]), m.find_face([0, 5, 50]), m.find_face([0, 0, 100])
     wex, Rex = 10.0 * 100.0 ** 4 / (30 * 200000.0 * 10 ** 4 / 12), 500.0
-    fdir = os.path.join(OUT, "flow_result")
-    os.makedirs(os.path.join(fdir, "VTK"), exist_ok=True)
-    g = pv.ImageData(dimensions=(9, 9, 41), spacing=(0.0025, 0.0025, 0.003), origin=(-0.01, -0.01, -0.01))
-    g["p"] = (1.0e6 * (1.0 - g.points[:, 2] / 0.1)) / 998.0                 # kinematic pressure for rho = 998
-    g.save(os.path.join(fdir, "VTK", "case_250.vtk"))
+    # (until 2026-12-25 a box of fluid around the whole beam: the loaded face lay 5 mm inside it, not on its wall)
+    fdir = flow_folder.write(os.path.join(OUT, "flow_result"), flow_folder.box([-5, 5, 0], [5, 15, 100], 2.5),
+                             lambda X: 1.0e6 * (1.0 - X[:, 2] / 100.0))
     srcs = {"F1 linear field": {"kind": "linear", "p0": 1.0, "grad": [0, 0, -0.01], "origin": [0, 0, 0]},
             "F2 from a Flow result": {"kind": "flow", "dir": fdir, "rho": 998.0}}
     tips = {}

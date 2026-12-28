@@ -28,7 +28,13 @@ def parameters(study, geometry):
     out = []
     for i, ld in enumerate(study.loads):
         out.append((f"load:{i}", f"{ld.name or ld.kind.title()} ({UNITS.get(ld.kind, '')})", float(ld.value)))
-    mat = study.material or {}
+    # (until 2026-12-25 E, nu and the density of the material that a composite replaces were offered too: every value of
+    # such a study gave the same result)
+    from .structural.solvers import without_stale_ortho
+    comp = without_stale_ortho(study).ortho or {}
+    mat = {} if comp else study.material or {}
+    if comp and not float(comp.get("density", 0) or 0) > 0:
+        mat = {k: v for k, v in (study.material or {}).items() if k == "density"}
     if "E" in mat:
         out.append(("material:E", "Young's modulus E (GPa)", float(mat["E"])))
     if "nu" in mat:
@@ -68,25 +74,76 @@ def apply(study, geometry, key, value):
     return st, geo
 
 
+def refusal(study):
+    """Why a design study cannot repeat this study's own Run, in plain words ("" = it can). Until 2026-12-25 a study
+    with a crack was swept on a mesh that knows no crack front, and one coupled to a flow without the flow's answer."""
+    if study.type not in SWEEP_TYPES:
+        return f"A design study runs {', '.join(SWEEP_TYPES).replace('_', ' ')} studies, not {study.type}."
+    if study.type == "static" and study.crack:
+        return ("This study has a crack. A design study does not make the fine mesh a crack needs, so its numbers "
+                "would be wrong. Change the value in the study and press Run for each one.")
+    if study.type == "static" and (study.fsi or {}).get("flow_project"):
+        return ("This study is coupled to a flow in both directions. A design study would leave the flow out. Change "
+                "the value in the study and press Run for each one.")
+    if study.type == "fatigue":
+        from .structural import fatigue
+        return " ".join(fatigue.issues(study))
+    return ""
+
+
+def output_names(study):
+    """The results a search can aim at, as model.key_outputs names them. (2026-12-25: a study that had not been run
+    offered "max von Mises stress (MPa)", which no static study returns: the search failed after two full solves.)"""
+    kind, n = study.type, study.n_modes
+    if kind == "shell":
+        from .shells import study as shs
+        s = shs.settings(study)
+        kind, n = "shell " + s["analysis"], s["n_modes"]
+    if kind.endswith("frequency"):
+        return [f"mode {i + 1} (Hz)" for i in range(int(n))]
+    if kind.endswith("buckling"):
+        return [f"buckling factor {i + 1}" for i in range(int(n))]
+    if kind.startswith("shell"):
+        return ["max displacement (mm)", "max von Mises stress on the faces (MPa)"]
+    if kind == "thermal":
+        return ["max temperature (°C)", "min temperature (°C)", "heat flow (W)"]
+    if kind == "thermal_stress":
+        return ["max displacement (mm)", "max temperature (°C)", "min temperature (°C)"]
+    if kind == "fatigue":
+        from .structural import fatigue
+        return fatigue.output_names(study) + ["max displacement (mm)"]
+    from .structural import composite_failure
+    first = kind == "static" and composite_failure.has_strengths(study.ortho)
+    return ["max displacement (mm)", "reaction force (N)"] + (
+        ["composite strength ratio (load factor at first failure)"] if first else [])
+
+
 def auto_size(geometry, workdir):
     """The workspace's Automatic element size (a quarter of the smallest extent or 1/60 of the diagonal)."""
     from ..core import mesher
-    t = mesher.run_mesher(geometry, "tess", 1.0, 0.4, os.path.join(workdir, "tess"))
+    t = mesher.run_mesher(geometry, "tess", 1.0, 0.3, os.path.join(workdir, "tess"))    # (as the workspace loads it)
     bb = t.nodes.max(0) - t.nodes.min(0)
     return max(float(np.sort(bb)[0]) / 4, float(np.linalg.norm(bb)) / 60), t
 
 
 def run_once(study, geometry, workdir, names=None, log=None, disabled=()):
-    """Mesh and solve one study on every available solver (no window). Returns (mesh, results, verdict)."""
+    """Mesh and solve one study on every available solver (no window), on the mesh the study's own Run makes. Returns
+    (mesh, results, verdict). (Until 2026-12-25 only the size, the order and the elements per circle were taken over:
+    the mesher type, the smallest element, hexahedra, adaptive refinement and the cuts of a layup were not, so a
+    design study solved another mesh than Run and its numbers did not have to match.)"""
     from ..core import mesher
     from .structural import model as sm, solvers
-    if study.type not in SWEEP_TYPES:
-        raise ValueError(f"Design studies run {', '.join(SWEEP_TYPES)} studies (not {study.type})")
+    from impactstudio.gui.panels import MeshControls            # (what a mesher type means: one place for all)
+    why = refusal(study)
+    if why:
+        raise ValueError(why)
     os.makedirs(workdir, exist_ok=True)
     st, geo = sm.effective_study(study, geometry)
     size, tess = auto_size(geo, workdir)
     if st.mesh_size:
         size = st.mesh_size
+    mr, curv = MeshControls.gmsh_args(getattr(st, "mesher", "blended"), size, getattr(st, "mesh_min", 0.0),
+                                      getattr(st, "mesh_circle", 12), 0.4)
     names = list(names or [n for n in solvers.available_for(st) if n not in disabled])
     if st.type == "shell":
         from .shells import study as shs, members as mem, run as shr
@@ -94,7 +151,9 @@ def run_once(study, geometry, workdir, names=None, log=None, disabled=()):
         if not st.mesh_size:
             size = shs.frame_auto_size(tess) if s["kind"] == "frame" else (shs.auto_size(tess, s["faces"], s["t"])
                                                                          or size)
-        m = shs.view_mesh(st, geo, size, os.path.join(workdir, "mesh"), log=log)
+            mr, curv = MeshControls.gmsh_args(getattr(st, "mesher", "blended"), size, getattr(st, "mesh_min", 0.0),
+                                              getattr(st, "mesh_circle", 12), 0.4)
+        m = shs.view_mesh(st, geo, size, os.path.join(workdir, "mesh"), log=log, curvature=curv, min_ratio=mr)
         if getattr(m, "frame", False):
             import json
             z = np.load(m.shell_data, allow_pickle=False)
@@ -104,9 +163,27 @@ def run_once(study, geometry, workdir, names=None, log=None, disabled=()):
             d["conns"] = [np.asarray(c, int) for c in d["conns"]]
             mdl = mem.to_model(d, st.material, analysis=s["analysis"])
             names = [n for n in names if not shr.supports(n, mdl)]
+    elif getattr(st, "element", "tet") == "hex":
+        from ..core import hexmesh
+        m = hexmesh.run_hexmesher(geo, size, 0.4, os.path.join(workdir, "mesh"))
+    elif st.adaptive and st.type in ("static", "fatigue"):
+        from .structural import adapt
+        from .structural.convergence import PREFERRED
+        a = adapt.refine(study, geometry, os.path.join(workdir, "adaptive"), size,
+                         solver=next((n for n in PREFERRED if n in names), names[0] if names else None),
+                         target=st.adapt_target / 100.0, passes=st.adapt_passes, log=log)
+        m = a["mesh"]
+        if log:
+            log("  " + a["text"])
     else:
-        m = mesher.run_mesher(geo, "mesh2" if st.quadratic else "mesh", size, 0.4, os.path.join(workdir, "mesh"),
-                              curvature=st.mesh_circle)
+        geo_m = geo
+        if (st.ortho or {}).get("layup"):
+            from .structural import laminate
+            geo_m = laminate.geometry_with_layup(geo, st.ortho, tess.nodes)
+            if not st.mesh_size:
+                size = laminate.auto_size(st.ortho, size)
+        m = mesher.run_mesher(geo_m, "mesh2" if st.quadratic else "mesh", size, mr, os.path.join(workdir, "mesh"),
+                              curvature=curv)
     res = []
     for n in names:
         if log:
@@ -165,9 +242,12 @@ def search(study, geometry, key, lo, hi, output, target, workdir, tol=0.005, max
         if r["error"]:
             raise RuntimeError(f"{key} = {xr:g}: {r['error']}")
         return mean_output(r, output)
-    ya, yb = g(float(lo)), g(float(hi))
+    ya = g(float(lo))
+    if not (rows[-1]["outputs"].get(output)):               # said after one solve, with the names there are
+        raise RuntimeError(f"'{output}' is not a result of this study. It gives: {', '.join(rows[-1]['outputs'])}.")
+    yb = g(float(hi))
     if not (np.isfinite(ya) and np.isfinite(yb)):
-        raise RuntimeError(f"'{output}' is not an output of this study")
+        raise RuntimeError(f"'{output}' has no usable value at one end of the range")
     # a zero or negative output has no logarithm: straight-line steps then (it was reported as "not an output of this
     # study" - review 2026-12-24)
     logs = logs and ya > 0 and yb > 0
@@ -209,7 +289,7 @@ def search(study, geometry, key, lo, hi, output, target, workdir, tol=0.005, max
 def write_csv(rows, key, path):
     outs = sorted({k for r in rows for k in r["outputs"]})
     solvers = sorted({s for r in rows for o in r["outputs"].values() for s in o})
-    with open(path, "w", newline="", encoding="utf-8") as fh:
+    with open(path, "w", newline="", encoding="utf-8-sig") as fh:          # (with its mark: Excel shows ° then)
         w = csv.writer(fh)
         w.writerow([key, "verdict"] + [f"{o} [{s}]" for o in outs for s in solvers] + ["error"])
         for r in rows:

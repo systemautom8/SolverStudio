@@ -3,9 +3,9 @@
 Plane strain, half model (symmetric about the punch's axis x = 0): the sheet is a structured slice one element wide
 (y), n_t elements through the thickness (z, the bottom face resting on the die shoulders at z = 0), graded finer
 under the punch. The punch (tip radius Rp, centre on x = 0) and the die shoulder (radius Rd, centre at x = W/2)
-are rigid cylinders about y. The punch moves down by the stroke, then back up (springback); the sheet keeps its
-symmetry and, after the punch has left, one point on the symmetry plane is held where it is (the sheet is otherwise
-free to float).
+are rigid cylinders about y. The punch moves down by the stroke, then back up until it has left the sheet
+(springback: release_travel); the sheet keeps its symmetry and is then free to float: CalculiX holds the one point where
+it rests on the die shoulder, OpenRadioss needs nothing held.
 
 Units: mm, N, MPa, tonne/mm^3, s.
 """
@@ -83,6 +83,47 @@ def sheet_mesh(p: VBend):
             H.append([idx(i, j, k), idx(i + 1, j, k), idx(i + 1, j + 1, k), idx(i, j + 1, k),
                       idx(i, j, k + 1), idx(i + 1, j, k + 1), idx(i + 1, j + 1, k + 1), idx(i, j + 1, k + 1)])
     return P, np.array(H, int), (nx, ny, nz), idx
+
+
+def leg_angle(p: "VBend", stroke=None) -> float:
+    """Inclination (rad) of the sheet's leg at a stroke from the tools' geometry alone: the straight line that touches
+    the punch tip's circle (radius Rp + t/2, for the mid-surface) from below and the shoulder's (Rd + t/2) from above,
+    (W/2) sin(phi) - s cos(phi) = (Rp + Rd + t)(1 - cos(phi)). The solved sheets are 0.3 deg (0.8 mm stroke) to 0.9 deg
+    (2 mm) steeper: the sheet between the tools is curved, not straight. (atan(s / (W/2)) is 1 deg and 5.7 deg short)"""
+    s = p.stroke if stroke is None else float(stroke)
+    R = p.Rp + p.Rd + p.t
+    q = math.hypot(p.W / 2, R - s)
+    return math.atan2(p.W / 2, R - s) - math.acos(min(R / q, 1.0))
+
+
+def die_reach(p: "VBend") -> float:
+    """The farthest point of the sheet (its original x, mm) that rests on the die shoulder at any time of the stroke:
+    half the opening for the usual radii (the contact then only moves towards the punch), more for small radii, where
+    the sheet is drawn in over the shoulder. The sheet beyond it carries no load."""
+    phi = np.linspace(0.0, min(1.15 * leg_angle(p) + math.radians(1.0), math.radians(60.0)), 121)
+    free = (p.W / 2 - (p.Rd + p.t / 2) * np.sin(phi)) / np.cos(phi)               # bent at the middle only
+    wrapped = (p.Rp + p.t / 2) * phi + (p.W / 2 - (p.Rp + p.Rd + p.t) * np.sin(phi)) / np.cos(phi)   # round the tip
+    return float(max(free.max(), wrapped.max()))
+
+
+def elastic_stroke(p: "VBend") -> float:
+    """About the punch travel (mm) that the sheet gives back when it is released: the force of a fully plastic section
+    (flow stress at the surface strain of a sheet wrapped round the punch tip) over the elastic stiffness of the span
+    W. inf for an elastic sheet. CalculiX's punch left the sheet after 0.051 mm (bench_forming F3, 0.041 here) and
+    after 0.094 mm (F4, 0.091 here)."""
+    if not p.flow:
+        return math.inf
+    eps = 2.0 / math.sqrt(3.0) * p.t / (2.0 * p.Rp + p.t)
+    sig = float(np.interp(eps, [e for e, _s in p.flow], [s for _e, s in p.flow]))
+    return 2.0 / math.sqrt(3.0) * sig * p.W ** 2 / (4.0 * p.E / (1.0 - p.nu ** 2) * p.t)
+
+
+def release_travel(p: "VBend") -> float:
+    """How far the punch goes back up (mm): about three times what the sheet needs to come free (elastic_stroke). Both
+    solvers check that it has. The angle does not change after that (CalculiX: by less than 0.0003 deg over the rest of
+    the way up), so the way back over the whole stroke - half of CalculiX's increments, half of OpenRadioss's cycles -
+    bought nothing (2026-12-24)."""
+    return min(2.0 * elastic_stroke(p) + 0.1 * p.t, p.stroke)
 
 
 def tool_arc(centre_x, centre_z, R, a0, a1, w, n=60, thick=None):

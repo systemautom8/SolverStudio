@@ -6,21 +6,29 @@ Written from scratch (no code shared with OpenRadioss):
   * corotational logarithmic strain per element (polar decomposition F = R U, Hencky strain ln U, nodal forces from
     P = R tau U^-1; until 2026-12-14 the small strain U - I), averaged nodal volumetric strain
     (Bonet & Burton ANP tetrahedron) so that plastic flow does not lock the linear tets
-  * J2 plasticity, isotropic hardening sigma_y = A + B eps_p^n (the Johnson-Cook A, B, n of each body's material,
-    without rate and temperature terms - the same terms ImpactStudio writes), radial return
+  * J2 plasticity, isotropic hardening, radial return: the curve through the material's yield strength, tensile strength
+    and the strain at it, evaluated from its formula (OpenRadioss gets it as a table: impactstudio/hardening.py), or a
+    published Johnson-Cook set with its strain-rate term (on the plastic strain rate) and its thermal softening with
+    adiabatic heating (2026-12-25; such a study was refused before)
+  * brittle bodies: elastic; an element is deleted when its largest principal stress reaches the breaking stress
+    (the deck's /FAIL/GENE1; 2026-12-25, refused before)
   * erosion (B5, 2026-12-14): an element is deleted when its damage sum(d eps_p / eps_f) reaches 1, eps_f as the deck
     writes /FAIL/JOHNSON - a constant failure strain, or a published set's [D1 + D2 exp(D3 sigma*)] [1 + D4 ln(rate
-    ratio)] floored at EPSF_MIN; and, as the deck's /DT/BRICK/DEL, when its time step falls to 1/DT_DELETE of the
-    model's starting step (crushed flat)
+    ratio)] [1 + D5 T*] floored at EPSF_MIN; and, as the deck's /DT/BRICK/DEL, when its time step falls to 1/DT_DELETE
+    of the model's starting step (crushed flat)
   * fixtures (fixed, roller / slider, single directions) and loads (total force on faces, pressure normal to faces,
-    prescribed velocity or displacement along a direction), each on the deck's own time curve (deck._curve_points)
-  * contact between bodies (B5): penalty node-to-surface, both ways, Coulomb friction (run.contact_friction)
+    prescribed velocity or displacement along a direction). The time curves, the split of a force over its nodes, the
+    direction a roller holds and the speed of a drop are worked out here from the study, not taken from the deck
+    writer (2026-12-25: they were, so a slip in the deck went into both solvers and the comparison still agreed)
+  * contact between bodies (B5) and of a body with itself (2026-12-25): penalty node-to-surface, both ways, Coulomb
+    friction (run.contact_friction), on every outside face - the inside faces that erosion opens too
+  * bulk viscosity (2026-12-25): without it a wave front rings (the largest speed at a node of two bars that meet was
+    8.2 m/s for the exact 5.0), and what the ringing leaves at single points is not a result
   * rigid planar floor: kinematic contact (penetrating nodes are put back on the plane, the normal approach velocity
     is removed, Coulomb friction on the tangential velocity); the floor impulse is the momentum removed.
 Units: mm, ms, kg  ->  kN, GPa (as ImpactStudio).
 
-Refused, never approximated: published Johnson-Cook strength sets (strain-rate and temperature terms), brittle
-fracture (/FAIL/GENE1), a study in which nothing acts on the bodies.
+Refused, never approximated: a study in which nothing acts on the bodies.
 """
 from __future__ import annotations
 
@@ -40,6 +48,13 @@ class Unsupported(Exception):
 # (First written with LS-DYNA's SLSFAC 0.1: the softer interface held 4 % of the two-bar impact's energy, twice
 # OpenRadioss's - tests/bench_impact_b5.py C1, 2026-12-14.)
 STFAC = 1.0
+# contact damping: this part of the penalty spring's critical damping (2026-12-25: without any, nodes bounced on the
+# springs and took energy out of them: two equal bars that met at 50 m/s left with 40 % more kinetic energy)
+CONTACT_DAMPING = 0.2
+# bulk viscosity, linear and quadratic: the values Abaqus/Explicit uses (Abaqus 2016 Analysis User's Guide, 6.3.3 "Bulk
+# viscosity"; OpenRadioss's default is 0.05 and 1.10: Altair Radioss, /PROP/TYPE14, qb and qa). It smears a sharp front
+# over a few elements and is not part of the stresses shown.
+BULK1, BULK2 = 0.06, 1.2
 
 
 class Model:
@@ -51,6 +66,82 @@ def _faces_owner(mesh):
     for f_, b_ in getattr(mesh, "face_body", []):
         own.setdefault(int(f_), int(b_))
     return own
+
+
+# the four faces of a tetrahedron of positive volume, corners in order so that the normal points outward; face k lies
+# opposite corner k
+_FACES = np.array([[1, 2, 3], [0, 3, 2], [0, 1, 3], [0, 2, 1]])
+
+
+def _face_keys(tri, nn):
+    """One integer per triangle, the same whatever the order of its corners."""
+    s = np.sort(np.asarray(tri, np.int64), axis=-1)
+    return (s[..., 0] * nn + s[..., 1]) * nn + s[..., 2]
+
+
+def _neighbours(T, nn):
+    """(ne, 4): the element behind each face, -1 where there is none (an outside face)."""
+    key = _face_keys(T[:, _FACES], nn).ravel()
+    order = np.argsort(key, kind="stable")
+    same = key[order][1:] == key[order][:-1]
+    a, b = order[:-1][same], order[1:][same]
+    out = -np.ones(len(key), np.int64)
+    out[a], out[b] = b // 4, a // 4
+    return out.reshape(-1, 4)
+
+
+def _outward(tri, T, nn):
+    """The triangles with their corners in the order that makes the normal point out of the element they belong to
+    (read from the elements, not from the order the mesher wrote them in)."""
+    key = _face_keys(T[:, _FACES], nn).ravel()
+    order = np.argsort(key, kind="stable")
+    want = _face_keys(tri, nn)
+    at = np.searchsorted(key[order], want)
+    hit = order[np.minimum(at, len(order) - 1)]
+    if len(tri) and not np.array_equal(key[hit], want):
+        raise Unsupported("a loaded face has a triangle with no element under it")
+    return T[:, _FACES].reshape(-1, 3)[hit]
+
+
+def _curve_fn(kind, rise, t_end):
+    """The load's factor at the time t (ms), straight from the definition of the curve. (The deck hands OpenRadioss a
+    half-sine as 24 straight pieces: at most 0.2 % of its peak below this one.)"""
+    rise, t_end = max(float(rise), 1e-6), max(float(t_end), 1e-6)
+    if kind == "constant":
+        return lambda t: 1.0
+    if kind == "ramp":
+        return lambda t: min(max(t / t_end, 0.0), 1.0)
+    if kind == "ramp_hold":
+        return lambda t: min(max(t / rise, 0.0), 1.0)
+    if kind == "half_sine":
+        return lambda t: math.sin(math.pi * t / rise) if 0.0 < t < rise else 0.0
+    raise Unsupported(f"the time curve {kind} is not modelled by the cross-check solver")
+
+
+GRAV = 9.80665                # m/s^2, standard gravity
+
+
+def _drop_start(study, X, T):
+    """A drop test at its start: (a point of the floor, the floor's normal, the part's speed in m/s, the direction of
+    gravity, the time to the touch in ms). The lowest point - or the centroid - falls the height entered and arrives at
+    sqrt(2 g h); the part is set just above the floor and starts slower by what the last bit of the fall adds."""
+    d = study.drop
+    g = np.asarray(d.gravity_dir, float)
+    g = g / np.linalg.norm(g)
+    low = float((X @ g).max())
+    if d.use_velocity:
+        v_hit = float(d.impact_velocity)
+    else:
+        fall = float(d.height_mm)
+        if getattr(d, "height_from", "lowest") == "centroid":
+            P = X[T]
+            vol = np.abs(np.linalg.det(P[:, 1:] - P[:, :1]))
+            fall -= low - float((P.mean(axis=1) * vol[:, None]).sum(axis=0) @ g) / float(vol.sum())
+        v_hit = math.sqrt(2.0 * GRAV * max(fall, 0.0) * 1e-3)
+    gap = max(float(d.gap_mm), 0.0) + 0.01                    # mm above the floor at the start
+    v0 = math.sqrt(max(v_hit ** 2 - 2.0 * GRAV * gap * 1e-3, 0.0))
+    t_fall = (math.sqrt(v0 ** 2 + 2.0 * GRAV * gap * 1e-3) - v0) / GRAV * 1e3
+    return g * (low + gap), -g, v0, g, t_fall
 
 
 def _setup(study, mesh):
@@ -65,6 +156,8 @@ def _setup(study, mesh):
     remap[used] = np.arange(len(used))
     T = remap[T]
     X = mesh.nodes[used].astype(float)
+    neg = np.linalg.det(X[T[:, 1:]] - X[T[:, :1]]) < 0
+    T[neg] = T[neg][:, [0, 2, 1, 3]]                    # every element with a positive volume (_FACES counts on it)
     md = Model()
     md.X, md.T, md.used, md.remap = X, T, used, remap
     md.tags = list(tags)
@@ -74,8 +167,9 @@ def _setup(study, mesh):
     md.matb = np.ascontiguousarray(order[np.searchsorted(tg[order], tb)], np.int64)    # body index per element
     nb = len(tags)
     md.E, md.nu, md.rho = np.zeros(nb), np.zeros(nb), np.zeros(nb)
-    md.A, md.B, md.n = np.zeros(nb), np.zeros(nb), np.ones(nb)
-    md.plastic = np.zeros(nb, np.int64)
+    md.kind = np.zeros(nb, np.int64)              # hardening: 0 elastic, 1 published Johnson-Cook set, 2 three numbers
+    md.h = np.zeros((nb, 9))                      # its numbers (_kernels.flow)
+    md.brittle = np.zeros(nb)                     # GPa: breaking stress of a brittle material (0: it does not break)
     md.fail = np.zeros(nb, np.int64)
     md.D = np.zeros((nb, 5))
     md.eps0 = np.zeros(nb)
@@ -86,17 +180,18 @@ def _setup(study, mesh):
         mat = body.material
         M = _imats.Material.from_dict(mat)
         full, fail_pub = deck.published_sets(M)
-        if full:                                    # (only while the published set is used)
-            raise Unsupported(f"{body.name}: the strain-rate and temperature terms of a published Johnson-Cook "
-                              "material are not modelled by the cross-check solver")
-        if M.yield_mpa <= 0 and _jc.brittle_strength(mat.get("name", ""), mat):
-            # OpenRadioss breaks it (/FAIL/GENE1); the check solver would keep it elastic (found 2026-12-13)
-            raise Unsupported(f"{body.name}: brittle fracture is not modelled by the cross-check solver")
         md.E[k], md.nu[k], md.rho[k] = M.E, M.nu, M.density * 1e-9          # GPa, -, kg/mm^3
-        if M.yield_mpa > 0:
-            A, B, nh = M.jc_params()
-            md.A[k], md.B[k], md.n[k] = A * 1e-3, B * 1e-3, nh              # MPa -> GPa
-            md.plastic[k] = 1
+        if M.yield_mpa <= 0:
+            bs = _jc.brittle_strength(mat.get("name", ""), mat)
+            md.brittle[k] = bs[0] * 1e-3 if bs else 0.0                     # MPa -> GPa
+        else:
+            if full:                                    # MPa -> GPa, 1/s -> 1/ms, rho cp in J/(mm^3 K) = GPa/K
+                md.kind[k] = 1
+                md.h[k] = (full["A"] * 1e-3, full["B"] * 1e-3, full["n"], full["C"], full["eps0"] * 1e-3, full["m"],
+                           full["T_melt"], full["T_room"], full["rho"] * full["cp"] * 1e-9)
+            else:
+                md.kind[k] = 2
+                md.h[k, :7] = M.hardening().packed()
             if M.fail_strain > 0:
                 # exactly the /FAIL/JOHNSON card of deck._fail_cards
                 md.fail[k] = 1
@@ -114,10 +209,11 @@ def _setup(study, mesh):
     md.node_body = np.zeros(nn, np.int64)
     md.node_body[T.ravel()] = np.repeat(md.matb, 4)
 
-    # ---- time and curves (the deck's end time and the deck's curve points)
+    # ---- time: a drop runs from just above the floor, the time after the impact counts from the touch
     t_end = float(study.run.end_time_ms)
     if study.type == "drop":
-        t_end = float(study.drop.time_after_impact_ms) + deck.drop_fall_ms(study, mesh)    # (as the deck; 2026-12-13)
+        drop0 = _drop_start(study, X, T)
+        t_end = float(study.drop.time_after_impact_ms) + drop0[4]
     md.t_end = t_end
 
     # ---- fixtures (deck: /BCS) -> a fixed-dof mask per node
@@ -131,12 +227,19 @@ def _setup(study, mesh):
         elif fx.kind in ("pin_x", "pin_y", "pin_z"):
             fix[nodes, "xyz".index(fx.kind[-1])] = True
         elif fx.kind == "roller":
-            nrm = deck._face_normal(mesh, fx.faces)
-            ax = int(np.argmax(np.abs(nrm)))
-            if abs(nrm[ax]) < math.cos(math.radians(2.0)):
-                raise Unsupported(f"Roller/Slider '{fx.name or k}': the face is not normal to X, Y or Z (the deck "
-                                  "refuses it too)")
-            fix[nodes, ax] = True
+            # every triangle holds the direction normal to it (2026-12-25: the normals of all the faces were summed -
+            # two opposite faces cancelled and the check failed with "a direction vector is zero", two perpendicular
+            # ones were left out with the words "the deck refuses it too", which was not true)
+            tri = mesh.face_tris(fx.faces)
+            tn = np.abs(np.cross(mesh.nodes[tri[:, 1]] - mesh.nodes[tri[:, 0]],
+                                 mesh.nodes[tri[:, 2]] - mesh.nodes[tri[:, 0]]))
+            tn = tn / np.maximum(np.linalg.norm(tn, axis=1), 1e-300)[:, None]
+            ax = np.argmax(tn, axis=1)
+            if (tn[np.arange(len(tri)), ax] < math.cos(math.radians(2.0))).any():
+                raise Unsupported(f"Roller/Slider '{fx.name or k}': one of its faces is not normal to X, Y or Z")
+            for j in range(3):
+                nd = remap[np.unique(tri[ax == j])]
+                fix[nd[nd >= 0], j] = True
         else:
             raise Unsupported(f"fixture type {fx.kind} is not modelled by the cross-check solver")
     md.fix = fix
@@ -150,33 +253,27 @@ def _setup(study, mesh):
             continue
         if ld.kind in ("force", "pressure") and owner and any(owner.get(int(f)) not in act for f in ld.faces):
             raise Unsupported(f"load {ld.name or ld.kind}: faces on a body that is not in the study")
-        pts = np.asarray(deck._curve_points(ld.curve, ld.rise_ms, t_end), float)
-        ct, cy = pts[:, 0].copy(), pts[:, 1].copy()
+        # (a constant displacement cannot be: a step needs an infinite speed. It means "there by the end of the run")
+        fn = _curve_fn("ramp" if ld.kind == "displacement" and ld.curve == "constant" else ld.curve, ld.rise_ms, t_end)
+        d = np.asarray(ld.direction, float)
+        if ld.kind != "pressure":
+            if np.linalg.norm(d) < 1e-12:
+                raise Unsupported(f"load {ld.name or ld.kind}: its direction is zero")
+            d = d / np.linalg.norm(d)
         if ld.kind == "force":
-            # the deck's nodal split: area weights, quantised into 16 bins, each bin keeping its exact total
-            d = deck._unit(ld.direction)
-            nodes, wts = deck._area_weights(mesh, ld.faces)
-            wts = wts / wts.sum()
-            nbin = min(16, len(nodes))
-            edges = np.quantile(wts, np.linspace(0, 1, nbin + 1))
-            bins = np.clip(np.searchsorted(edges, wts, side="right") - 1, 0, nbin - 1)
-            per = np.zeros(len(nodes))
-            for bi in range(nbin):
-                s_ = bins == bi
-                if s_.any():
-                    per[s_] = wts[s_].sum() / s_.sum()
-            fvec = np.outer(per * ld.value * 1e-3, d)                       # N -> kN
-            md.forces.append((remap[nodes], fvec, ct, cy))
+            # each triangle hands a third of its share of the total to each of its corners (the deck writes the shares
+            # in 16 groups of nearly equal ones, each group with its exact total)
+            tri = remap[mesh.face_tris(ld.faces)]
+            ar = np.linalg.norm(np.cross(X[tri[:, 1]] - X[tri[:, 0]], X[tri[:, 2]] - X[tri[:, 0]]), axis=1)
+            w_ = np.bincount(tri.ravel(), np.repeat(ar / ar.sum() / 3.0, 3), nn)
+            nodes = np.nonzero(w_)[0]
+            md.forces.append((nodes, np.outer(w_[nodes] * ld.value * 1e-3, d), fn))            # N -> kN
         elif ld.kind == "pressure":
-            tris = remap[mesh.face_tris(ld.faces)]
-            md.pressures.append((tris, ld.value * 1e-3, ct, cy))           # MPa -> GPa
+            tris = _outward(remap[mesh.face_tris(ld.faces)], T, nn)
+            md.pressures.append((tris, ld.value * 1e-3, fn))                                   # MPa -> GPa
         elif ld.kind in ("velocity", "displacement"):
-            d = deck._unit(ld.direction)
             nodes = remap[[n for n in mesh.face_nodes(ld.faces) if remap[n] >= 0]]
-            if ld.kind == "displacement" and ld.curve == "constant":
-                pts = np.asarray(deck._curve_points("ramp", ld.rise_ms, t_end), float)   # as the deck
-                ct, cy = pts[:, 0].copy(), pts[:, 1].copy()
-            md.prescribed.append((np.asarray(nodes, np.int64), d, float(ld.value), ld.kind, ct, cy))
+            md.prescribed.append((np.asarray(nodes, np.int64), d, float(ld.value), ld.kind, fn))
         else:
             raise Unsupported(f"load type {ld.kind} is not modelled by the cross-check solver")
 
@@ -184,7 +281,7 @@ def _setup(study, mesh):
     v0 = np.zeros((nn, 3))
     floor = None
     if study.type == "drop":
-        point, normal, v, g = deck.resolve_drop(study, mesh)
+        point, normal, v, g, _tf = drop0
         v0[:] = g * v                                   # m/s = mm/ms
         floor = (np.asarray(point, float), np.asarray(normal, float), float(study.drop.friction))
         gdir = g
@@ -197,32 +294,21 @@ def _setup(study, mesh):
             nrm = np.asarray(study.floor.normal, float)
             floor = (np.asarray(study.floor.point, float), nrm / np.linalg.norm(nrm), float(study.floor.friction))
     use_g = study.run.gravity or study.type == "drop"
-    md.grav = (9.80665e-3 * gdir) if use_g else np.zeros(3)                 # mm/ms^2
+    md.grav = (GRAV * 1e-3 * gdir) if use_g else np.zeros(3)                # mm/ms^2
     md.v0 = v0
     md.floor = floor
 
-    # ---- contact between bodies (deck: /INTER/TYPE25 on all external faces when run.self_contact)
-    md.contact = bool(study.run.self_contact) and len(tags) > 1
+    # ---- contact between bodies and of a body with itself (deck: /INTER/TYPE25 when run.self_contact); its faces are
+    # taken from the elements in run(). (2026-12-25: a body's contact with itself was left out without a word)
+    md.contact = bool(study.run.self_contact)
     md.mu_contact = float(study.run.contact_friction)
-    if md.contact:
-        keep = np.array([owner.get(int(f)) in act for f in mesh.tri_face], bool) if len(mesh.tri_face) else \
-            np.zeros(0, bool)
-        tr = remap[mesh.tris[keep]]
-        tr = tr[(tr >= 0).all(axis=1)]
-        md.ctris = np.ascontiguousarray(tr, np.int64)
-        md.ctbody = md.node_body[tr[:, 0]] if len(tr) else np.zeros(0, np.int64)
-        md.snodes = np.unique(tr.ravel()).astype(np.int64)
-        md.sbody = md.node_body[md.snodes]
-    md.debris = bool(getattr(study.run, "debris", True)) and bool(md.fail.any())   # deck: Sol2SPH on failing parts
-    md.extended = bool(study.fixtures or study.loads or len(tags) > 1 or md.fail.any())
-    if floor is None and not (md.forces or md.pressures or md.prescribed or md.contact or use_g):
+    md.breaks = bool(md.fail.any() or md.brittle.any())
+    md.debris = bool(getattr(study.run, "debris", True)) and md.breaks             # deck: Sol2SPH on failing parts
+    md.extended = bool(study.fixtures or study.loads or len(tags) > 1 or md.breaks)
+    if floor is None and not (md.forces or md.pressures or md.prescribed or (md.contact and len(tags) > 1) or use_g):
         raise Unsupported("nothing acts on the bodies (no rigid floor, load, gravity or contact between bodies) - "
                           "nothing to compare")
     return md
-
-
-def _curve(ct, cy, t):
-    return float(np.interp(t, ct, cy))
 
 
 # The kernels are short and called several times a step, and their threads spin while they wait. On every logical
@@ -267,7 +353,12 @@ def run(study, mesh, frames=None, log=None, stop=None):
         import numba
         numba.set_num_threads(min(THREADS, numba.config.NUMBA_NUM_THREADS))     # (this thread's calls only)
     if KN is None and md.contact:
-        raise Unsupported("contact between bodies needs the compiled kernels (numba), which are not available")
+        if len(md.tags) > 1:
+            raise Unsupported("contact between bodies needs the compiled kernels (numba), which are not available")
+        md.contact = False                            # (a single body: its contact with itself is not looked for)
+    if KN is None and (md.brittle.any() or (md.kind == 1).any()):
+        raise Unsupported("a published Johnson-Cook material and a brittle one need the compiled kernels (numba), "
+                          "which are not available")
 
     def altitudes(x):
         if KN is not None:
@@ -284,46 +375,82 @@ def run(study, mesh, frames=None, log=None, stop=None):
     from impactstudio import deck as _dk
     dte0 = altitudes(X) / cd_e
     dt_del = float(dte0.min()) / _dk.DT_DELETE        # the deck's /DT/BRICK/DEL limit
-    dt = 0.85 * float(dte0.min())
+    dt = 0.85 * float(dte0.min()) * (math.sqrt(1.0 + BULK1 ** 2) - BULK1)
     t_end = md.t_end
     nframes = frames or study.run.frames
     frame_dt = t_end / max(nframes, 1)
     hist_dt = t_end / 4000.0
 
-    # contact data
+    # contact: every face of a live element that no other live element shares - the outside, and the inside faces that
+    # erosion opens (2026-12-25: only the outside faces of the start were looked at, while the deck hands OpenRadioss
+    # all the faces of a part that can fail). A node meets a face of its OWN body only where, in the undeformed part,
+    # it stood in front of that face across a gap of a tenth of an element edge or more, or more than two edges away
+    # from it: its surroundings and the far side of a thin wall are left alone (_kernels.contact).
+    nbod = len(md.tags)
+    own_on = [False]                                  # look for contact of a body with itself (switched on when needed)
+    n_self = 0                                        # most nodes at once that touched their own body
     if md.contact:
-        ctris = md.ctris
-        own = {}
-        for e in range(ne):
-            a, b, c, d = T[e]
-            for tri in ((a, b, c), (a, b, d), (a, c, d), (b, c, d)):
-                own[tuple(sorted(tri))] = e
-        town = np.array([own.get(tuple(sorted(t)), -1) for t in ctris], np.int64)
-        if np.any(town < 0):
-            raise Unsupported("contact: a surface triangle has no element under it")
-        P = X[ctris]
-        area = 0.5 * np.linalg.norm(np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0]), axis=1)
-        kt = STFAC * md.K[md.matb[town]] * area ** 2 / V0[town]
-        edge = np.max(np.linalg.norm(P - np.roll(P, 1, axis=1), axis=2), axis=1)
-        depth = 0.5 * altitudes(X)[town]                       # search depth: half the element under the segment
-        cell = float(np.max(edge) + 2 * np.max(depth))
-        snodes, sbody, tbody = md.snodes, md.sbody, md.ctbody
+        nbr = _neighbours(T, nn)
+        fa = T[:, _FACES]                             # (ne, 4, 3) corners, normal outward
+        Pf = X[fa]
+        f_area = 0.5 * np.linalg.norm(np.cross(Pf[:, :, 1] - Pf[:, :, 0], Pf[:, :, 2] - Pf[:, :, 0]), axis=2)
+        f_k = STFAC * md.K[md.matb][:, None] * f_area ** 2 / V0[:, None]
+        f_edge = np.linalg.norm(Pf - np.roll(Pf, 1, axis=2), axis=3).max(axis=2)
+        f_depth = np.repeat(0.5 * altitudes(X)[:, None], 4, axis=1)      # search depth: half the element under it
+        of_body = [np.nonzero(md.node_body == k)[0] for k in range(nbod)]
+
+        def surface():
+            e_, k_ = np.nonzero((alive[:, None] > 0) & ((nbr < 0) | (alive[np.maximum(nbr, 0)] == 0)))
+            tr = np.ascontiguousarray(fa[e_, k_], np.int64)
+            sn, at = np.unique(tr, return_inverse=True)
+            sn, at = sn.astype(np.int64), at.ravel()
+            ed, dp = f_edge[e_, k_], f_depth[e_, k_]
+            # the faces around each of these nodes: near[ptr[s]:ptr[s + 1]]
+            return dict(near=(np.argsort(at, kind="stable") // 3).astype(np.int64),
+                        ptr=np.concatenate([[0], np.cumsum(np.bincount(at, minlength=len(sn)))]).astype(np.int64),
+                        tris=tr, tbody=md.matb[e_], kt=f_k[e_, k_], depth=dp, rex=2.0 * ed, snodes=sn,
+                        sbody=md.node_body[sn], cell=float(ed.max() + 2 * dp.max()) if len(ed) else 1.0,
+                        reach=0.1 * float(ed.min()) if len(ed) else np.inf)
+        sf = surface()
+
+        def own_faces_may_meet():
+            """Has a body changed its shape so much that two of its own faces could have met? Below that the search is
+            left out: a stiff part in a drop never needs it (a part that spins fast is searched for nothing)."""
+            for nd in of_body:
+                d_ = u[nd] - u[nd].mean(axis=0)
+                if 2.0 * math.sqrt(float((d_ ** 2).sum(axis=1).max())) > sf["reach"]:
+                    return True
+            return False
+
+        def contact_forces(x_, v_, dt_, f_, fd_):
+            nonlocal n_self
+            if nbod == 1 and not own_on[0]:
+                return 0.0
+            _n, e_, ns_ = KN.contact(x_, v_, mass, sf["snodes"], sf["sbody"], sf["ptr"], sf["near"], sf["tris"],
+                                     sf["tbody"], sf["kt"], sf["depth"], md.mu_contact, CONTACT_DAMPING, dt_,
+                                     sf["cell"], X, sf["rex"], own_on[0], f_, fd_)
+            n_self = max(n_self, int(ns_))
+            return e_
     # state
     u = np.zeros((nn, 3))
     v = md.v0.copy()
     eps_p = np.zeros((ne, 3, 3))
     peeq = np.zeros(ne)
     dmg = np.zeros(ne)
+    temp = md.h[md.matb, 7].copy()                    # K: room temperature of a published set (0 for the others)
     sig = np.zeros((ne, 3, 3))
     I3 = np.eye(3)
     imp_n = 0.0
     n_fl = md.floor[1] if md.floor is not None else None
-    hist = {k: [] for k in ("t", "imp", "ke", "ie", "v", "mom", "eroded", "ec", "wext")}
+    hist = {k: [] for k in ("t", "imp", "ke", "ie", "v", "mom", "eroded", "ec", "wext", "ebal", "fcon")}
     frames_out = []
     W_int = W_ext = 0.0
+    # work of gravity, of what takes energy away in the contact (damping, friction), of fixtures, driven faces and floor
+    W_grav = W_dis = W_fix = 0.0
+    held = np.unique(np.concatenate([np.nonzero(md.fix.any(axis=1))[0]] + [p_[0] for p_ in md.prescribed])).astype(int)
+    m_held = mass[held][:, None]
     t = 0.0
     t0 = time.time()
-    nbod = len(md.tags)
     t_fail = np.full(ne, np.nan)
     peeq_fail = np.full(ne, np.nan)
 
@@ -343,6 +470,7 @@ def run(study, mesh, frames=None, log=None, stop=None):
     feb, vmb = np.zeros((ne, 4, 3)), np.zeros(ne)
     killed = np.zeros(ne, np.int64)
     dt_now = [dt]
+    h_now, th_was = dte0 * cd_e, np.zeros(ne)          # smallest altitude (mm) and ln J of the last step
 
     def internal(u):
         nonlocal sig
@@ -351,13 +479,23 @@ def run(study, mesh, frames=None, log=None, stop=None):
         KN.strain(X + u, T32, B0, alive, Rb, epsb, thb_, Uib)
         thn = node_avg(thb_)
         dth = np.where(alive > 0, thn[T].mean(axis=1) - thb_, 0.0)
-        KN.stress(epsb, dth, eps_p, peeq, Rb, Uib, B0, V0, md.matb, md.G, md.K, md.A, md.B, md.n, md.plastic, md.fail,
-                  md.D, md.eps0, md.fmin, alive, dmg, dt_now[0], sig, feb, vmb, killed)
+        KN.stress(epsb, dth, eps_p, peeq, Rb, Uib, B0, V0, md.matb, md.G, md.K, md.kind, md.h, md.fail,
+                  md.D, md.eps0, md.fmin, md.brittle, alive, dmg, temp, dt_now[0], sig, feb, vmb, killed)
+        KN.viscous(thb_, th_was, dt_now[0], h_now, cd_e, rho_e, V0, Rb, Uib, B0, alive, BULK1, BULK2, feb)
         return scatter(feb)
 
     Ge, Ke = md.G[md.matb], md.K[md.matb]
-    Ae, Be, ne_h = md.A[md.matb], md.B[md.matb], md.n[md.matb]
-    ple, fle = md.plastic[md.matb] > 0, md.fail[md.matb] > 0
+    He = md.h[md.matb]
+    ple, fle = md.kind[md.matb] > 0, md.fail[md.matb] > 0
+
+    def flow_np(h, p):
+        """_kernels.flow, kind 2, for arrays: flow stress and its slope over the plastic strain."""
+        p0_, pu_ = h[:, 1], h[:, 2]
+        g = np.exp(h[:, 5] * (pu_ - np.clip(p, p0_, pu_)) / (pu_ - p0_))
+        hi = h[:, 3] * (np.maximum(p, pu_) / pu_) ** h[:, 6]
+        return (np.where(p <= p0_, h[:, 0], np.where(p < pu_, h[:, 3] - h[:, 4] * (g - 1), hi)),
+                np.where(p <= p0_, 0.0, np.where(p < pu_, h[:, 4] * h[:, 5] / (pu_ - p0_) * g,
+                                                 h[:, 6] * hi / np.maximum(p, pu_))))
 
     def internal_numpy(u):
         nonlocal eps_p, peeq, sig
@@ -391,22 +529,23 @@ def run(study, mesh, frames=None, log=None, stop=None):
         s_tr = 2 * Ge[:, None, None] * dev
         q = np.sqrt(1.5 * np.einsum("eij,eij->e", s_tr, s_tr))
         killed[:] = 0
-        # yield at A on first loading (0^n = 0): the 1e-12 clamp belongs in the derivative only (found 2026-12-13:
-        # A + B 1e-12^n - +60 MPa for 4140, n = 0.1 - delayed yielding against OpenRadioss's law 2)
-        sy = Ae + Be * np.power(np.maximum(peeq, 0.0), ne_h)
-        yld = ple & (alive > 0) & (q > sy)
+        yld = np.zeros(ne, bool)
+        on = np.nonzero(ple & (alive > 0))[0]
+        yld[on] = q[on] > flow_np(He[on], peeq[on])[0]
         dgall = np.zeros(ne)
         if np.any(yld):
-            qy, py = q[yld], peeq[yld].copy()
-            G_, A_, B_, n_ = Ge[yld], Ae[yld], Be[yld], ne_h[yld]
-            dg = np.zeros_like(qy)
-            for _ in range(40):                    # Newton on q - 3G dg - sy(p + dg) = 0
-                pe = np.maximum(py + dg, 1e-12)
-                r = qy - 3 * G_ * dg - (A_ + B_ * np.maximum(py + dg, 0.0) ** n_)
-                dr = -3 * G_ - B_ * n_ * pe ** (n_ - 1)
-                step = r / dr
-                dg = np.maximum(dg - step, 0.0)
-                if np.max(np.abs(step)) < 1e-14:
+            qy, py, h_, G3 = q[yld], peeq[yld].copy(), He[yld], 3 * Ge[yld]
+            lo, hi = np.zeros_like(qy), (qy - flow_np(h_, py)[0]) / G3
+            dg = hi.copy()
+            for _ in range(80):                    # q - 3G dg = Y(p + dg): Newton, halved when it leaves [lo, hi]
+                y_, hs = flow_np(h_, py + dg)
+                r = qy - G3 * dg - y_
+                lo, hi = np.where(r > 0, dg, lo), np.where(r > 0, hi, dg)
+                step = r / (G3 + hs)
+                small = np.abs(step) < 1e-14
+                new = dg + step
+                dg = np.where(small | ((new > lo) & (new < hi)), new, 0.5 * (lo + hi))
+                if small.all():
                     break
             nrm = s_tr[yld] / qy[:, None, None]
             eps_p[yld] += 1.5 * dg[:, None, None] * nrm
@@ -433,17 +572,21 @@ def run(study, mesh, frames=None, log=None, stop=None):
         sig[alive == 0] = 0.0
         vm[alive == 0] = 0.0
         vmb[:] = vm
-        P = np.einsum("eij,ejk,ekl->eil", R, sig, Ui)                  # P = R tau U^-1
+        r_ = np.where(alive > 0, (th - th_was) / dt_now[0], 0.0)       # bulk viscosity (_kernels.viscous)
+        thb_[:] = np.where(alive > 0, th, 0.0)
+        h_ = np.where(alive > 0, h_now, 0.0)
+        sv = rho_e * h_ * (BULK1 * cd_e * r_ - np.where(r_ < 0, h_ * (BULK2 * r_) ** 2, 0.0))
+        P = np.einsum("eij,ejk,ekl->eil", R, sig + sv[:, None, None] * I3, Ui)       # P = R tau U^-1
         P[alive == 0] = 0.0
         fe = V0[:, None, None] * np.einsum("eij,eaj->eai", P, B0)
         return scatter(fe)
 
     def external(x, t_):
         f = np.zeros((nn, 3))
-        for nodes, fvec, ct, cy in md.forces:
-            np.add.at(f, nodes, fvec * _curve(ct, cy, t_))
-        for tris, p, ct, cy in md.pressures:
-            pv = p * _curve(ct, cy, t_)
+        for nodes, fvec, fn in md.forces:
+            np.add.at(f, nodes, fvec * fn(t_))
+        for tris, p, fn in md.pressures:
+            pv = p * fn(t_)
             if pv == 0.0:
                 continue
             P = x[tris]
@@ -453,15 +596,20 @@ def run(study, mesh, frames=None, log=None, stop=None):
         return f
 
     def prescribe(vv, uu, t_mid, dt_):
-        """Fixtures and prescribed motion on the velocity of the coming step (t_mid = its middle)."""
+        """Fixtures and prescribed motion on the velocity of the coming step (t_mid = its middle). Returns the kinetic
+        energy this gives to the held nodes: the work of the supports and driven faces."""
+        if not len(held):
+            return 0.0
+        before = float((m_held * vv[held] ** 2).sum())
         vv[md.fix] = 0.0
-        for nodes, d, val, kind, ct, cy in md.prescribed:
+        for nodes, d, val, kind, fn in md.prescribed:
             if kind == "velocity":
-                target = val * _curve(ct, cy, t_mid)
+                target = val * fn(t_mid)
             else:                       # displacement: the velocity that lands on the curve at the step's end
-                target = (val * _curve(ct, cy, t_mid + 0.5 * dt_) - uu[nodes] @ d) / dt_
+                target = (val * fn(t_mid + 0.5 * dt_) - uu[nodes] @ d) / dt_
             cur = vv[nodes] @ d
             vv[nodes] += np.outer(target - cur, d)
+        return 0.5 * (float((m_held * vv[held] ** 2).sum()) - before)
 
     def body_momentum(vv):
         p = np.zeros((nbod, 3))
@@ -472,19 +620,22 @@ def run(study, mesh, frames=None, log=None, stop=None):
     f_int = internal(u)
     x_now = X + u
     f_ext = external(x_now, 0.0)
-    f_con = np.zeros((nn, 3))
+    f_con, f_dis = np.zeros((nn, 3)), np.zeros((nn, 3))
     e_con = 0.0
     if md.contact:
-        KN.contact(x_now, v, mass, snodes, sbody, ctris, tbody, alive[town].astype(np.int64), kt, depth,
-                   md.mu_contact, dt, cell, f_con)
+        e_con = contact_forces(x_now, v, dt, f_con, f_dis)
     a = (f_ext + f_con - f_int) / mass[:, None] + md.grav
     a[md.fix] = 0.0
+    ke0 = 0.5 * float(np.sum(mass[:, None] * v ** 2))
     next_hist = 0.0
     next_frame = 0.0
+    n_frame = 0
     next_log = 0.0
     step = 0
     disp_peak = 0.0
+    vel_peak = 0.0
     vm_peak = 0.0
+    vm_step, t_vm_step = 0.0, 0.0                     # the largest stress of any time step (not only the saved frames)
     peeq_frame_max = 0.0
     done = False
     while True:
@@ -493,10 +644,12 @@ def run(study, mesh, frames=None, log=None, stop=None):
         last = t >= t_end - 1e-12 * max(t_end, 1.0)
         if t >= next_hist - 1e-15 or t >= next_frame - 1e-15 or last:
             if not np.isfinite(u).all():
-                # elements turned inside out (crushed): this solver uses small strains per element, so it cannot
-                # follow the deformation any further - say so (2026-12-10: Abaqus copper rod)
+                # elements turned inside out (crushed): an inverted element has no strain (its corotational Hencky
+                # strain needs det F > 0), so the solver cannot follow the deformation any further - say so
+                # (2026-12-10: Abaqus copper rod; the message said "small strains" until review 2026-12-24 - the
+                # strain is Hencky since 2026-12-14)
                 raise Unsupported(f"the check solver cannot follow this deformation: elements were crushed inside "
-                                  f"out at t = {t:.4g} ms (it uses small strains per element)")
+                                  f"out at t = {t:.4g} ms (an element turned inside out has no defined strain)")
             ke = 0.5 * float(np.sum(mass[:, None] * v ** 2))           # kg mm^2/ms^2 = J
             hist["t"].append(t)
             hist["imp"].append(imp_n)
@@ -504,6 +657,10 @@ def run(study, mesh, frames=None, log=None, stop=None):
             hist["ie"].append(W_int)
             hist["ec"].append(e_con)
             hist["wext"].append(W_ext)
+            # what the contact has taken up must be in its springs or lost in it, and nothing may come out of it that
+            # did not go in: from the springs' state, not from the forces' work, which would hide just that
+            hist["ebal"].append(ke + W_int + e_con - ke0 - W_ext - W_grav - W_fix - min(W_dis, 0.0))
+            hist["fcon"].append([np.bincount(md.node_body, f_con[:, k], nbod) for k in range(3)])
             hist["v"].append(float((mass[:, None] * v).sum(0) @ n_fl / mass.sum()) if n_fl is not None else 0.0)
             hist["mom"].append(body_momentum(v))
             hist["eroded"].append(int(ne - alive.sum()))
@@ -518,8 +675,13 @@ def run(study, mesh, frames=None, log=None, stop=None):
                 live_nodes[T[alive > 0].ravel()] = True
                 if live_nodes.any():
                     disp_peak = max(disp_peak, float(np.linalg.norm(u[live_nodes], axis=1).max()))
+                    vel_peak = max(vel_peak, float(np.linalg.norm(v[live_nodes], axis=1).max()))
                     peeq_frame_max = max(peeq_frame_max, float(peeq[alive > 0].max()))
-                next_frame = t + frame_dt
+                # at the whole multiples of the interval, as OpenRadioss saves them (2026-12-25: each one was counted
+                # from the last, so they came later and later)
+                while next_frame <= t + 1e-15:
+                    n_frame += 1
+                    next_frame = n_frame * frame_dt
             if log and t >= next_log:
                 log(f"explicit check: t = {t:.4f} / {t_end:g} ms, {time.time() - t0:.0f} s")
                 next_log = t + t_end / 10
@@ -528,6 +690,7 @@ def run(study, mesh, frames=None, log=None, stop=None):
         dt = min(dt_now[0], t_end - t) if t_end - t > 0.05 * dt_now[0] else dt_now[0]
         # central difference (velocity form)
         v_half = v + 0.5 * dt * a
+        was, a_was = v_half.copy(), a
         prescribe(v_half, u, t + 0.5 * dt, dt)
         u_new = u + dt * v_half
         if md.floor is not None:
@@ -552,33 +715,53 @@ def run(study, mesh, frames=None, log=None, stop=None):
             kk = np.nonzero(killed)[0]
             t_fail[kk] = t + dt
             peeq_fail[kk] = peeq[kk]
+            if md.contact:
+                sf = surface()
+        vm_now = float(vmb.max()) if ne else 0.0
+        if vm_now > vm_step:
+            vm_step, t_vm_step = vm_now, t + dt
         x_new = X + u_new
         f_ext_new = external(x_new, t + dt)
         W_int += 0.5 * float(np.sum((f_int + f_new) * (u_new - u)))   # kN mm = J
         W_ext += 0.5 * float(np.sum((f_ext + f_ext_new) * (u_new - u)))
-        f_con = np.zeros((nn, 3))
+        if md.grav.any():
+            W_grav += float((mass[:, None] * (u_new - u)).sum(axis=0) @ md.grav)
         if md.contact:
-            _nc, e_con = KN.contact(x_new, v_half, mass, snodes, sbody, ctris, tbody,
-                                    alive[town].astype(np.int64), kt, depth, md.mu_contact, dt, cell, f_con)
+            f_was, f_con, f_dis = f_dis, np.zeros((nn, 3)), np.zeros((nn, 3))
+            if step % 10 == 0:
+                own_on[0] = own_faces_may_meet()
+            e_con = contact_forces(x_new, v_half, dt, f_con, f_dis)
+            W_dis += 0.5 * float(np.sum((f_was + f_dis) * (u_new - u)))
         f_int, f_ext = f_new, f_ext_new
-        u = u_new
         a = (f_ext + f_con - f_int) / mass[:, None] + md.grav
-        v = v_half + 0.5 * dt * a
-        prescribe(v, u, t + dt, dt)
         a[md.fix] = 0.0
+        # the work of fixtures, driven faces and floor in this step: what the kinetic energy changed by beyond the work
+        # of the forces. It is 0 at a node whose speed (was = v_half) and way (u_new - u = dt v_half) nothing changed
+        W_fix += 0.5 * float((mass[:, None] * (v_half ** 2 - was ** 2 + dt * (v_half * a + was * a_was)
+                                               - (a + a_was) * (u_new - u))).sum())
+        u = u_new
+        v = v_half + 0.5 * dt * a
+        W_fix += prescribe(v, u, t + dt, dt)
         t += dt
         step += 1
         # the next stable step from the current shape; an element crushed to 1/DT_DELETE of the starting step is
         # deleted, as the deck's /DT/BRICK/DEL does
-        dte = altitudes(X + u) / cd_e
+        h_now = altitudes(X + u)
+        dte = h_now / cd_e
         crushed = (alive > 0) & (dte < dt_del)
         if crushed.any():
             alive[crushed] = 0
             t_fail[crushed] = t
             peeq_fail[crushed] = peeq[crushed]
+            if md.contact:
+                sf = surface()
             dte = np.where(crushed, np.inf, dte)
         if alive.any():
-            dt_now[0] = 0.85 * float(dte.min())
+            # damping makes the stable step shorter: by sqrt(1 + xi^2) - xi, xi the element's damping ratio (the same
+            # section of the Abaqus guide)
+            q_ = BULK1 + BULK2 ** 2 * np.where(alive > 0, dte, 0.0) * np.maximum(th_was - thb_, 0.0) / dt
+            dt_now[0] = 0.85 * float((dte * (np.sqrt(1.0 + q_ * q_) - q_)).min())
+            th_was[:] = thb_
         if not math.isfinite(dt_now[0]) or dt_now[0] <= 0:
             raise Unsupported(f"the check solver cannot follow this deformation at t = {t:.4g} ms "
                               "(element time step collapsed)")
@@ -594,12 +777,18 @@ def run(study, mesh, frames=None, log=None, stop=None):
             "v0": v0n if v0n is not None else first, "normal": n_fl if n_fl is not None else np.array([0.0, 0, 1]),
             "floor": md.floor is not None, "extended": md.extended, "bodies": md.names, "momentum": mom,
             "body_mass": np.bincount(md.node_body, mass, nbod),
-            "eroded": np.array(hist["eroded"]), "n_elements": ne, "erosion_modelled": bool(md.fail.any()),
+            "eroded": np.array(hist["eroded"]), "n_elements": ne, "erosion_modelled": md.breaks,
             "debris": md.debris,
             "t_fail": t_fail, "peeq_fail": peeq_fail, "w_ext": np.array(hist["wext"]),
-            "contact_energy": np.array(hist["ec"]), "disp_peak": disp_peak,
+            "contact_energy": np.array(hist["ec"]), "contact_loss": -W_dis, "disp_peak": disp_peak,
             "peeq_max": peeq_frame_max if (ne - alive.sum()) else float(peeq.max()),
             "g_n": float(np.dot(md.grav, n_fl)) * 1e3 if n_fl is not None else 0.0,   # gravity along the floor normal
-            "vm_max": vm_peak,
+            "vm_max": vm_peak, "vel_peak": vel_peak,
+            "vm_floor": 1e-6 * float(md.E.max()) * 1000.0,             # MPa: below a millionth of E it is round-off
+            "vm_step": vm_step * 1000.0, "t_vm_step": t_vm_step,       # MPa, ms: over every step, not only the frames
+            "energy_balance": np.array(hist["ebal"]),                  # J: energy that came from or went nowhere
+            "contact_force": np.array(hist["fcon"]).transpose(0, 2, 1) * 1000.0,      # (nt, bodies, 3) N
+            "n_self": n_self,
+            "hq": bool(study.mesh.quadratic),                          # OpenRadioss got its 6-dof elements, not this
             "info": f"{ne} tets, dt {dt_now[0] * 1000:.4f} us at the end, {step} steps, "
                     f"{ne - int(alive.sum())} eroded, {time.time() - t0:.0f} s"}

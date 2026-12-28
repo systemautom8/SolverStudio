@@ -24,12 +24,23 @@ def _mod(name):
 
 
 def _wsl_probe():
-    """One call into WSL: which Linux-only codes the solver distro has (cached for this run). {} without WSL."""
+    """One call into WSL: which Linux-only codes the solver distro has (cached for this run). {} without WSL. Only an
+    answer is cached: a probe that failed (WSL slow to start, a hiccup) is asked again - it used to leave every Linux
+    code "not installed" for the rest of the session (review 2026-12-24). It is asked again in the background: rows()
+    needs it 7 times (12 without the Windows solver pack), and with a WSL that hangs the window stood still for 120 s
+    each time (2026-12-25)."""
     from . import wsl
     if "_probe" in _CACHE:
         return _CACHE["_probe"]
+    if wsl.later("solver table", _ask_wsl):
+        return {}
+    return _ask_wsl()
+
+
+def _ask_wsl():
+    from . import wsl
     out = {}
-    d = wsl.distro_for("ccx")
+    d = wsl.distro_for("ccx")               # (no distro: not cached here - core.wsl remembers a sure "none" itself)
     if d:
         checks = {"meep": "python3 -c 'import meep' 2>/dev/null",
                   "getdp": "command -v getdp >/dev/null",
@@ -47,10 +58,14 @@ def _wsl_probe():
         script = "; ".join(f"if {c}; then echo {k}; fi" for k, c in checks.items())
         try:
             r = wsl.run(d, script, timeout=120)
-            out = {k: True for k in r.stdout.split() if k in checks}
-        except (OSError, Exception):  # noqa: BLE001
-            out = {}
-    _CACHE["_probe"] = out
+        except Exception:  # noqa: BLE001
+            r = None
+        if r is None or r.returncode != 0:  # (the script itself always ends with 0: wsl.exe or bash failed)
+            wsl.no_answer("solver table")
+            return {}
+        out = {k: True for k in r.stdout.split() if k in checks}
+        _CACHE["_probe"] = out
+        wsl.answered("solver table")
     return out
 
 
@@ -124,7 +139,21 @@ def rows():
     add("LIGGGHTS", "Granular (DEM)", _where(None, "liggghts"))
     add("Yade", "Granular (DEM)", _where(None, "yade"))
     add("SPlisHSPlasH", "Free surface (SPH)", _where("splishsplash"))
-    add("DualSPHysics", "Free surface (SPH)", _where(None, "dualsphysics"))
+    # the 3-D free-surface study runs DualSPHysics' Windows build (the package's, the Windows solver pack's or a local
+    # build: sph3d/dsph.py); only the 2-D study's DualSPHysics 5.4 is the Linux program (review 2026-12-24: the row
+    # read "not installed - needs WSL" next to the Windows build the 3-D study uses)
+    try:
+        from ..modules.sph3d import dsph
+        dh = dsph.home()
+    except Exception:  # noqa: BLE001
+        dh = None
+    dw = _where(None, "dualsphysics")
+    if dh:
+        pr = native.root()
+        place = PACK if pr and os.path.normcase(dh).startswith(os.path.normcase(os.path.join(pr, ""))) else BUILTIN
+        dw = f"{place}, 6.0 (3-D study)" + ("; WSL, 5.4 (2-D study)" if dw == WSL else
+                                            " - the 2-D study's DualSPHysics 5.4 needs WSL")
+    add("DualSPHysics", "Free surface (SPH)", dw)
     add("PySPH", "Free surface (SPH)", _where(None, "pysph"))
     add("NEC-2 (PyNEC)", "Antennas", _where("pynec", "nec"))
     add("Wire method of moments (own)", "Antennas: second solver (dipole, monopole, Yagi-Uda)", BUILTIN)
@@ -169,6 +198,9 @@ def header():
         w = "WSL: switched off (SOLVERSTUDIO_NO_WSL) - as on a PC without it"
     else:
         w = "WSL: " + ("the Linux solvers are installed" if wsl.distro_for("ccx") else "not available on this PC")
+        if wsl.unanswered():                # (not the same as "not installed", which the rows below then say)
+            w += (". WSL did not answer in time, so solvers that run there may be missing from this list: open it again in "
+                  "a minute")
     return pack, w
 
 

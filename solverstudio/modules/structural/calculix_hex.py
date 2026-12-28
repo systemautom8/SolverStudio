@@ -163,13 +163,16 @@ def run(st, mesh, out):
             loads.append("*CFLUX")
             loads += [f"{cid[n]}, 11, {fl[n]:.12e}" for n in np.nonzero(fl)[0]]
         step = ["*STEP", "*HEAT TRANSFER, STEADY STATE", "1., 1."]
+        fq = ""
         if st.transient:                       # (found 2026-12-13: a transient study on bricks was solved steady)
             if getattr(st, "phase_change", False):
                 raise SystemExit("Hex meshes: melting / solidification is not available (use tetrahedra)")
             nst = max(int(st.n_steps), 1)
             L += ["*INITIAL CONDITIONS, TYPE=TEMPERATURE", f"NALL, {st.t_init:.9e}"]
             step = [f"*STEP, INC={nst + 10}", "*HEAT TRANSFER, DIRECT", f"{st.t_end / nst:.9e}, {st.t_end:.9e}"]
-        prints = ["*NODE PRINT, NSET=NALL", "NT"] + sum(([f"*NODE PRINT, NSET={s_}, TOTALS=ONLY", "RFL"] for s_ in sets), [])
+            fq = f", FREQUENCY={max(nst // 60, 1)}"     # only the frames kept, and the last (as run_calculix)
+        prints = [f"*NODE PRINT, NSET=NALL{fq}", "NT"] + sum(([f"*NODE PRINT, NSET={s_}, TOTALS=ONLY{fq}", "RFL"]
+                                                              for s_ in sets), [])
     else:
         for i, fx in enumerate(st.fixtures):
             ids = mesh.face_all_nodes(fx.faces)
@@ -265,7 +268,8 @@ def run(st, mesh, out):
         if not len(tm):
             raise SystemExit("CalculiX wrote no temperature history")
         nst = max(int(st.n_steps), 1)
-        keep = [i for i in range(len(tm)) if (i + 1) % max(nst // 60, 1) == 0 or i == len(tm) - 1]
+        inc = np.rint(tm / (st.t_end / nst)).astype(int)          # (by the printed times, as run_calculix)
+        keep = [i for i in range(len(tm)) if inc[i] % max(nst // 60, 1) == 0 or i == len(tm) - 1]
         result["frames"] = np.vstack([np.full((1, len(P)), st.t_init)] + [full(fr[i])[None] for i in keep])
         result["times"] = np.concatenate([[0.0], tm[keep]])
         result["temp"] = full(fr[-1])

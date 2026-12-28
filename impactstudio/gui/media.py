@@ -34,27 +34,60 @@ def play_button(btn: QAbstractButton, text=True):
     return btn
 
 
+class _Stream:
+    """A video written frame by frame: an H.264 .mp4, or a .gif when the path says so (review 2026-12-24: every frame
+    was held in memory until the end - 1000 frames of a 1500 x 900 view are about 4 GB). It is written to a part file
+    first: a cancelled or failed export leaves no broken video behind."""
+
+    def __init__(self, path, fps=FPS):
+        import imageio
+        gif = path.lower().endswith(".gif")
+        if not gif and not path.lower().endswith(".mp4"):
+            path += ".mp4"
+        self.path, self.part, self.n = path, path + (".part.gif" if gif else ".part.mp4"), 0
+        if gif:
+            # this imageio (2.38) takes the frame time in milliseconds (review 2026-12-24: 1.0 / fps - seconds - was
+            # stored as 0 ms per frame, and viewers played the GIF at their own speed)
+            self._wr = imageio.get_writer(self.part, mode="I", duration=1000.0 / fps, loop=0)
+        else:
+            self._wr = imageio.get_writer(self.part, fps=fps, codec="libx264", quality=8, macro_block_size=2,
+                                          pixelformat="yuv420p")
+
+    def add(self, img):
+        self._wr.append_data(img)
+        self.n += 1
+
+    def close(self):
+        if not self.n:
+            raise ValueError("there is nothing to record")
+        wr, self._wr = self._wr, None
+        wr.close()
+        os.replace(self.part, self.path)
+        return self.path
+
+    def abort(self):
+        """Close and remove what was written (nothing to do after close())."""
+        if self._wr is not None:
+            wr, self._wr = self._wr, None
+            try:
+                wr.close()
+            except Exception:  # noqa: BLE001 - a half-written file is removed below
+                pass
+        if os.path.exists(self.part):
+            os.remove(self.part)
+
+
 def write(imgs, path, fps=FPS):
     """Frames (H x W x 3 uint8) -> an H.264 .mp4 (or a .gif when the path says so). Returns the path written."""
-    import imageio
     if not imgs:
         raise ValueError("there is nothing to record")
-    if path.lower().endswith(".gif"):
-        imageio.mimsave(path, imgs, duration=1.0 / fps, loop=0)
-        return path
-    if not path.lower().endswith(".mp4"):
-        path += ".mp4"
-    part = path + ".part.mp4"
+    out = _Stream(path, fps)
     try:
-        with imageio.get_writer(part, fps=fps, codec="libx264", quality=8, macro_block_size=2,
-                                pixelformat="yuv420p") as wr:
-            for im in imgs:
-                wr.append_data(im)
-        os.replace(part, path)                      # a cancelled or failed export leaves no broken video behind
+        for im in imgs:
+            out.add(im)
+        return out.close()
     finally:
-        if os.path.exists(part):
-            os.remove(part)
-    return path
+        out.abort()
 
 
 def grab(viewer):
@@ -64,18 +97,22 @@ def grab(viewer):
 
 
 def record(viewer, n, show, path, fps=FPS, progress=None, cancelled=None):
-    """show(k) draws frame k into the viewer; every frame is captured and written. Returns the path written."""
+    """show(k) draws frame k into the viewer; every frame is captured and written as it comes (_Stream). Returns the
+    path written, None when cancelled (nothing is left behind)."""
     from PySide6.QtWidgets import QApplication
-    imgs = []
-    for k in range(n):
-        if cancelled is not None and cancelled():
-            return None
-        show(k)
-        QApplication.processEvents()
-        imgs.append(grab(viewer))
-        if progress:
-            progress(k + 1, n)
-    return write(imgs, path, fps)
+    out = _Stream(path, fps)
+    try:
+        for k in range(n):
+            if cancelled is not None and cancelled():
+                return None
+            show(k)
+            QApplication.processEvents()
+            out.add(grab(viewer))
+            if progress:
+                progress(k + 1, n)
+        return out.close()
+    finally:
+        out.abort()
 
 
 def export_video_dialog(parent, viewer, n, show, restore, default_path, path=None, quiet=False):

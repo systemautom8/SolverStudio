@@ -97,7 +97,8 @@ def flutter_verdict():
     off = {k: v * 1.5 for k, v in good.items()}
     s = F.compare([dict(name="FEniCSx", out=good), dict(name="Elmer", out=off)], p)
     check("G1", s["status"] == "disagree", f"one solver matches the published case, the other is 50 % off: {s['status']}")
-    check("G1b", F.compare([dict(name="FEniCSx", out=good)], p)["status"] == "verified", "one solver alone that matches: verified")
+    check("G1b", F.compare([dict(name="FEniCSx", out=good)], p)["status"] == "single",
+          "one solver alone that matches: not cross-checked (VERIFIED until 2026-12-25)")
     check("G1c", F.compare([dict(name="FEniCSx", out=good), dict(name="Elmer", out=dict(good))], p)["status"] == "verified",
           "both match: verified")
     t = np.linspace(0, 10, 4001)

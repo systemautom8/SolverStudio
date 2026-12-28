@@ -72,6 +72,9 @@ def off_thread(fn, *args, log=None, **kw):
         cmd = [sys.executable, "-u", "-m", "solverstudio.core.vtk_safe", job, out]
         env = dict(os.environ)
         env["PYTHONPATH"] = ROOT + os.pathsep + env.get("PYTHONPATH", "")
+        # the child writes what it prints in UTF-8, as it is read here: a pipe's default is the ANSI code page, so a
+        # log line with a "σ", "Δ" or "Ł" stopped the job with a UnicodeEncodeError (review 2026-12-24)
+        env["PYTHONIOENCODING"] = "utf-8:replace"
         try:
             from . import runctl
             p = runctl.popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -83,19 +86,31 @@ def off_thread(fn, *args, log=None, **kw):
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             touch = None
         tail = []
-        for line in p.stdout:
-            if touch is not None:
-                try:
-                    touch()
-                except Exception:  # noqa: BLE001 - only a sign of life for the watchdog
-                    pass
-            line = line.rstrip("\n")
-            if line.startswith(_LOG):
-                if log is not None:
-                    log(line[len(_LOG):])
-            else:
-                tail = (tail + [line])[-40:]
-        rc = p.wait()
+        try:
+            for line in p.stdout:
+                if touch is not None:
+                    try:
+                        touch()
+                    except Exception:  # noqa: BLE001 - only a sign of life for the watchdog
+                        pass
+                line = line.rstrip("\n")
+                if line.startswith(_LOG):
+                    if log is not None:
+                        log(line[len(_LOG):])
+                else:
+                    tail = (tail + [line])[-40:]
+            rc = p.wait()
+        except BaseException:
+            # the log callback raised (Stopped, or an error of its own): end the child with its whole tree - left
+            # running unwatched it would block on its full output pipe and keep files open in the folder that is
+            # removed below (review 2026-12-24)
+            _end_child(p)
+            raise
+        finally:
+            try:
+                p.stdout.close()
+            except OSError:
+                pass
         try:
             from . import runctl
             run = runctl.current()
@@ -113,6 +128,22 @@ def off_thread(fn, *args, log=None, **kw):
     finally:
         import shutil
         shutil.rmtree(d, ignore_errors=True)
+
+
+def _end_child(p):
+    """End an off_thread child process and everything it started (by PID - core.runctl), and wait for it briefly."""
+    try:
+        from . import runctl
+        runctl._kill_tree(p)
+    except Exception:  # noqa: BLE001 - at least the child itself
+        try:
+            p.kill()
+        except OSError:
+            pass
+    try:
+        p.wait(10)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _child(job, out):

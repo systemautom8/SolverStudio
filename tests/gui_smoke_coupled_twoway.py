@@ -145,6 +145,15 @@ def main():
                 and len(fields) == 4)
         report("G2 run", good, f"verdict {status} on {names}, worst {worst * 100:.4f} %, T max {tmax} (exact "
                                f"{T0 + th:.5f}), fields {fields}")
+        # the report's peak stress is the solver's own, with E(T) and alpha(T), as the results panel shows it (review
+        # 2026-12-24: it was recomputed with constant E and alpha)
+        import re
+        from solverstudio.gui import export
+        html = export.report_html(rp, [])
+        row = re.search(r"<tr><td>max von Mises stress \(MPa\)</td>(.*?)</tr>", html)
+        got = re.findall(r"<td align='right'>([^<]*)</td>", row.group(1)) if row else []
+        want = [f"{float(np.max(r.vm)):.5g}" for r in ws.results if r.coupling and r.vm is not None]
+        report("G2 report stress", bool(want) and got[:len(want)] == want, f"report {got}, solvers {want}")
         w.grab().save(os.path.join(OUT, "g2_results.png"))
     else:
         report("G2 run", False, "no results")

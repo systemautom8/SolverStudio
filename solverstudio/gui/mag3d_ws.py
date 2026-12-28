@@ -184,23 +184,35 @@ class M3MaterialsPanel(Panel):
         self.jd.setEnabled(not ni)
 
     def _kind_changed(self, r):
+        # review 2026-12-24: the combo box already shows the new kind, so _store(r) read the old kind's page into the
+        # new kind (another body's custom B-H table copied in; a table with a mistake raised out of this slot). The
+        # page is stored under the kind it was filled in for; the new kind starts from this body's own values of it,
+        # else the defaults.
+        k = self.data[self.tags[r]]
+        old, new = k.get("kind", "air"), self.table.cellWidget(r, 1).currentData()
         if self.cur == r:
-            self._store(r)
-        self.data[self.tags[r]]["kind"] = self.table.cellWidget(r, 1).currentData()
+            try:
+                self._store(r, kind=old)
+            except ValueError:
+                pass                  # a B-H table with a mistake: kept as typed, shown again for that kind
+        if {old, new} == {"linear", "magnet"}:
+            k.pop("mu_r", None)       # one key, two quantities: a material's mu_r, a magnet's recoil permeability
+        k["kind"] = new
         self.table.selectRow(r)
         self._select(r)
 
-    def _store(self, r):
-        """The detail widgets into the data of row r."""
+    def _store(self, r, kind=None):
+        """The detail widgets into the data of row r (kind: the kind the page was filled in for; None = the row's
+        kind)."""
         if r is None or r < 0 or r >= len(self.tags):
             return
         k = self.data[self.tags[r]]
-        kind = self.table.cellWidget(r, 1).currentData()
+        kind = kind or self.table.cellWidget(r, 1).currentData()
         k["kind"] = kind
-        k.pop("bh_text", None)
         if kind == "linear":
             k["mu_r"] = self.mu.value()
         elif kind == "nonlinear":
+            k.pop("bh_text", None)    # (only here: a table typed for this body stays while it is another kind)
             if self.curve.currentData() == "custom":
                 # the text as typed is kept: a table with a mistake is shown again and refused on OK (found
                 # 2026-12-21: it was dropped and the study solved with the TEAM 13 steel)
@@ -334,7 +346,14 @@ class M3ProbePanel(Panel):
                 continue
             if len(s) != 3:
                 raise ValueError(f"Probe line {i + 1}: give x y z.")
-            pts.append([float(x) for x in s])
+            try:
+                pt = [float(x) for x in s]
+                if not all(np.isfinite(pt)):
+                    raise ValueError
+            except ValueError:       # (review 2026-12-24: Python's "could not convert string to float" was shown)
+                raise ValueError(f"Probe line {i + 1} ('{line.strip()[:40]}'): give x y z as three numbers "
+                                 "in mm.") from None
+            pts.append(pt)
         m = m3_of(self.main)
         m["probes"] = pts
         m["forces"] = [t for t, c in self.checks.items() if c.isChecked()]
@@ -484,9 +503,10 @@ class Mag3dWorkspace(StructuralWorkspace):
                                                         if np.linalg.norm(B0) else "none")])
         c.setIcon(0, icon("load"))
         c.setData(0, Qt.UserRole, ("m3_field", None))
-        nf = len(m["forces"]) if m["forces"] is not None else "every magnetic"
-        c = QTreeWidgetItem(root, [f"Probes: {len(m['probes'])}; forces on {nf} bod" +
-                                   ("y" if m["forces"] is not None and len(m["forces"]) == 1 else "ies")])
+        # (review 2026-12-24: "forces on every magnetic bodies")
+        fs = m["forces"]
+        nf = "every magnetic body" if fs is None else f"{len(fs)} bod{'y' if len(fs) == 1 else 'ies'}"
+        c = QTreeWidgetItem(root, [f"Probes: {len(m['probes'])}; forces on {nf}"])
         c.setIcon(0, icon("probe"))
         c.setData(0, Qt.UserRole, ("m3_probe", None))
         ms = QTreeWidgetItem(root, ["Mesh" + (f" ({self.mesh.summary()})" if self.mesh else
@@ -757,6 +777,8 @@ class Mag3dResultsPanel(QWidget):
         self.banner.setWordWrap(True)
         self.banner.setStyleSheet(f"color:white;background:{col};padding:8px;border-radius:4px;")
         lay.addWidget(self.banner)
+        from . import evidence
+        self.evidence = evidence.add(lay, "mag3d", ws.study)
         from .structural_ws import solver_notes
         nt = solver_notes(ws)
         if nt is not None:

@@ -75,6 +75,30 @@ def main():
     good = bool(g) and os.path.getsize(g) > 10000
     ok &= good
     print(f"gif: {os.path.getsize(g) // 1024 if g else 0} kB  {'PASS' if good else 'FAIL'}")
+    # a report / CSV whose file is held open by another program (as a PDF viewer or Excel holds it: no write sharing)
+    # is refused with a clear message - not "Report saved", not the crash dialog (review 2026-12-24)
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+                                wintypes.DWORD, wintypes.HANDLE]
+    held_pdf, held_csv = os.path.join(OUT, "frequency_report.pdf"), os.path.join(OUT, "held_values.csv")
+    open(held_csv, "w").close()
+    handles = [k32.CreateFileW(p_, 0x80000000, 0x1, None, 3, 0x80, None) for p_ in (held_pdf, held_csv)]  # read, share read
+    n0 = len(msgs)
+    try:
+        r2 = rp.export_report(held_pdf)
+        c2 = rp.export_csv(held_csv)
+    finally:
+        for h_ in handles:
+            k32.CloseHandle(h_)
+    said = " | ".join(m[1] for m in msgs[n0:] if m[0] == "warning")
+    good = (all(h_ not in (None, wintypes.HANDLE(-1).value) for h_ in handles) and r2 is None and c2 is None
+            and "cannot be written" in said and "could not be written" in said
+            and not any(m[0] == "information" and "saved" in m[1].lower() for m in msgs[n0:]))
+    ok &= good
+    print(f"held files: report {r2}, CSV {c2}; said '{said[:160]}'  {'PASS' if good else 'FAIL'}")
     print("ALL PASS" if ok else "SOME FAIL")
     return 0 if ok else 1
 

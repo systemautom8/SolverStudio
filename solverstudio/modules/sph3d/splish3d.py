@@ -4,7 +4,7 @@ rigid-body solver). Runs in the Windows solver pack's Python:
     python splish3d.py job.json        job: written by splish_run() below; out: <outdir>/frames.npz
 
 SPlisHSPlasH has y up: the model's (x, y, z) are (x, z, -y) here. Walls and bodies: volume maps (Bender et al. 2019).
-The water: the fluid body's OBJ sampled on a regular grid of spacing dp. Floating bodies: SPlisHSPlasH's PBD rigid
+The water: the program's own start particles (particles.py). Floating bodies: SPlisHSPlasH's PBD rigid
 bodies with the density given (mass and inertia from the same closed mesh). Moving bodies: animated, their position set
 before every step from the motion given. Imported only inside main(): the program's own Python compiles this file
 without pysplishsplash."""
@@ -47,77 +47,12 @@ def motion_at(m, t):
     return R, p - R @ p
 
 
-GAP = 3.0           # start gap of the water from solid surfaces, particle radii (closer, SPlisHSPlasH's volume-map
-#                     walls blow the water apart in the first steps: found in 2-D, 2026-12-11)
-
-
-def _inside(P, T):
-    """Points P inside the closed triangle surface T (parity of the crossings of a ray along +x)."""
-    out = np.zeros(len(P), bool)
-    a, b, c = T[:, 0], T[:, 1], T[:, 2]
-    e1, e2 = b - a, c - a
-    d = np.array([1.0, 0.0001234, 0.0002345])
-    d = d / np.linalg.norm(d)
-    h = np.cross(d, e2)
-    det = np.einsum("ij,ij->i", e1, h)
-    ok = np.abs(det) > 1e-18
-    inv = np.where(ok, 1.0 / np.where(ok, det, 1.0), 0.0)
-    for k in range(0, len(P), 400):                # (400 points x every triangle at a time: memory)
-        p = P[k:k + 400, None, :]
-        s = p - a[None]
-        u = np.einsum("nmi,mi->nm", s, h) * inv
-        q = np.cross(s, e1[None])
-        v = np.einsum("i,nmi->nm", d, q) * inv
-        t = np.einsum("nmi,mi->nm", q, e2) * inv
-        hit = ok & (u >= 0) & (v >= 0) & (u + v <= 1) & (t > 0)
-        out[k:k + 400] = (hit.sum(1) % 2) == 1
-    return out
-
-
-def start_particles(job, r):
-    """Engine coordinates of the water at the start: a grid of spacing 2 r inside the water bodies, outside every
-    other body, GAP radii from the other bodies' surfaces."""
-    from scipy.spatial import cKDTree
-    W = []
-    tri = {b["obj"]: _obj(b["obj"]) for b in job["bodies"]}
-    surf = np.vstack([_surface_points(T, r / 2) for T in tri.values()]) if tri else np.zeros((0, 3))
-    tree = cKDTree(surf) if len(surf) else None
-    for f in job["fluid_objs"]:
-        T = _obj(f)
-        lo, hi = T.reshape(-1, 3).min(0), T.reshape(-1, 3).max(0)
-        ax = [np.arange(lo[i] + r, hi[i], 2 * r) for i in range(3)]
-        G = np.stack(np.meshgrid(*ax, indexing="ij"), -1).reshape(-1, 3)
-        G = G[_inside(G, T)]
-        for Tb in tri.values():
-            G = G[~_inside(G, Tb)]
-        if tree is not None and len(G):
-            G = G[tree.query(G)[0] >= GAP * r]
-        W.append(G)
-    return np.vstack(W) if W else np.zeros((0, 3))
-
-
-def _obj(path):
-    V, F = [], []
-    for line in open(path):
-        s = line.split()
-        if s and s[0] == "v":
-            V.append([float(x) for x in s[1:4]])
-        elif s and s[0] == "f":
-            F.append([int(x.split("/")[0]) - 1 for x in s[1:4]])
-    return np.asarray(V)[np.asarray(F)]
-
-
-def _surface_points(T, h):
-    """Points on every triangle of T no farther than about h apart."""
-    out = [T.reshape(-1, 3)]
-    for a, b, c in T:
-        n = int(max(np.linalg.norm(b - a), np.linalg.norm(c - a), np.linalg.norm(c - b)) / h) + 1
-        if n <= 1:
-            continue
-        u, v = np.meshgrid(np.linspace(0, 1, n + 1), np.linspace(0, 1, n + 1))
-        m = (u + v) <= 1
-        out.append(a + np.outer(u[m], b - a) + np.outer(v[m], c - a))
-    return np.vstack(out)
+# Where the wall of a volume map lies against the CAD surface, x the particle spacing: this far inside it. A flat map with
+# its wall on the surface holds the first layer of water 1.2 spacings away instead of the 0.5 that a layer of particles
+# takes: that is where the density of a full block of water reaches 1000 kg/m3 (kernel sum over the block's half space
+# plus the map's share, Bender et al. 2019 eqs. as coded in SPlisHSPlasH 3.0). Until 2026-12-25 it was 0: every solid was
+# 0.7 spacings too big for the water, and a box that floats 50 mm deep came to rest at 31 mm at 10 mm spacing.
+MAP_THICKNESS = -0.7
 
 
 def main(job_path):
@@ -131,17 +66,15 @@ def main(job_path):
     for b in job["bodies"]:
         res = [int(max(20, min(160, s / (3 * r)))) for s in (hi - lo)]
         e = {"id": int(b["tag"]), "geometryFile": b["obj"].replace("\\", "/"), "translation": [0, 0, 0],
-             "scale": [1, 1, 1], "isWall": b["role"] == "wall", "mapInvert": False, "mapThickness": 0.0,
+             "scale": [1, 1, 1], "isWall": b["role"] == "wall", "mapInvert": False,
+             "mapThickness": MAP_THICKNESS * 2 * r,
              "mapResolution": res, "isDynamic": b["role"] == "floating",
              "isAnimated": b["role"] == "moving"}
         if b["role"] == "floating":
             e["density"] = float(b["density"])
         rigid.append(e)
-    # the water: the program's own particles (inside the water bodies, outside every solid, GAP radii from the solids'
-    # surfaces), handed over as a point file (Houdini ASCII geometry, read by SPlisHSPlasH's Partio reader)
-    W = start_particles(job, r)
-    if not len(W):
-        raise SystemExit("SPlisHSPlasH: no water particle fits (the water body is thinner than the start gap)")
+    # the water, handed over as a point file (Houdini ASCII geometry, read by SPlisHSPlasH's Partio reader)
+    W = np.load(job["water"])
     wf = os.path.join(out, "water.geo")
     with open(wf, "w") as fh:
         # (with an explicit zero velocity: without the attribute the reader left the velocities undefined - NaN at once)

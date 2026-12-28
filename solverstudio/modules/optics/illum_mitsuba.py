@@ -312,7 +312,11 @@ def _load(mi, sp, tmp):
         _write_ply(path, sp["V"][used], Tl.reshape(-1, 3))
         kd, rf, n_, tg, sr = int(kind[sel[0]]), float(refl[sel[0]]), float(ng[sel[0]]), int(tgt[sel[0]]), int(src[sel[0]])
         if tg >= 0:
-            bsdf = {"type": "diffuse", "reflectance": _rgb(rf if kd == tr.DIFFUSE else RHO_BLACK)}
+            # two-sided, as the app's tracer and illum_jit treat a target (a matte face reflects light from either
+            # side): one-sided, an open target sheet lit from behind absorbed all of it (review 2026-12-24). Only the
+            # front is still counted: the meter looks along the front normal, and the back's BSDF is zero that way.
+            bsdf = {"type": "twosided",
+                    "bsdf": {"type": "diffuse", "reflectance": _rgb(rf if kd == tr.DIFFUSE else RHO_BLACK)}}
         elif kd == tr.MIRROR:
             bsdf = {"type": "twosided", "bsdf": {"type": "conductor", "material": "none",
                                                  "specular_reflectance": _rgb(rf)}}

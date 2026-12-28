@@ -2,6 +2,7 @@
 convert them to user units (MPa, N, m/s, mm, g)."""
 from __future__ import annotations
 
+import contextlib
 import csv
 import glob
 import os
@@ -21,8 +22,10 @@ PLOTS = {
     "dy":    ("Displacement Y", "mm", "point", "Displacement", 1, 1.0),
     "dz":    ("Displacement Z", "mm", "point", "Displacement", 2, 1.0),
     "vel":   ("Velocity magnitude", "m/s", "point", "Velocity", "mag", 1.0),
-    "acc":   ("Acceleration magnitude", "g", "point", "Acceleration", "mag", 1.0 / G),
-    "cont":  ("Contact force (nodal)", "N", "point", "Contact_Forces", "mag", 1000.0),
+    # (2026-12-25: "Acceleration magnitude" said nothing of its being the solver's raw value at one point, which jumps
+    # with every element the wave passes; the whole body's, filtered, is in TimeHistory.body_acceleration)
+    "acc":   ("Acceleration at single points, unfiltered", "g", "point", "Acceleration", "mag", 1.0 / G),
+    "cont":  ("Contact force between bodies, at single points", "N", "point", "Contact_Forces", "mag", 1000.0),
     # (kg-mm-ms model units: energy is J and mass kg, so the field is J/kg as written - it was scaled by 1e6 until
     # 2026-12-13; checked: sum(ENER rho V) = the INTERNAL ENERGY of the time history, 0.03690 J on the bar test)
     "sener": ("Specific energy", "J/kg", "cell", "3DELEM_Specific_Energy", "scalar", 1.0),
@@ -40,19 +43,117 @@ def resample_uniform(t, series):
     return tu, [np.interp(tu, t, np.asarray(s, float)[keep]) for s in series]
 
 
+def window_force(t_ms, p, window_ms=None):
+    """The force that lasted, over time: |p(t + w) - p(t)| / w from a momentum or impulse history p (N s; one column, or
+    X, Y, Z). Returns (times of the windows' middles ms, force N, w ms). w: 3 samples and at least 0.002 ms, unless
+    given. A force read as the plain slope between two samples follows the solver's single time steps instead (a rigid
+    floor stops node after node)."""
+    t, p = np.asarray(t_ms, float), np.asarray(p, float)
+    p = p.reshape(len(t), -1)
+    if len(t) < 3:
+        return np.zeros(0), np.zeros(0), 0.0
+    w = window_ms or max(0.002, 3.0 * float(np.max(np.diff(t))))
+    a = np.arange(t[0], t[-1] - w, w / 20.0)
+    if len(a) < 2:
+        return np.zeros(0), np.zeros(0), w
+    d = np.stack([np.interp(a + w, t, c) - np.interp(a, t, c) for c in p.T], axis=1)
+    return a + 0.5 * w, np.linalg.norm(d, axis=1) / w * 1000.0, w
+
+
+def window_peak(t_ms, p, window_ms=None):
+    """(the largest value of window_force in N, its time ms, the window ms)."""
+    a, f, w = window_force(t_ms, p, window_ms)
+    if not len(f):
+        return 0.0, 0.0, w
+    k = int(np.argmax(f))
+    return float(f[k]), float(a[k]), w
+
+
+# What a run is held to by itself. Source: Altair, "Computation Checks" of the Radioss user guide (help.altair.com/
+# hwsolvers/rad/topics/solvers/rad/computation_checks_r.htm, read 2026-12-25): energy error under 5 % for a good model
+# and 15 % at the most; hourglass energy under 10 % of the total; added mass under 1 %, above 3 % the results are
+# probably bad.
+ENERGY_GOOD, ENERGY_MAX, HOURGLASS_MAX, MASS_GOOD, MASS_MAX = 0.05, 0.15, 0.10, 0.01, 0.03
+
+
+def run_checks(th, true_mass=None, floor=False):
+    """Checks of one run that need no second solver: [(ok, plain sentence)].
+    th: its TimeHistory; true_mass: the bodies' mass from the mesh and the materials (kg); floor: a rigid floor is part
+    of the study."""
+    out = []
+    bal = th.energy_balance()
+    if bal is not None:
+        share, sign = bal
+        txt = f"Energy balance: {share * 100:.2g} % of the energy is unaccounted for"
+        if share > ENERGY_MAX:
+            out.append((False, txt + " (15 % is the most a run may miss): do not use these results. Refine the mesh or "
+                                     "shorten the run."))
+        elif share > ENERGY_GOOD or (sign > 0 and share > 0.02):
+            out.append((False, txt + " (a good run stays below 5 %, and gains no energy): refine the mesh and "
+                                     "compare."))
+        else:
+            out.append((True, txt + " (good: below 5 %)"))
+    hg = th.hourglass_share()
+    if hg is not None and hg > HOURGLASS_MAX:
+        out.append((False, f"Hourglass energy: {hg * 100:.2g} % of the total (below 10 % is wanted): refine the mesh."))
+    add = th.added_mass(true_mass) if true_mass else None
+    if add is not None and add > 1e-4:
+        txt = f"Added mass: the solver ran with {add * 100:.2g} % more mass than the parts have (mass scaling)"
+        if add > MASS_MAX:
+            out.append((False, txt + ". Above 3 % the results are probably wrong: momentum, impulse and forces come "
+                                     "out too high. Use a smaller minimum time step (Solution Settings)."))
+        elif add > MASS_GOOD:
+            out.append((False, txt + ". Impulses and forces come out too high by about as much; below 1 % is wanted."))
+        else:
+            out.append((True, txt + " (small: below 1 %)"))
+    if floor:
+        ff = th.floor_force()
+        if ff is not None and ff[2][-1] > 0:
+            t, _f, imp = ff
+            pk, _tp, w = window_peak(t, imp)
+            end = (imp[-1] - float(np.interp(t[-1] - w, t, imp))) / w * 1000.0
+            if pk > 0 and end > 0.02 * pk:
+                out.append((False, f"The run ended while the part was still pressed on the floor ({end:.3g} N at the "
+                                   "end): the rebound is not reached and a later peak is missed. Give it more time "
+                                   "after the impact (Result Options)."))
+        elif ff is not None:
+            out.append((False, "The part did not reach the rigid floor in this run. Give it more time, or check the "
+                               "floor's position."))
+    return out
+
+
 def cfc_tag(t_ms, cfc, short=False):
     """How a series filtered with cfc_filter is to be labelled: the class, or 'unfiltered' when it was sampled too
     coarsely for the filter (found 2026-12-13: such series were still labelled CFC 1000)."""
     t = np.asarray(t_ms, float)
     if len(t) >= 2 and (t[1] - t[0]) * 1e-3 * cfc * 10.0 > 1.0:
         return "unfiltered" if short else f"unfiltered - sampled too coarsely for CFC {cfc:g}"
-    return f"CFC{cfc:g}" if short else f"SAE J211 CFC {cfc:g}"
+    return f"CFC {cfc:g}" if short else f"SAE J211 CFC {cfc:g}"
 
 
-def cfc_filter(x, dt_s, cfc):
+def cfc_known(acc, dt_s, cfc):
+    """Does the record (its components) go on long enough for the peak after the filter to be known? The filter also
+    looks at what comes after a moment, about 0.5 ms ahead at CFC 1000; a run that ends sooner leaves that open. The
+    peak must come out the same within 5 % whether the last level goes on or nothing pushes any more. (2026-12-25: a
+    bar with a 0.01 ms push, run for 0.028 ms, had 139 g from one solver and 549 g from the other, from forces that
+    agree within 0.5 %.)"""
+    a, b = (float(np.linalg.norm([cfc_filter(c, dt_s, cfc, after) for c in acc], axis=0).max())
+            for after in (None, 0.0))
+    return abs(a - b) <= 0.05 * max(a, b)
+
+
+def cfc_filter(x, dt_s, cfc, after=None):
     """SAE J211-1 (Appendix C) channel frequency class filter: 2-pole
     Butterworth run forward then backward (phaseless, 4-pole overall).
-    dt_s = sample period in seconds; needs uniform sampling."""
+    dt_s = sample period in seconds; needs uniform sampling.
+    2.0775: each of the two runs has its -3 dB point there, so that both together have theirs at 5/3 of the class
+    (2.0775 = 5/3 / (sqrt 2 - 1)^(1/4)); checked against that response in tests/check_impact_results.py. The class
+    also sets what gets through: a half-sine pulse of 1 ms keeps 99.8 % of its peak at CFC 1000, one of 0.3 ms
+    70 %, one of 0.1 ms 28 % - a short pulse's real peak is the unfiltered one (window_peak).
+    The record is taken as starting from zero (nothing acted before the run) and as going on with its last level, or
+    with `after` (see cfc_known).
+    (2026-12-25: the filter started with the first two samples as they were. A part that is on the floor from the first
+    step has its largest jump there: the drop of tests/bench_impact.py read 546,000 g filtered, 337,000 unfiltered.)"""
     x = np.asarray(x, float)
     if len(x) < 4:
         return x
@@ -68,13 +169,12 @@ def cfc_filter(x, dt_s, cfc):
     b1 = -2 * (wa ** 2 - 1) / den
     b2 = (-1 + np.sqrt(2) * wa - wa ** 2) / den
 
-    def run(s):
-        y = np.empty_like(s)
-        y[0], y[1] = s[0], s[1]
-        for i in range(2, len(s)):
-            y[i] = a0 * s[i] + a1 * s[i - 1] + a2 * s[i - 2] + b1 * y[i - 1] + b2 * y[i - 2]
-        return y
-    return run(run(x)[::-1])[::-1]
+    from scipy.signal import lfilter, lfilter_zi
+    num, den_ = [a0, a1, a2], [1.0, -b1, -b2]
+    half = 0.5 / (cfc * dt_s)                              # samples in half a period of the class
+    last = float(np.mean(x[-max(1, min(int(half), len(x) // 20)):])) if after is None else after
+    y = lfilter(num, den_, np.concatenate([x, np.full(int(4 * half) + 2, last)]))          # forward, from rest
+    return lfilter(num, den_, y[::-1], zi=lfilter_zi(num, den_) * y[-1])[0][::-1][:len(x)]          # and back
 
 
 def fragments(grid):
@@ -256,11 +356,44 @@ def _frame_stats(path, plots):
     return out
 
 
+CRUSHED_MAX = 0.005          # share of the mass: as much as automatic mass scaling may add, the same error in a momentum
+
+
+def crushed(workdir, job="model"):
+    """[(element number, time in ms)] of the elements the solver removed because they were crushed flat
+    (deck.DT_DELETE), not because their material broke: its listing names each one; the time is the last one printed before it.
+    (2026-12-25: they were counted with the broken ones.)"""
+    out, t = [], 0.0
+    with contextlib.suppress(OSError):
+        with open(os.path.join(workdir, f"{job}_0001.out"), errors="replace") as fh:
+            for line in fh:
+                if line.startswith("  -- DELETE SOLID ELEMENTS"):
+                    out.append((int(line.split()[-1]), t))
+                elif m := re.match(r"\s*\d+\s+([\d.]+(?:E[+-]\d+)?)\s+[\d.]+(?:E[+-]\d+)?\s+[A-Z]", line):
+                    t = float(m.group(1))
+    return out
+
+
+def crushed_check(gone, masses):
+    """(ok, plain sentence) on the elements crushed() gives; None when there are none. masses: deck.element_masses."""
+    ids = np.array(sorted({n for n, _t in gone if 0 < n <= len(masses)}), int)
+    if not len(ids):
+        return None
+    share = float(masses[ids - 1].sum() / masses.sum())
+    txt = (f"{len(ids):,} element{'s were' if len(ids) > 1 else ' was'} crushed flat and removed, {share * 100:.2g} % of "
+           "the mass")
+    if share > CRUSHED_MAX:
+        return False, txt + (": the part has lost material that did not break, and forces and impulses after that come "
+                             "out too low. Compare a finer mesh before you use these results.")
+    return True, txt + " (small: below 0.5 %)"
+
+
 class Frames:
     def __init__(self, workdir: str, job: str = "model"):
         # (empty files - a conversion of a truncated animation file that failed - are not frames; 2026-12-13)
-        self.files = sorted((f for f in glob.glob(os.path.join(workdir, f"{job}A[0-9][0-9][0-9].vtk"))
-                             if os.path.getsize(f) > 0),
+        # (A1000.vtk and on too: past A999 the solver writes four digits - review 2026-12-24)
+        self.files = sorted((f for f in glob.glob(os.path.join(workdir, f"{job}A[0-9][0-9][0-9]*.vtk"))
+                             if re.search(r"A\d{3,}\.vtk$", f) and os.path.getsize(f) > 0),
                             key=lambda f: int(re.search(r"A(\d+)\.vtk$", f).group(1)))
         self._cache = {}
         self.times = [self._read_time(f) for f in self.files]
@@ -331,8 +464,9 @@ class Frames:
         dia = (np.asarray(g.cell_data["SPHELEM_Diameter"])[vert] if "SPHELEM_Diameter" in g.cell_data
                else np.ones(len(vert)))
         pts = np.asarray(g.points)[np.asarray(g.cells_dict[1]).ravel()]
-        from .deck import DEBRIS_ID
-        return pts[on], dia[on], pid[on] - DEBRIS_ID
+        from .deck import DEBRIS_ID, DEBRIS_ID_OLD
+        pid = pid[on]
+        return pts[on], dia[on], pid - np.where(pid > DEBRIS_ID, DEBRIS_ID, DEBRIS_ID_OLD)
 
     def broken(self, i):
         """(solid elements eroded by frame i, solid elements of the parts in all). An element is eroded - deleted -
@@ -406,10 +540,18 @@ class Frames:
         return best
 
 
+# the rigid floor's columns: "<TH group title 'floor'> <wall id 1> <wall title 'rigid_floor'> var NN" (deck.py) - a
+# body named "floor..." is not one of them (review 2026-12-24: its columns were read as the floor's impulse)
+_FLOOR_COL = re.compile(r"^floor\s+1\s+rigid_floor\b")
+
+
 class TimeHistory:
     def __init__(self, path: str):
         with open(path, newline="") as fh:
             rows = list(csv.reader(fh))
+        if not rows or not rows[0]:
+            # (review 2026-12-24: an empty file raised IndexError and the run's valid frames were dropped with it)
+            raise ValueError(f"{os.path.basename(path)} is empty")
         self.header = [h.strip() for h in rows[0]]
         data = []
         for r in rows[1:]:
@@ -443,12 +585,53 @@ class TimeHistory:
                 pass
         return out
 
+    def _try(self, name):
+        try:
+            return self.col(name)
+        except KeyError:
+            return None
+
+    def energy_balance(self):
+        """(largest share of the run's energy that is unaccounted for, its sign: +1 energy came from nowhere, -1 energy
+        got lost) - or None. Kinetic + internal + contact + hourglass energy must stay equal to what was there at the
+        start plus the work done from outside (loads, driven faces, gravity, the floor's friction)."""
+        ke, ie = self._try("KINETIC ENERGY"), self._try("INTERNAL ENERGY")
+        if ke is None or ie is None or len(ke) < 2:
+            return None
+        e = ke + ie
+        big = float(np.max(np.abs(e)))
+        for k, s in (("CONTACT ENERGY", 1.0), ("HOURGLASS ENERGY", 1.0), ("EXTERNAL WORK", -1.0)):
+            c = self._try(k)
+            if c is not None:
+                e = e + s * c
+        miss = e - e[0]
+        if not big > 0:
+            return None
+        k = int(np.argmax(np.abs(miss)))
+        return float(abs(miss[k]) / big), (1 if miss[k] > 0 else -1)
+
+    def hourglass_share(self):
+        hg, ie, ke = self._try("HOURGLASS ENERGY"), self._try("INTERNAL ENERGY"), self._try("KINETIC ENERGY")
+        if hg is None or ie is None or ke is None or not len(hg):
+            return None
+        tot = float(np.max(ie + ke + np.abs(hg)))
+        return float(np.max(np.abs(hg))) / tot if tot > 0 else None
+
+    def added_mass(self, true_mass):
+        """The mass the solver added to hold its time step, as a share of the parts' true mass (kg): its MASS column
+        counts it. (Not from its ADDED MASS column: with debris particles armed that one read -99.999 % on a run that
+        had added 0.002 % - 2026-12-25.) None without the column."""
+        m = self._try("MASS")
+        if m is None or not len(m) or not true_mass > 0:
+            return None
+        return float(np.max(m)) / float(true_mass) - 1.0
+
     def floor_force(self):
         """Rigid-floor normal force (N) vs time, from the stored impulse history.
 
         Radioss stores wall *impulses* (kN*ms); the force is their time derivative.
         Returns (t, |F|, impulse N*s) or None."""
-        cols = [k for k, h in enumerate(self.header) if h.startswith("floor")]
+        cols = [k for k, h in enumerate(self.header) if _FLOOR_COL.match(h)]
         if len(cols) < 3:
             return None
         imp = self.data[:, cols[:3]]               # normal impulse X, Y, Z  (kN*ms = N*s)
@@ -460,22 +643,26 @@ class TimeHistory:
         return t, np.maximum(f, 0.0), mag
 
     def body_acceleration(self, cfc=1000):
-        """Rigid-body (centre-of-mass) acceleration of each body in g, from the
-        momentum history: a = d(p)/dt / m, filtered with SAE J211 CFC `cfc`
-        (0 = raw). Returns dict name -> (t_ms, |a| g, (ax, ay, az) g)."""
+        """Rigid-body (centre-of-mass) acceleration of each body in g, from its momentum history and its mass at the
+        start: a = dp/dt / m0, filtered with SAE J211 CFC `cfc` (0 = raw). Returns dict name -> (t_ms, |a| g,
+        (ax, ay, az) g).
+        The solver's part momentum counts every element, deleted ones too, with the velocity of its nodes; the part's
+        MASS only those that still stand (measured on stored runs, with and without debris: tests/bench_impact_b5.py E1
+        0.119968 N s for all elements, 0.0604737 for the standing ones, 0.119968 in the history). So the mass that
+        belongs to this momentum is the one at the start. (2026-12-24 to 25 it was p / m(t): a cube pulled at 10 m/s
+        "moved" at 36 m/s once half its elements were gone, and its acceleration came out twice too large.)"""
         out = {}
         mom = {c: self.part_series(c) for c in ("XMOM", "YMOM", "ZMOM", "MASS")}
         for name, m in mom["MASS"].items():
-            if name not in mom["XMOM"] or np.max(m) <= 0:
+            if name not in mom["XMOM"] or not m[0] > 0:
                 continue
             t, comps = resample_uniform(self.t, [mom[c][name] for c in ("XMOM", "YMOM", "ZMOM")])
-            mass = float(np.max(m))
             if len(t) < 5:
                 continue
             dt = t[1] - t[0]
             acc = []
             for p in comps:
-                a = np.gradient(p, dt) / mass / G      # kg*mm/ms^2 / kg -> mm/ms^2 -> g
+                a = np.gradient(p / float(m[0]), dt) / G         # kg*mm/ms / kg -> mm/ms; mm/ms^2 -> g
                 if cfc:
                     a = cfc_filter(a, dt * 1e-3, cfc)
                 acc.append(a)
@@ -483,11 +670,34 @@ class TimeHistory:
             out[name] = (t, np.linalg.norm(acc, axis=0), acc)
         return out
 
+    def cfc_open(self, cfc=1000):
+        """The bodies whose filtered acceleration is not known when the run ends (cfc_known)."""
+        return [n for n, (t, _a, c) in self.body_acceleration(0).items() if not cfc_known(c, (t[1] - t[0]) * 1e-3, cfc)]
+
+    def body_peaks(self, window_ms=None):
+        """dict name -> (largest lasting net force on the body in N, its time ms, the window ms, the same as the
+        acceleration of the whole body in g). The net force is everything that acts on it - contact, floor, loads,
+        supports, weight - from its momentum (window_peak): no filter, so a pulse too short for CFC 1000 is in it.
+        (The momentum counts eroded elements too, the mass is the one at the start: see body_acceleration.)"""
+        out = {}
+        mom = {c: self.part_series(c) for c in ("XMOM", "YMOM", "ZMOM", "MASS")}
+        for name, m in mom["MASS"].items():
+            if name not in mom["XMOM"] or not m[0] > 0:
+                continue
+            f, t, w = window_peak(self.t, np.stack([mom[c][name] for c in ("XMOM", "YMOM", "ZMOM")], axis=1), window_ms)
+            out[name] = (f, t, w, f / float(m[0]) / (G * 1e3))               # N; N / kg = m/s^2 -> g (9.80665 m/s^2)
+        return out
+
+    def broken_off(self):
+        """dict name -> share of the body's mass that was deleted by the end of the run (bodies that lost any)."""
+        return {n: 1.0 - float(m[-1]) / float(m[0]) for n, m in self.part_series("MASS").items()
+                if n not in ("ADDED", "PERCENTAGE ADDED", "INLET", "OUTLET") and m[0] > 0 and m[-1] < (1 - 1e-6) * m[0]}
+
     def part_series(self, var):
         """dict part name -> values for var in (IE, KE, ...)."""
         out = {}
         for k, h in enumerate(self.header):
             m = re.match(r"(.+?)\s+" + re.escape(var) + r"$", h)
-            if m and not h.startswith("floor"):
+            if m and not _FLOOR_COL.match(h):           # (a body named "floor..." is a body: review 2026-12-24)
                 out[m.group(1).strip()] = self.data[:, k]
         return out

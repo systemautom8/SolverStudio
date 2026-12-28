@@ -4,10 +4,13 @@ a PC that has it). Needs the Windows solver pack (SPlisHSPlasH).
      and PySPH switched off; the tree says so
   N2 the Solvers panel lists all four engines and says plainly which run without WSL
   N3 the study is ready to run (no missing engine)
-  N4 Run: both native engines run, VERIFIED, two engines in the results, surge front within 5 % of each other
+  N4 Run: both native engines run, VERIFIED, two engines in the results, surge front within 5 % of each other; the
+     amount of water stands in the table with its known answer; under the verdict stands what it does not cover (the
+     splash after the wall, the height) and that there are no pressures and forces (2026-12-25)
   N5 only SolverStudio SPH switched on: runs alone and is NOT shown as verified (one solver)
   N6 only DualSPHysics switched on (WSL hidden): the pre-run check names what to install, Run does not start
   N7 Run All with the tab (quiet): VERIFIED row, no pop-ups
+  N8 refused by name before the run: a column from wall to wall, and a spacing too coarse for the column
     python tests/gui_smoke_sph_native.py
 """
 import os
@@ -34,7 +37,7 @@ def main():
     QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.No)
     sys.excepthook = lambda t, v, tb: crashes.append(f"{t.__name__}: {v}")
     from solverstudio.gui import main as gm
-    from solverstudio.gui.param_ws import SolversPanel
+    from solverstudio.gui.param_ws import ParamPanel, SolversPanel
     from solverstudio.modules.sph import core
     ok = True
 
@@ -92,6 +95,21 @@ def main():
     app.processEvents()
     # ---- N3
     check("N3 ready to run without WSL", ws.issues() == [], str(ws.issues()))
+    # ---- N8
+    keep = dict(ws.p)
+    said = []
+    for change in ({"block_x0": 0.0, "block_w": ws.p["tank_l"]}, {"dx": ws.p["block_w"] / 8}):
+        ws.p.update(change)
+        said.append(" ".join(ws.issues()))
+        ws.p.update(keep)
+    check("N8 a column from wall to wall and too coarse a spacing are refused by name",
+          "from wall to wall" in said[0] and "particle spacing" in said[1] and ws.issues() == [], " | ".join(said))
+    for key in ("water", "particles", "time"):
+        ws.show_panel(ParamPanel(ws, next(g for g in ws.spec.groups if g.key == key)))
+        app.processEvents()
+        w.grab().save(os.path.join(OUT, f"panel_{key}.png"))
+        ws.panel.done.emit(False)
+        app.processEvents()
     # ---- N4
     t0 = time.time()
     done = run(ws)
@@ -108,6 +126,12 @@ def main():
     rp = ws.results_panel
     ban = rp.ban.text() if rp is not None else ""
     check("N4 the banner shows VERIFIED", "VERIFIED" in ban and "UNVERIFIED" not in ban, ban[:120])
+    known = {r[0]: r for r in rows}
+    check("N4 the water in the table, with its known answer", all(
+        k in known and known[k][4] is not None and known[k][2] <= known[k][3] for k in (core.WATER, core.LOST)),
+        "; ".join(f"{k}: {known[k][1]}, known {known[k][4]}" for k in (core.WATER, core.LOST) if k in known))
+    check("N4 what the verdict does not cover stands under it", "is shown but not checked" in ban
+          and "no pressures and no forces" in ban, ban[120:700])
     w.grab().save(os.path.join(OUT, "n4_results.png")) if os.path.isdir(OUT) else None
     ws.close_results()
     # ---- N5

@@ -11,6 +11,7 @@ console output in both cases.
 """
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
 import os
@@ -20,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 
 CONFIG = os.path.join(os.path.expanduser("~"), ".flowstudio.json")
 NOWIN = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
@@ -239,12 +241,26 @@ def find_install(refresh=False) -> dict | None:
     cfg = load_config()
     if not refresh and cfg.get("openfoam"):
         return cfg["openfoam"]
-    best = None
-    for d in list_distros():
+    distros = list_distros()
+    # "not found" is remembered for this session while the list of distros stays the same (a solver pack imported as
+    # a new distro is looked at; Tools > Find OpenFOAM again looks again): with WSL but no OpenFOAM every caller - the
+    # panels, the report, SolverStudio's Flow tab - probed every distro again in the window's thread, up to a minute
+    # each (review 2026-12-24). A distro that did not answer in time is not one without OpenFOAM: then it is asked again,
+    # in the background and a minute later at the earliest, so that no caller waits for it twice (2026-12-25: one probe of
+    # a WSL that started cold on a busy PC, longer than its 60 s, and OpenFOAM was missing until the program was restarted)
+    if not refresh and _NO_FOAM.get("distros") == distros:
+        if _NO_FOAM.get("open") is not None and time.time() - _NO_FOAM["open"] >= ASK_AGAIN:
+            _NO_FOAM["open"] = time.time()
+            threading.Thread(target=find_install, args=(True,), name="OpenFOAM looked for again", daemon=True).start()
+        return None
+    best, silent = None, False
+    for d in distros:
         try:
             r = _wsl(d, "for b in /opt/openfoam*/etc/bashrc; do [ -f $b ] && echo $b; done; nproc", timeout=60)
         except (OSError, subprocess.TimeoutExpired):
+            silent = True
             continue
+        silent = silent or r.returncode != 0      # (nproc comes last and does not fail: wsl.exe could not start the distro)
         lines = [l.strip() for l in r.stdout.splitlines() if l.strip()]
         rcs = [l for l in lines if l.endswith("/etc/bashrc")]
         cores = int(lines[-1]) if lines and lines[-1].isdigit() else 2
@@ -254,11 +270,17 @@ def find_install(refresh=False) -> dict | None:
             if best is None or ver > best["version"]:
                 best = {"distro": d, "bashrc": rc, "version": ver, "cores": cores}
     if best:
+        _NO_FOAM.clear()
         cfg["openfoam"] = best
         save_config(cfg)
+    else:
+        _NO_FOAM.update(distros=distros, open=time.time() if silent else None)
     return best
 
 
+ASK_AGAIN = 60.0                              # s: a distro that did not answer is not asked again before this
+# {"distros": [...]}: these WSL distros hold no OpenFOAM, this session; "open": when one of them last did not answer, or None
+_NO_FOAM = {}
 _NO_ESI = {}                                  # distros without OpenFOAM v2412, for this session
 
 
@@ -287,6 +309,8 @@ def esi_env(install: dict | None, refresh=False) -> str | None:
                                     '[ -f "$e/etc/conda/activate.d/openfoam_activate.sh" ] && echo "$e" && break; done',
                  timeout=60)
         env = (r.stdout.strip().splitlines() or [""])[0].strip() or None
+        if env is None and r.returncode not in (0, 1):        # (1: there is none; wsl.exe itself ends with -1)
+            return None
     except (OSError, subprocess.TimeoutExpired):
         return None
     if env:                                   # only a "yes" is remembered across sessions (it may be installed later)
@@ -325,7 +349,7 @@ _GF = re.compile(r"^\s*(pressure|viscous)\s*:\s*\(([^)]*)\)", re.I)
 class GoalMonitor:
     """SOLIDWORKS-Flow-style convergence: stop when every goal has settled.
 
-    Goals are grouped (pressures, flow rates, wall force); a group's spread over the
+    Goals are grouped (pressures, flow rates, wall force, a viscous gas's friction); a group's spread over the
     trailing window is compared with the group's largest magnitude, so a goal that is
     exactly zero (an outlet held at 0 Pa) does not block convergence.
     """
@@ -343,11 +367,14 @@ class GoalMonitor:
             return None
         w = max(self.window, int(0.1 * it))
         worst = 0.0
-        for grp in ("p:", "q:", "F"):
+        for grp in ("p:", "q:", "F", "V"):
             keys = [k for k in self.hist if k.startswith(grp)]
             if not keys:
                 continue
-            tails = [[v for i, v in self.hist[k] if i > it - w] for k in keys]
+            # the trailing window by bisection (a history is in iteration order): scanning every goal's whole history
+            # at every iteration made the monitor quadratic - 19 ms a call at 50,000 iterations (review 2026-12-24)
+            tails = [[v for _i, v in self.hist[k][bisect.bisect_right(self.hist[k], it - w, key=lambda e: e[0]):]]
+                     for k in keys]
             if any(len(t) < w * 0.8 for t in tails):
                 return None
             scale = max(max(abs(x) for x in t) for t in tails) or 1e-30
@@ -401,9 +428,15 @@ class Job:
                 self.gas = json.load(fh)
         except (OSError, ValueError):
             pass
+        # a turbulent liquid: the distance of the first cells from the walls (y+) is written after the solution, because the
+        # wall functions only hold in a range of it (checks.run_notes; nobody could see it before 2026-12-25)
+        self.wall_law = not self.gas and os.path.isfile(os.path.join(workdir, "case", "esi_case", "0", "nut"))
         if self.gas:                        # no "goals settled" stop before the flow has crossed the part
             self.monitor.min_iter = max(self.monitor.min_iter, int(self.gas.get("min_iter", 0)))
         self.steps = 0
+        # the Windows-native run folder (<workdir>/native) is removed once its logs and results are in the study
+        # folder; True keeps it (the flat-plate benchmarks map a finished run's fields onto the next grid)
+        self.keep_run_folder = False
 
     def script(self) -> str:
         win = wsl_path(self.workdir)
@@ -438,13 +471,14 @@ P=""; for d in "$CONDA_PREFIX"/lib/*mpi*; do [ -f "$d/libPstream.so" ] && P="$d/
 exec "$@"
 EOF
 chmod +x esi_run esi_par
-mkdir -p esi && cp -r esi_case/. esi/ && cp -r constant/polyMesh esi/constant/ || exit 4
+mkdir -p esi && cp -r esi_case/. esi/ && cp -r constant/polyMesh esi/constant/ || {{ echo "##FAILED solve could not set up the v2412 case"; cp log.* "$W/" 2>/dev/null; exit 4; }}
 rm -f esi/constant/polyMesh/cellLevel esi/constant/polyMesh/pointLevel esi/constant/polyMesh/level0Edge esi/constant/polyMesh/cellProc
 cd esi
 {'step decompose2 ../esi_run decomposePar -force' if par else ''}
 {'' if self.gas else f"step init ../esi_run {empi if par else ''} potentialFoam {'-parallel' if par else ''}"}
 step solve ../esi_run {empi if par else ''} {self.gas['app'] if self.gas else 'simpleFoam'} {'-parallel' if par else ''}
 {'step reconstruct ../esi_run reconstructPar -latestTime' if par else ''}
+{'../esi_run simpleFoam -postProcess -func yPlus -latestTime > log.yplus 2>&1 || true' if self.wall_law else ''}
 cp log.* .. 2>/dev/null
 cd ..
 T=$(ls -d esi/[0-9]* | sed 's#esi/##' | sort -g | tail -1)
@@ -452,12 +486,21 @@ T=$(ls -d esi/[0-9]* | sed 's#esi/##' | sort -g | tail -1)
 rm -rf "$T" && mkdir "$T" && for f in U p k omega epsilon nuTilda nut T rho wallShearStress; do [ -f "esi/$T/$f" ] && cp "esi/$T/$f" "$T/"; done
 rm -rf postProcessing && cp -r esi/postProcessing . 2>/dev/null
 """
+        # run.pid through the quoted $W: the path pasted in "..." let a $ or ` in a folder name send it elsewhere, and
+        # Stop could not end the run (review 2026-12-24). The run's copy in the Linux file system is removed when the
+        # script ends - after a fetch, a failure (logs copied first) or a Stop: WSL's disk image never shrinks, and the
+        # copy was kept until the study's next run (review 2026-12-24). The rm of the trap ignores the next TERM and HUP and
+        # does not carry the run's tag: Stop sends several of them, and a KILL to whatever is tagged, and they ended an rm that
+        # was still at work (2026-12-25, 3 of 3 in a trial). Results that could not be fetched are kept: with a full disk
+        # hours of solving went with the copy.
         return f"""#!/bin/bash
 set -o pipefail
 source {self.install['bashrc']} || {{ echo "ERROR cannot source OpenFOAM"; exit 2; }}
-echo $$ > "{win}/run.pid"
 W={shlex.quote(win)}
+echo $$ > "$W/run.pid"
 R="$HOME/.flowstudio/runs/{self.run_id}"
+KEEP=
+trap '[ -n "$KEEP" ] || {{ trap "" TERM HUP; cd / && env -u SOLVERSTUDIO_JOB rm -rf "$R"; }}' EXIT
 step() {{ local name=$1; shift; echo "##STEP $name"; "$@" 2>&1 | tee "log.$name"; local rc=${{PIPESTATUS[0]}};
          if [ $rc -ne 0 ]; then echo "##FAILED $name rc=$rc"; cp log.* "$W/" 2>/dev/null; exit $rc; fi; }}
 echo "##STEP copy"
@@ -471,7 +514,10 @@ step check {mpi if par else ''} checkMesh {'-parallel' if par else ''} -constant
 {recon}
 step convert foamToVTK {'-constant' if self.mesh_only else '-latestTime'}
 echo "##STEP fetch"
-rm -rf "$W/VTK" "$W/postProcessing"; cp -r VTK "$W/" 2>/dev/null; cp -r postProcessing "$W/" 2>/dev/null
+rm -rf "$W/VTK" "$W/postProcessing"
+kept() {{ KEEP=1; echo "##FAILED fetch: $1 could not be copied into the study folder - is the disk full? The computed results stay in WSL, in $R (folders VTK and postProcessing), until this study is run again."; cp log.* "$W/" 2>/dev/null; exit 6; }}
+cp -r VTK "$W/" || kept "the results"
+if [ -d postProcessing ]; then cp -r postProcessing "$W/" || kept "the goal histories"; fi
 cp log.* "$W/" 2>/dev/null
 echo "##DONE"
 """
@@ -526,6 +572,8 @@ echo "##DONE"
         if not self.gas:
             steps.append(("init", ["potentialFoam"]))
         steps.append(("solve", [self.gas["app"] if self.gas else "simpleFoam"]))
+        if self.wall_law:
+            steps.append(("yplus", ["simpleFoam", "-postProcess", "-func", "yPlus", "-latestTime"]))
         return steps + [("convert", vtk + ["-latestTime"])]
 
     @staticmethod
@@ -555,7 +603,10 @@ echo "##DONE"
         return os.path.join(self.workdir, "native")
 
     def _native_fetch(self, case, results=True):
-        """Copy the logs (and the VTK and postProcessing folders) up to the study folder, as the WSL run does."""
+        """Copy the logs (and move the VTK and postProcessing folders) up to the study folder, as the WSL run does, then
+        remove the run folder: a copy of the results and the run's mesh and fields stayed in <workdir>/native until the
+        next run (72 MB on the Mach 2 cone, gigabytes on a production mesh; review 2026-12-24). Nothing reads it later:
+        the results, a project opened again and the SU2 cross-check read the study folder; a run starts afresh."""
         for f in os.listdir(case):
             if f.startswith("log."):
                 shutil.copyfile(os.path.join(case, f), os.path.join(self.workdir, f))
@@ -563,8 +614,13 @@ echo "##DONE"
             for d in ("VTK", "postProcessing"):
                 dst = os.path.join(self.workdir, d)
                 shutil.rmtree(dst, ignore_errors=True)
+                if os.path.exists(dst):     # a move would put the new folder inside the old one
+                    raise OSError(f"the earlier results in {dst} could not be removed - is a file in it open in "
+                                  f"another program?")
                 if os.path.isdir(os.path.join(case, d)):
-                    shutil.copytree(os.path.join(case, d), dst)
+                    shutil.move(os.path.join(case, d), dst)
+        if not self.keep_run_folder:
+            shutil.rmtree(self._native_root(), ignore_errors=True)
 
     def _native_lines(self):
         """Run every step natively and yield the console lines with the WSL script's ##STEP / ##FAILED / ##DONE
@@ -583,10 +639,21 @@ echo "##DONE"
             return
         with open(os.path.join(root, "run.pid"), "w") as fh:
             fh.write(str(os.getpid()))
+        try:
+            yield from self._native_programs(case)
+        except BaseException as e:
+            # the run was stopped between two programs (the next one is refused with "Stopped"): the logs so far, and the
+            # run folder goes - it stayed until the study's next run, gigabytes on a production mesh (2026-12-25)
+            if type(e).__name__ == "Stopped":
+                self._native_fetch(case, results=False)
+            raise
+
+    def _native_programs(self, case):
         env = native_env(self.install)
         for name, args in self._native_steps():
             if self._cancel:
                 self._native_rc = 1
+                self._native_fetch(case, results=False)      # (the logs so far; the run folder goes)
                 return
             yield f"##STEP {name}"
             with open(os.path.join(case, f"log.{name}"), "w", encoding="utf-8", errors="replace") as log:
@@ -605,6 +672,9 @@ echo "##DONE"
                     log.write(line)
                     yield line
                 rc = self._proc.wait()
+            if rc != 0 and name == "yplus" and not self._cancel:
+                yield "FlowStudio: the wall distance (y+) could not be evaluated; the solution is not affected"
+                continue
             if rc != 0:
                 self._native_rc = rc or 1
                 yield f"##FAILED {name} rc={rc}"
@@ -668,7 +738,7 @@ echo "##DONE"
             step, done, failed, last_err = "copy", False, None, []
             weights = {"copy": 0.01, "features": 0.02, "background": 0.03, "decompose": 0.05, "snappy": 0.10,
                        "check": 0.25, "meshjoin": 0.26, "decompose2": 0.265, "init": 0.27, "solve": 0.28,
-                       "reconstruct": 0.93, "convert": 0.95, "fetch": 0.99}
+                       "reconstruct": 0.93, "yplus": 0.94, "convert": 0.95, "fetch": 0.99}
             res = {}
             goals, fp = {}, None
             it = 0
@@ -719,8 +789,9 @@ echo "##DONE"
                     if m and m.group(1) not in res and float(m.group(2)) > 0:   # explicit (diagonal) solves report 0
                         res[m.group(1)] = float(m.group(2))
                     m = _GP.search(line) or _GQ.search(line)
-                    if m:
-                        goals[("p:" if "of p" in line else "q:") + m.group(1)] = float(m.group(2))
+                    if m:                       # by the expression that matched: "sum(bc0) of phi" holds "of p" too,
+                        # so every flow rate was stored as a pressure goal, over the pressure (review 2026-12-24)
+                        goals[("p:" if m.re is _GP else "q:") + m.group(1)] = float(m.group(2))
                     low = line.lower()                # OpenFOAM 13: "sum of forces", v2412: "Sum of forces"
                     if "sum of forces" in low:
                         fp = []
@@ -733,6 +804,12 @@ echo "##DONE"
                             if len(fp) == 2:
                                 tot = [a + b for a, b in zip(*fp)]
                                 goals["F"] = sum(x * x for x in tot) ** 0.5
+                                if self.gas and self.gas.get("viscous"):
+                                    # the friction as a goal of its own: inside "F" the pressure hid it - the Mach 2 plate
+                                    # (pressure 4.8 mN, friction 0.15 mN) stopped as settled at iteration 8269 with the
+                                    # friction still falling by 0.5 % in the last tenth of the run, 3 % above the value
+                                    # it settles at (found 2026-12-25)
+                                    goals["V"] = sum(x * x for x in fp[1]) ** 0.5
             if res:
                 self.on_iter(it, dict(res))
             rc = self._native_rc if self.native else self._proc.wait()
@@ -784,6 +861,7 @@ echo "##DONE"
 _LABEL = {"copy": "Copying the case into WSL", "features": "Extracting feature edges",
           "background": "Background mesh", "decompose": "Splitting for parallel run",
           "snappy": "Meshing (snappyHexMesh)", "check": "Checking the mesh", "init": "Initial (potential) flow field", "solve": "Solving",
-          "reconstruct": "Collecting parallel results", "convert": "Converting results",
+          "reconstruct": "Collecting parallel results", "yplus": "Distance of the first cells from the walls",
+          "convert": "Converting results",
           "meshjoin": "Joining the mesh", "decompose2": "Splitting for the parallel solve",
           "fetch": "Copying results back"}

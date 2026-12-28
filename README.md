@@ -592,8 +592,7 @@ every study type its two Windows-native solvers (see "no WSL dependency" below);
 ### Still not built after 2026-12-08
 Turbulence models for gas flow; a second solver that confirms viscous-gas wall friction; crack growth for curved
 fronts or changing direction; transient (vibrating) fluid-structure coupling; laminates on doubly curved shapes;
-Elmer and openEMS hookup (Elmer needs a source build that was not permitted from this session; openEMS has its
-engine built in WSL but is not wired in); the Linux solvers inside the all-in-one exe (not possible, see above).
+Elmer and openEMS hookup (Elmer needs a source build; openEMS has its engine built in WSL but is not wired in); the Linux solvers inside the all-in-one exe (not possible, see above).
 
 ### Full test run after the 2026-12-08 additions
 `python tests/run_all.py --fresh`, 2026-12-08 10:50 - 15:45: 78 of 79; the one failure was the new viscous

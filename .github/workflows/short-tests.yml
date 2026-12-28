@@ -1,0 +1,210 @@
+# The short tests of tests/run_all.py (recorded at five minutes or less) on GitHub's machines, which are free for public
+# repositories. What runs here, what does not and why, and how to read the result: docs/TESTING.md
+#
+# Read-only rights and no secrets; pull_request, never pull_request_target; every action pinned to a commit, every
+# download to a checksum (tests/ci/prepare.py, packaging/pack_lock_win64.txt); no text from outside in a command line.
+name: Short tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:                                  # a newer push takes the place of an older run of the same branch
+  group: short-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      bundle: ${{ steps.plan.outputs.bundle }}
+      base: ${{ steps.plan.outputs.base }}
+      geant4: ${{ steps.plan.outputs.geant4 }}
+      battmo: ${{ steps.plan.outputs.battmo }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Every test is on exactly one list, and the scripts of tests/ci work
+        run: |
+          python3 tests/ci/split.py --check
+          python3 tests/ci/check_ci.py
+      # The names of the stored parts hold a checksum of the files they are made from: when one of these changes, that
+      # part is made again.
+      - name: Share the tests out and name the stored parts
+        id: plan
+        env:
+          BUNDLE: ${{ hashFiles('tests/ci/prepare.py', 'requirements.txt') }}
+          BASE: >-
+            ${{ hashFiles('tests/ci/prepare.py', 'solverstudio/core/packbuild.py', 'packaging/pack_lock_win64.txt') }}
+          GEANT4: ${{ hashFiles('tests/ci/prepare.py', 'solverstudio/core/packbuild.py') }}
+          BATTMO: >-
+            ${{ hashFiles('tests/ci/prepare.py', 'solverstudio/core/packbuild.py',
+            'solverstudio/modules/systems/battmo_jl.py', 'solverstudio/modules/systems/battmo/**') }}
+        run: |
+          {
+            echo "matrix=$(python3 tests/ci/split.py --matrix)"
+            echo "bundle=bundle-$BUNDLE"
+            echo "base=base-$BASE"
+            echo "geant4=geant4-$GEANT4"
+            echo "battmo=battmo-$BATTMO"
+          } >> "$GITHUB_OUTPUT"
+
+  # What the tests need, made once and kept in GitHub's cache (10 GB per repository; what was not used for 7 days goes)
+  prepare:
+    name: Prepare ${{ matrix.part }}
+    needs: plan
+    runs-on: windows-2025
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: bundle                      # the published release: Python with its packages, and four solvers
+            folder: bundle
+            paths: bundle
+          - part: base                        # the Windows solver pack, built here from its public sources ...
+            folder: pack
+            paths: |
+              pack/env
+              pack/openEMS
+              pack/lammps
+              pack/openfoam
+          - part: geant4                      # ... and its two largest parts, which few tests need
+            folder: pack
+            paths: pack/geant4-data
+          - part: battmo
+            folder: pack
+            paths: |
+              pack/julia
+              pack/battmo
+    steps:
+      - name: Is it stored already?
+        id: stored
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ matrix.paths }}
+          key: ${{ needs.plan.outputs[matrix.part] }}
+          lookup-only: true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        if: steps.stored.outputs.cache-hit != 'true'
+        with:
+          path: SolverStudio
+          persist-credentials: false
+      - name: Make it
+        if: steps.stored.outputs.cache-hit != 'true'
+        env:
+          PART: ${{ matrix.part }}
+          FOLDER: ${{ matrix.folder }}
+        run: python SolverStudio\tests\ci\prepare.py $env:PART $env:FOLDER
+      - name: Store it
+        if: steps.stored.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ matrix.paths }}
+          key: ${{ needs.plan.outputs[matrix.part] }}
+
+  tests:
+    name: Tests ${{ matrix.id }}
+    needs: [plan, prepare]
+    # (also when one part could not be made: only the jobs that need it then end without a result)
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: windows-2025
+    timeout-minutes: 140
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: SolverStudio
+          persist-credentials: false
+      # (the paths have to be written as in "prepare": they are part of the name under which GitHub stores a cache)
+      - name: Fetch the release
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: bundle
+          key: ${{ needs.plan.outputs.bundle }}
+          fail-on-cache-miss: true
+      - name: Fetch the solver pack
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            pack/env
+            pack/openEMS
+            pack/lammps
+            pack/openfoam
+          key: ${{ needs.plan.outputs.base }}
+          fail-on-cache-miss: true
+      - name: Fetch the Geant4 data
+        if: matrix.geant4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: pack/geant4-data
+          key: ${{ needs.plan.outputs.geant4 }}
+          fail-on-cache-miss: true
+      - name: Fetch Julia and BattMo
+        if: matrix.battmo
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            pack/julia
+            pack/battmo
+          key: ${{ needs.plan.outputs.battmo }}
+          fail-on-cache-miss: true
+      - name: Put the parts together
+        run: python SolverStudio\tests\ci\prepare.py finish bundle pack
+      - name: Set the screen to 1920 x 1080
+        shell: powershell                     # (Windows PowerShell: version 7 does not have the command)
+        continue-on-error: true               # (tests/ci/desktop.py measures what came of it)
+        run: Set-DisplayResolution -Width 1920 -Height 1080 -Force
+      - name: Run the tests
+        env:
+          JOB: ${{ matrix.job }}
+        run: >-
+          bundle\python\python.exe SolverStudio\tests\ci\run_shard.py --job $env:JOB --minutes 100
+          --bundle bundle --pack pack --out results
+      - name: Keep the results and every log
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: job-${{ matrix.id }}
+          path: results
+          overwrite: true                     # (a job that is run again replaces its first results)
+          retention-days: 14
+
+  # The one job to look at: green only if every planned test has run and passed.
+  summary:
+    name: Summary
+    needs: [plan, prepare, tests]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch the results of all jobs
+        continue-on-error: true               # (none at all: the table then shows that nothing has run)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: job-*
+          path: jobs
+      - name: One table
+        run: python3 tests/ci/merge.py jobs --out summary
+      - name: Keep the table and the measured times
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: summary
+          path: summary
+          overwrite: true
+          retention-days: 14

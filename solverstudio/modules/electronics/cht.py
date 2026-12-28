@@ -523,8 +523,8 @@ def check_study(p):
         out.append("Conjugate cooling does not model thermal vias (the board has one conductivity there): set the vias "
                    "to 0, or use natural / forced convection, which includes them.")
     if p.get("board_model") == "layers":
-        out.append("Conjugate cooling takes the orthotropic board (every layer meshed would give 35 µm cells in the "
-                   "air solve).")
+        out.append("Conjugate cooling needs the board as one body: every layer meshed would give 35 µm cells in the "
+                   "air. Set Board in the mesh to 'one body', or use natural or forced convection.")
     if int(p.get("edge_hold", 0)):
         out.append("Conjugate cooling: the board edges cannot be held at a temperature (the air box surrounds them).")
     return out

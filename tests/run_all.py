@@ -4,8 +4,11 @@ A case passes only if its exit code is 0 AND no output line reports FAIL / NOT V
 Writes tests/_out/TEST_REPORT.md (verdict, time, the result lines of each case) and prints a summary.
 Usage: python tests/run_all.py [name-filter ...] [--from=N] [--part=K/N] [--fresh]
   --part=K/N runs every N-th case starting at the K-th, so N copies can run side by side; each copy merges its cases
-  into tests/_out/test_results.json (read, update, write), and the report lists every case recorded so far.
+  into tests/_out/test_results.json (one writer at a time, see record), and the report lists every case recorded so far.
+The long cases run overnight: tests/night.py. It and any other runner of these cases use the same four steps as main:
+run_case -> case_entry (the verdict) -> record (test_results.json) -> write_report.
 """
+import contextlib
 import datetime
 import json
 import os
@@ -14,10 +17,18 @@ import subprocess
 import sys
 import time
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 DOCS = os.path.dirname(ROOT)
 PY = sys.executable
+OUT = os.path.join(HERE, "_out")
+STORE = os.path.join(OUT, "test_results.json")          # the last result of every case, whoever ran it
+REPORT = os.path.join(OUT, "TEST_REPORT.md")
 
 # (name, script, args, cwd, timeout s)
 CASES = [
@@ -72,6 +83,9 @@ CASES = [
      "tests/bench_frames.py", [], ROOT, 1800),
     ("Frame study through the framework: static VERIFIED with the beam stress at the root, frequency, Euler buckling",
      "tests/check_frames_study.py", [], ROOT, 1800),
+    ("Frames (code review 2026-12-24): one node where three members meet, pressure on a round bar nets zero, loads by "
+     "tributary length within the face, mitred members accepted, a pad face loads only its part",
+     "tests/check_review_1224_frames.py", [], ROOT, 900),
     ("Design studies (P2): sweeps of force, E, a box dimension and shell thickness against exact scaling laws, the "
      "search for a target deflection, CSV and failed rows", "tests/check_sweep.py", [], ROOT, 3600),
     ("GUI: Design Study - menus, parameter list, force sweep VERIFIED with chart and CSV, find a thickness, refused "
@@ -408,6 +422,40 @@ CASES = [
      ROOT, 28800),
     ("B3 Flow pipe example at its default mesh (level 3): OpenFOAM and SU2 cross-check VERIFIED (SU2's cross-check "
      "cell 0.40 x OpenFOAM's)", "tests/verify_flow_pipe_example.py", [], ROOT, 7200),
+    # (2026-12-24: 5624 s next to two other tests - F1 1486 s, F3 1180 s, F4 2956 s)
+    ("Air bending in a V-die (P4a): elastic punch stiffness and springback exact (F1, F2), perfectly plastic punch "
+     "force vs the plastic-hinge limit load (F3), DC04-like hardening with friction through the Manufacturing study, "
+     "VERIFIED (F4) - CalculiX and OpenRadioss", "tests/bench_forming.py", [], ROOT, 10800),
+    ("GUI: air bending - Process panel (the part becomes the sheet), run VERIFIED by CalculiX and OpenRadioss, both "
+     "angles, force graph, bent sheet; a too small die opening refused", "tests/gui_smoke_airbend.py", [], ROOT, 5400),
+    ("Fixture symbols: arrows square to the held face, tips on it, from outside the part (flat sides and the wall of "
+     "an off-centre hole)", "tests/check_fixture_arrows.py", [], ROOT, 600),
+    ("FEniCSx form compiler: a run ended while it compiles does not block the next one (on Windows and in WSL), a "
+     "compile in progress is left alone, two runs needing the same new form at once both finish (SKIPPED: without the "
+     "Windows solver pack)", "tests/check_jit_cache.py", [], ROOT, 1800),
+    ("Structural solvers (code review 2026-12-24, S1-S12): split interface, a material per body in dynamics, loads on "
+     "coarse curved faces, a heat sink as the only held face, nonlinear reactions, pre-stress by a pressure field",
+     "tests/check_review_1224_struct.py", [], ROOT, 1800),
+    ("Composites, piezo, cracks, coupling (code review 2026-12-24, T1-T8): driven end value below zero, crack-band "
+     "start of load control, a driven face touching a fixture, electrode charge sign, crack set-ups refused, Joule heat "
+     "without a heat path refused, Roller on faces that are not one plane", "tests/check_review_1224_struct2.py", [],
+     ROOT, 1800),
+    ("Manufacturing and 3-D magnetostatics (code review 2026-12-24, M1-M14): residual stress on 4-node meshes, liquid "
+     "fraction of a mould, latent heat and loads of added layers, weld path / probe / casting body checks, forces on "
+     "magnets only", "tests/check_review_1224_mfg.py", [], ROOT, 1800),
+    ("Validation matrix: a grade follows from the evidence only (source, limit, refinement, two solvers, a pass on record), "
+     "what the program says about a study, the guard against rows that cite a missing test, a changed limit or a failed "
+     "result, and the shipped rows with their pages", "tests/check_validation.py", [], ROOT, 900),
+    ("The unit of CAD files (2026-12-25): STEP and IGES in five units, STL and BREP with the unit chosen, six parts "
+     "written by commercial CAD programs against the volume and area they state", "tests/check_cad_units.py", [], ROOT, 1800),
+    ("GUI: the unit of an STL file in the six New Study dialogs, in Replace CAD File and when a study's file is located",
+     "tests/gui_smoke_cad_units.py", [], ROOT, 2400),
+    ("Granular (repair 2026-12-25): height of the centre of mass from the container's floor along gravity (three "
+     "directions), round openings and containers within 1 % of the true area, flat walls in few triangles",
+     "tests/check_dem.py", [], ROOT, 900),
+    ("Night runner (tests/night.py): its rules on made-up nights (clock, memory, disk, processor, mains, keyboard), a "
+     "hanging test, a crash in the middle, two copies at once, several writers of test_results.json - no solver runs",
+     "tests/check_night.py", [], ROOT, 900),
 ]
 BAD = re.compile(r"\bFAIL\b|NOT VERIFIED|Traceback|SOME FAIL|RUN FAILED|TIMEOUT")
 KEEP = re.compile(r"PASS|FAIL|VERIFIED|verdict|agree|exact|theory|Cd |dp/dz|status|OK\b|summary|ERROR|Error")
@@ -446,74 +494,200 @@ def run_case(cmd, cwd, env, tmo):
         return -9, so + "\n" + se + "\nTIMEOUT"
 
 
+def case_cmd(case, py=PY):
+    """The command line of a case."""
+    script = case[1]
+    return [py, script if os.path.isabs(script) else os.path.join(ROOT, script)] + list(case[2])
+
+
+def case_env():
+    """The environment every case runs in."""
+    return dict(os.environ, PYTHONUNBUFFERED="1", QT_QPA_PLATFORM=os.environ.get("QT_QPA_PLATFORM", ""))
+
+
+def code_state():
+    """The code a case ran against: '16f1672', with ' + 12 changed files' when the working tree differs from that
+    commit; '' without git. Reads only (no index refresh: git may be busy elsewhere)."""
+    def git(*a):
+        return subprocess.run(["git", "--no-optional-locks", *a], cwd=ROOT, capture_output=True, text=True, timeout=60,
+                              check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+    try:
+        n = len(git("status", "--porcelain").splitlines())
+        return git("rev-parse", "--short", "HEAD").strip() + (f" + {n} changed file{'s' * (n > 1)}" if n else "")
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def case_entry(case, rc, txt, dt, **more):
+    """What test_results.json keeps of a finished case, from its exit code and output: (entry, its failure lines).
+    `more`: further facts of the run - commit (code_state), peak_gb (tests/night.py)."""
+    name, _script, args = case[:3]
+    lines = [l for l in txt.splitlines() if "Deregister" not in l]
+    bad = [l for l in lines if BAD.search(l) and "known open item" not in l]
+    ok = rc == 0 and not bad
+    verdict = "PASS" if ok else f"FAIL (exit {rc})"
+    skipped = next((l.strip() for l in lines if l.startswith("SKIPPED:")), None)
+    if ok and skipped:            # the case could not run on this PC (e.g. no graphics card) - shown as such
+        verdict = skipped[:160]
+    keep = [l for l in lines if KEEP.search(l)][-25:]
+    if not ok:
+        keep = keep + ["--- last lines ---"] + lines[-25:]
+    detail = ["", f"`{os.path.relpath(case_cmd(case)[1], DOCS)} {' '.join(args)}` - {verdict}, {dt:.0f} s", "", "```",
+              *[l[:220] for l in keep], "```", ""]
+    i = next((k for k, c in enumerate(CASES, 1) if c[0] == name), 0)
+    return dict({"i": i, "ok": ok, "verdict": verdict, "dt": dt, "detail": detail,
+                 "when": f"{datetime.datetime.now():%Y-%m-%d %H:%M}"}, **more), bad
+
+
+def last_pass(entry):
+    """{when, dt, commit} of the last time a case passed, or None. A SKIPPED case has verified nothing."""
+    if entry.get("passed") or not entry.get("ok") or entry["verdict"].startswith("SKIPPED"):
+        return entry.get("passed")
+    return {k: entry.get(k, "") for k in ("when", "dt", "commit")}
+
+
+def _lock(fh):
+    """Take the lock of an open file or raise OSError at once."""
+    fh.seek(0)
+    if os.name == "nt":
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock(fh):
+    fh.seek(0)
+    if os.name == "nt":
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def only_one(path, wait=600.0):
+    """Hold <path>.lock during the block: one holder at a time over all processes, TimeoutError after `wait` s. The
+    system releases it when the holder ends, however it ends, so nothing has to be cleaned up after a crash (the empty
+    file stays: removing it would break the lock)."""
+    with open(path + ".lock", "a+b") as fh:
+        t0 = time.time()
+        while True:
+            try:
+                _lock(fh)
+                break
+            except OSError:
+                if time.time() - t0 >= wait:
+                    raise TimeoutError(f"{path}.lock is held by another process") from None
+                time.sleep(0.02)
+        try:
+            yield
+        finally:
+            _unlock(fh)
+
+
+def write_whole(path, text, wait=60.0):
+    """Write a text file whole or not at all: a reader, or a crash in the middle, never meets half a file."""
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    t0 = time.time()
+    while True:
+        try:
+            return os.replace(tmp, path)
+        except PermissionError:              # Windows: somebody is reading the file right now
+            if time.time() - t0 > wait:
+                raise
+            time.sleep(0.02)
+
+
+def load_results(path=STORE):
+    """{case name: entry} of everything recorded so far ({}: nothing yet). A file that cannot be read is an error, never
+    an empty store: the next record would replace every result with its own."""
+    t0 = time.time()
+    while True:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                return json.load(fh)
+        except FileNotFoundError:
+            return {}
+        except ValueError as e:
+            raise ValueError(f"{path} is damaged ({e}); repair it or move it away - nothing was overwritten") from e
+        except PermissionError:              # (being replaced at this moment)
+            if time.time() - t0 > 60:
+                raise
+            time.sleep(0.02)
+
+
+def record(name, entry, path=STORE, wait=600.0):
+    """Put one case's entry into the store and return the store. Safe while other copies, tests/night.py or another
+    runner record theirs: until 2026-12-24 every copy read the file, changed it and wrote it back without a lock, so of
+    two that finished together one result was lost, and a reader could meet a half-written file.
+    The last pass survives a later failure ('passed'), a measured peak memory a run that did not measure it."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with only_one(path, wait):
+        store = load_results(path)
+        old = store.get(name) or {}
+        entry = dict(entry)
+        entry.pop("passed", None)
+        now = last_pass(entry) or last_pass(old)
+        if now:
+            entry["passed"] = now
+        peaks = [e["peak_gb"] for e in ((entry,) if entry["ok"] and "peak_gb" in entry else (entry, old))
+                 if e.get("peak_gb")]
+        if peaks:                            # (a run that failed early has not shown its peak: the larger one counts)
+            entry["peak_gb"] = max(peaks)
+        store[name] = entry
+        write_whole(path, json.dumps(store, indent=1))
+    return store
+
+
+def write_report(started, path=STORE, report=REPORT):
+    """TEST_REPORT.md from every case recorded so far (batches merge; a re-run replaces the older entry; other copies
+    may have added cases): ([(name, passed, seconds)], [cases not yet run])."""
+    store = load_results(path)
+    rows = sorted(store.items(), key=lambda kv: kv[1]["i"])
+    rep = [f"# SolverStudio full test pass - {started:%Y-%m-%d %H:%M}", "",
+           "| # | Case | Verdict | Time |", "|---|---|---|---|"]
+    rep += [f"| {v['i']} | {k} | {v['verdict'] if v['ok'] else '**' + v['verdict'] + '**'} | "
+            f"{v['dt']:.0f} s ({v['when']}) |" for k, v in rows]
+    missing = [c[0] for c in CASES if c[0] not in store]
+    summary = [(k, v["ok"], v["dt"]) for k, v in rows]
+    rep += ["", f"**{sum(ok for _, ok, _ in summary)} of {len(summary)} passed**, "
+                f"total {sum(t for *_, t in summary) / 60:.0f} min"
+            + (f"; not yet run: {', '.join(missing)}" if missing else ""), ""]
+    rep += [l for _, v in rows for l in v["detail"]]
+    write_whole(report, "\n".join(rep))
+    return summary, missing
+
+
 def main():
     flt = [a.lower() for a in sys.argv[1:]]
-    out_dir = os.path.join(HERE, "_out")
-    os.makedirs(out_dir, exist_ok=True)
-    rep = [f"# SolverStudio full test pass - {datetime.datetime.now():%Y-%m-%d %H:%M}", "",
-           "| # | Case | Verdict | Time |", "|---|---|---|---|"]
-    detail, summary = [], []
-    store_path = os.path.join(out_dir, "test_results.json")
-    store = json.load(open(store_path)) if os.path.exists(store_path) and "--fresh" not in flt else {}
+    os.makedirs(OUT, exist_ok=True)
+    started, summary_run = datetime.datetime.now(), []
+    # (--fresh is accepted, but has forgotten nothing since the copies merge their results into one file)
     flt = [f for f in flt if f != "--fresh"]
     start = int(next((f.split("=", 1)[1] for f in flt if f.startswith("--from=")), "1"))   # resume after a stop
     part = next((f.split("=", 1)[1] for f in flt if f.startswith("--part=")), "1/1")
     pk, pn = (int(x) for x in part.split("/"))
     flt = [f for f in flt if not f.startswith(("--from=", "--part="))]
-    env = dict(os.environ, PYTHONUNBUFFERED="1", QT_QPA_PLATFORM=os.environ.get("QT_QPA_PLATFORM", ""))
-    for i, (name, script, args, cwd, tmo) in enumerate(CASES, 1):
+    for i, case in enumerate(CASES, 1):
+        name, script, _args, cwd, tmo = case
         if i < start or (i - 1) % pn != pk - 1:
             continue
         if flt and not any(f in name.lower() or f in script.lower() for f in flt):
             continue
-        path = script if os.path.isabs(script) else os.path.join(ROOT, script)
-        t0 = time.time()
         print(f"[{i:2d}/{len(CASES)}] {name} ...", flush=True)
-        rc, txt = run_case([PY, path] + args, cwd, env, tmo)
-        dt = time.time() - t0
-        lines = [l for l in txt.splitlines() if "Deregister" not in l]
-        bad = [l for l in lines if BAD.search(l) and "known open item" not in l]
-        ok = rc == 0 and not bad
-        verdict = "PASS" if ok else f"FAIL (exit {rc})"
-        skipped = next((l.strip() for l in lines if l.startswith("SKIPPED:")), None)
-        if ok and skipped:            # the case could not run on this PC (e.g. no graphics card) - shown as such
-            verdict = skipped[:160]
-        print(f"        {verdict}  {dt:.0f} s", flush=True)
+        commit, t0 = code_state(), time.time()
+        rc, txt = run_case(case_cmd(case), cwd, case_env(), tmo)
+        entry, bad = case_entry(case, rc, txt, time.time() - t0, commit=commit)
+        print(f"        {entry['verdict']}  {entry['dt']:.0f} s", flush=True)
         for l in bad[:5]:
             print("        !", l[:200], flush=True)
-        rep.append(f"| {i} | {name} | {verdict if ok else '**' + verdict + '**'} | {dt:.0f} s |")
-        keep = [l for l in lines if KEEP.search(l)][-25:]
-        if not ok:
-            keep = keep + ["--- last lines ---"] + lines[-25:]
-        detail += [f"## {i}. {name}", "", f"`{os.path.relpath(path, DOCS)} {' '.join(args)}` - {verdict}, {dt:.0f} s",
-                   "", "```", *[l[:220] for l in keep], "```", ""]
-        summary.append((name, ok, dt))
-        entry = {"i": i, "ok": ok, "verdict": verdict, "dt": dt, "detail": detail[-(len(keep) + 6):],
-                 "when": f"{datetime.datetime.now():%Y-%m-%d %H:%M}"}
-        # read, update, write: another copy (--part) may have recorded its cases since this one started
-        cur = json.load(open(store_path)) if os.path.exists(store_path) else {}
-        cur.update({k: v for k, v in store.items() if k not in cur})
-        cur[name] = entry
-        store = cur
-        json.dump(store, open(store_path, "w"), indent=1)
-    # report from every case recorded so far (batches merge; a re-run replaces the older entry; a copy running
-    # side by side may have added cases since this one last wrote)
-    if os.path.exists(store_path):
-        store = json.load(open(store_path))
-    rows = sorted(store.items(), key=lambda kv: kv[1]["i"])
-    rep = rep[:4] + [f"| {v['i']} | {k} | {v['verdict'] if v['ok'] else '**' + v['verdict'] + '**'} | "
-                     f"{v['dt']:.0f} s ({v['when']}) |" for k, v in rows]
-    missing = [c[0] for c in CASES if c[0] not in store]
-    summary_run = summary
-    summary = [(k, v["ok"], v["dt"]) for k, v in rows]
-    detail = [l for _, v in rows for l in v["detail"]]
-    rep += ["", f"**{sum(ok for _, ok, _ in summary)} of {len(summary)} passed**, "
-                f"total {sum(t for *_, t in summary) / 60:.0f} min"
-            + (f"; not yet run: {', '.join(missing)}" if missing else ""), ""] + detail
-    path = os.path.join(out_dir, "TEST_REPORT.md")
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write("\n".join(rep))
-    print(f"\n{sum(ok for _, ok, _ in summary)} of {len(summary)} recorded cases passed (this run: {sum(ok for _, ok, _ in summary_run)} of {len(summary_run)}; not yet run: {len(missing)}) - report {path}")
+        record(name, entry)
+        summary_run.append((name, entry["ok"], entry["dt"]))
+    summary, missing = write_report(started)
+    print(f"\n{sum(ok for _, ok, _ in summary)} of {len(summary)} recorded cases passed (this run: {sum(ok for _, ok, _ in summary_run)} of {len(summary_run)}; not yet run: {len(missing)}) - report {REPORT}")
     return 0 if all(ok for _, ok, _ in summary_run) else 1
 
 

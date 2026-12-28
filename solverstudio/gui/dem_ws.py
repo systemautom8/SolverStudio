@@ -18,11 +18,12 @@ from PySide6.QtWidgets import (
 )
 
 from impactstudio.gui.icons import icon
-from impactstudio.gui.panels import Panel, dspin
+from impactstudio.gui.panels import DirectionPicker, Panel, dspin
 from impactstudio.gui.viewer import Viewer
 from ..core import mesher, wsl, runctl
 from ..modules.dem import model as dm, run_dem
 from . import crash
+from .cad_unit import UnitBox, chosen_file, show_remarks
 from .runguard import RunGuard, stop_button
 
 ENGINES = run_dem.NATIVE_ENGINES + run_dem.WSL_ENGINES
@@ -35,6 +36,7 @@ def engines_available():
 
 NO_ENGINE = ("No DEM engine is installed. The Windows solver pack brings LAMMPS and Kratos DEM (no WSL needed); "
              "with WSL, the solver pack's Linux distro brings LIGGGHTS and Yade.")
+GEO_LOADING = "The geometry is still loading - try again when the model is shown."     # (review 2026-12-24)
 
 
 class _Bridge(QObject):
@@ -62,6 +64,11 @@ class ParticlesPanel(Panel):
         for lab, w in (("Density", self.rho), ("Young's modulus", self.E), ("Poisson's ratio", self.nu),
                        ("Restitution", self.e), ("Friction", self.mu)):
             f.addRow(lab, w)
+        self.about = QLabel()                    # where a preset's numbers come from (2026-12-25: they had no source)
+        self.about.setWordWrap(True)
+        self.about.setStyleSheet("color:#555;")
+        f.addRow(self.about)
+        self._about(self.mat.currentText())
         wg = self.group("Walls (the container)")
         self.ew = dspin(st.e_wall(), 0.05, 1.0, 3, "", 0.05)
         self.muw = dspin(st.mu_wall(), 0, 2, 3, "", 0.05)
@@ -73,9 +80,19 @@ class ParticlesPanel(Panel):
         self.count.setValue(st.count)
         self.d = dspin(st.diameter_mm, 0.01, 1000, 3, "mm", 0.5)
         self.spread = dspin(st.size_spread * 100, 0, 50, 1, "%", 5)
+        self.spread.setToolTip("Every diameter between the smallest and the largest is equally likely")
         g.addRow("Number", self.count)
         g.addRow("Diameter", self.d)
         g.addRow("Size spread (±)", self.spread)
+        gr = self.group("Gravity")
+        self.gdir = DirectionPicker(-st.up())
+        self.g = dspin(float(np.linalg.norm(st.gravity)), 0, 1000, 3, "m/s²", 0.1)
+        gr.addRow("Direction", self.gdir)
+        gr.addRow("Acceleration", self.g)
+        up = QLabel("<span style='color:#555'>The particles fall this way. SOLIDWORKS parts are usually drawn with Y up: "
+                    "choose -Y for them.</span>")
+        up.setWordWrap(True)
+        gr.addRow(up)
         s = self.group("Simulation")
         self.t = dspin(st.end_time, 0.001, 1e4, 3, "s", 0.1)
         self.soft = dspin(st.soften_to / 1e6, 0, 1e6, 1, "MPa", 10)
@@ -85,15 +102,46 @@ class ParticlesPanel(Panel):
         self.frames.setValue(st.frames)
         s.addRow("Simulated time", self.t)
         s.addRow("Contact stiffness limit", self.soft)
+        self.used = QLabel()
+        self.used.setWordWrap(True)
+        self.engines = run_dem.engines()         # (asked once: a slow WSL must not hold up every keystroke)
+        s.addRow(self.used)
+        for w in (self.E, self.soft, self.nu, self.rho, self.count, self.d, self.spread, self.t):
+            w.valueChanged.connect(self._used)
+        self._used()
         s.addRow("Animation frames", self.frames)
-        lab = QLabel("<span style='color:#555'>Particles start on a loose lattice in the upper part of the "
-                     "container and fall under gravity. The contact stiffness is limited (usual DEM practice) "
-                     "so the run is fast; bulk flow is insensitive to it, contact forces are not.</span>")
+        lab = QLabel("<span style='color:#555'>The particles start loosely spread in the upper part of the container "
+                     "and fall. "
+                     "Openings are open from the start. The particles are made softer than the real material so that "
+                     "the run "
+                     "is fast; the results warn you when that is too soft for the bed. They are smooth spheres without "
+                     "rolling resistance: heaps come out flatter than real sand or grain.</span>")
         lab.setWordWrap(True)
         self.body.addWidget(lab)
         self.mat.currentTextChanged.connect(self._preset)
 
+    def _about(self, name):
+        t = dm.ABOUT.get(name, "")
+        if t:
+            t += " The walls start with the same values: set those of your container."
+        self.about.setText(t)
+        self.about.setVisible(bool(t))
+
+    def _used(self, *_):
+        """Say which stiffness the run uses (validation inventory 2026-12-25: every preset's own value was above the
+        limit, so it had no effect, and nothing said so) and how long it will take (the real modulus can need days)."""
+        E, lim = self.E.value() * 1000.0, self.soft.value()
+        st = dm.DemStudy(count=self.count.value(), diameter_mm=self.d.value(), size_spread=self.spread.value() / 100,
+                         density=self.rho.value(), young=E * 1e6, poisson=self.nu.value(), soften_to=lim * 1e6,
+                         end_time=self.t.value())
+        steps, secs = run_dem.estimate(st, self.engines)
+        self.used.setText("<span style='color:#555'>" + (
+            f"The run uses {lim:g} MPa, not the material's {E:g} MPa." if 0 < lim < E else
+            "The run uses the material's own Young's modulus.") + f" That is {steps:,} time steps"
+            + (": about " + ", ".join(f"{_duration(s)} for {e}" for e, s in secs.items()) if secs else "") + ".</span>")
+
     def _preset(self, name):
+        self._about(name)
         if name in dm.MATERIALS:
             rho, E, nu, e, mu = dm.MATERIALS[name]
             self.rho.setValue(rho)
@@ -106,6 +154,11 @@ class ParticlesPanel(Panel):
 
     def apply(self):
         st = self.main.study
+        g = np.asarray(self.gdir.get(), float)
+        n = float(np.linalg.norm(g))
+        if n < 1e-12 and self.g.value() > 0:
+            raise ValueError("Gravity direction is zero.")
+        st.gravity = [float(x) + 0.0 for x in g / (n or 1.0) * self.g.value()]
         st.material = self.mat.currentText()
         st.density, st.young, st.poisson = self.rho.value(), self.E.value() * 1e9, self.nu.value()
         st.restitution, st.friction = self.e.value(), self.mu.value()
@@ -114,12 +167,25 @@ class ParticlesPanel(Panel):
         st.end_time, st.soften_to, st.frames = self.t.value(), self.soft.value() * 1e6, self.frames.value()
 
 
+def _duration(s):
+    """12 s, 5 min, 3 h, 2 days - a rough time in words."""
+    for unit, n in (("days", 86400.0), ("h", 3600.0), ("min", 60.0)):
+        if s >= 1.5 * n:
+            return f"{s / n:.0f} {unit}"
+    return f"{max(s, 1):.0f} s"
+
+
 class OutletPanel(Panel):
     wants_faces = True
 
     def __init__(self, ws):
         super().__init__("Outlets (open faces)", "velocity", ws)
         self.add_faces(ws.study.outlets, "Faces left open - particles leave through them")
+        lab = QLabel("<span style='color:#555'>They are open from the start: the first particles fall straight out "
+                     "while the others still settle. Make an opening at least 6 particle diameters wide, or it can "
+                     "block.</span>")
+        lab.setWordWrap(True)
+        self.body.addWidget(lab)
 
     def apply(self):
         self.main.study.outlets = list(self.faces.faces)
@@ -146,6 +212,9 @@ class NewDemDialog(QDialog):
         w = QWidget()
         w.setLayout(row)
         lay.addRow("File", w)
+        self.unit = UnitBox()                       # asked for only when the file does not state its unit
+        self.unit.add_to(lay)
+        self.unit.follow(self.path)
         self.dims = QLineEdit("40, 40, 80")
         lay.addRow("Dimensions (mm)", self.dims)
         lay.addRow(QLabel("<span style='color:#555'>Box: X, Y, Z. Cylinder: radius, height.</span>"))
@@ -170,14 +239,12 @@ class NewDemDialog(QDialog):
         except ValueError:
             vals = []
         if k == "file":
-            if not os.path.isfile(self.path.text()):
-                QMessageBox.warning(self, "New study", "Choose a geometry file.")
+            cad = chosen_file(self, self.path, self.unit)
+            if cad is None:
                 return
-            cad = self.path.text()
-            if cad.lower().endswith((".sldprt", ".sldasm")):
-                QMessageBox.warning(self, "SOLIDWORKS file", "SOLIDWORKS part and assembly files cannot be opened directly. In SOLIDWORKS use File > Save As and choose STEP AP214 (*.step), then open that STEP file here.")
-                return
-            geo = {"kind": "file", "path": cad, "dims": {}, "scale_to_mm": 1.0, "source": self.path.text()}
+            # fuse: solids that touch are one space for the particles (core/mesher.py)
+            geo = {"kind": "file", "path": cad, "dims": {}, "scale_to_mm": self.unit.scale(),
+                   "source": self.path.text(), "fuse": True}
         else:
             need = ("x", "y", "z") if k == "box" else ("r", "h")
             from ..core import dims
@@ -199,6 +266,7 @@ class DemWorkspace(QMainWindow):
         self.tess = None
         self.results = []
         self.verdict = None
+        self.failed = []                         # [(engine, why)] of the last run's engines that did not finish
         self.panel = None
         self.results_panel = None
         self._guard = None                       # the run going on (RunGuard), None when idle
@@ -258,6 +326,14 @@ class DemWorkspace(QMainWindow):
                                     f"{st.mu_wall():g}, restitution {st.e_wall():g}"])
         it.setIcon(0, icon("body"))
         it.setData(0, Qt.UserRole, "particles")
+        show_remarks(root, self.tess)
+        gv = np.asarray(st.gravity, float)
+        gn, k = float(np.linalg.norm(gv)), int(np.argmax(np.abs(gv)))
+        along = (("+" if gv[k] > 0 else "-") + "XYZ"[k] if gn and abs(gv[k]) > 0.999999 * gn else
+                 "(" + ", ".join(f"{x:.3g}" for x in gv / (gn or 1)) + ")")
+        it = QTreeWidgetItem(root, [f"Gravity: {gn:g} m/s² along {along}" if gn else "Gravity: none"])
+        it.setIcon(0, icon("load"))
+        it.setData(0, Qt.UserRole, "gravity")
         it = QTreeWidgetItem(root, [f"Outlets: {len(st.outlets)} open face(s)"])
         it.setIcon(0, icon("velocity"))
         it.setData(0, Qt.UserRole, "outlets")
@@ -265,7 +341,8 @@ class DemWorkspace(QMainWindow):
         it.setIcon(0, icon("settings"))
         it.setData(0, Qt.UserRole, "engines")
         lab = {"verified": " - VERIFIED", "disagree": " - UNVERIFIED (engines disagree)",
-               "single": " - single engine"}.get(self.verdict[0], "") if self.verdict else \
+               "single": " - single engine", "failed": " - single engine (the other did not finish)"}.get(
+            self.verdict[0], "") if self.verdict else \
             {"running": " (running...)", "stopped": " - stopped", "failed": " - run failed"}.get(self.run_status,
                                                                                                 " (not run)")
         it = QTreeWidgetItem(root, ["Results" + lab])
@@ -283,7 +360,7 @@ class DemWorkspace(QMainWindow):
             m.addAction(icon("velocity"), "Edit Outlets...", lambda: self.show_panel(OutletPanel(self)))
             if self.results:
                 m.addAction(icon("results"), "Show Results", self.show_results)
-        elif k == "particles":
+        elif k in ("particles", "gravity"):
             m.addAction(icon("body"), "Edit Definition...", lambda: self.show_panel(ParticlesPanel(self)))
         elif k == "outlets":
             m.addAction(icon("velocity"), "Edit Definition...", lambda: self.show_panel(OutletPanel(self)))
@@ -316,18 +393,26 @@ class DemWorkspace(QMainWindow):
 
     def _edit_item(self, item, _c=0):
         k = item.data(0, Qt.UserRole)
-        if k == "particles":
+        if k in ("particles", "gravity"):
             self.show_panel(ParticlesPanel(self))
         elif k == "outlets":
             self.show_panel(OutletPanel(self))
         elif k == "results":
             self.show_results()
 
+    def _geo_wait(self):
+        """Say why the study cannot be changed or run yet: the geometry is loading, or its load failed (review
+        2026-12-24: Run and the panels did nothing, without a word)."""
+        err = getattr(self, "geo_error", None)
+        self.statusBar().showMessage(f"Could not load the geometry: {err}" if err else GEO_LOADING, 15000)
+
     def show_panel(self, p):
         if self.tess is None or self.is_running():
             if self.is_running() and not getattr(self, "_quiet", False):
                 QMessageBox.information(self, "SolverStudio", "The study is running - stop the run (or wait for it "
                                                               "to finish) before changing it.")
+            elif self.tess is None:
+                self._geo_wait()
             p.deleteLater()
             return
         self.close_results()
@@ -336,6 +421,10 @@ class DemWorkspace(QMainWindow):
         self.left.addWidget(p)
         self.left.setCurrentWidget(p)
         self.viewer.selectable = p.wants_faces
+        # close_panel() above cleared the highlight the new panel's add_faces() had set: show its faces again (review
+        # 2026-12-24: the existing outlets were not highlighted when the Outlets panel opened)
+        if p.faces is not None:
+            self.viewer.set_selection(p.faces.faces)
         p.done.connect(self._panel_done)
 
     def close_panel(self):
@@ -376,6 +465,9 @@ class DemWorkspace(QMainWindow):
                 QMessageBox.warning(self, "SolverStudio", f"Could not load the geometry:\n{crash.plain(err)}")
             return
         self.tess = t
+        if self.statusBar().currentMessage() == GEO_LOADING:
+            self.statusBar().clearMessage()           # (it has loaded: the note of _geo_wait no longer applies)
+        self._tree()                                  # (what the import changed stands there)
         self.redraw(reset=True)
 
     def redraw(self, reset=False):
@@ -386,11 +478,15 @@ class DemWorkspace(QMainWindow):
         self.viewer.surface_actor.GetProperty().SetOpacity(0.35)
         if self.study.outlets:
             self.viewer.set_selection(self.study.outlets)
+        self.viewer.clear_glyphs()
+        if float(np.linalg.norm(self.study.gravity)) > 0:       # which way the particles fall
+            self.viewer.add_gravity_glyph(t.nodes, self.study.gravity)
         self.viewer.render()
 
     # ------------------------------------------------------------------ run
     def run(self):
         if self.tess is None:
+            self._geo_wait()
             return
         if self.is_running():
             if not getattr(self, "_quiet", False):
@@ -399,7 +495,7 @@ class DemWorkspace(QMainWindow):
         engines = engines_available()
         if not engines:
             if getattr(self, "_quiet", False):            # Run All: no pop-up, the queue lists the reason
-                self._dlg = QDialog(self)
+                # (no run dialog: review 2026-12-24 - an empty QDialog was made here, never shown or freed)
                 self.bridge.done.emit(None, NO_ENGINE)
             else:
                 QMessageBox.warning(self, "SolverStudio", NO_ENGINE)
@@ -449,16 +545,27 @@ class DemWorkspace(QMainWindow):
 
         def work(log):
             run_dem.write_inputs(study, tess, wd)
-            log(f"Time step {study.timestep():.3g} s (20 % of the Rayleigh time)")
-            res = []
+            steps, secs = run_dem.estimate(study, engines)
+            log(f"Time step {study.timestep():.3g} s (20 % of the Rayleigh time), {steps:,} steps: roughly "
+                + ", ".join(f"{_duration(s)} for {e}" for e, s in secs.items()))
+            res, failed = [], []
             for e in engines:
                 log(f"Running {e}...")
                 with runctl.stage(e):
-                    r = run_dem.run(e, study, wd)
+                    # one engine's failure is reported, the other's finished result stands (review 2026-12-24: it
+                    # was lost with the run)
+                    try:
+                        r = run_dem.run(e, study, wd)
+                    except Exception as ex:  # noqa: BLE001 - runctl.Stopped (a BaseException) goes through
+                        log(f"  {e} did not finish: {ex}")
+                        failed.append((e, str(ex)))
+                        continue
                 log(f"  {e}: {r.seconds:.0f} s on {r.threads} core{'s' if r.threads > 1 else ''}, "
                     f"{int(r.retained()[-1])} particles remain")
                 res.append(r)
-            return res
+            if not res:                       # (run_dem's own messages start with the engine's name)
+                raise RuntimeError("; ".join(m if m.startswith(e) else f"{e}: {m}" for e, m in failed))
+            return res, failed
         g.start(work)
         dlg.show()
 
@@ -494,14 +601,19 @@ class DemWorkspace(QMainWindow):
                 crash.run_failed(self, self.study.name, err, quiet=getattr(self, "_quiet", False))
             self._tree()
             return
+        res, self.failed = res                        # (the engines that finished, [(engine, why) of the others])
         self.results = res
-        self.verdict = verdict(self.study, res)
+        status, names, rows = verdict(self.study, res)
+        if self.failed and status == "single":
+            status = "failed"                           # one engine finished, the other did not (Run All says so)
+        self.verdict = (status, names, rows)
         self._tree()
         self.show_results()
 
     def show_results(self):
         if not self.results:
-            QMessageBox.information(self, "SolverStudio", "Run the study first.")
+            if not getattr(self, "_quiet", False):    # (review 2026-12-24: a pop-up in Run All)
+                QMessageBox.information(self, "SolverStudio", "Run the study first.")
             return
         self.close_panel()
         if self.results_panel is None:
@@ -532,8 +644,10 @@ def verdict(study, results):
             ref = max(abs(x) for x in v) or 1.0
             spread = (max(v) - min(v)) / ref
             if tol:
-                worst_ratio = max(worst_ratio, spread / tol)
-        elif tol and len(v) == 1 and len(results) >= 2:
+                # (not a number: they disagree. Until 2026-12-25 max(0, nan) kept the 0 and the study was VERIFIED,
+                # tests/check_dem.py K7)
+                worst_ratio = max(worst_ratio, spread / tol if np.isfinite(v).all() else np.inf)
+        elif tol and len(v) == 1 and len(results) >= 2 and k not in dm.MAY_LACK:
             # an outcome one engine reached and the other did not (e.g. half of the outflow discharged): they
             # disagree (found 2026-12-13: the row was skipped)
             worst_ratio = max(worst_ratio, 2.0)
@@ -552,13 +666,24 @@ class DemResultsPanel(QWidget):
         txt = {"verified": f"VERIFIED: {len(names)} DEM engines agree on the outcomes (from identical start): {pair}.",
                "disagree": f"UNVERIFIED: the engines ({pair}) disagree on an outcome beyond its tolerance. Do not use "
                            "these numbers until the cause is found.",
-               "single": f"NOT CROSS-CHECKED: only one DEM engine is installed ({pair})."}[status]
-        col = {"verified": "#1e7d32", "disagree": "#c62828", "single": "#b26a00"}[status]
-        ban = QLabel(f"<b>{txt}</b>")
+               "single": f"NOT CROSS-CHECKED: only one DEM engine is installed ({pair}).",
+               # review 2026-12-24: one engine failed, the other's result is shown - say which and why
+               "failed": f"NOT CROSS-CHECKED: only {pair} finished; the other engine did not."}[status]
+        col = {"verified": "#1e7d32", "disagree": "#c62828", "single": "#b26a00", "failed": "#b26a00"}[status]
+        import html
+        why = "".join("<br>" + html.escape(crash.plain(m if m.startswith(e) else f"{e} did not finish: {m}", 300))
+                      for e, m in getattr(ws, "failed", []))
+        ban = QLabel(f"<b>{txt}</b>{why}")
         ban.setWordWrap(True)
         ban.setStyleSheet(f"color:white;background:{col};padding:8px;border-radius:4px;")
         lay.addWidget(ban)
         self.ban = ban
+        from . import evidence
+        self.evidence = evidence.add(lay, "dem", ws.study)
+        self.remarks = QLabel("<br>".join(html.escape(x) for x in dm.remarks(ws.study, ws.results)))
+        self.remarks.setWordWrap(True)
+        self.remarks.setStyleSheet("color:#555;")
+        lay.addWidget(self.remarks)
         tbl = QTableWidget(len(rows), len(names) + 2)
         tbl.setHorizontalHeaderLabels(["Outcome"] + [n.split(" ")[0] for n in names] + ["Difference / tol."])
         for i, (k, vals, spread, tol) in enumerate(rows):
@@ -633,8 +758,8 @@ class DemResultsPanel(QWidget):
         r = ws.results[self.engine.currentIndex()]
         k = min(self.slider.value(), len(r.times) - 1)
         p, v = r.pos[k], r.vel[k]
-        alive = ~np.isnan(p[:, 0])
-        self.tlab.setText(f"t = {r.times[k]:.4f} s   particles inside: {int(alive.sum())}")
+        alive = ~np.isnan(p[:, 0])               # (all that are still computed are drawn, those falling below too)
+        self.tlab.setText(f"t = {r.times[k]:.4f} s   particles inside: {int(r.within()[k].sum())}")
         vw = ws.viewer
         cam = vw.begin_flow() if hasattr(vw, "begin_flow") else None
         if cam is None:

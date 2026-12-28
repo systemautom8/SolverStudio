@@ -6,6 +6,10 @@ The sheet's hardening is the law sigma = a + b eps_p^n (both solvers take it exa
 over the stroke, the included bend angle under load and after release, the springback, the shape. The 3-D view
 shows the whole sheet (both halves, the real width) rebuilt from each solver's mid-surface.
 
+The answer is a static one, OpenRadioss is not a static solver: it measures how much its punch force and its bend
+angle still ring and how much force the sheet's inertia takes, and an answer in which that is more than a quarter of the
+tolerance the verdict uses is not used (not_static): the run is repeated with the punch at half the speed, then refused.
+
 Valid while the sheet stays on the punch tip radius and the die shoulder radius (OpenRadioss has no flanks): a
 stroke that bends the sheet to within 5 deg of the tools' angles (bottoming) is refused before the run (geometric
 estimate) and a solver result that ends there fails with that message.
@@ -21,6 +25,7 @@ import numpy as np
 DEFAULTS = {"t": 0.8, "L": 30.0, "W": 13.1, "Rp": 3.2, "Rd": 4.0, "stroke": 2.0, "mu": 0.1, "width": 35.0,
             "die_angle": 90.0, "punch_angle": 89.0, "jc": [153.0, 441.6, 0.416], "n_t": 6}
 SOLVERS = ("CalculiX", "OpenRadioss")
+RING_SHARE = 0.25                # of the verdict's tolerance: the most that vibration and inertia may take of it
 
 
 def settings(c: dict) -> dict:
@@ -56,7 +61,11 @@ def issues(study) -> list:
     if a <= 0 or b < 0 or n <= 0:
         out.append("Air bending: the hardening law a + b eps_p^n needs a > 0, b >= 0, n > 0")
     if p.W > 0 and p.stroke > 0:
-        est = 180.0 - 2.0 * math.degrees(math.atan(p.stroke / (p.W / 2.0)))   # legs from the punch to the shoulders
+        # the leg's line round both radii (vbend.leg_angle). It was the straight line from the punch's axis to the
+        # shoulder's top: 146 deg for the default sheet at 2 mm where both solvers find 135-137 deg, so a stroke that
+        # bottoms was only found out after the run (2026-12-24)
+        from ..forming.vbend import leg_angle
+        est = 180.0 - 2.0 * math.degrees(leg_angle(p))
         lim = max(p.die_angle, p.punch_angle) + 5.0
         if est < lim:
             out.append(f"Air bending: a {p.stroke:g} mm stroke bends the sheet to about {est:.0f} deg, within 5 deg of "
@@ -65,11 +74,25 @@ def issues(study) -> list:
     return out
 
 
-def leg_period(p) -> float:
-    """First bending period (ms) of the sheet's leg beyond the die shoulder, as a clamped strip (1.875^2 rule)."""
-    lg = max(p.L - p.W / 2.0, p.t)
-    w = 1.875 ** 2 * (p.t / lg ** 2) * math.sqrt(p.E / (12.0 * p.rho))      # E MPa, rho t/mm^3, lengths mm -> 1/s
-    return 2.0 * math.pi / w * 1000.0
+def not_static(r) -> tuple:
+    """(why an explicit answer may not be used, or '' - what its static check found). r: a solver's result dict; its
+    'quality' (vbend_rad.read) says how much the punch force and the bend angle ring, as amplitudes, and how much
+    of the punch force the die does not carry (the sheet's inertia). Judged against the tolerances of the verdict
+    (solvers.key_tol; the angles on the scale of the bend, as verdict_scale does)."""
+    q = r.get("quality")
+    if not q:
+        return "", ""
+    from ..structural.solvers import key_tol
+    lim_f = RING_SHARE * key_tol("manufacturing", "largest punch force (N)")
+    lim_a = RING_SHARE * key_tol("manufacturing", "springback (°)") * (180.0 - r["angle_loaded"])
+    ring, ang = max(q["force_ring"], q["force_ring_hold"]), max(q["angle_ring_loaded"], q["angle_ring_released"])
+    found = (f"punch force ringing by ±{ring * 100:.2g} %, the sheet's inertia taking {q['inertia'] * 100:.2g} % of "
+             f"it, bend angle ±{ang:.2g}°, kinetic energy {q['kinetic'] * 100:.2g} % of the internal energy")
+    if max(ring, q["inertia"]) <= lim_f and ang <= lim_a:
+        return "", (f"OpenRadioss's static check: the stroke took {q['periods']:.0f} periods of the sheet's slowest "
+                    f"vibration; {found} (allowed: {lim_f * 100:.2g} % of the force, {lim_a:.2g}°)")
+    return (f"OpenRadioss's sheet still vibrates, so its answer is not the static one: {found} - at most "
+            f"{lim_f * 100:.2g} % of the force and {lim_a:.2g}° are allowed"), ""
 
 
 def available() -> list:
@@ -168,9 +191,15 @@ def run(name, study, workdir, log=None):
     if name == "CalculiX":
         r = vbend_ccx.run(p, workdir, n_inc=150)
     elif name == "OpenRadioss":
-        # quasi-static: the stroke takes at least 7 bending periods of the leg (a 0.25 ms stroke was 28 % stiff and
-        # did not spring back, bench_forming); 0.2 m/s when that is slower already (review 2026-12-24)
-        r = vbend_rad.run(p, workdir, speed=min(0.2, p.stroke / (7.0 * leg_period(p))))
+        for slow in (1.0, 2.0):
+            r = vbend_rad.run(p, workdir, slow=slow)
+            bad, note = not_static(r)
+            if not bad:
+                break
+            if log:
+                log(bad + ("; once more with the punch at half the speed" if slow == 1.0 else ""))
+        if bad:
+            raise RuntimeError(bad)
     else:
         raise RuntimeError(f"Air bending: no solver {name}")
     limit = max(p.die_angle, p.punch_angle) + 5.0
@@ -184,6 +213,9 @@ def run(name, study, workdir, log=None):
                "force": [float(x) for x in r["force"]], "angle_loaded": float(r["angle_loaded"]),
                "angle_released": float(r["angle_released"]), "springback": float(r["springback"]),
                "max_force": float(np.max(r["force"])), "bottoming": False}
+    if r.get("quality"):
+        res.mfg["quality"] = r["quality"]
+        res.notes = [note]
     res.seconds = time.time() - t0
     return res
 

@@ -17,6 +17,9 @@ the solidus to the liquidus, backward Euler. Added here for manufacturing proces
     is exactly Q;
   * element activation (additive manufacturing): each element joins the model at its activation time, its new nodes at
     the deposition temperature; nodes of no active element are held until then;
+  * conductivity and specific heat that change with temperature (job["heat"], since 2026-12-25): the heat of a node is its
+    capacity x the integral of the specific heat's share, so energy is kept exactly; the conductivity of an element is
+    that at the mean of its corners, taken anew in every Newton iteration;
   * tracked at every step: the solidification time of every node (where the temperature falls through the solidus,
     interpolated in the step), the peak temperature of every node, the cooling curves at the probe nodes.
 """
@@ -72,6 +75,52 @@ def goldak_shape(Xn, src, t):
     return g
 
 
+def table_step(S, tabs, stiff, f, Tval, T_old, dt, step, its, depth=0):
+    """One backward-Euler step like structural/run_skfem._newton_heat_step where the specific heat and the conductivity
+    change with temperature: (H(T) - H(T_old)) / dt + lat (F(T) - F(T_old)) / dt + K(T) T = f with H = C T + sum of the
+    tables' Ct h(T). Newton's method on the heat, the conductivity of the last iterate; at the end the equations are met
+    with the conductivity of the answer itself. Returns T."""
+    import scipy.sparse as sp
+    from ..structural.run_skfem import _spd_heat_solve, smooth_fraction
+    free = np.setdiff1d(np.arange(len(T_old)), S["D"])
+    F0, H0 = smooth_fraction(T_old, S["ts"], S["rng"], S["on"])[0], sensible(S, tabs, T_old)
+
+    def resid(T, K):
+        F, dF = smooth_fraction(T, S["ts"], S["rng"], S["on"])
+        return ((sensible(S, tabs, T) - H0) / dt + S["lat"] * (F - F0) / dt + K @ T - f)[free], dF
+    T = T_old.copy()
+    T[S["D"]] = Tval[S["D"]]
+    K = stiff(T)
+    R, dF = resid(T, K)
+    r_ref = max(float(np.linalg.norm(R)), 1e-30)
+    for _it in range(40):
+        cap = S["C"] + sum((c_ * t_.c(T) for c_, t_ in zip(S["Ct"], tabs)), 0.0)
+        dT = _spd_heat_solve((sp.diags((cap + S["lat"] * dF)[free] / dt) + K[free][:, free]).tocsc(), -R)
+        a, r0 = 1.0, float(np.linalg.norm(R))
+        for _ls in range(25):
+            Tn = T.copy()
+            Tn[free] = T[free] + a * dT
+            Rn = resid(Tn, K)[0]
+            if float(np.linalg.norm(Rn)) <= (1.0 - 1e-4 * a) * r0:
+                break
+            a *= 0.5
+        T, K = Tn, stiff(Tn)
+        R, dF = resid(T, K)
+        its.append(1)
+        if float(np.max(np.abs(a * dT))) < 1e-4 and float(np.linalg.norm(R)) < 1e-6 * r_ref:
+            return T
+    if depth >= 6:
+        raise RuntimeError(f"scikit-fem: the heat iterations did not converge in time step {step}, even in 1/64 steps "
+                           f"(residual {float(np.linalg.norm(R)):.2e} W)")
+    half = table_step(S, tabs, stiff, f, Tval, T_old, dt / 2, step, its, depth + 1)
+    return table_step(S, tabs, stiff, f, Tval, half, dt / 2, step, its, depth + 1)
+
+
+def sensible(S, tabs, T):
+    """Sensible heat of every node at the temperatures T."""
+    return S["C"] * T + sum((c_ * t_.h(T) for c_, t_ in zip(S["Ct"], tabs)), 0.0)
+
+
 def _tri_mass(P, t3):
     """Consistent P1 mass of triangles: (rows, cols, vals) for int u v."""
     a = 0.5 * np.linalg.norm(np.cross(P[t3[:, 1]] - P[t3[:, 0]], P[t3[:, 2]] - P[t3[:, 0]]), axis=1)
@@ -89,6 +138,7 @@ def solve(job):
     import skfem as fe
     from skfem.helpers import dot, grad
     from ..structural.run_skfem import _newton_heat_step, smooth_fraction
+    from .hot import Share
     t_start = time.time()
     z = np.load(job["npz"])
     P = np.asarray(z["X"], float)
@@ -99,6 +149,8 @@ def solve(job):
     TsE, TlE, hasE = np.asarray(z["Ts"], float)[parent], np.asarray(z["Tl"], float)[parent], \
         np.asarray(z["has"], bool)[parent]
     t_on = np.asarray(z["t_on"], float)[parent] if "t_on" in z.files else np.full(len(T4), -np.inf)
+    tabs = [Share(t) for t in job.get("heat") or []]
+    hid = np.asarray(z["heat_id"], np.int64)[parent] if tabs else np.full(len(T4), -1)
     N = len(P)
     X = P[T4]
     neg = np.einsum("mi,mi->m", X[:, 1] - X[:, 0], np.cross(X[:, 2] - X[:, 0], X[:, 3] - X[:, 0])) < 0
@@ -158,6 +210,11 @@ def solve(job):
     tri_el = np.array([fkey.get(tuple(sorted(t)), -1) for t in t3], np.int64)
 
     loads = job.get("loads", [])
+    # the whole area of each load's faces: a heat power is spread over a face as it is when built, and the part of it
+    # not built yet takes none - the built part gets the finished face's flux density. (Review 2026-12-24: the whole
+    # power went to the part built so far, FEniCSx spread it over the whole face; one rule now in both solvers - a
+    # face exists only once it is built.)
+    load_area = [float(_tri_mass(P, t3[np.isin(f3, ld["faces"])])[3].sum()) for ld in loads]
     src = job.get("source")
     act = job.get("act")
     T_dep = float(act["T_dep"]) if act else 0.0
@@ -177,10 +234,35 @@ def solve(job):
         # Jm maps T to (T_a - T_b) on the rows of side a; K_int = Jm^T Mg Jm
         tcr_mats.append((Jm.T @ Mg @ Jm).tocsr())
 
+    if tabs:
+        # the elements whose conductivity changes: their matrices for a conductivity of 1 and where each entry goes, so that
+        # a new conductivity is a sum, not an assembly
+        et = np.nonzero(hid >= 0)[0]
+        A3 = np.linalg.inv(np.concatenate([np.ones((len(et), 4, 1)), P[T4[et]]], axis=2))      # columns: 1, x, y, z
+        gr = np.swapaxes(A3[:, 1:, :], 1, 2)                                              # (element, corner, xyz)
+        v6 = np.abs(np.linalg.det(P[T4[et]][:, 1:] - P[T4[et]][:, :1])) / 6.0
+        KE1 = np.einsum("e,eix,ejx->eij", v6, gr, gr).reshape(len(et), 16)
+        key = (np.repeat(T4[et], 4, axis=1).ravel() * N + np.tile(T4[et], (1, 4)).ravel())
+        key, where = np.unique(key, return_inverse=True)
+        rowp, colj = np.searchsorted(key // N, np.arange(N + 1)), key % N
+        del A3, gr
+
+    def conducting(Kc, active):
+        """The matrix K(T): the constant part and the elements whose conductivity changes, at the mean of their corners."""
+        def stiff(T):
+            Tm, kk = T[T4[et]].mean(axis=1), kE[et] * active[et]
+            for i, t_ in enumerate(tabs):
+                on_ = hid[et] == i
+                kk[on_] *= t_.k(Tm[on_])
+            return Kc + sp.csr_matrix((np.bincount(where.ravel(), weights=(kk[:, None] * KE1).ravel(), minlength=len(key)),
+                                       colj, rowp), shape=(N, N))
+        return stiff
+
     def build(active):
         """Matrices for the set of active elements."""
-        K = cond.assemble(b, k=b0.interpolate(kE * active))
-        C = lumped.assemble(b, c=b0.interpolate(rcE * active))
+        K = cond.assemble(b, k=b0.interpolate(kE * active * (hid < 0)))
+        C = lumped.assemble(b, c=b0.interpolate(rcE * active * (hid < 0)))
+        Ct = [lumped.assemble(b, c=b0.interpolate(rcE * active * (hid == i))) for i in range(len(tabs))]
         lat = lumped.assemble(b, c=b0.interpolate(np.where(hasE, rlE, 0.0) * active))
         w = lumped.assemble(b, c=b0.interpolate((hasE & (active > 0)).astype(float)))
         on = w > 1e-300
@@ -191,7 +273,7 @@ def solve(job):
         rob = sp.csr_matrix((N, N))
         D, Tval = [], np.zeros(N)
         live = (tri_el < 0) | (active[np.maximum(tri_el, 0)] > 0)
-        for ld in loads:
+        for ld, a_face in zip(loads, load_area):
             sel = np.isin(f3, ld["faces"]) & live
             tt = t3[sel]
             if not len(tt):
@@ -202,7 +284,7 @@ def solve(job):
                 D.append(ids)
                 Tval[ids] = float(ld["value"])
             elif ld["kind"] == "heat_flux":
-                q = float(ld["value"]) / a.sum()
+                q = float(ld["value"]) / a_face
                 np.add.at(f, tt.ravel(), np.repeat(q * a / 3.0, 3))
             elif ld["kind"] == "convection":
                 h = float(ld["value"]) * 1e-6
@@ -212,51 +294,89 @@ def solve(job):
         D.append(np.nonzero(idle)[0])
         D = np.unique(np.concatenate(D)) if D else np.array([], np.int64)
         Kt = (K + rob + sum(tcr_mats, sp.csr_matrix((N, N)))).tocsr()
-        return dict(Kt=Kt, C=C, lat=lat, on=on, ts=ts, rng=np.maximum(tl - ts, 1e-9), f=f, D=D, Tval=Tval, vol=vol,
-                    idle=idle, linear=not bool(np.any(on)))
+        return dict(Kt=Kt, C=C, Ct=Ct, all=C + sum(Ct, 0.0), lat=lat, on=on, ts=ts, rng=np.maximum(tl - ts, 1e-9), f=f, D=D,
+                    Tval=Tval, vol=vol, idle=idle, linear=not bool(np.any(on)) and not tabs,
+                    stiff=conducting(Kt, active) if tabs else None)
 
-    n = max(int(job["n_steps"]), 1)
-    dt = float(job["t_end"]) / n
+    t_ends = np.asarray(job["t_steps"], float)      # the end of every time step (process.time_grid)
+    n = len(t_ends)
+    dts = [float(f"{d:.10g}") for d in np.diff(np.r_[0.0, t_ends])]           # (equal steps get one and the same length)
     T = np.asarray(z["T0"], float).copy()
     active = (t_on < 0.0).astype(float)             # (a layer due at t = 0 is born in the first step)
     S = build(active)
     held = S["D"][~S["idle"][S["D"]]]
     T[held] = S["Tval"][held]
     probes = np.asarray(job.get("probes", []), np.int64)
-    every = max(n // int(job.get("n_frames", 60)), 1)
+    keep = set(job["frame_steps"])
     F0 = smooth_fraction(T, S["ts"], S["rng"], S["on"])[0]
     frames, lfr, times = [T.copy()], [F0.copy()], [0.0]
     ptimes, pT = [0.0], [T[probes].copy()]
     Tpeak = T.copy()
     t_solid = np.full(N, np.nan)
     was_liq = S["on"] & (T >= S["ts"])
-    its, n_act, lu = [], 0, None
+    its, n_act, lu, lu_dt = [], 0, None, 0.0
     for kstep in range(1, n + 1):
-        t1 = kstep * dt
+        t1, dt = float(t_ends[kstep - 1]), dts[kstep - 1]
         new_act = (t_on < t1 - 1e-12).astype(float)
         if np.any(new_act != active):
-            C_old = S["C"]
+            S_old, born = S, (new_act > 0) & (active <= 0)
             active = new_act
             S = build(active)
-            # the new elements bring their heat at T_dep: a node they share with the part so far takes the
-            # capacity-weighted mean (energy conserved exactly), a new node T_dep
-            add = S["C"] - C_old
-            grow = add > 1e-12 * max(float(S["C"].max()), 1e-300)
-            T[grow] = (C_old[grow] * T[grow] + add[grow] * T_dep) / S["C"][grow]
+            # the new elements bring their heat at T_dep, sensible AND latent: a node they reach holds afterwards what
+            # it held plus what they bring, C T + lat F(T) = C_old T_old + lat_old F_old(T_old) + add T_dep +
+            # lat_add F_add(T_dep) (bisection where there is latent heat, as process.interface_start for a casting);
+            # a new node gets T_dep. Where the specific heat changes with temperature C T is the integral of it. (Review 2026-12-24: the capacity-weighted mean kept the sensible heat only - a
+            # layer laid molten on cooler material lost the latent heat it brought to the shared nodes; four molten
+            # layers on a bar, tests/check_review_1224_mfg.py M4: 13 K of the mean temperature. FEniCSx: the same rule.)
+            add = S["all"] - S_old["all"]
+            grow = add > 1e-12 * max(float(S["all"].max()), 1e-300)
+            Tn_ = T.copy()
+            Tn_[grow] = (S_old["all"][grow] * T[grow] + add[grow] * T_dep) / S["all"][grow]
+            hot = grow & ((S["lat"] > 0) | (sum(S["Ct"], np.zeros(N)) > 0))
+            if np.any(hot):
+                hb = (hasE & born).astype(float)
+                wa = lumped.assemble(b, c=b0.interpolate(hb))
+                on_a = wa > 1e-300
+                ts_a = np.where(on_a, lumped.assemble(b, c=b0.interpolate(hb * TsE)) / np.where(on_a, wa, 1), 0.0)
+                tl_a = np.where(on_a, lumped.assemble(b, c=b0.interpolate(hb * TlE)) / np.where(on_a, wa, 1), 1.0)
+                F_add = smooth_fraction(np.full(N, T_dep), ts_a, np.maximum(tl_a - ts_a, 1e-9), on_a)[0]
+                F_old = smooth_fraction(T, S_old["ts"], S_old["rng"], S_old["on"])[0]
+                full = np.full(N, T_dep)
+                target = (sensible(S_old, tabs, T) + S_old["lat"] * F_old + sensible(S, tabs, full)
+                          - sensible(S_old, tabs, full) + (S["lat"] - S_old["lat"]) * F_add)[hot]
+                Sn = dict(C=S["C"][hot], Ct=[c_[hot] for c_ in S["Ct"]])
+                Cn, Ln, tsn, rgn, onn = (S[k_][hot] for k_ in ("all", "lat", "ts", "rng", "on"))
+                Cn = Cn * min([1.0] + [float(t_.C.min()) for t_ in tabs])
+                lo = np.minimum(T[hot], T_dep) - Ln / Cn         # C T + lat F(T) rises with T and the root lies
+                hi = np.maximum(T[hot], T_dep) + Ln / Cn         # within lat / C of the two temperatures
+                for _ in range(80):
+                    mid = 0.5 * (lo + hi)
+                    up = sensible(Sn, tabs, mid) + Ln * smooth_fraction(mid, tsn, rgn, onn)[0] < target
+                    lo, hi = np.where(up, mid, lo), np.where(up, hi, mid)
+                Tn_[hot] = 0.5 * (lo + hi)
+            T = Tn_
             Tpeak[grow] = np.maximum(Tpeak[grow], T[grow])
             n_act += 1
             lu = None
+            if job.get("birth_frames"):                 # the layer as it is laid, before any of its heat has gone
+                t_b = max(t1 - dt, float(t_on[born].max()))
+                frames.append(T.copy())
+                lfr.append(smooth_fraction(T, S["ts"], S["rng"], S["on"])[0])
+                times.append(t_b + 1e-3 * (t1 - t_b))
         f = S["f"]
         if src:
-            ld = src_load([t1 - dt + c_ * dt for c_ in (1 / 6, 0.5, 5 / 6)], active)
+            tq = [t1 - dt + c_ * dt for c_ in (1 / 6, 0.5, 5 / 6)]
+            ld = src_load(tq, active)
             tot = float(ld.sum())                        # = int q dx over the active part (the P1 functions sum to 1)
             if tot > 0:
-                f = f + float(src["Q"]) * ld / tot
+                # the power, for the share of the step in which the source is on (until 2026-12-25 for the whole step)
+                f = f + float(src["Q"]) * sum(goldak_centre(src, t_) is not None for t_ in tq) / len(tq) * ld / tot
         Tval = S["Tval"].copy()
         Tval[S["idle"]] = T[S["idle"]]
         if S["linear"]:
-            # no latent heat anywhere: (C / dt + K) T = C / dt T_old + f - one factorisation per active set
-            if lu is None:
+            # no latent heat anywhere: (C / dt + K) T = C / dt T_old + f - one factorisation per active set and step length
+            if lu is None or lu_dt != dt:
+                lu_dt = dt
                 free = np.setdiff1d(np.arange(N), S["D"])
                 A = (sp.diags(S["C"] / dt) + S["Kt"]).tocsr()
                 lu = (free, spla.splu(A[free][:, free].tocsc()), A[free][:, S["D"]].tocsr())
@@ -266,6 +386,8 @@ def solve(job):
             rhs = (S["C"] / dt * T + f)[free] - Afd @ Tn[S["D"]]
             Tn[free] = fac.solve(rhs)
             its.append(1)
+        elif tabs:
+            Tn = table_step(S, tabs, S["stiff"], f, Tval, T, dt, kstep, its)
         else:
             Tn = _newton_heat_step(S["C"], S["lat"], S["ts"], S["rng"], S["on"], S["Kt"], f, S["D"], Tval, T, dt,
                                    kstep, its)
@@ -284,11 +406,11 @@ def solve(job):
                   f"{time.time() - t_start:.1f} s", flush=True)
         ptimes.append(t1)
         pT.append(T[probes].copy())
-        if kstep % every == 0 or kstep == n:
+        if kstep in keep:
             frames.append(T.copy())
             lfr.append(smooth_fraction(T, S["ts"], S["rng"], S["on"])[0])
             times.append(t1)
-    notes = [f"scikit-fem enthalpy solver: {n} steps of {dt:.4g} s, {len(its)} Newton iterations"
+    notes = [f"scikit-fem enthalpy solver: {n} steps of {min(dts):.4g} to {max(dts):.4g} s, {len(its)} Newton iterations"
              + (f", {n_act} activation events" if n_act else "")]
     t_solid[~was_liq] = np.nan
     out = dict(solver="scikit-fem", times=np.array(times), frames=np.array(frames), liquid_frames=np.array(lfr),

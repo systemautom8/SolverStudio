@@ -17,6 +17,11 @@ G5  (C6 follow-up) Damage panel: exponential softening, the crack band choice, t
     thermal + load path (0.1 %) and the ultimate = the laminate's limit load (first maximum of the strain-controlled
     CLT path, 0.5 %), the results text names the temperature change; the viscosity is stored; a temperature change
     without expansion coefficients is refused; the softening, crack band and viscosity are off for ply discount.
+G6  (2026-12-25) What the user is told: under the results what they do not say (delamination, mesh, a coupon without its
+    holes and loads; 4-node elements for a part), why there is no ultimate load; the Run button's list refuses a coupon
+    that bends, a Force on a cut edge under load control and a layup on a dome in a coupon, each with the way out; the
+    panel shows the automatic values (S_T, Puck's slopes by the fibre: carbon 0.35 / 0.3, glass 0.3 / 0.25), takes no
+    viscosity above 0.005 and names the end of the load by the loading chosen.
 """
 import os
 import sys
@@ -143,8 +148,18 @@ def main():
     fm = np.asarray(ws.results[0].cdamage["matrix_end"])
     check("G1 matrix damage reaches 1 at the end (every 90 deg ply cracked)", float(fm.max()) > 0.99)
     w.grab().save(os.path.join(OUT, "g1_results.png"))
+    t_ = rp.cd_lab.text()
+    check("G6 a coupon's results say what they leave out", "delamination" in t_ and "plain flat laminate" in t_,
+          t_[t_.find("Keep in mind"):][:300])
+    rp.cd_lab.grab().save(os.path.join(OUT, "g6_coupon_text.png"))
     rep = rp.export_report(os.path.join(OUT, "g1_report.pdf"))
     check("G1 report", bool(rep))
+    from solverstudio.gui import export
+    page = export.report_html(rp, [])
+    vs = [cdm.numbers(r) for r in ws.results]
+    check("G6 the report has the loads and what they leave out",
+          all(f"first-ply failure {v['P_fpf']:.5g}" in page and f"ultimate {v['P_ult']:.5g}" in page for v in vs)
+          and "delamination" in page, page[page.find("Progressive damage"):][:300])
     # ---------------------------------------------------------------- G2
     ws.close_results()
     f = ws.tess.find_face
@@ -157,6 +172,10 @@ def main():
     d.xmax.setValue(0.05)
     d.apply()
     ws._changed()
+    issues, _n = ws.preflight()
+    check("G6 a part with 4-node elements: refused", any("10-node" in x for x in issues), str(issues)[:200])
+    st.quadratic = True
+    ws._changed()
     issues, names = ws.preflight()
     check("G2 ready", not issues and len(names) == 2, f"{issues} {names}")
     if not run(ws):
@@ -166,6 +185,31 @@ def main():
     check("G2 verdict", status == "verified", f"{status}, worst {worst * 100:.3g} %")
     for k, vals, sp in rows:
         print(f"    {k}: {[None if v is None else round(v, 6) for v in vals]}")
+    t_ = damage_gui.text(ws)
+    check("G6 a part's results say what they leave out", all(x in t_ for x in ("delamination", "Mesh Convergence Check")),
+          t_[t_.find("Keep in mind"):][:400])
+    ws.results_panel.cd_lab.grab().save(os.path.join(OUT, "g6_part_text.png"))
+    c0 = dict(ws.results[0].cdamage)
+    for why, part in (("events", "limit of failure steps"), ("end", "raise 'End of the load'")):
+        ws.results[0].cdamage = dict(c0, reached=False, stopped="events" if why == "events" else "")
+        t_ = damage_gui.text(ws)
+        check(f"G6 no ultimate load ({why})", "ultimate load not reached" in t_ and part in t_
+              and not any("ultimate" in k for k in cdm.key_outputs(st, ws.results[0])), t_[:260])
+    cv = np.asarray(c0["curve"], float)
+    ws.results[0].cdamage = dict(c0, curve=np.vstack([cv[:int(np.argmax(cv[:, 1])) + 1], cv[int(np.argmax(cv[:, 1]))] * [1.1, 0.8, 1.1, 0]]),
+                                 plies_end=c0["plies_peak"])
+    check("G6 no ultimate load (still holding)", "may still rise" in damage_gui.text(ws), damage_gui.text(ws)[:260])
+    ws.results[0].cdamage = dict(c0, fpf_clamp=True)
+    t_ = damage_gui.text(ws)
+    check("G6 a first failure at a clamp is named", "clamped face" in t_ and "no fixed value" in t_, t_[t_.find("Keep in mind"):][:300])
+    ws.results[0].cdamage = c0
+    # the Run list: a Force on the cut edge under load control
+    ws.close_results()
+    st.damage = dict(st.damage, control="load", x_max=0.0)
+    ws._changed()
+    issues, _n = ws.preflight()
+    check("G6 Force on a cut edge, load control: refused", any("cut edge" in x and "displacement control" in x for x in issues),
+          str(issues)[:200])
     # ---------------------------------------------------------------- G3
     st3, ws3 = workspace("UD ply", {"x": 2.0, "y": 2.0, "z": 0.5}, "g3")
     composite(ws3, IM7, IM7_S, "0.5 0")
@@ -223,6 +267,39 @@ def main():
     except ValueError as e:
         two = "one non-zero" in str(e)
     check("G4 strain-controlled coupon with two resultants refused", two)
+    # ---------------------------------------------------------------- G6
+    check("G6 automatic values of a carbon ply", d.ppt.text() == "automatic (0.35)" and d.ppc.text() == "automatic (0.3)"
+          and d.st_.text() == "automatic (Yc / 2)", f"{d.ppt.text()}, {d.ppc.text()}, {d.st_.text()}")
+    d.visc.setValue(0.03)
+    check("G6 viscosity ends at 0.005", d.visc.value() == cdm.VISC_MAX == 0.005, str(d.visc.value()))
+    d.resize(430, 1500)
+    d.grab().save(os.path.join(OUT, "g6_panel_cdm.png"))
+    lab = {}
+    for k in ("load", "disp", "coupon"):
+        d.ctl.setCurrentIndex(d.ctl.findData(k))
+        for m_ in ("discount", "cdm"):
+            d.method.setCurrentIndex(d.method.findData(m_))
+            lab[k, m_] = d.end_lab.text()
+    check("G6 the end of the load by the loading", "mm; 0 = until" in lab["disp", "discount"] and "past the failure" in lab["disp", "cdm"]
+          and "your loads" in lab["load", "cdm"] and "strain" in lab["coupon", "cdm"], str(lab))
+    keep = dict(st3.ortho)
+    st3.ortho = dict(keep, E1=45.0, E2=12.0, G12=5.0, S23=50.0)
+    dg = damage_gui.DamagePanel(ws3)
+    dg.method.setCurrentIndex(dg.method.findData("discount"))
+    dg.crit.setCurrentIndex(dg.crit.findData("puck"))
+    check("G6 automatic values of a glass ply", dg.ppt.text() == "automatic (0.3)" and dg.ppc.text() == "automatic (0.25)"
+          and dg.st_.text() == "automatic (S23 of Composite)" and dg.ppt.isEnabled() and not dg.st_.isEnabled(),
+          f"{dg.ppt.text()}, {dg.ppc.text()}, {dg.st_.text()}")
+    dg.resize(430, 1500)
+    dg.grab().save(os.path.join(OUT, "g6_panel_puck.png"))
+    st3.damage = {"method": "discount", "control": "coupon", "N": [1.0, 0.0, 0.0]}
+    for what, layup, word in (("bends", dict(layup=[[0.25, 0], [0.25, 90]]), "mirror"),
+                              ("lies on a dome", dict(layup_kind="ellipsoid", dome={"a": 20.0, "b": 10.0}), "flat layup")):
+        st3.ortho = dict(keep, **layup)
+        ws3._changed()
+        issues, _n = ws3.preflight()
+        check(f"G6 a coupon that {what}: refused", any(word in x for x in issues), str(issues)[:200])
+    st3.ortho = keep
     # ---------------------------------------------------------------- G5
     st5, ws5 = workspace("Cured coupon", {"x": 4.0, "y": 4.0, "z": 1.0}, "g5")
     ud = dict(IM7_S, Yt=62.3, S12=92.3)                 # unidirectional strengths: the residual stress matters

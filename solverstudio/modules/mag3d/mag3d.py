@@ -732,7 +732,9 @@ def evaluate(st, prob, mesh, sol):
         out["probe_B"] = B_at(mesh, B, m["probes"])
     fb = m["forces"]
     if fb is None:
-        fb = [int(b) for b in mesh.bodies if b != AIR_TAG and prob["regions"][str(b)]["kind"] != "coil"]
+        # every body that can feel a force: not the coils, and not a body of air (no magnetisation, no current - its
+        # force is 0 and the Maxwell stress integral only noise, compared between the solvers; review 2026-12-24)
+        fb = [int(b) for b in mesh.bodies if b != AIR_TAG and prob["regions"][str(b)]["kind"] not in ("coil", "air")]
     forces, bad = {}, {}
     for b in fb:
         try:

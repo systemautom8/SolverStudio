@@ -4,7 +4,11 @@ its last run at once - the same values and verdict - instead of solving again; a
 R1 run a static study (scikit-fem), then open the same study in the same folder again: results shown without a run,
    identical values and verdict, within a few seconds
 R2 the same study with a changed load: nothing restored (the old results do not belong to it)
-R3 the restored results panel draws (plot, slider)"""
+R3 the restored results panel draws (plot, slider)
+R4 Save with a panel opened only to look keeps the results (review 2026-12-24: they were thrown away)
+R5 Apply Material with the Results panel open closes the panel with the results (no IndexError afterwards)
+R6 a cache this user's program did not write - a planted pickle, an old unsigned one, a signed one altered - is never
+   unpickled: nothing runs, nothing is restored (review 2026-12-24: a study file can name any work folder)"""
 import copy
 import os
 import shutil
@@ -20,6 +24,7 @@ OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_out", "gui_resu
 
 
 def main():
+    os.environ.setdefault("SOLVERSTUDIO_SETTINGS", "SolverStudioTest")      # (R4 saves: not the user's recent list)
     shutil.rmtree(OUT, ignore_errors=True)
     os.makedirs(OUT, exist_ok=True)
     QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
@@ -95,6 +100,51 @@ def main():
     pump(1.0)
     check("R2 a changed load: the old results are not shown", not ws3.results and ws3.results_panel is None,
           f"results {len(ws3.results)}")
+    # R4 Save with the Mesh panel open (looked at, nothing changed): the results stay
+    from PySide6.QtWidgets import QFileDialog
+    proj = os.path.join(OUT, "cache.ssproj")
+    QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (proj, "study"))
+    v_was, n_was = ws.verdict, len(ws.results)
+    ws.show_panel(sw.MeshPanel(ws))
+    saved = w.save_study(ws)
+    check("R4 Save with a panel only looked at keeps the results", saved == proj and os.path.exists(proj)
+          and n_was > 0 and len(ws.results) == n_was and ws.verdict == v_was and ws.panel is None,
+          f"saved {saved}, results {len(ws.results)}, verdict {ws.verdict[0] if ws.verdict else None}")
+    # R5 Apply Material while the Results panel is open
+    ws.show_results()
+    sw.MaterialDialog.exec = lambda self: sw.QDialog.Accepted
+    ws.edit_material()
+    pump(0.3)
+    check("R5 Apply Material with Results open: the panel goes with the results", ws.results_panel is None
+          and not ws.results, f"panel {ws.results_panel}, results {len(ws.results)}")
+    # R6 caches this program did not write
+    import pickle
+    os.environ.pop("SS_CACHE_PLANTED", None)
+
+    class Planted:
+        def __reduce__(self):
+            return (exec, ("import os; os.environ['SS_CACHE_PLANTED'] = 'ran'",))
+    signed = open(os.path.join(wd, sw.StructuralWorkspace._RESULTS_CACHE), "rb").read()
+    altered = bytearray(signed)
+    altered[len(sw._CACHE_MAGIC) + 100] ^= 0x55
+    kinds = {"planted": sw._CACHE_MAGIC + pickle.dumps({"key": "x", "results": [Planted()]}) + b"\0" * 32,
+             "unsigned": pickle.dumps({"key": "x", "results": [Planted()]}), "altered": bytes(altered),
+             "intact": signed}
+    got = {}
+    for k, blob in kinds.items():
+        d6 = os.path.join(OUT, "cache_" + k)
+        os.makedirs(d6, exist_ok=True)
+        with open(os.path.join(d6, sw.StructuralWorkspace._RESULTS_CACHE), "wb") as fh:
+            fh.write(blob)
+        ws6 = sw.StructuralWorkspace(copy.deepcopy(ws2.study), geo, d6)
+        ws6.disabled = set(ws.disabled)
+        w._add(ws6, f"cache {k}", "load")
+        wait(lambda: ws6.tess is not None, 120)
+        pump(0.5)
+        got[k] = (len(ws6.results), os.environ.get("SS_CACHE_PLANTED"))
+    check("R6 a planted, an unsigned and an altered cache are never unpickled (the intact copy is restored)",
+          all(got[k] == (0, None) for k in ("planted", "unsigned", "altered")) and got["intact"][0] > 0
+          and got["intact"][1] is None, f"{got}")
     check("no warnings", not msgs, str(msgs))
     print("ALL PASS" if ok else "SOME FAIL")
     return 0 if ok else 1

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import copy
+import html
 import os
 
 import numpy as np
@@ -377,6 +378,8 @@ class Panel(QWidget):
         g = QGroupBox(title)
         f = QFormLayout(g)
         f.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        # (2026-12-25: the Z field of a speed and of the floor's point lay outside a panel of the usual width)
+        f.setRowWrapPolicy(QFormLayout.WrapLongRows)
         self.body.addWidget(g)
         return f
 
@@ -456,8 +459,7 @@ class LoadPanel(Panel):
             self.dir.set((0, 0, 0), normal=True)
         self.dir_lab = QLabel("Direction")
         g.addRow(self.dir_lab, self.dir)
-        self.motion_note = QLabel("<span style='color:#555'>Only this direction is driven: the faces stay free to "
-                                  "move across it (to hold them sideways too, add a Fixture or a Roller).</span>")
+        self.motion_note = QLabel()
         self.motion_note.setWordWrap(True)
         g.addRow(self.motion_note)
 
@@ -480,7 +482,17 @@ class LoadPanel(Panel):
         self.dir.setVisible(k != "pressure")
         self.dir_lab.setVisible(k != "pressure")
         self.motion_note.setVisible(k in ("velocity", "displacement"))
-        self.rise.setEnabled(self.curve.currentData() in ("ramp_hold", "half_sine") or k == "displacement")
+        # the rise time is used by the ramp-and-hold and half-sine curves only (review 2026-12-24: it was offered for
+        # every displacement, but a Constant or Linear-ramp displacement ignores it - the deck ramps it over the run)
+        ramped = k == "displacement" and self.curve.currentData() == "constant"
+        i = self.curve.findData("constant")
+        self.curve.setItemText(i, model.curve_label(k, "constant"))      # (it said Constant; 2026-12-25)
+        self.motion_note.setText("<span style='color:#555'>Only this direction is driven: the faces stay free to move "
+                                 "across it (to hold them sideways too, add a Fixture or a Roller)." +
+                                 (" The distance is reached at the end of the run, at a steady speed (a sudden "
+                                  "jump would need an infinite speed); for a quicker one use Ramp up over rise "
+                                  "time." if ramped else "") + "</span>")
+        self.rise.setEnabled(self.curve.currentData() in ("ramp_hold", "half_sine"))
 
     def apply(self):
         if not self.faces.faces:
@@ -514,6 +526,16 @@ class LoadPanel(Panel):
                 n += (nf * sgn[:, None]).sum(axis=0)
             if np.linalg.norm(n) < 1e-9:
                 raise ValueError("The selected faces have no single normal; choose a direction.")
+            # one direction for faces that point different ways is nobody's normal (2026-12-25: two faces at a right
+            # angle got a push along their diagonal without a word). 0.97: a face bent by up to about 25 degrees in all
+            # still counts as pointing one way
+            tr = mesh.face_tris(self.faces.faces)
+            whole = float(np.linalg.norm(np.cross(p[tr[:, 1]] - p[tr[:, 0]], p[tr[:, 2]] - p[tr[:, 0]]), axis=1).sum())
+            if np.linalg.norm(n) < 0.97 * whole:
+                raise ValueError("The selected faces point in different directions, so there is no single normal. "
+                                 "Choose a direction from the list, or add one load per face" +
+                                 (", or use Pressure, which pushes on every face along its own normal."
+                                  if k == "force" else "."))
             direction = list(-n / np.linalg.norm(n))
         if k != "pressure" and np.linalg.norm(direction) < 1e-12:
             raise ValueError("The direction vector is zero.")
@@ -620,6 +642,14 @@ class DropPanel(Panel):
         # checked before anything is stored (found 2026-12-13: a refused Apply had already changed the study)
         if np.linalg.norm(self.g.get()) < 1e-12:
             raise ValueError("Gravity direction is zero.")
+        if self.r_v.isChecked():
+            # the part starts just above the target (deck.resolve_drop): gravity alone gives it this much by the touch
+            # (review 2026-12-24: 0 m/s was accepted here and refused at Run with no way to act on it)
+            vmin = math.sqrt(2.0 * 9.80665 * (max(d.gap_mm, 0.0) + 0.01) / 1000.0)
+            if self.v.value() < vmin:
+                raise ValueError(f"The velocity at impact must be at least {math.ceil(vmin * 1000) / 1000:.3f} m/s: "
+                                 "the part starts just above the target and gravity gives it that much on its way "
+                                 "down. For a part set down gently, use a small drop height instead.")
         if not self.r_v.isChecked() and self.h_from.currentData() == "centroid":
             dc = self._centroid_height()
             if dc is not None and self.h.value() < dc:
@@ -680,7 +710,19 @@ class ImpactPanel(Panel):
             return
         n = np.asarray(self.nrm.get(), float)
         n = n / (np.linalg.norm(n) or 1)
-        p = mesh.nodes[np.argmin(mesh.nodes @ n)] - n * 0.01
+        # under the bodies that are in the study, as the solver sees them: the volume mesh when there is one
+        # (2026-12-25: an excluded body put the floor under itself, and the part fell past the time of the run)
+        P = mesh.nodes
+        tags = {b.tag for b in self.main.study.bodies if b.include}
+        vol = getattr(self.main, "mesh", None)
+        if vol is not None and len(getattr(vol, "tets", [])):
+            sel = np.isin(vol.tet_body, list(tags))
+            P = vol.nodes[np.unique(vol.tets[sel].ravel())] if sel.any() else vol.nodes
+        else:
+            faces = [int(f) for f, b in mesh.face_body if int(b) in tags]
+            if faces:
+                P = mesh.nodes[np.unique(mesh.face_tris(faces).ravel())]
+        p = P[np.argmin(P @ n)] - n * 0.01
         for s, v in zip(self.pt, p):
             s.setValue(float(v))
 
@@ -711,7 +753,7 @@ class ContactPanel(Panel):
         f.addRow("Friction coefficient", self.fric)
         lab = QLabel("<span style='color:#555'>Bodies are never bonded: touching parts of an assembly "
                      "interact through contact only. Contact with the rigid floor is set in the "
-                     "floor / drop setup.</span>")
+                     "floor / drop setup. Switched off, parts pass through each other without a sign.</span>")
         lab.setWordWrap(True)
         self.body.addWidget(lab)
 
@@ -740,11 +782,19 @@ class MeshPanel(Panel):
         self.info = QLabel()
         self.info.setWordWrap(True)
         f.addRow(self.info)
+        self.walls_lab = QLabel()                # what this element size means for the thin walls of this part
+        self.walls_lab.setWordWrap(True)
+        f.addRow(self.walls_lab)
         self.mc.changed.connect(self._est)
+        self.hq.toggled.connect(self._est)
         self._est()
-        lab = QLabel("<span style='color:#555'>Linear tetrahedra with averaged nodal pressure "
-                     "(no locking in plastic flow). Use at least 3 elements through thin walls. "
-                     "The solver time step scales with the smallest element.</span>")
+        # the measured errors (2026-12-25: it said "use at least 3 elements through thin walls", not what that leaves)
+        from .. import walls
+        too = [" / ".join(f"{100 * walls.stiffer(n, hq):.0f}" for n in (1, 2, 3, 5)) for hq in (False, True)]
+        lab = QLabel(f"<span style='color:#555'>A wall that bends comes out too stiff with few elements through it: "
+                     f"with 1 / 2 / 3 / 5 standard elements by {too[0]} %, with high-accuracy ones by {too[1]} %. Forces "
+                     "then come out too high, dents too small. The check solver always uses standard elements. The "
+                     "smallest element sets the solver's time step.</span>")
         lab.setWordWrap(True)
         self.body.addWidget(lab)
         self.go = QPushButton(icon("mesh"), "  Create Mesh")
@@ -757,6 +807,17 @@ class MeshPanel(Panel):
         h = self.mc.size.value()
         n = vol / (h ** 3 / 8.48) if h > 0 else 0   # regular tets per cube ~ 6, gmsh ~ 8
         self.info.setText(f"Estimated ~{n:,.0f} elements" + ("  - large: runs will be slow" if n > 4e5 else ""))
+        w, surf = None, self.main.tess
+        if h > 0 and surf is not None and len(surf.tris) <= 40_000:       # (a larger surface would hold up the window)
+            from .. import walls
+            try:
+                w = walls.sentence(surf, self.hq.isChecked(), h,
+                                   [b.tag for b in self.main.study.bodies if b.include], vol)
+            except Exception:  # noqa: BLE001 - a surface it cannot read: the panel works without this line
+                pass
+        self.walls_lab.setText("" if w is None else w[1])
+        self.walls_lab.setStyleSheet("" if w is None or w[0] else "color:#8a5300;")
+        self.walls_lab.setVisible(w is not None)
 
     def apply(self):
         st = self.main.study
@@ -807,8 +868,9 @@ class RunSettingsPanel(Panel):
         s.addRow("Manual min. time step", self.ms)
         lab = QLabel("<span style='color:#555'>The explicit solver's time step is set by the smallest "
                      "element, so a few tiny elements can make a run take days. Automatic mass scaling "
-                     "adds a little mass to those elements only (the amount is shown before the run and "
-                     "in the solver log). A manual minimum time step overrides it.</span>")
+                     "adds a little mass to those elements only. A manual minimum time step overrides it and has "
+                     "no such limit: more than 1 % added mass makes forces and impulses too high. The amount is shown "
+                     "before the run and with the results.</span>")
         lab.setWordWrap(True)
         s.addRow(lab)
         self.debris = QCheckBox("Broken-off material carries on as debris particles")
@@ -816,6 +878,10 @@ class RunSettingsPanel(Panel):
         self.debris.setToolTip("When an element fails, its mass and speed carry on as a particle (OpenRadioss "
                                "Sol2SPH): debris flies off and lands on the floor. Off: failed elements vanish.")
         s.addRow(self.debris)
+        lab = QLabel("<span style='color:#555'>With debris, nothing after the first failure is cross-checked: the "
+                     "check solver has no particles. Switch it off to have the whole run checked.</span>")
+        lab.setWordWrap(True)
+        s.addRow(lab)
 
     def apply(self):
         r = self.main.study.run
@@ -851,7 +917,7 @@ class MaterialDialog(QDialog):
         cats = {}
         self._items = {}
         # built-in (curated / published) entries first in each folder
-        order = sorted(materials.LIBRARY.items(), key=lambda kv: (not (kv[1].note or "").startswith(("Curated", "Published")),))
+        order = sorted(materials.LIBRARY.items(), key=lambda kv: kv[0] not in materials.BUILT_IN)
         for name, m in order:
             if m.category not in cats:
                 cats[m.category] = QTreeWidgetItem(self.tree, [m.category])
@@ -888,11 +954,22 @@ class MaterialDialog(QDialog):
             "uts_mpa": dspin(400, 0, 1e5, 1, "MPa", 5),
             "eps_u": dspin(0.15, 0, 5, 4, "", 0.01),
             "fail_strain": dspin(0.3, 0, 50, 4, "", 0.01),
+            "brittle_mpa": dspin(0, 0, 1e5, 1, "MPa", 5),
         }
         labels = {"density": "Mass density", "E": "Elastic modulus", "nu": "Poisson's ratio",
                   "yield_mpa": "Yield strength (0 = elastic only)", "uts_mpa": "Tensile strength",
-                  "eps_u": "Uniform elongation (true strain at UTS)",
-                  "fail_strain": "Failure plastic strain (0 = no erosion)"}
+                  "eps_u": "True strain at the tensile strength",
+                  "fail_strain": "Plastic strain at failure (0 = never breaks)",
+                  "brittle_mpa": "Breaking stress if brittle (0 = never breaks)"}
+        self.fields["eps_u"].setToolTip(
+            "The strain when the tension test reaches its highest load (uniform elongation), as true strain: "
+            "ln(1 + elongation), 20 % elongation = 0.182.\nNot the elongation at break, which is larger.")
+        self.fields["fail_strain"].setToolTip(
+            "An element is taken out when its plastic strain (true strain) gets here. With a reduction of area Z from "
+            "a tension test: about ln(1 / (1 - Z)).")
+        self.fields["brittle_mpa"].setToolTip(
+            "For a material without a yield strength (glass, ceramic, grey cast iron): an element is taken out where "
+            "the largest tensile stress gets here. Pressure alone never breaks it.")
         for k, w in self.fields.items():
             f.addRow(labels[k], w)
         self.model_lab = QLabel()
@@ -906,11 +983,10 @@ class MaterialDialog(QDialog):
             w.valueChanged.connect(self._edited)
         right.addWidget(g)
         right.addWidget(self.source_lab)
-        note = QLabel("<span style='color:#555'>Model: elastic-plastic Johnson-Cook hardening "
-                      "(σy = A + B·εpⁿ); strain-rate and temperature terms only for the published Johnson-Cook "
-                      "sets (named above when used). With a failure strain, elements that fail are deleted "
-                      "(erosion). Library values are nominal handbook data: use your supplier's certified values "
-                      "for design decisions.</span>")
+        note = QLabel("<span style='color:#555'>The numbers of a slow tension test at room temperature are used at any "
+                      "speed; only the published Johnson-Cook sets get stronger with speed and softer with heat. "
+                      "Library values are nominal handbook data: use your supplier's certified values for design "
+                      "decisions.</span>")
         note.setWordWrap(True)
         right.addWidget(note)
         bb = QDialogButtonBox(QDialogButtonBox.Apply | QDialogButtonBox.Close)
@@ -973,36 +1049,69 @@ class MaterialDialog(QDialog):
                                   note=getattr(self, "_note", ""), **v)
 
     def _model_text(self):
+        """What the solvers make of the numbers (deck._mat_cards), in plain words."""
         m = self.material()
-        if m.yield_mpa <= 0:
-            from .. import jc as _jc                 # what the deck writes for it (deck._mat_cards)
+        elastic = m.yield_mpa <= 0
+        for k in ("uts_mpa", "eps_u", "fail_strain"):          # without a yield strength they do nothing
+            self.fields[k].setEnabled(not elastic)
+        self.fields["brittle_mpa"].setEnabled(elastic)
+        if elastic:
+            from .. import jc as _jc
             bs = _jc.brittle_strength(m.name, m.to_dict())
-            self.model_lab.setText("<i>Linear elastic</i>" + (
-                f"<br><i>Brittle: breaks at {bs[0]:g} MPa principal stress (elements deleted)</i>" if bs else ""))
+            txt = (f"<b>Brittle.</b> Elastic until an element's largest tensile stress reaches {bs[0]:g} MPa; then the "
+                   "element is taken out. Pressure alone never breaks it." if bs else
+                   "<b>Elastic only.</b> The part springs back whatever the stress: no dent, no break. Enter a yield "
+                   "strength to see permanent bending, or a breaking stress for a brittle material.")
         else:
             from .. import deck as _deck
             full, fail = _deck.published_sets(m)
             if full:
-                txt = (f"<i>Published Johnson-Cook set: A = {full['A']:g} MPa, B = {full['B']:g} MPa, n = {full['n']:g}, "
-                       f"rate C = {full['C']:g}, thermal m = {full['m']:g}</i>")
+                txt = (f"<b>Published Johnson-Cook set</b>: ({full['A']:g} + {full['B']:g}·εp<sup>{full['n']:g}</sup>) MPa, "
+                       f"stronger with speed (C = {full['C']:g}) and softer with heat (m = {full['m']:g}).")
+            elif m.hardening().flat:
+                txt = (f"<b>No hardening.</b> The stress stays at the yield strength, {m.yield_mpa:g} MPa"
+                       + (": enter the strain at the tensile strength to use the tensile strength." if
+                          m.uts_mpa > m.yield_mpa else "."))
             else:
-                A, B, n = m.jc_params()
-                txt = f"<i>Fitted hardening: A = {A:.0f} MPa, B = {B:.0f} MPa, n = {n:.3f}</i>"
+                txt = (f"<b>Hardening curve through your numbers:</b> yields at {m.yield_mpa:g} MPa, reaches "
+                       f"{m.uts_mpa:g} MPa at a strain of {m.eps_u:g}. In between it is an estimate: measured curves with "
+                       "the same numbers differ from it by up to about 16 %.")
+            note = materials.caution(m)                        # (the same words as under the results)
+            if note:
+                txt += f"<br><b>Not in the calculation.</b> {html.escape(note)}"
             if m.fail_strain > 0:
-                txt += ("<br><i>Failure: the published Johnson-Cook failure strain D1-D5 (stress-state and rate "
-                        "dependent; the number above only switches it on)</i>" if fail else
-                        f"<br><i>Failure: constant plastic strain {m.fail_strain:g}</i>")
-            self.model_lab.setText(txt)
+                if fail:
+                    txt += ("<br><b>Breaks</b> at a published failure strain that depends on the kind of stress and on "
+                            f"speed ({fail[2]}). The number above only switches it on.")
+                    if fail[0][4] and not full:
+                        txt += " Its temperature term has no effect here: this material does not heat up in the calculation."
+                else:
+                    txt += (f"<br><b>Breaks</b> where the plastic strain reaches {m.fail_strain:g}, in tension, shear and "
+                            "compression alike.")
+        self.model_lab.setText(txt)
 
     def _apply(self):
         m = self.material()
         if m.yield_mpa > 0 and m.uts_mpa < m.yield_mpa:
             QMessageBox.warning(self, "Material", "Tensile strength must be at least the yield strength.")
             return
+        from ..hardening import least_strain
+        if m.yield_mpa > 0 and m.uts_mpa > m.yield_mpa and 0 < m.eps_u < least_strain(m.uts_mpa, m.E, m.nu) - 1e-9:
+            QMessageBox.warning(self, "Material", f"The strain at the tensile strength is too small: to reach "
+                                f"{m.uts_mpa:g} MPa this material must stretch by at least "
+                                f"{least_strain(m.uts_mpa, m.E, m.nu):.3g}. Enter a larger one (the uniform elongation "
+                                "of the tension test).")
+            return
         n = 0
+        new = m.to_dict()
         for b, c in self.targets:
             if c.isChecked():
-                b.material = m.to_dict()
+                # the same material (by name) keeps what this dialog does not show - its own brittle strength
+                # (brittle_mpa), a thermal conductivity k_wmk (review 2026-12-24: they were dropped); another
+                # material does not inherit them
+                old = b.material if isinstance(b.material, dict) else {}
+                keep = {k: v for k, v in old.items() if k not in new} if old.get("name") == new["name"] else {}
+                b.material = {**keep, **new}
                 n += 1
         self.applied = n > 0
         if n:
@@ -1066,11 +1175,10 @@ class NewStudyDialog(QDialog):
         self.path_w = QWidget()
         self.path_w.setLayout(prow)
         gf.addRow("File", self.path_w)
-        self.scale = QComboBox()
-        for lab, s in (("millimetres (mm)", 1.0), ("metres (m)", 1000.0), ("inches (in)", 25.4)):
-            self.scale.addItem(lab, s)
-        self.scale_lab = QLabel("STL units")
-        gf.addRow(self.scale_lab, self.scale)
+        from solverstudio.gui.cad_unit import UnitBox      # one box and one check for every New Study dialog
+        self.scale = UnitBox()                             # asked for only when the file does not state its unit
+        self.scale.add_to(gf)
+        self.scale.follow(self.path)
         self.dim_w = QWidget()
         dl = QGridLayout(self.dim_w)
         dl.setContentsMargins(0, 0, 0, 0)
@@ -1102,9 +1210,7 @@ class NewStudyDialog(QDialog):
     def _src(self):
         s = self.src.currentData()
         self.path_w.setVisible(s == "file")
-        is_stl = s == "file" and self.path.text().lower().endswith(".stl")
-        self.scale.setVisible(is_stl)
-        self.scale_lab.setVisible(is_stl)
+        self.scale.use(s == "file")
         need = {"box": "xyz", "cylinder": ("r", "h"), "sphere": ("r",), "tube": ("ro", "ri", "h")}.get(s, ())
         self.dim_w.setVisible(bool(need))
         for k, (lab, sp) in self.dims.items():
@@ -1113,8 +1219,13 @@ class NewStudyDialog(QDialog):
             sp.setVisible(vis)
 
     def _accept(self):
-        if self.src.currentData() == "file" and not os.path.isfile(self.path.text()):
-            QMessageBox.warning(self, "New Study", "Choose an existing CAD file.")
+        if self.src.currentData() == "file":
+            from solverstudio.gui.cad_unit import chosen_file
+            if chosen_file(self, self.path, self.scale, "New Study") is None:
+                return
+        if self.src.currentData() == "tube" and self.dims["ri"][1].value() >= self.dims["ro"][1].value():
+            # (review 2026-12-24: the cut left nothing and the load said "no solid bodies")
+            QMessageBox.warning(self, "New Study", "The tube's inner radius must be smaller than its outer radius.")
             return
         self.accept()
 
@@ -1124,8 +1235,7 @@ class NewStudyDialog(QDialog):
         s = self.src.currentData()
         if s == "file":
             p = self.path.text()
-            st.geometry = model.Geometry(kind="file", path=p,
-                                         scale_to_mm=self.scale.currentData() if p.lower().endswith(".stl") else 1.0)
+            st.geometry = model.Geometry(kind="file", path=p, scale_to_mm=self.scale.scale())
         else:
             st.geometry = model.Geometry(kind=s, dims={k: sp.value() for k, (_, sp) in self.dims.items()})
         if st.type == "dynamic":

@@ -61,7 +61,9 @@ def sa_value(tab, f):
     out[f <= t[0, 0]] = t[0, 1]
     out[f >= t[-1, 0]] = t[-1, 1]
     for (f0, s0), (f1, s1) in zip(t[:-1], t[1:]):
-        sel = (f > f0) & (f < f1)
+        # both ends included: a frequency exactly on an inner table point was in no segment and kept the
+        # uninitialised value of np.empty_like (review 2026-12-24)
+        sel = (f >= f0) & (f <= f1)
         if not sel.any() or f1 <= f0:
             continue
         x = f[sel]

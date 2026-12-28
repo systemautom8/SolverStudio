@@ -6,11 +6,14 @@ mech_calculix.py).
 Small strain, quadratic tetrahedra (P2 on the corner mesh, mid-side values from the edge dofs, the 4-point rule as
 C3D10), the temperature history of the thermal stage as the load (one load step per saved temperature frame, each in 4
 equal increments with the temperature ramped linearly - as CalculiX's increments), thermal strain alpha (T - T_ref), J2
-plasticity with linear isotropic hardening (yield sy + H ep), properties per element (each body its own material,
-temperature-independent). Per quadrature point the radial return; equilibrium by Newton's method with the consistent
+plasticity with linear kinematic hardening (Prager: the yield surface of radius sy moves with the back stress X,
+dX = 2/3 H dep; until 2026-12-25 it grew instead, sy + H ep: mech.py), properties per element (each body its own
+material); sy and H are scaled at every quadrature point with its temperature (hot.py). Per quadrature point the radial
+return on s - X; equilibrium by Newton's method with the consistent
 tangent  K 1x1 + 2 G theta 1_dev - 2 G theta_bar N x N,  theta = 1 - 3 G dep / q_trial, theta_bar = 3 G / (3 G + H)
 - (1 - theta) (checked against finite differences of the residual), with a backtracking line search; the tangent and
-the internal forces are contracted from the basis functions' strains kept per element. Element birth (additive
+the internal forces are contracted from the basis functions' strains kept per element. An element that melted starts
+again free of stress, plastic strain and back stress at the end of the load step mech.prepare gives it. Element birth (additive
 manufacturing): an element joins at the end of the load step it is due in, strain-free at the temperature it then has
 (its strain and temperature become its references); before that it has 1e-6 of its stiffness; its nodes that no built
 element holds yet start from zero displacement (the layer is laid at its nominal place, not where the soft unbuilt
@@ -40,6 +43,7 @@ def solve(job):
     times = np.asarray(z["times"], float)
     E, nu, al, sy, H = (np.asarray(z[k], float) for k in ("E", "nu", "alpha", "sy", "H"))
     t_on = np.asarray(z["t_on"], float)
+    k_re = np.asarray(z["k_re"], np.int64) if "k_re" in z.files else np.zeros(len(tets), np.int64)
     T_ref = float(job["T_ref"])
     corners = np.unique(tets[:, :4].ravel())
     cmap = -np.ones(len(P), np.int64)
@@ -73,6 +77,13 @@ def solve(job):
     def scal(Tn):
         x = np.zeros(bs.N)
         x[nds] = Tn
+        if not len(mids):
+            # a 4-node mesh (Mesh: draft) has no mid-side temperatures: each P2 edge dof takes the mean of its two
+            # corners, so the temperature is the linear interpolant of the nodal values (as in CalculiX's C3D4).
+            # (review 2026-12-24: the edge dofs stayed 0 - the P2 corner functions alone sum to -0.2 at the 4 points,
+            # so a uniform 100 degC was read as -20 degC)
+            Tc = np.asarray(Tn, float)[corners]
+            x[bs.edge_dofs[0]] = 0.5 * (Tc[m.edges[0]] + Tc[m.edges[1]])
         return np.asarray(bs.interpolate(x)).reshape(b.nelems, -1)
     nel, nq = b.nelems, len(b.W)
     lam = E * nu / ((1 + nu) * (1 - 2 * nu))
@@ -80,16 +91,41 @@ def solve(job):
     G0 = np.repeat(mu[:, None], nq, axis=1)
     K0 = np.repeat((lam + 2 * mu / 3)[:, None], nq, axis=1)
     alq = np.repeat(al[:, None], nq, axis=1)
-    syq = np.repeat(sy[:, None], nq, axis=1)
-    Hq = np.repeat(H[:, None], nq, axis=1)
+    sy0 = np.repeat(sy[:, None], nq, axis=1)
+    H0 = np.repeat(H[:, None], nq, axis=1)
+    syq, Hq = sy0, H0                                   # those at the temperature of the increment being solved
+    tabs = [(np.asarray(t["T"], float), np.asarray(t["k"], float), np.asarray(t["kh"], float))
+            for t in job.get("hot") or []]              # temperature, share of the yield, share of the hardening slope
+    hid = np.asarray(z["hot_id"], np.int64) if "hot_id" in z.files else -np.ones(len(tets), np.int64)
+
+    def strength(Tq):
+        """Yield strength and hardening slope at the temperatures Tq."""
+        sy_, H_ = sy0, H0
+        for i, (T_, k_, kh_) in enumerate(tabs):
+            e = hid == i
+            if e.any():
+                if sy_ is sy0:
+                    sy_, H_ = sy0.copy(), H0.copy()
+                sy_[e] = sy0[e] * np.interp(Tq[e], T_, k_)
+                H_[e] = H0[e] * np.interp(Tq[e], T_, kh_)
+        return sy_, H_
     E3 = np.eye(3)[:, :, None, None]
     # fixtures
     D = []
     for fx in job.get("fixtures", []):
         ids = np.asarray(fx["nodes"], np.int64)
         comps = {"fixed": (0, 1, 2), "fix_x": (0,), "fix_y": (1,), "fix_z": (2,)}.get(fx["kind"], tuple(fx.get("comps", ())))
+        held_e = np.zeros(0, np.int64)
+        if not len(mids) and fx.get("tris"):
+            # a 4-node mesh: the P2 edge dofs on the fixture's triangles are held too - with its corners alone the
+            # held face could still bend between them (review 2026-12-24); a 10-node mesh lists its mid-side nodes
+            tc = cmap[np.asarray(fx["tris"], np.int64).reshape(-1, 3)]
+            held_e = np.unique([ekey[tuple(sorted((int(p), int(q))))] for t in tc
+                                for p, q in ((t[0], t[1]), (t[1], t[2]), (t[2], t[0]))]).astype(np.int64)
         for c in comps:
             D.append(ndv[c][ids])
+            if len(held_e):
+                D.append(np.asarray(b.edge_dofs[c])[held_e])
     D = np.unique(np.concatenate(D)) if D else np.array([], np.int64)
     I = b.complement_dofs(D)
 
@@ -124,6 +160,7 @@ def solve(job):
 
     ep = np.zeros((3, 3, nel, nq))
     eq = np.zeros((nel, nq))
+    X = np.zeros((3, 3, nel, nq))                       # back stress
     e_birth = np.zeros((3, 3, nel, nq))
     T_birth = np.full((nel, nq), T_ref)
     alive = t_on < 0.0
@@ -134,17 +171,17 @@ def solve(job):
         ee = eps - e_birth - ep - E3 * (alq * (Tq - T_birth))
         tr = ee[0, 0] + ee[1, 1] + ee[2, 2]
         s_tr = 2.0 * G * (ee - E3 * (tr / 3.0))
-        q_tr = np.sqrt(1.5 * np.einsum("ijen,ijen->en", s_tr, s_tr))
-        yld = syq + Hq * eq
-        f = q_tr - yld
+        s_rel = s_tr - X                                     # measured from the centre of the yield surface
+        q_tr = np.sqrt(1.5 * np.einsum("ijen,ijen->en", s_rel, s_rel))
+        f = q_tr - syq
         pl = (f > 0) & (stiff > 0.5)
         dep = np.where(pl, f / (3 * G + Hq), 0.0)
         safe = np.maximum(q_tr, 1e-300)
         theta = np.where(pl, 1.0 - 3 * G * dep / safe, 1.0)
         tbar = np.where(pl, 3 * G / (3 * G + Hq) - (1.0 - theta), 0.0)
-        N = s_tr / np.sqrt(np.maximum(np.einsum("ijen,ijen->en", s_tr, s_tr), 1e-300))
-        sig = s_tr * theta + E3 * (Kb * tr)
-        dpl = N * np.sqrt(1.5) * dep                         # plastic strain increment (3/2) dep s / q
+        N = s_rel / np.sqrt(np.maximum(np.einsum("ijen,ijen->en", s_rel, s_rel), 1e-300))
+        dpl = N * np.sqrt(1.5) * dep                         # plastic strain increment (3/2) dep (s - X) / q
+        sig = s_tr - 2.0 * G * dpl + E3 * (Kb * tr)
         return sig, dep, dpl, theta, tbar, N, G, Kb
 
     # Linear solves: conjugate gradients on the consistent tangent (symmetric, positive definite: associated J2 with
@@ -182,6 +219,7 @@ def solve(job):
     steps = [(k, j) for k in range(1, len(times)) for j in range(1, N_SUB + 1)]
     for k, j in steps:
         Tq = scal(frames[k - 1] + (frames[k] - frames[k - 1]) * (j / N_SUB))
+        syq, Hq = strength(Tq)
         stiff = np.where(alive, 1.0, 1e-6)[:, None] * np.ones((1, nq))
         u_it = u.copy()
         ok = False
@@ -213,16 +251,32 @@ def solve(job):
             u_it = u_try
             n_newton += 1
             if float(np.max(np.abs(a_ * du))) < 1e-12 * max(float(np.max(np.abs(u_it))), 1e-9):
-                sig, dep, dpl, th, tb, N, G, Kb = local(strain(u_it), Tq, stiff)
-                ok = True
+                # the update is at round-off: an answer only if the equations are met there too (a stalled line
+                # search is not one; review 2026-12-24 - it was counted as converged whatever the residual)
+                rn = float(np.linalg.norm(r_try[I]))
+                if rn <= 1e-6 * ref:
+                    print(f"    step {k}: the update is at round-off, residual {rn:.3e} (reference {ref:.3e}): "
+                          "accepted", flush=True)
+                    sig, dep, dpl, th, tb, N, G, Kb = local(strain(u_it), Tq, stiff)
+                    ok = True
                 break
         if not ok:
-            raise SystemExit(f"scikit-fem plasticity: no convergence in load step {k} (residual {rn:.3e})")
+            raise SystemExit(f"scikit-fem plasticity: no convergence in load step {k} (residual {rn:.3e}, reference "
+                             f"{ref:.3e})")
         u = u_it
         ep = ep + dpl
         eq = eq + dep
+        X = X + dpl * (2.0 / 3.0 * Hq)
         if j < N_SUB:
             continue
+        again = alive & (k_re == k)
+        if again.any():
+            # molten (or fully annealed) metal that cools from here on: no stress, no hardening, its strain and
+            # temperature of now are its references - what an element born now would have
+            e_birth[:, :, again] = strain(u)[:, :, again]
+            T_birth[again] = Tq[again]
+            ep[:, :, again] = X[:, :, again] = 0.0
+            eq[again] = 0.0
         born = (~alive) & (t_on < times[k] - 1e-12)
         if born.any():
             # the new material is laid at its NOMINAL place (the machine deposits each layer at its programmed
@@ -271,8 +325,8 @@ def solve(job):
                  + 3 * (sn[:, 3] ** 2 + sn[:, 4] ** 2 + sn[:, 5] ** 2))
     pe = nodal(eq)
     del dev
-    note = (f"scikit-fem J2 thermo-plastic (P2): {len(times) - 1} load steps x {N_SUB} increments, "
-            f"{n_newton} Newton iterations, "
+    note = (f"scikit-fem J2 thermo-plastic (P2, kinematic hardening): {len(times) - 1} load steps x {N_SUB} increments, "
+            f"{int((k_re > 0).sum())} elements set free of stress when they last solidified, {n_newton} Newton iterations, "
             f"{n_fact} factorisations, {n_cg} CG passes")
     print(note, flush=True)
     np.savez_compressed(job["out"], solver="scikit-fem", disp=out_u[-1], frames=np.array(out_u), vm=vm,

@@ -1,13 +1,25 @@
-"""DualSPHysics 6.0 engine of the 3-D free-surface study (model.py): the case as GenCase XML with every body as an STL
-file, run on the graphics card (CUDA) or the processor, the particles read back with the official PartVTK.
+"""DualSPHysics 6.0 engine of the 3-D free-surface study (model.py): the case as GenCase XML with the particles of
+every body (particles.py), run on the graphics card (CUDA) or the processor, the particles read back with PartVTK.
 
 The build is an UNOFFICIAL build of DualSPHysics made by SolverStudio from the official source (LGPL-2.1;
 packaging/build_dualsphysics.py) - the program names it so wherever it shows the engine.
 Settings as the DualSPHysics examples (doc/xml_format): Wendland kernel, symplectic time stepping, artificial viscosity
-0.01, density diffusion (Fourtakas) 0.1, CFL 0.2, coefsound 20; walls by the dynamic boundary condition (DBC). DBC keeps
-the water about half a particle spacing off every solid (a floating box sits ~1 dp high at dp = 10 mm, bench F1): a
-resolution error, smaller with a smaller spacing. The modified DBC (mDBC, normals from the CAD surfaces) was tried
-2026-12-22 and LEAKED water through 50 mm walls (3-14 % of the particles lost in 1.5 s, separate or one-piece tank).
+0.01, density diffusion (Fourtakas) 0.1, CFL 0.2, coefsound 20.
+The particles of a solid lie half a spacing inside its CAD surface, as in the official dam break case
+(examples/benchmarks/02_Dambreak). Until 2026-12-25 GenCase drew the surface itself and put them on it or outside:
+every solid was half a spacing too big all round, and a box that floats 50 mm deep came to rest at 39 mm at 10 mm
+spacing.
+What pushes the water off a solid (set per body, special / mixboundary):
+- fixed walls and moving bodies: the dynamic boundary condition (DBC). A wall particle collects density while water
+  comes nearer and loses it again when the water leaves. Tight, and water at rest stands where it should (level of the
+  300 mm tank within 0.02 spacings at 12 mm).
+- floating bodies: the modified one (mDBC, slip mode V0 with no-penetration as in the official dam break case), which
+  reads the pressure in the water next to the body, with the normals from the CAD surface. Under a body that bobs the
+  density of DBC does not come back to what it was: the water stayed 1.5 spacings below the bottom of a floating box
+  instead of 0.5, and the box floated 17.6 mm deep instead of 30 (12 mm spacing); with mDBC on the box 25.1 mm
+  (tests/bench_sph3d_ref.py R1, 2026-12-25).
+- mDBC on the tank as well LEAKS: 1.5 % of the water lost in 2 s through walls of 4 spacings (2026-12-25), 3 - 14 %
+  with the particles on the surface (2026-12-22).
 Floating bodies get their exact mass, centre and inertia from the CAD solid (not from their particle count).
 """
 from __future__ import annotations
@@ -90,18 +102,15 @@ HEAD = """<?xml version="1.0" encoding="UTF-8" ?>
       </definition>
       <commands>
         <mainlist>
-          <setshapemode>actual | dp | bound</setshapemode>
-          <setdrawmode mode="full" />
 {draw}
-          <shapeout file="hdp" />
         </mainlist>
       </commands>
     </geometry>
-{floats}{motion}  </casedef>
+{normals}{floats}{motion}  </casedef>
   <execution>
-    <parameters>
+{mixed}    <parameters>
       <parameter key="SavePosDouble" value="Y" />
-      <parameter key="Boundary" value="DBC" />
+      <parameter key="Boundary" value="{wall}" />
       <parameter key="StepAlgorithm" value="SYM" />
       <parameter key="Kernel" value="WC2" />
       <parameter key="ViscoTreatment" value="ART" />
@@ -125,12 +134,31 @@ HEAD = """<?xml version="1.0" encoding="UTF-8" ?>
 """
 
 
+MDBC_ROLES = ("floating",)                # (the docstring says why these, and only these)
+# the surfaces of these bodies: GenCase takes the normals of their particles from them
+NORMALS = """    <normals>
+      <norgeometry>
+        <geometryfile file="[CaseName]_hdp_Actual.vtk" />
+        <distanceh v="2" />
+      </norgeometry>
+    </normals>
+"""
+MIXED = """    <special>
+      <mixboundary>
+        <default boundtype="DBC" nopenetration="N" />
+        <bcmk mkbound="{mk}" boundtype="MDBC-V0" nopenetration="Y" />
+      </mixboundary>
+    </special>
+"""
+
+
 def mk_of(tag):
     return 10 + int(tag)                  # (mkbound 0..9 left free; fluid mk 0)
 
 
 def write_case(st: Sph3dStudy, tess, wd):
-    """<wd>/Case_Def.xml and one STL per body. Returns {mk: body tag}."""
+    """<wd>/Case_Def.xml and the particles of the water and of every body as a VTK file each. Returns {mk: body tag}."""
+    from . import particles
     os.makedirs(wd, exist_ok=True)
     P = np.asarray(tess.nodes, float) * 1e-3
     lo, hi = P.min(0), P.max(0)
@@ -139,25 +167,39 @@ def write_case(st: Sph3dStudy, tess, wd):
     lo, hi = lo - 2 * dp, hi + 2 * dp
     hi[2] += st.margin * span[2]                         # room for splashes above the model
     draw, floats, motion, mks = [], [], [], {}
-    order = sorted(tess.bodies, key=lambda b: 0 if st.role(b).role == "fluid" else 1)    # water first, solids over it
-    for b in order:
+    W, parts = particles.fill(st, tess)
+    if not len(W):
+        raise RuntimeError("no water particle fits into the water body: use a smaller particle spacing (Settings)")
+    extra = [b for b in tess.bodies if st.role(b).role in MDBC_ROLES]
+    if extra:
+        draw.append('          <setactive drawpoints="0" drawshapes="1" />\n'
+                    '          <setshapemode>actual | bound</setshapemode>')
+        for b in extra:
+            geom.write_stl(os.path.join(wd, f"body_{int(b)}.stl"), geom.body_tris(tess, b))
+            draw.append(f'          <setmkbound mk="{mk_of(b)}" />\n          <drawfilestl file="body_{int(b)}.stl" />')
+        draw.append('          <shapeout file="hdp" />\n          <resetdraw />\n'
+                    '          <setactive drawpoints="1" drawshapes="0" />')
+    particles.write_points(os.path.join(wd, "water.vtk"), W)
+    draw.append('          <setmkfluid mk="0" />\n          <frdrawpartsvtk file="water.vtk" />')
+    for b in tess.bodies:
         r = st.role(b)
-        if r.role == "ignore":
+        if r.role not in ("wall", "moving", "floating"):
             continue
-        T = geom.body_tris(tess, b)
-        f = f"body_{int(b)}.stl"
-        geom.write_stl(os.path.join(wd, f), T)
-        if r.role == "fluid":
-            draw.append(f'          <setmkfluid mk="0" />\n          <drawfilestl file="{f}" autofill="true" />')
-            continue
+        f = f"body_{int(b)}.vtk"
+        particles.write_points(os.path.join(wd, f), parts[b])
         mk = mk_of(b)
         mks[mk] = int(b)
-        draw.append(f'          <setmkbound mk="{mk}" />\n          <drawfilestl file="{f}" autofill="true" />')
+        draw.append(f'          <setmkbound mk="{mk}" />\n          <frdrawpartsvtk file="{f}" />')
         if r.role == "floating":
-            m, c, I, _V = geom.mass_props(T, float(r.density))
+            m, c, I = geom.solid(tess, b, float(r.density))
+            # the whole inertia tensor (GenCase's <inertiafull>, rows v11..v33; the solver turns the 3 x 3 with the
+            # body, JSph.cpp): <inertia x y z> is its diagonal only, wrong for a body whose principal axes are not
+            # x, y, z (review 2026-12-24)
+            rows = "".join("          <values " + " ".join(f'v{i + 1}{j + 1}="{I[i, j]:.9g}"' for j in range(3))
+                           + " />\n" for i in range(3))
             floats.append(f'      <floating mkbound="{mk}">\n        <massbody value="{m:.9g}" />\n'
                           f'        <center x="{c[0]:.9g}" y="{c[1]:.9g}" z="{c[2]:.9g}" />\n'
-                          f'        <inertia x="{I[0, 0]:.9g}" y="{I[1, 1]:.9g}" z="{I[2, 2]:.9g}" />\n'
+                          f'        <inertiafull>\n{rows}        </inertiafull>\n'
                           f'      </floating>')
         elif r.role == "moving":
             d = st.t_end
@@ -168,8 +210,12 @@ def write_case(st: Sph3dStudy, tess, wd):
             elif r.motion == "rotate":
                 p1 = np.asarray(r.axis_point, float) * 1e-3
                 p2 = p1 + np.asarray(r.axis_dir, float) / np.linalg.norm(r.axis_dir)
+                # DualSPHysics turns a positive angle clockwise looking from axisp1 to axisp2 - left-handed
+                # (JMatrix4::MatrixRot; vel ang 90 about +z turned the body -18.0 deg in 0.2 s); the study's rpm is
+                # right-handed about axis_dir, as SPlisHSPlasH and compare.motion_error take it: so the angle is
+                # negated, or the two engines spun the body opposite ways (review 2026-12-24)
                 body = (f'        <mvrot id="1" duration="{d:.9g}" anglesunits="degrees">\n'
-                        f'          <vel ang="{6.0 * float(r.rpm):.9g}" />\n'
+                        f'          <vel ang="{-6.0 * float(r.rpm):.9g}" />\n'
                         f'          <axisp1 x="{p1[0]:.9g}" y="{p1[1]:.9g}" z="{p1[2]:.9g}" />\n'
                         f'          <axisp2 x="{p2[0]:.9g}" y="{p2[1]:.9g}" z="{p2[2]:.9g}" />\n        </mvrot>')
             else:
@@ -180,7 +226,9 @@ def write_case(st: Sph3dStudy, tess, wd):
                         f'          <ampl x="{a[0]:.9g}" y="{a[1]:.9g}" z="{a[2]:.9g}" />\n'
                         f'          <phase x="0" y="0" z="0" />\n        </mvrectsinu>')
             motion.append(f'      <objreal ref="{mk}">\n        <begin mov="1" start="0" />\n{body}\n      </objreal>')
-    xml = HEAD.format(dp=dp, lo=lo, hi=hi, draw="\n".join(draw),
+    xml = HEAD.format(dp=dp, lo=lo, hi=hi, draw="\n".join(draw), wall="MIX" if extra else "DBC",
+                      normals=NORMALS if extra else "",
+                      mixed=MIXED.format(mk=",".join(str(mk_of(b)) for b in extra)) if extra else "",
                       floats=("    <floatings>\n" + "\n".join(floats) + "\n    </floatings>\n") if floats else "",
                       motion=("    <motion>\n" + "\n".join(motion) + "\n    </motion>\n") if motion else "",
                       tmax=st.t_end, tout=st.out_dt)
@@ -230,12 +278,23 @@ def disk_needed(st, wd):
 
 
 def read_frames(out, mks):
-    """Per saved frame: time, fluid particle positions (m, float32) and every solid body's particles grouped by mk.
-    Only the fluid and the bodies that move are exported (the fixed walls never change)."""
+    """Per saved frame: time, fluid particle positions (m, float32) and every solid body's particles grouped by mk,
+    as (Idp, positions) in Idp order. Only the fluid and the bodies that move are exported (the fixed walls never
+    change)."""
+    import re
     exe = os.path.join(home(), "PartVTK_win64.exe")
+    # with Idp: DualSPHysics keeps its particles sorted by cell, so row k of two frames is not the same particle -
+    # matched by row, a box that did not turn fitted 3.6 deg (review 2026-12-24)
     _run([exe, "-dirdata", "data", "-savecsv", "csv/P", "-onlytype:-all,+fluid,+moving,+floating",
-          "-vars:-all,+mk", "-csvsep:1"], out, None, "partvtk")
-    files = sorted(glob.glob(os.path.join(out, "csv", "P_[0-9]*.csv")))       # (not P_stats.csv)
+          "-vars:-all,+idp,+mk", "-csvsep:1"], out, None, "partvtk")
+    # (not P_stats.csv) in frame order: by number - as text P_10000 came before P_1001 (review 2026-12-24)
+    num = {f: re.fullmatch(r"P_(\d+)\.csv", os.path.basename(f))
+           for f in glob.glob(os.path.join(out, "csv", "P_*.csv"))}
+    files = sorted((f for f, m in num.items() if m), key=lambda f: int(num[f].group(1)))
+    if not files:
+        # (review 2026-12-24: an IndexError further on)
+        raise RuntimeError(f"DualSPHysics saved no particle frames that PartVTK could read (see Run.out and "
+                           f"partvtk.log in {out}).")
     t, fluid, bodies = [], [], []
     for f in files:
         with open(f, encoding="utf-8", errors="replace") as fh:
@@ -250,8 +309,14 @@ def read_frames(out, mks):
         col = {h: j for j, h in enumerate(head) if h}
         X = A[:, [col["Pos.x"], col["Pos.y"], col["Pos.z"]]]
         mk = A[:, col["Mk"]].astype(int)
+        idp = A[:, col["Idp"]].astype(np.int64)
         fluid.append(X[mk < MK_SHIFT].astype(np.float32))
-        bodies.append({int(k): X[mk == k + MK_SHIFT] for k in mks})
+        fr = {}
+        for k in mks:
+            s = np.nonzero(mk == k + MK_SHIFT)[0]
+            s = s[np.argsort(idp[s])]
+            fr[int(k)] = (idp[s], X[s])
+        bodies.append(fr)
     return np.array(t), fluid, bodies
 
 
@@ -263,7 +328,10 @@ def run(st: Sph3dStudy, tess, wd, log=None, gpu=None):
     for d in ("Case_gen", "Case_out"):
         shutil.rmtree(os.path.join(wd, d), ignore_errors=True)
     mks = write_case(st, tess, wd)
-    _run([os.path.join(h, "GenCase_win64.exe"), "Case_Def", "Case_gen/Case", "-save:all"], wd, log, "gencase")
+    # -save:-all,+bi: only what the solve reads (Case.bi4; the .xml and .out are always written) - no VTK copies of
+    # every particle (Case_All / _Bound / _Fluid.vtk, kept in Case_gen and as big as the case itself: 31 of the 50 MB
+    # of bench F1 at 5 mm). (-save:-all alone drops the .bi4 too.) Review 2026-12-24
+    _run([os.path.join(h, "GenCase_win64.exe"), "Case_Def", "Case_gen/Case", "-save:-all,+bi"], wd, log, "gencase")
     need = disk_needed(st, wd)
     free = shutil.disk_usage(wd).free
     if need > free - 2e9:
@@ -282,37 +350,43 @@ def run(st: Sph3dStudy, tess, wd, log=None, gpu=None):
             args.append(f"-ompthreads:{max(1, (os.cpu_count() or 4) // 2)}")
         return _run(args, wd, log, "solve")
     note = ""
-    t0 = time.time()
     try:
-        lines = solve(use_gpu)
-    except Exception as e:  # noqa: BLE001 - a stop (runctl.Stopped, a BaseException) goes through
-        if not use_gpu:
-            raise
-        # (the graphics-card build covers the CUDA architectures in build_info.json; an older card or driver, or
-        # a card out of memory, fails here: the processor build gives the same result, slower)
-        note = (f"The graphics card could not run this case ({str(e).strip().splitlines()[-1][:200] if str(e).strip() else 'no reason given'}); "
-                f"it was solved on the processor instead.")
-        if log:
-            log("  " + note)
-        shutil.rmtree(os.path.join(wd, "Case_out"), ignore_errors=True)
-        use_gpu = False
         t0 = time.time()
-        lines = solve(False)
-    sec = time.time() - t0
-    dev = next((l.split('"')[1] for l in lines if "Device default" in l and '"' in l), "processor")
-    t, fluid, bodies = read_frames(os.path.join(wd, "Case_out"), mks)
-    # the particle files are read: delete them (a 5 mm case of a few hundred thousand particles writes over 10 GB;
-    # found 2026-12-22 when the benchmarks filled the disk). Run.out and the logs stay.
-    for d in ("data", "csv"):
-        shutil.rmtree(os.path.join(wd, "Case_out", d), ignore_errors=True)
+        try:
+            lines = solve(use_gpu)
+        except Exception as e:  # noqa: BLE001 - a stop (runctl.Stopped, a BaseException) goes through
+            if not use_gpu:
+                raise
+            # (the graphics-card build covers the CUDA architectures in build_info.json; an older card or driver, or
+            # a card out of memory, fails here: the processor build gives the same result, slower)
+            note = (f"The graphics card could not run this case ({str(e).strip().splitlines()[-1][:200] if str(e).strip() else 'no reason given'}); "
+                    f"it was solved on the processor instead.")
+            if log:
+                log("  " + note)
+            shutil.rmtree(os.path.join(wd, "Case_out"), ignore_errors=True)
+            use_gpu = False
+            t0 = time.time()
+            lines = solve(False)
+        sec = time.time() - t0
+        dev = next((l.split('"')[1] for l in lines if "Device default" in l and '"' in l), "processor")
+        t, fluid, bodies = read_frames(os.path.join(wd, "Case_out"), mks)
+    finally:
+        # the particle files go once read - and when the run failed, was stopped or ran out of memory (a 5 mm case of
+        # a few hundred thousand particles writes over 10 GB; found 2026-12-22 when the benchmarks filled the disk;
+        # until review 2026-12-24 a failed run left them). Run.out and the logs stay.
+        for d in ("data", "csv"):
+            shutil.rmtree(os.path.join(wd, "Case_out", d), ignore_errors=True)
     poses = {}
     for mk, tag in mks.items():
         if st.role(tag).role not in ("floating", "moving"):
             continue
-        P0 = bodies[0][mk]
+        id0, P0 = bodies[0][mk]
         Rs, ts = [], []
         for fr in bodies:
-            R, tt = geom.pose(P0, fr[mk])
+            ids, P = fr[mk]
+            # the same particles on both sides, by Idp (a particle the run lost is left out)
+            _c, i0, i1 = np.intersect1d(id0, ids, assume_unique=True, return_indices=True)
+            R, tt = geom.pose(P0[i0], P[i1])
             Rs.append(R)
             ts.append(tt * 1e3)                                  # mm: the CAD model's units
         poses[tag] = (np.array(Rs), np.array(ts))

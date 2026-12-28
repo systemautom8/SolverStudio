@@ -460,6 +460,66 @@ def failure_index(mesh, disp, o) -> np.ndarray:
     return fi
 
 
+AUTO_PLIES = 2.0              # automatic element size of a layup: this many times its thinnest ply
+
+
+def auto_size(o, size) -> float:
+    """The automatic element size (mm) of a layup, from the automatic size of a plain part."""
+    return min(size, AUTO_PLIES * min(t for t, _a in plies(o))) if has_layup(o) else size
+
+
+def estimate_tets(o, tess, size) -> float:
+    """Rough number of tetrahedra of a part that is cut into its plies. However thin a ply is, it gets a layer of flat
+    elements of its own, about 7 / size^2 per unit of area; mesher.estimate_tets counts volume only and missed them
+    (100 x 100 x 2 mm, 16 plies, size 2 mm: 21,000 instead of about 280,000)."""
+    from ...core import mesher
+    p = plies(o)
+    area = mesher.estimate_tets(tess, 1.0) / 8.5 / sum(t for t, _a in p)
+    return sum(area * max(8.5 * t / size ** 3, 7.0 / size ** 2) for t, _a in p)
+
+
+def issues(study, tess=None, size=0.0) -> list:
+    """What stands in the way of a run with this composite, in plain words (checked before the run). size: the element
+    size of the run, mm. (The study types a layup is solved in are checked in the window.)"""
+    from . import composite_failure
+    o, out, layered = study.ortho, [], False
+    try:
+        layered = has_layup(o)
+        C_tensor(o)
+    except ValueError as e:
+        out.append(str(e))
+    if not getattr(study, "quadratic", True) and getattr(study, "element", "tet") == "tet":
+        out.append("A composite part needs the 10-node elements (Mesh > High quality). The 4-node draft elements make it "
+                   "far too stiff in bending: deflection and stress would come out much too small.")
+    if study.type == "static":
+        out += composite_failure.issues(o)
+    if layered and tess is not None and size > 0:
+        from ...core import mesher
+        n = estimate_tets(o, tess, size)
+        if n > mesher.MAX_TETS:
+            fit = size
+            while estimate_tets(o, tess, fit) > mesher.MAX_TETS:
+                fit *= 1.05
+            out.append(f"Layup: every ply gets its own elements. With {len(plies(o))} plies and an element size of "
+                       f"{size:.3g} mm that means about {n:,.0f} - more than this program will mesh and solve "
+                       f"({mesher.MAX_TETS:,}). Use {fit:.3g} mm or larger (Mesh), or model a smaller piece of the part, "
+                       "for example one half or a quarter of a symmetric one.")
+    return out
+
+
+def summary(study) -> str:
+    """One line for the study tree."""
+    from . import composite_failure as cf
+    o = study.ortho
+    try:
+        txt = describe(o) if has_layup(o) else "fibres along (" + ", ".join(f"{x:.3g}" for x in axes(o)[0]) + ")"
+    except ValueError:
+        txt = "not complete"
+    if study.type == "static":
+        txt += f"; strength check: {cf.CRITERIA.get(o.get('criterion', 'tsai_wu'))}" if cf.has_strengths(o) else "; no strengths"
+    return "Composite: " + txt
+
+
 def describe(o) -> str:
     p = plies(o)
     return ("[" + " / ".join(f"{a:g}" for _t, a in p) + f"], {len(p)} plies, {sum(t for t, _a in p):.4g} mm"

@@ -13,16 +13,19 @@ Reference values (sources and verbatim quotes: docs/research_closeout_flow_fract
 docs/research_flow_b1_b3.md):
 * laminar (B2), Re_L = 1e5: the similarity solution of the compressible boundary-layer equations for constant
   viscosity, flowstudio.gas.flat_plate_laminar (Blasius 0.6641 at Mach 0; with C = rho mu / (rho_e mu_e) constant it
-  gives 0.6641 at every Mach number - the Chapman-Rubesin limit): local C_f sqrt(Re_x). Viscous interaction
-  (leading-edge shock of the growing layer) left out by the theory: chi = M^3 sqrt(C_w) / sqrt(Re_x) = 0.03 at
-  x = L/2, a pressure rise of about 1 %.
+  gives 0.6641 at every Mach number - the Chapman-Rubesin limit): local C_f sqrt(Re_x); and what the pressure adds that
+  the growing layer makes itself (S. H. Maslen, NACA TN 2818, 1952, eq. (4) p. 6,
+  https://ntrs.nasa.gov/citations/19930083597; flowstudio.gas.plate_friction): 1.8 % of the friction at x = L/2, 1.3 %
+  at 0.9 L. Until 2026-12-25 it was left out ("a pressure rise of about 1 %"; it is 2.0 % at x = L/2, and both solvers
+  show it to 0.01 %), and the result was booked as the solvers' error. Against the complete reference the recorded run
+  of 2026-12-21 reads: OpenFOAM +1.9 to +2.8 % (was +3.7 to +4.1), SU2 -0.5 to +1.0 % (was +1.1 to +2.4).
 * turbulent (B1), Re_L = 1e7: van Driest II with the Karman-Schoenherr law on Re_theta, adiabatic wall, recovery
   factor 0.89 - as on the NASA TMR 2DZPH page; F_Rtheta = mu_inf / mu_w = 1 for the constant viscosity. Re_theta is
   integrated from each solver's own velocity and density profile (as the TMR does). The TMR's verified SST codes
   (CFL3D, FUN3D) land 1-4 % below van Driest II at Mach 2.
 
 Checks, fixed before the first run (never widened):
-* laminar: local wall shear stress at x/L = 0.5, 0.6, 0.7, 0.8, 0.9 within 5 % of the similarity solution on each
+* laminar: local wall shear stress at x/L = 0.5, 0.6, 0.7, 0.8, 0.9 within 5 % of the reference on each
   solver, and the two solvers within 5 % of each other (the cross-check tolerance) at every station;
 * turbulent: local skin friction at the same stations within 10 % of van Driest II at the solver's own Re_theta, on
   each solver (plan B1);
@@ -86,7 +89,7 @@ def reference(kind, c, fs, x_mm, re_theta=None):
     """Reference skin friction (on the free-stream dynamic pressure) at x (mm)."""
     re_x = fs["rho"] * fs["U"] * x_mm * 1e-3 / MU
     if kind == "laminar":
-        return _sim()["cf_sqrt_re"] / np.sqrt(re_x)
+        return float(gas.plate_friction(MACH, re_x, PR, 1.4, sol=_sim())[0])
     return plate2d.cf_vd2_theta(re_theta, MACH)
 
 
@@ -277,7 +280,7 @@ def report(kind, c, tag, rows, tw, change, extra=""):
     ok_cf = all(abs(r[4]) <= tol for r in rows)
     ok_t = abs(et) <= 3.0
     ok_s = change <= 0.005
-    ref_name = "similarity" if kind == "laminar" else "van Driest II"
+    ref_name = "Maslen" if kind == "laminar" else "van Driest II"
     print(f"{tag}: {extra}", flush=True)
     for s, cf, rt, ref, e in rows:
         print(f"    x/L {s:.1f}: c_f {cf:.5e}  Re_theta {rt:8.1f}  {ref_name} {ref:.5e}  {e:+6.2f} %  "

@@ -13,9 +13,10 @@ inflow with the benchmark's smooth start, traction-free outflow, no-slip walls. 
 
 Outputs (the benchmark's, docs/research_flutter.md section 2): the displacement of point A (the middle of the flap's
 free end) and the drag and lift on cylinder + flap; for an oscillating flap their mean, amplitude and frequency over
-the last full period. A study is VERIFIED when the two solvers agree on every scored output, or one matches the
-published value of a Turek-Hron case on every scored output (section 4 of the research file has the tolerances,
-fixed before the first run).
+the last full swing. A study is VERIFIED when the two solvers agree on every scored output, or both match the published
+values of a Turek-Hron case (section 4 of the research file has the tolerances, fixed before the first run). A run over
+time is judged only when the flap ends in a lasting swing (its last five swings equal) or at rest; any other end is
+"unfinished", and one solver alone is never VERIFIED (both since 2026-12-25).
 
 Units: SI (m, kg, s, Pa); forces per unit depth (N/m).
 """
@@ -44,6 +45,18 @@ CASES = {
     "CFD3": dict(U=2.0, rho_s=1000.0, mu_s=0.5e6, nu_s=0.4, kind="transient", rigid=True, t_end=8.0, dt=0.005),
 }
 RAMP = 2.0                      # s: the benchmark's smooth start (1 - cos(pi t / 2)) / 2 for t < 2
+
+# What the study covers: smooth (laminar), two-dimensional flow. Tested to the benchmark's FSI3 - Reynolds number 200
+# with the cylinder's diameter, 820 with the channel's height. Faster, the wake of a cylinder turns three-dimensional (a
+# free one from 188.5: Barkley & Henderson, J. Fluid Mech. 322 (1996) 215-241) and a flat channel can stay turbulent
+# (from centre speed x half height / viscosity = 830, which is 1107 with mean speed x height: Sano & Tamai, Nature
+# Physics 12 (2016) 249, arXiv 1510.07868): both solvers would be wrong together. Until 2026-12-25 any speed was
+# accepted.
+RE_MAX, RE_CHANNEL = 200.0, 1100.0
+# Time steps in one swing of the flap. Compared with the published flutter: 52 and 104 (FSI2), 92 (FSI3); with 26
+# FEniCSx broke down as the swing neared its full size.
+STEPS_PER_SWING = 50
+STROUHAL = 0.2                  # vortices leave the cylinder about every diameter / (0.2 x speed): FSI2 0.19, CFD3 0.22
 
 # published values (FeatFlow, TU Dortmund; research file section 3) and the tolerances (section 4) - FIXED 2026-12-14
 # before any solver run; never widened. (key, label, unit, reference, relative tolerance)
@@ -149,21 +162,55 @@ def check(p):
         out.append("The flap must end before 90 % of the channel length (room for the wake).")
     if min(cy - h / 2, H - cy - h / 2) < 2 * h:
         out.append("The flap is too close to a wall.")
-    if p.get("kind") == "transient":
-        if float(p.get("dt", 0)) <= 0 or float(p.get("t_end", 0)) <= float(p.get("dt", 0)):
-            out.append("Give a time step and an end time longer than one step.")
-        elif float(p["t_end"]) / float(p["dt"]) > 200000:
-            out.append("More than 200,000 time steps - use a larger time step or a shorter run.")
-    for k in ("rho_f", "nu_f", "rho_s", "mu_s"):
+    for k, what in (("rho_f", "fluid's density"), ("nu_f", "fluid's viscosity"), ("rho_s", "flap's density"),
+                    ("mu_s", "flap's stiffness")):
         if float(p.get(k, 1.0)) <= 0:
-            out.append(f"{k} must be positive.")
+            return out + [f"The {what} must be more than zero."]
+    if p.get("kind") == "transient":
+        U, dt = float(p["U"]), float(p.get("dt", 0))
+        if dt <= 0 or float(p.get("t_end", 0)) <= dt:
+            out.append("Give a time step and an end time longer than one step.")
+        elif float(p["t_end"]) / dt > 200000:
+            out.append("More than 200,000 time steps - use a larger time step or a shorter run.")
+        elif U > 0 and dt > 1.0001 * shedding_time(p) / (STEPS_PER_SWING / 2):
+            out.append(f"The time step is too large: vortices leave the cylinder about every {shedding_time(p):.3g} s. "
+                       f"Use {shedding_time(p) / STEPS_PER_SWING:.2g} s or less.")
     if not (0.0 <= float(p.get("nu_s", 0.3)) < 0.49):
         out.append("Poisson's ratio must be between 0 and 0.49 (a compressible solid).")
+    if not p.get("structure_only") and (reynolds(p) > 1.001 * RE_MAX or channel_reynolds(p) > 1.001 * RE_CHANNEL):
+        fast = max(reynolds(p) / RE_MAX, channel_reynolds(p) / RE_CHANNEL)
+        out.append(f"The flow is {fast:.3g} times too fast: this study computes smooth, flat (2-D) flow only. Reynolds "
+                   f"number with the cylinder's diameter {reynolds(p):.4g} (up to {RE_MAX:g}), with the channel's "
+                   f"height {channel_reynolds(p):.4g} (up to {RE_CHANNEL:g}). Faster flow is turbulent and both "
+                   "solvers would give the same wrong answer. SolverStudio has no study for flutter in turbulent "
+                   "flow.")
     return out
 
 
 def reynolds(p):
     return float(p["U"]) * 2 * float(p["r"]) / float(p["nu_f"])
+
+
+def channel_reynolds(p):
+    return float(p["U"]) * float(p["H"]) / float(p["nu_f"])
+
+
+def shedding_time(p):
+    """About how long one swing of the cylinder's wake takes [s], and near it one of the flap (FSI2 0.52, FSI3 0.18)."""
+    return 2 * float(p["r"]) / (STROUHAL * float(p["U"]))
+
+
+def time_weight(p):
+    """Theta of FEniCSx's time scheme: 1/2 + a shift that damps step-to-step oscillations. T. Wick's rule for the
+    benchmark (shift = the time step in seconds) depends on the unit of time: a large, slow flap at step 0.1 s got 0.6 -
+    ten times FSI2's damping of the swing at the same step per swing - and from 0.5 s on more than 1, no valid scheme
+    (2026-12-25). So the shift is held between 0.05 and 0.1 x the step in the flow's own time (diameter / speed), the
+    range of the published cases, which keep theirs: FSI2 0.51, FSI3 0.502, CFD3 0.505."""
+    dt, U = float(p["dt"]), float(p["U"])
+    if U <= 0:
+        return 0.5 + min(dt, 0.01)
+    s = dt * U / (2 * float(p["r"]))
+    return 0.5 + min(max(dt, 0.05 * s), 0.1 * s)
 
 
 # ------------------------------------------------------------------------------------------------ the mesh
@@ -357,40 +404,79 @@ def crossings(t, y, level, band):
     return np.asarray(out)
 
 
-SETTLED = 0.05             # the amplitudes of the last two periods may differ by this much in a periodic state
+# How a run over time ends. A lasting swing: the last five swings equal within 2 % - less than half the tightest
+# tolerance on an amplitude (5 %), and in the published and the kept runs they are equal within 0.6 %. (Until 2026-12-25
+# the last two within 5 %: a flap near its flutter speed, still growing by 4 % a swing, passed for finished.)
+SWINGS, SETTLED = 5, 0.02
+REPEAT = 0.05              # the forces and ux over the last two swings (they carry a ripple of the time step)
+REST = 0.01                # at rest: moves less than this x its thickness over the last fifth of the run, and ever less
 
 
-def periodic(t, y, n_avg=3, tail=0.4):
-    """Mean, amplitude and frequency of a periodic signal as the benchmark defines them (research file section 2):
-    max / min over the LAST full period; frequency 1 / T with T the mean of the last n_avg periods. The level for the
-    period crossings is the mid-range of the last `tail` part of the record. Returns dict(mean, amp, freq, t0, t1,
-    periods) or None when fewer than two full periods are in the record."""
-    t, y = np.asarray(t, float), np.asarray(y, float)
-    if len(t) < 8:
-        return None
-    sel = t >= t[-1] - tail * (t[-1] - t[0])
+def swings(t, y):
+    """(start times, amplitudes) of the swings of y: one starts where y rises through the middle of its range over the
+    last 40 % of the record, once it has been below it by a fifth of that range."""
+    sel = t >= t[-1] - 0.4 * (t[-1] - t[0])
     lo, hi = float(y[sel].min()), float(y[sel].max())
-    if hi - lo <= 1e-14 * max(abs(hi), abs(lo), 1e-300):
+    if len(t) < 8 or hi - lo <= 1e-14 * max(abs(hi), abs(lo), 1e-300):
+        return np.zeros(0), np.zeros(0)
+    tc = crossings(t, y, 0.5 * (hi + lo), 0.2 * (hi - lo))
+    return tc, np.array([0.5 * float(np.ptp(y[(t >= a) & (t <= b)])) for a, b in zip(tc[:-1], tc[1:])])
+
+
+def ending(t, y, thick, start=0.0):
+    """How the sideways motion y ends -> dict(kind, n (full swings), growth (per swing), spread (of the last five), T,
+    starts). kind: "lasting", "rest", "grows", "dies out", "uneven" or "short". thick: the flap's thickness; start: when
+    the inflow reached its full speed (no flap counts as at rest before the last 40 % of the run had the full flow)."""
+    t, y = np.asarray(t, float), np.asarray(y, float)
+    tc, a = swings(t, y)
+    n = len(a)
+    # (a motion that has become small against its own past is no longer counted: its last swing lies far back)
+    going = n >= 1 and t[-1] - tc[-1] < 2.0 * (tc[-1] - tc[-2])
+    last = a[-SWINGS:]
+    out = dict(n=n, starts=tc, T=float(np.diff(tc)[-3:].mean()) if n else 0.0,
+               spread=float(np.ptp(last) / last.max()) if n else 0.0,
+               growth=float((last[-1] / last[-min(n, 3)]) ** (1.0 / (min(n, 3) - 1)) - 1.0) if n >= 2 else 0.0)
+    if n >= SWINGS and going and out["spread"] <= SETTLED:
+        return dict(out, kind="lasting")
+    T = t[-1] - t[0]
+    late, before = (float(np.ptp(y[(t >= t[-1] - b * T) & (t <= t[-1] - e * T)])) for b, e in ((0.2, 0.0), (0.4, 0.2)))
+    if start <= t[-1] - 0.4 * T and late <= REST * thick and (late <= before or late <= 1e-3 * REST * thick):
+        return dict(out, kind="rest")
+    if n >= 2 and not going:
+        return dict(out, kind="dies out")
+    d = np.diff(last)
+    if n >= 3 and (abs(out["growth"]) > SETTLED / SWINGS) and (np.all(d > 0) or np.all(d < 0)):
+        return dict(out, kind="grows" if d[-1] > 0 else "dies out")
+    return dict(out, kind="uneven" if n >= SWINGS else "short")
+
+
+def periodic(t, y, lead=None, thick=0.0, start=0.0):
+    """Mean, amplitude and frequency of a signal as the benchmark defines them (research file section 2): from the
+    largest and the smallest value over the LAST period of the oscillation; frequency 1 / T, T the mean over the last
+    three swings. lead: the flap's sideways motion, whose swing is that period (None: the signal's own). Drag and ux
+    swing twice in it and the two halves differ, for the cylinder stands off the middle of the channel. Until 2026-12-25
+    one half was taken: the authors' own FSI2 history gave a drag amplitude of 73.9 N/m instead of the 77.65 N/m of
+    their table (77.63 over the full swing), and steady halves more than 5 % apart (Elmer, FSI2, step 0.01 s) passed for
+    "not settled". Returns dict(mean, amp, freq, t0, t1) or None: no lasting swing."""
+    t, y = np.asarray(t, float), np.asarray(y, float)
+    e = ending(t, y if lead is None else lead, thick, start)
+    if e["kind"] != "lasting":
         return None
-    tc = crossings(t[sel], y[sel], 0.5 * (hi + lo), 0.2 * (hi - lo))
-    if len(tc) < 3:
+    tc = e["starts"]
+    (m0, a0), (m1, a1) = ((0.5 * (float(w.max()) + float(w.min())), 0.5 * float(np.ptp(w))) for w in (
+        y[(t >= a) & (t <= b)] for a, b in ((tc[-3], tc[-2]), (tc[-2], tc[-1]))))
+    if abs(a1 - a0) > REPEAT * max(a1, a0):
         return None
-    T = np.diff(tc)[-n_avg:]
-    t0, t1 = tc[-2], tc[-1]
-    w = (t >= t0) & (t <= t1)
-    mx, mn = float(y[w].max()), float(y[w].min())
-    before = (t >= tc[-3]) & (t <= t0)
-    amp0 = 0.5 * float(y[before].max() - y[before].min())
-    if abs(0.5 * (mx - mn) - amp0) > SETTLED * max(0.5 * (mx - mn), amp0):
-        return None                          # still growing (or dying out): no periodic state yet
-    return dict(mean=0.5 * (mx + mn), amp=0.5 * (mx - mn), freq=1.0 / float(T.mean()), t0=float(t0), t1=float(t1),
-                periods=len(tc) - 1, spread=float(T.std() / T.mean()) if len(T) > 1 else 0.0)
+    own = tc if lead is None else swings(t, y)[0]
+    own = own[own >= tc[-4] - 1e-9 * abs(tc[-1])]
+    return dict(mean=m1, amp=a1, freq=1.0 / float(np.diff(own).mean()) if len(own) > 1 else 0.0, t0=float(tc[-2]),
+                t1=float(tc[-1]))
 
 
 def evaluate(res, p):
     """The outputs of one solver's run: steady -> ux, uy, drag, lift (last values); transient -> mean / amp / freq of
-    each signal over the last period (keys ux_mean, ux_amp, ux_freq, ...) when the record holds a periodic state,
-    plus the end values and extremes (always)."""
+    each signal over the last full swing (keys ux_mean, ux_amp, ux_freq, ...) when the run ends in a lasting one, plus
+    the end values, the extremes and "swing", how the motion ends (always)."""
     out = {}
     t = np.asarray(res.get("t", []), float)
     sig = {k: np.asarray(res.get(k, []), float) for k in ("ux", "uy", "drag", "lift")}
@@ -399,13 +485,19 @@ def evaluate(res, p):
             if len(v):
                 out[k] = float(v[-1])
         return out
+    lead = sig["lift" if p.get("rigid") else "uy"]               # (a rigid flap: the swing of the wake)
+    thick, start = float(p.get("flap_h", 0.0)), 0.0 if p.get("structure_only") else float(p.get("ramp", 0.0))
+    if len(lead):
+        e = ending(t, lead, thick, start)
+        out["swing"] = dict({k: e[k] for k in ("kind", "n", "growth", "spread", "T")},
+                            steps=e["T"] / float(np.median(np.diff(t))) if e["T"] else 0.0)
     for k, v in sig.items():
         if not len(v):
             continue
         out[k + "_end"] = float(v[-1])
         out[k + "_max"] = float(v.max())
         out[k + "_min"] = float(v.min())
-        pr = periodic(t, v)
+        pr = periodic(t, v, lead if len(lead) == len(v) else None, thick, start)
         if pr is not None:
             out[k + "_mean"], out[k + "_amp"], out[k + "_freq"] = pr["mean"], pr["amp"], pr["freq"]
             out[k + "_window"] = (pr["t0"], pr["t1"])
@@ -428,8 +520,20 @@ END_ROWS = [("ux_end", "x-displacement of A at the end", "m"), ("uy_end", "y-dis
 TOL_END = 0.05            # short runs: the end values agree within 5 % of the run's scale (below)
 
 
+def says(name, e):
+    """How one solver's run ended (ending()), in a plain sentence."""
+    k, n, g = e.get("kind", "short"), int(e.get("n", 0)), 100.0 * abs(e.get("growth", 0.0))
+    return f"{name}: " + {
+        "lasting": f"a lasting swing, one every {e.get('T', 0.0):.4g} s",
+        "rest": "the flap comes to rest",
+        "grows": f"the swing still grows, {g:.2g} % from one to the next",
+        "dies out": "the swing is dying out" + (f", {g:.2g} % smaller from one to the next" if g else ""),
+        "uneven": f"the swing has not settled, the last five differ by {100.0 * e.get('spread', 0.0):.2g} %",
+        "short": f"{n or 'no'} full swing{'' if n == 1 else 's'} in this run, five equal ones are needed"}[k] + "."
+
+
 def compare_end(ok, p):
-    """A run over time too short for a periodic state: the solvers' states compared at the end time. Each spread is
+    """A run over time without a lasting swing: the solvers' states compared at the end time. Each spread is
     taken relative to the scale of its kind over the run - the largest force (drag or lift) for the forces, the
     largest displacement of A (at least 1 % of the flap's thickness) for the displacements - so a lateral force or
     displacement still near zero at the start of a run is not judged on its own tiny value."""
@@ -459,27 +563,40 @@ def compare(results, p):
     rows_def, case = scored(p)
     ok = [r for r in results if "error" not in r]
     rows, notes = [], []
-    if p.get("kind") == "transient" and ok and any(r["out"].get(k) is None for r in ok for k, *_x in rows_def):
-        # no periodic state in (some) records: compare the histories' end values instead
-        rows, agree = compare_end(ok, p)
-        notes.append("No settled periodic vibration in the record (too short, or the flap comes to rest): the "
-                     "solvers are compared at the end time; run longer for the amplitude and frequency.")
-        if len(ok) >= 2:
-            status = "verified" if agree else "disagree"
-            headline = ("VERIFIED: FEniCSx and Elmer agree on the state at the end time (no periodic state to score "
-                        "yet)." if agree else None)
-        else:
-            status, headline = "single", None
-        return dict(status=status, rows=rows, headline=headline, notes=notes, case=case)
-    # a lift or a sideways displacement next to zero (a flap on the channel's axis) is judged on the drag / 1 % of the
-    # flap's thickness, not on its own round-off
-    small = {"lift": max([abs(r["out"].get("drag", r["out"].get("drag_mean", 0.0)) or 0.0) for r in ok] or [0.0]),
-             "uy": 0.01 * float(p.get("flap_h", 0.0)), "ux": 0.01 * float(p.get("flap_h", 0.0))}
     for r in ok:
         n_bad = int((r.get("info") or {}).get("steps_at_limit", 0) or 0)
         if n_bad:
             notes.append(f"{r['name']}: {n_bad} time step(s) reached the limit of coupled iterations before they had "
                          "converged - use a smaller time step before relying on this result.")
+    few = 0.0
+    if p.get("kind") == "transient" and ok:
+        full = [all(r["out"].get(k) is not None for k, *_x in rows_def) for r in ok]
+        ends = [r["out"].get("swing") or dict(kind="lasting" if f else "short") for r, f in zip(ok, full)]
+        kinds = {e["kind"] for e in ends}
+        if not all(full) or kinds != {"lasting"}:
+            # no lasting swing in (some) records: the histories' end values, for information. Until 2026-12-25 two
+            # solvers that stood at the same place at the last step made such a run VERIFIED, however short it was
+            rows, agree = compare_end(ok, p)
+            notes = [says(r["name"], e) for r, e in zip(ok, ends)] + notes
+            if kinds == {"rest"}:
+                notes.append("No flutter at this speed within this run. The table compares the rest position (values "
+                             "at the end).")
+                status = "single" if len(ok) < 2 else "verified" if agree else "disagree"
+                headline = ("VERIFIED: the flap comes to rest, and FEniCSx and Elmer agree on its position."
+                            if status == "verified" else None)
+            elif kinds == {"rest", "lasting"}:
+                status, headline = "disagree", "UNVERIFIED: one solver finds flutter, the other a flap at rest."
+            else:
+                status = "unfinished"
+                headline = "NOT FINISHED: the flap neither swings steadily nor rests at the end of this run."
+                notes.append(f"Set a later End time (now {float(p.get('t_end', 0.0)):g} s). The table shows the values "
+                             "at the end, not the result.")
+            return dict(status=status, rows=rows, headline=headline, notes=notes, case=case)
+        few = min(float(e.get("steps") or STEPS_PER_SWING) for e in ends)
+    # a lift or a sideways displacement next to zero (a flap on the channel's axis) is judged on the drag / 1 % of the
+    # flap's thickness, not on its own round-off
+    small = {"lift": max([abs(r["out"].get("drag", r["out"].get("drag_mean", 0.0)) or 0.0) for r in ok] or [0.0]),
+             "uy": 0.01 * float(p.get("flap_h", 0.0)), "ux": 0.01 * float(p.get("flap_h", 0.0))}
     agree_all, ref_all = True, {r["name"]: True for r in ok}
     missing = False
     for key, lab, unit, ref, tol in rows_def:
@@ -505,17 +622,27 @@ def compare(results, p):
     if not ok:
         return dict(status="error", rows=rows, headline="The run failed on every solver.", notes=notes, case=case)
     matched = [n for n, good in ref_all.items() if good and case is not None]
-    if len(ok) >= 2 and agree_all:
+    rest = p.get("kind") == "steady" and mode_of(p) == "fsi"
+    if rest:
+        # (until 2026-12-25 not said: FSI2 run as "Steady" ended VERIFIED although its flap swings by +-82 mm)
+        notes.append("A steady run cannot show flutter: it finds where the flap would rest, not whether it stays there. "
+                     "To see that, set Analysis to Over time.")
+    if len(ok) < 2:
+        # (until 2026-12-25 one solver that matched a published case was VERIFIED: no cross-check, and true of that
+        # case only)
+        status, headline = "single", None
+        if matched:
+            notes.append(f"{matched[0]} matches the published Turek-Hron {case} value of every scored output.")
+    elif agree_all:
         status = "verified"
-        headline = "VERIFIED: FEniCSx and Elmer agree on every scored output" + (
+        headline = f"VERIFIED: FEniCSx and Elmer agree on {'the rest position' if rest else 'every scored output'}" + (
             f"; {', '.join(matched)} also match{'es' if len(matched) == 1 else ''} the published {case} values."
             if matched else ".")
     elif matched and len(matched) == len(ok):
-        # one solver alone, or both (on opposite sides of the published value)
+        # (on opposite sides of the published value)
         status = "verified"
-        headline = (f"VERIFIED: {' and '.join(matched)} match{'es' if len(matched) == 1 else ''} the published "
-                    f"Turek-Hron {case} value of every scored output" +
-                    ("" if len(ok) >= 2 else " (the other solver did not run)") + ".")
+        headline = (f"VERIFIED: {' and '.join(matched)} match the published Turek-Hron {case} value of every scored "
+                    "output.")
     elif matched:
         # (until 2026-12-21 this was shown as VERIFIED, with the disagreement in a note only)
         status = "disagree"
@@ -523,14 +650,20 @@ def compare(results, p):
         headline = None
         notes.append(f"{matched[0]} matches the published Turek-Hron {case} value of every scored output; "
                      f"{' and '.join(others)} does not. Use {matched[0]}'s results only.")
-    elif len(ok) >= 2:
+    else:
         status = "disagree"
         headline = None
         if missing:
             notes.append("A solver's record holds no periodic state for some outputs (run longer).")
-    else:
-        status = "single"
-        headline = None
+    if few and not p.get("rigid"):
+        T = min(float((r["out"].get("swing") or {}).get("T") or 0.0) for r in ok)
+        if few < 0.98 * STEPS_PER_SWING:
+            notes.append(f"One swing takes {T:.4g} s and had only {few:.0f} time steps; at least {STEPS_PER_SWING} are "
+                         f"needed: set the Time step to {T / STEPS_PER_SWING:.2g} s or less.")
+            if status != "disagree":
+                status, headline = "unfinished", "NOT FINISHED: the time step is too large for this swing."
+        elif T:
+            notes.append(f"One swing takes {T:.4g} s, {few:.0f} time steps.")
     return dict(status=status, rows=rows, headline=headline, notes=notes, case=case)
 
 
@@ -612,8 +745,8 @@ def run_fenicsx(p, mesh_path, workdir, log=None, frames=60, theta=None, f_guess=
                out=os.path.join(os.path.abspath(workdir), "fenicsx_out.json"), mode=mode_of(p), frames=int(frames),
                restart=bool(restart), checkpoint_every=int(checkpoint_every))
     job.update(job_opts)                      # solver options (e.g. ext / ext_chi: the mesh motion)
-    if theta is not None:
-        job["theta"] = float(theta)
+    if p.get("kind") != "steady":
+        job["theta"] = float(time_weight(p) if theta is None else theta)
     if f_guess:
         job["f_guess"] = float(f_guess)
     jp = os.path.join(workdir, "fenicsx_job.json")
@@ -621,12 +754,14 @@ def run_fenicsx(p, mesh_path, workdir, log=None, frames=60, theta=None, f_guess=
     script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "flutter_fenicsx.py")
     if os.path.exists(job["out"]):
         os.remove(job["out"])
+    native.clear_stale_jit()                  # (stream starts the process itself, not through native.run_python)
     rc, lines = stream([native.python(), "-E", "-s", "-u", script, jp], workdir,
                        native.env({"OMP_NUM_THREADS": "4"}), log=log)
     with open(os.path.join(workdir, "fenicsx.log"), "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines))
     if rc != 0 or not os.path.exists(job["out"]):
-        raise RuntimeError("FEniCSx failed: " + " | ".join(lines[-8:])[-900:])
+        why = next((s[5:] for s in reversed(lines) if s.startswith("STOP ")), None)     # (its own words, else its log)
+        raise RuntimeError(why or "FEniCSx failed: " + " | ".join(lines[-8:])[-900:])
     with open(job["out"], encoding="utf-8") as fh:
         res = json.load(fh)
     i = res["info"]

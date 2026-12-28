@@ -1,19 +1,36 @@
-"""Brittle fracture on OpenRadioss (request 2026-12-10, item 24 "brittle shattering"; data: docs/research_rf_brittle.md
-B1, B2). An element of a brittle material breaks off when its largest principal stress reaches the tensile strength
-(/FAIL/GENE1 SigP1_max).
+"""Brittle fracture on OpenRadioss and on the program's own explicit solver (request 2026-12-10, item 24 "brittle
+shattering"; data: docs/research_rf_brittle.md B1, B2). An element of a brittle material breaks off when its largest
+principal stress reaches the breaking stress (/FAIL/GENE1 SigP1_max; the own solver has the same rule since 2026-12-25).
+Each solver is judged alone.
   B1 a glass cube (E 70 GPa, nu 0.22, strength 45 MPa = EN 572-1 characteristic bending strength via AGC) pulled
-     slowly on symmetry rollers: it breaks when the stress reaches 45 MPa (bracket between frames, +-3 %)
-  B2 the same cube pushed to -90 MPa: nothing breaks (the criterion is tensile only)
+     slowly on symmetry rollers: the first element breaks when the stress E ln(1 + travel / 10 mm) is 45 MPa, +-3 %
+     (exact: the stress is uniform; the bracket of 2026-12-10, now taken at the time of the break itself)
+     B1b the same with a material of one's own, E 3.2 GPa, nu 0.38, breaking stress 30 MPa, under a name of its own
+  B2 the same cube pushed to -90 MPa: nothing breaks (the criterion is tensile only: a brittle part never fails in
+     compression here - the program says so in the material's panel)
   B3 Kalthoff-Winkler: half of the 100 x 200 x 9 mm maraging-steel plate (E 190 GPa, nu 0.3, 8000 kg/m3, strength
-     1.733 GPa as Geelen et al.), a 50 mm notch 25 mm from the symmetry line, 16.5 m/s on the edge between notch and
-     symmetry line ramped over 1 us, 90 us: the crack leaves the notch tip at about 70 deg to the notch (experiment;
-     published simulations 56-76 deg) - within 10 deg of 70
+     1.733 GPa as Geelen et al.; half its thickness, with symmetry), a 50 mm notch 25 mm from the symmetry line,
+     16.5 m/s on the edge between notch and symmetry line ramped over 1 us, 90 us; elements of 3 and 1.5 mm (0.75 mm
+     with "fine"). The crack leaves the notch tip at about 70 deg to the notch (experiment; published simulations 56-76
+     deg) - within 10 deg of 70 on the 1.5 mm mesh and the finer one. Its speed (straight line through the distance from
+     the notch tip over the time of each break): at most 75 % of the Rayleigh speed 2803 m/s and at least half of the
+     1658 to 1699 m/s of Ren et al. (arXiv:1703.05910: "All of them are within the limit of 75% of Rayleigh speed");
+     reason: a crack that runs faster than sound along a surface, or creeps, is not a crack in this steel
+  B4 a glass bar 5 x 5 x 50 mm bent as in tests/bench_impact_materials.py W1 (half of a beam on two supports, its middle
+     moved steadily) with 1, 2, 3 and 5 elements through the 5 mm: load and energy at the first break against the beam
+     (Timoshenko stiffness, surface stress 6 M / t^3 = 45 MPa). Limit: with 5 elements (standard ones) the load within
+     20 %, and the error falls with every finer mesh. Reason: the strength of a real pane is known no better - half of
+     them break at 41 MPa, 8 in 1000 already at 19 MPa (Pilkington ATS-129, 04/2025, p. 1).
+
+Usage: bench_brittle.py [cube] [kalthoff] [bar] [fine]     (no argument: all but the 0.75 mm mesh)
 """
 import math
 import os
+import re
 import subprocess
 import sys
 import threading
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import numpy as np  # noqa: E402
@@ -24,7 +41,7 @@ import sys, gmsh
 out = sys.argv[1]
 gmsh.initialize(); gmsh.option.setNumber("General.Terminal", 0); gmsh.model.add("kalthoff")
 occ = gmsh.model.occ
-plate = occ.addBox(0, 0, 0, 100, 100, 9)
+plate = occ.addBox(0, 0, 0, 100, 100, 4.5)                # half the thickness of 9 mm, symmetry at z = 0
 slot = occ.addBox(-1, 24.5, -1, 51, 1.0, 11)          # the notch: x 0..50, 1 mm wide, centred on y = 25
 occ.cut([(3, plate)], [(3, slot)])
 occ.synchronize(); gmsh.write(out); gmsh.finalize()
@@ -44,6 +61,38 @@ def _job(rw, t_run):
         raise RuntimeError(res["msg"][:400])
 
 
+def break_times(rw):
+    """{element number: time (ms)} of every element OpenRadioss broke, from its listing."""
+    out = {}
+    rx = re.compile(r"FOR SOLID ELEMENT NUMBER \(GENE1\) el#\s*(\d+).*TIME:\s*([0-9.E+-]+)")
+    with open(os.path.join(rw, "model_0001.out"), encoding="latin-1") as fh:
+        for ln in fh:
+            m = rx.search(ln)
+            if m:
+                out.setdefault(int(m.group(1)), float(m.group(2)))
+    return out
+
+
+def first_break(st, mesh, work, own):
+    """(time of the first break or None, largest von Mises stress of the last frame in MPa, results)"""
+    if own:
+        from solverstudio.modules.impact import explicit
+        r = explicit.run(st, mesh)
+        tf = r["t_fail"][np.isfinite(r["t_fail"])]
+        return (float(tf.min()) if len(tf) else None), float(r["frames"][-1][2].max()), r
+    from impactstudio import deck, results
+    rw = os.path.join(work, "radioss")
+    _s, _e, t_run = deck.write(st, mesh, rw)
+    txt = open(os.path.join(rw, "model_0000.rad")).read()
+    assert "/FAIL/GENE1/" in txt, "no brittle card written"
+    # the app's prescribed velocity drives only Z here: the pulled face is free sideways (one card)
+    assert txt.count("/IMPVEL/") == 1, txt.count("/IMPVEL/")
+    _job(rw, t_run)
+    fr = results.Frames(rw)
+    tb = break_times(rw)
+    return (min(tb.values()) if tb else None), float(np.max(fr.values(len(fr) - 1, "vm")[0])), rw
+
+
 def faces_by_plane(mesh):
     P = mesh.nodes
     lo, hi = P.min(0), P.max(0)
@@ -58,80 +107,119 @@ def faces_by_plane(mesh):
     return out
 
 
-def cube(tag, sign, v, t_end):
-    from impactstudio import materials as im, model as imod, mesher as imesh, deck, results
+def cube(tag, sign, v, t_end, glass, own=False):
+    from impactstudio import mesher as imesh
     work = os.path.join(OUT, tag)
     mesh = imesh.run_mesher({"kind": "box", "path": "", "dims": {"x": 10, "y": 10, "z": 10}, "scale_to_mm": 1.0},
                             "mesh", 2.5, 0.5, os.path.join(work, "mesh"))
+    return first_break(cube_study(tag, mesh, sign, v, t_end, glass), mesh, work, own)
+
+
+def cube_study(tag, mesh, sign, v, t_end, glass):
+    from impactstudio import model as imod
     fb = faces_by_plane(mesh)
-    glass = im.get("Glass (soda-lime), elastic").to_dict()
     st = imod.Study(name=tag, type="dynamic")
     st.geometry = imod.Geometry(kind="box", dims={"x": 10, "y": 10, "z": 10})
     st.bodies = [imod.BodySetup(tag=t, name=nm, material=dict(glass)) for t, nm in zip(mesh.bodies, mesh.body_names)]
     st.fixtures = [imod.Fixture(kind="roller", faces=fb[("lo", ax)], name=f"roller {ax}") for ax in range(3)]
     st.loads = [imod.Load(kind="velocity", faces=fb[("hi", 2)], value=v, direction=[0.0, 0.0, float(sign)],
                           curve="constant", name="pull")]
-    st.run = imod.RunSettings(end_time_ms=t_end, frames=200, self_contact=False, auto_mass_scaling=False, debris=False)
-    rw = os.path.join(work, "radioss")
-    _s, _e, t_run = deck.write(st, mesh, rw)
-    sp = os.path.join(rw, "model_0000.rad")
-    txt = open(sp).read()
-    assert "/FAIL/GENE1/" in txt, "no brittle card written"
-    # the app's prescribed velocity drives only Z here: the pulled face is free sideways (one card)
-    assert txt.count("/IMPVEL/") == 1, txt.count("/IMPVEL/")
-    _job(rw, t_run)
-    fr = results.Frames(rw)
-    first = next((i for i in range(len(fr)) if fr.broken(i)[0] > 0), None)
-    smax = [float(np.max(fr.values(i, "vm")[0])) for i in range(len(fr) if first is None else first)]
-    return fr, first, smax
+    st.run = imod.RunSettings(end_time_ms=t_end, frames=20, self_contact=False, auto_mass_scaling=False, debris=False)
+    return st
 
 
-def kalthoff():
-    from impactstudio import materials as im, model as imod, mesher as imesh, deck, results, jc
+def bent_bar(n, hq=False, own=False):
+    """B4: (load at the first break, energy up to it) over the exact ones, elements, seconds."""
+    import bench_impact_materials as B
+    from impactstudio import materials as im, mesher as imesh, model as imod, results
+    glass = im.get("Glass (soda-lime), elastic")
+    k, t1 = B.bar_rigidity(glass)
+    p_b = 45e-3 * B.WALL ** 3 / (6 * B.BAR)                                              # kN: 6 M / t^3 = 45 MPa
+    d_b = p_b / k
+    share = 1.0 if n == 1 else 0.5
+    mesh = imesh.run_mesher({"kind": "box", "path": "", "dims": {"x": B.BAR, "y": B.WALL * share, "z": B.WALL},
+                             "scale_to_mm": 1.0}, "mesh", B.WALL / n, 0.5, os.path.join(OUT, f"bar_{n}"))
+    rise, v = 2.5 * t1, d_b / (6 * t1)
+    st = B.bend_study(f"b4_{n}", mesh, glass, 1.0, 1.0, 0.0, hq)
+    st.loads = [imod.Load(kind="velocity", faces=st.loads[0].faces, value=v, direction=[0.0, 0.0, -1.0],
+                          curve="ramp_hold", rise_ms=rise, name="bend")]
+    st.run.end_time_ms = 0.5 * rise + 3.0 * 6 * t1
+    work = os.path.join(OUT, f"b4_{n}{'_hq' if hq else ''}")
+    t0 = time.time()
+    tb, _vm, r = first_break(st, mesh, work, own)
+    if tb is None:
+        return None, None, len(mesh.tets), time.time() - t0
+    if own:
+        t, W = r["t"], r["ie"]
+    else:
+        th = results.TimeHistory.find(r)
+        t, W = th.t, th.col("EXTERNAL WORK")
+    x = np.where(t < rise, 0.5 * v * t ** 2 / rise, v * (t - 0.5 * rise))
+    sel = (t <= tb) & (t > 0.5 * tb)
+    # below the break the load is k x: the slope of the energy over x^2 / 2 is the stiffness of this mesh
+    k_n = float(np.linalg.lstsq(np.stack([0.5 * x[sel] ** 2, np.ones(sel.sum())], 1), W[sel] / share, rcond=None)[0][0])
+    x_b = float(np.interp(tb, t, x))
+    return k_n * x_b / p_b, k_n * x_b ** 2 / (p_b * d_b), len(mesh.tets), time.time() - t0
+
+
+def kalthoff(size=1.5, own=False):
+    """(angle in deg, speed of the crack in m/s, elements broken, end time in ms, elements, seconds)"""
+    from impactstudio import materials as im, model as imod, mesher as imesh, deck
     os.makedirs(OUT, exist_ok=True)
     path = os.path.join(OUT, "kalthoff.step")
     p = subprocess.run([sys.executable, "-c", KALTHOFF, path], capture_output=True, text=True)
     if p.returncode != 0:
         raise RuntimeError(p.stderr[-600:])
-    mesh = imesh.run_mesher({"kind": "file", "path": path, "dims": {}, "scale_to_mm": 1.0}, "mesh", 1.5, 0.5,
-                            os.path.join(OUT, "kalthoff_mesh"))
+    mesh = imesh.run_mesher({"kind": "file", "path": path, "dims": {}, "scale_to_mm": 1.0}, "mesh", size, 0.5,
+                            os.path.join(OUT, f"kalthoff_mesh_{size:g}"))
     name = "Maraging steel (Kalthoff test: E 190 GPa, strength 1.733 GPa)"
-    jc.BRITTLE[name] = (1733.0, "Geelen et al. (cohesive strength), E, nu, rho as Geelen/Zhou")
-    mat = im.Material(name, 8000.0, 190.0, 0.3, 0.0, 0.0, 0.0, 0.0)
+    # (strength: Geelen et al., cohesive strength; E, nu, rho as Geelen / Zhou)
+    mat = im.Material(name, 8000.0, 190.0, 0.3, 0.0, 0.0, 0.0, 0.0, brittle_mpa=1733.0)
     P = mesh.nodes
-    impact, sym = [], []
+    impact, sym, mid = [], [], []
     for f in mesh.faces:
         c = P[np.unique(mesh.face_nodes([f]))]
         if np.all(np.abs(c[:, 0]) < 1e-6) and np.all(c[:, 1] <= 24.5 + 1e-6):
             impact.append(f)
         if np.all(np.abs(c[:, 1]) < 1e-6):
             sym.append(f)
-    if not impact or not sym:
-        raise RuntimeError(f"faces not found: impact {impact}, symmetry {sym}")
+        if np.all(np.abs(c[:, 2]) < 1e-6):
+            mid.append(f)
+    if not impact or not sym or not mid:
+        raise RuntimeError(f"faces not found: impact {impact}, symmetry {sym}, middle of the thickness {mid}")
     st = imod.Study(name="kalthoff", type="dynamic")
     st.geometry = imod.Geometry(kind="file", path=path)
     st.bodies = [imod.BodySetup(tag=t, name=nm, material=mat.to_dict()) for t, nm in zip(mesh.bodies, mesh.body_names)]
-    st.fixtures = [imod.Fixture(kind="roller", faces=sym, name="symmetry")]
+    st.fixtures = [imod.Fixture(kind="roller", faces=sym, name="symmetry"),
+                   imod.Fixture(kind="roller", faces=mid, name="middle of the thickness")]
     st.loads = [imod.Load(kind="velocity", faces=impact, value=16.5, direction=[1.0, 0.0, 0.0], curve="ramp_hold",
                           rise_ms=0.001, name="impact")]
-    st.run = imod.RunSettings(end_time_ms=0.09, frames=30, self_contact=False, debris=False)
-    rw = os.path.join(OUT, "kalthoff_radioss")
-    _s, _e, t_run = deck.write(st, mesh, rw)
-    _job(rw, t_run)
-    fr = results.Frames(rw)
-    import pyvista as pv
-    g = pv.read(fr.files[-1])
-    ct = np.asarray(g.celltypes)
-    gone = np.nonzero((ct == 10) & (np.asarray(g.cell_data["EROSION_STATUS"]) == 0))[0]
+    st.run = imod.RunSettings(end_time_ms=0.09, frames=3, self_contact=False, debris=False)
+    t0 = time.time()
+    if own:
+        from solverstudio.modules.impact import explicit
+        r = explicit.run(st, mesh)
+        gone = np.nonzero(np.isfinite(r["t_fail"]))[0]
+        when = r["t_fail"][gone]
+        cen = r["nodes"][r["tets"][gone]].mean(axis=1)
+    else:
+        rw = os.path.join(OUT, f"kalthoff_radioss_{size:g}")
+        _s, _e, t_run = deck.write(st, mesh, rw)
+        _job(rw, t_run)
+        tb = break_times(rw)
+        gone = np.array(sorted(tb), int) - 1                          # (the deck numbers the elements from 1, one body)
+        when = np.array([tb[g + 1] for g in gone])
+        cen = P[mesh.tets[gone][:, :4]].mean(axis=1)
+    secs = time.time() - t0
+    t_end = st.run.end_time_ms
     if not len(gone):
-        return None, 0, fr.times[-1]
-    cen = np.array([np.asarray(g.get_cell(int(c)).points).mean(axis=0) for c in gone])
+        return None, None, 0, t_end, len(mesh.tets), secs
     tip = np.array([50.0, 25.0])
-    # only the crack that grows from the notch tip: the broken elements connected (within 3 mm) to the one nearest
+    # only the crack that grows from the notch tip: the broken elements connected (within 2 edges) to the one nearest
     # the tip - other damage (the impact corner, reflected waves at the far edges) is a separate cluster
     from scipy.sparse.csgraph import connected_components
     from scipy.spatial import cKDTree
-    pairs = cKDTree(cen).query_pairs(3.0, output_type="ndarray")
+    pairs = cKDTree(cen).query_pairs(2.0 * size, output_type="ndarray")
     from scipy.sparse import coo_matrix
     adj = coo_matrix((np.ones(len(pairs)), (pairs[:, 0], pairs[:, 1])), shape=(len(cen), len(cen))) \
         if len(pairs) else coo_matrix((len(cen), len(cen)))
@@ -140,49 +228,94 @@ def kalthoff():
     d = cen[lab == lab[k0], :2] - tip
     near = d[np.linalg.norm(d, axis=1) < 30.0]               # the first 30 mm: the propagation angle
     if len(near) < 5:
-        return None, len(gone), fr.times[-1]
+        return None, None, len(gone), t_end, len(mesh.tets), secs
     w_, v_ = np.linalg.eigh(near.T @ near)                    # the line through the tip that fits the broken elements
     dirv = v_[:, np.argmax(w_)]
     if dirv @ near.mean(axis=0) < 0:
         dirv = -dirv
     ang = math.degrees(math.atan2(dirv[1], dirv[0]))
-    return ang, len(gone), fr.times[-1]
+    # speed: how far the crack has come at each break (the farthest so far), a line through it between 5 and 40 mm
+    far = d @ dirv
+    k = np.argsort(when[lab == lab[k0]])
+    t_, x_ = when[lab == lab[k0]][k], np.maximum.accumulate(far[k])
+    sel = (x_ > 5) & (x_ < 40)
+    speed = float(np.polyfit(t_[sel], x_[sel], 1)[0]) if sel.sum() > 5 else None                     # mm/ms = m/s
+    return ang, speed, len(gone), t_end, len(mesh.tets), secs
 
 
-def main():
+def main(args=()):
+    from impactstudio import materials as im
     ok = True
-    try:
-        fr, first, smax = cube("b1_tension", +1, 0.02, 0.6)
-        good = first is not None and len(smax) >= 2 and smax[-1] * 0.97 <= 45.0 <= (2 * smax[-1] - smax[-2]) * 1.03
-        print(f"B1 glass cube pulled: broke at frame {first} after {smax[-1] if smax else 0:.2f} MPa "
-              f"(next frame would be {2 * smax[-1] - smax[-2] if len(smax) > 1 else 0:.2f}); strength 45 MPa  "
-              f"{'PASS' if good else 'FAIL'}", flush=True)
-        ok &= good
-    except Exception as e:  # noqa: BLE001
-        print(f"B1 ERROR {e}  FAIL", flush=True)
-        ok = False
-    try:
-        fr, first, smax = cube("b2_compression", -1, 0.02, 0.9)
-        good = first is None and max(smax) > 80.0
-        print(f"B2 glass cube pushed to {max(smax):.1f} MPa: {'nothing broke' if first is None else 'broke'}  "
-              f"{'PASS' if good else 'FAIL'}", flush=True)
-        ok &= good
-    except Exception as e:  # noqa: BLE001
-        print(f"B2 ERROR {e}  FAIL", flush=True)
-        ok = False
-    try:
-        ang, n, t = kalthoff()
-        good = ang is not None and abs(ang - 70.0) <= 10.0
-        print(f"B3 Kalthoff-Winkler: {n} elements broke by {t * 1e3:.0f} us; crack at "
-              f"{ang if ang is None else round(ang, 1)} deg to the notch (experiment about 70; published simulations "
-              f"56-76)  {'PASS' if good else 'FAIL'}", flush=True)
-        ok &= good
-    except Exception as e:  # noqa: BLE001
-        print(f"B3 ERROR {e}  FAIL", flush=True)
-        ok = False
+    pick = [a for a in args if a in ("cube", "kalthoff", "bar")] or ["cube", "kalthoff", "bar"]
+    both = (("OpenRadioss", False), ("own solver", True))
+
+    def tell(name, good, text):
+        nonlocal ok
+        ok &= bool(good)
+        print(f"{name}: {text}  {'PASS' if good else 'FAIL'}", flush=True)
+
+    if "cube" in pick:
+        glass = im.get("Glass (soda-lime), elastic").to_dict()
+        resin = im.Material("Casting resin of my own", 1200.0, 3.2, 0.38, 0.0, 0.0, 0.0, 0.0,
+                            brittle_mpa=30.0).to_dict()
+        for name, tag, mat, limit, v, t_end in (("B1 glass cube", "b1_tension", glass, 45.0, 0.02, 0.45),
+                                                ("B1b cube of one's own material", "b1b_own", resin, 30.0, 0.1, 1.3)):
+            for who, own in both:
+                try:
+                    tb, _vm, _r = cube(tag, +1, v, t_end, mat, own)
+                    s = mat["E"] * 1e3 * math.log1p(v * tb / 10.0) if tb else None
+                    tell(f"{name} pulled, {who}", s is not None and abs(s / limit - 1) <= 0.03,
+                         f"first break at {s:.2f} MPa, entered {limit:g} ({(s / limit - 1) * 100:+.1f} %)" if s else
+                         "nothing broke")
+                except Exception as e:  # noqa: BLE001
+                    tell(f"{name}, {who}", False, f"ERROR {e}")
+        for who, own in both:
+            try:
+                tb, vm, _r = cube("b2_compression", -1, 0.02, 0.9, glass, own)
+                tell(f"B2 glass cube pushed, {who}", tb is None and vm > 80.0,
+                     f"to {vm:.1f} MPa: {'nothing broke' if tb is None else 'broke'}")
+            except Exception as e:  # noqa: BLE001
+                tell(f"B2, {who}", False, f"ERROR {e}")
+    if "kalthoff" in pick:
+        for size in (3.0, 1.5) + ((0.75,) if "fine" in args else ()):
+            for who, own in both:
+                if own and size < 1.0:
+                    continue                                       # (hours on the own solver)
+                try:
+                    ang, speed, n, t, ne, secs = kalthoff(size, own)
+                    good = ang is not None and abs(ang - 70.0) <= 10.0 and speed is not None and 829 <= speed <= 2102
+                    text = (f"{ne} elements of {size:g} mm, {n} broke by {t * 1e3:.0f} us; crack at "
+                            f"{ang if ang is None else round(ang, 1)} deg to the notch (experiment about 70; published "
+                            f"simulations 56-76), {speed if speed is None else round(speed)} m/s (Ren et al. "
+                            f"1658-1699; 75 % of the Rayleigh speed is 2102), {secs:.0f} s")
+                    if size > 2:
+                        print(f"   B3 Kalthoff-Winkler, {who}: {text}", flush=True)
+                    else:
+                        tell(f"B3 Kalthoff-Winkler, {who}", good, text)
+                except Exception as e:  # noqa: BLE001
+                    tell(f"B3 {who}", False, f"ERROR {e}")
+    if "bar" in pick:
+        for who, own, hq in (("OpenRadioss, standard", False, False), ("OpenRadioss, high accuracy", False, True),
+                             ("own solver, standard", True, False)):
+            err = []
+            for n in (1, 2, 3, 5):
+                try:
+                    f, w, ne, secs = bent_bar(n, hq, own)
+                    err.append((f, w) if f else (float("inf"),) * 2)
+                    print(f"   B4 glass bar bent, {who}, {n} elements ({ne} in all): " + (
+                        f"first break at {f:.2f} x the exact load, {w:.2f} x the exact energy" if f else
+                        "no break up to three times the exact travel") + f", {secs:.0f} s", flush=True)
+                except Exception as e:  # noqa: BLE001
+                    err.append((float("nan"),) * 2)
+                    print(f"   B4 {who}, {n} elements: ERROR {e}", flush=True)
+            falls = all(abs(a[0] - 1) >= abs(b[0] - 1) or abs(b[0] - 1) < 0.05 for a, b in zip(err, err[1:]))
+            tell(f"B4 glass bar bent, {who}", abs(err[-1][0] - 1) <= 0.20 and falls,
+                 "load at the first break with 1, 2, 3, 5 elements " +
+                 ", ".join(f"{(e[0] - 1) * 100:+.0f} %" for e in err) + "; energy " +
+                 ", ".join(f"{(e[1] - 1) * 100:+.0f} %" for e in err))
     print("ALL PASS" if ok else "SOME FAIL")
     return ok
 
 
 if __name__ == "__main__":
-    sys.exit(0 if main() else 1)
+    sys.exit(0 if main(sys.argv[1:]) else 1)

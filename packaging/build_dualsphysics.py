@@ -175,6 +175,7 @@ def run(cmd, env=None, cwd=None, log: Path | None = None, min_free: float | None
     """
     say(f"{what}: {' '.join(str(c) for c in cmd)}")
     logf = open(log, "a", encoding="utf-8", errors="replace") if log else None
+    t = None
     try:
         proc = subprocess.Popen([str(c) for c in cmd], env=env, cwd=cwd,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -184,11 +185,15 @@ def run(cmd, env=None, cwd=None, log: Path | None = None, min_free: float | None
         lines: list[str] = []
 
         def pump():
-            for line in proc.stdout:  # type: ignore[union-attr]
-                lines.append(line)
+            try:
+                for line in proc.stdout:  # type: ignore[union-attr]
+                    lines.append(line)
+                    if logf:
+                        logf.write(line)
+                        logf.flush()
+            finally:
                 if logf:
-                    logf.write(line)
-                    logf.flush()
+                    logf.close()
 
         t = threading.Thread(target=pump, daemon=True)
         t.start()
@@ -223,7 +228,9 @@ def run(cmd, env=None, cwd=None, log: Path | None = None, min_free: float | None
             say(f"{what} failed with exit code {proc.returncode}. Last output:\n{tail}")
         return proc.returncode
     finally:
-        if logf:
+        # a reader still draining the pipe (a compiler helper such as mspdbsrv.exe can hold it open after the build)
+        # closes the log itself when the pipe ends: closing it here made its next write fail (review 2026-12-24)
+        if logf and (t is None or not t.is_alive()):
             logf.close()
 
 
@@ -322,14 +329,16 @@ def msvc_env() -> tuple[dict, str]:
     for line in out.splitlines():
         if "=" in line and not line.startswith("="):
             k, v = line.split("=", 1)
-            env[k] = v
-    if "VCToolsVersion" not in env:
+            # Windows names are case-insensitive and cmd prints them as stored: "Path=" when started from PowerShell,
+            # cmd or Explorer - env["PATH"] then raised KeyError (review 2026-12-24); upper case, as os.environ
+            env[k.upper()] = v
+    if "VCTOOLSVERSION" not in env:
         raise BuildError(f"Loading the VS 2019 compiler environment ({vcvars}) failed.")
     lib = CUDA_PREFIX / "Library"
-    env["PATH"] = os.pathsep.join([str(lib / "bin"), str(lib / "nvvm" / "bin"), env["PATH"]])
+    env["PATH"] = os.pathsep.join([str(lib / "bin"), str(lib / "nvvm" / "bin"), env.get("PATH", "")])
     env["CUDA_PATH"] = str(lib)
     env.pop("CUDAARCHS", None)
-    return env, env["VCToolsVersion"].strip()
+    return env, env["VCTOOLSVERSION"].strip()
 
 
 def jobs_for_memory(max_jobs: int, min_free: float, per_job_gb: float) -> int:
@@ -370,13 +379,30 @@ cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL solverstudio_fix_withm
 """
 
 
+def read_stamp(path: Path):
+    """The stamp of an earlier build, or None. A stamp that was cut off (stopped while it was written, a full disk) counts as
+    none: it ended the script with a JSONDecodeError, with --force too (2026-12-25)."""
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def write_stamp(path: Path, stamp: dict) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(stamp))
+    os.replace(tmp, path)
+
+
 def build_variant(kind: str, env: dict, args, stamp: dict) -> Path:
     exe_name = GPU_EXE if kind == "gpu" else CPU_EXE
     bdir = WORK_DIR / f"build_{kind}"
     stamp_file = bdir / "solverstudio_stamp.json"
     exe = SRC_DIR / "bin" / "windows" / exe_name
-    if (not args.force and exe.is_file() and stamp_file.is_file()
-            and json.loads(stamp_file.read_text()) == stamp):
+    old = read_stamp(stamp_file)
+    if kind == "cpu" and isinstance(old, dict):
+        old.pop("cuda_arch", None)          # (stamps written before 2026-12-24 still carry it)
+    if not args.force and exe.is_file() and old == stamp:
         say(f"{kind.upper()} solver already built ({exe})")
         return exe
     if args.force and bdir.exists():
@@ -436,7 +462,7 @@ def build_variant(kind: str, env: dict, args, stamp: dict) -> Path:
         raise BuildError(f"Compiling the {kind.upper()} solver failed; see {log}.")
     if not exe.is_file():
         raise BuildError(f"The build finished but {exe} was not produced.")
-    stamp_file.write_text(json.dumps(stamp))
+    write_stamp(stamp_file, stamp)
     return exe
 
 
@@ -483,7 +509,12 @@ def check(bin_dir: Path) -> bool:
             say(f"MISSING {p}")
             ok = False
             continue
-        r = subprocess.run([str(p), "-ver"], capture_output=True, text=True, cwd=bin_dir)
+        try:                                # (a solver that hangs - a broken GPU driver - must not hang the build)
+            r = subprocess.run([str(p), "-ver"], capture_output=True, text=True, cwd=bin_dir, timeout=120)
+        except subprocess.TimeoutExpired:
+            say(f"{exe}: DOES NOT START: no answer to -ver in 120 s")
+            ok = False
+            continue
         lines = [l.strip() for l in r.stdout.splitlines() if l.strip()]
         good = bool(lines) and lines[0].startswith("DualSPHysics6")
         ok &= good
@@ -521,17 +552,33 @@ def main() -> int:
                 "unofficial": True}
         exes = {}
         out_bin = OUT_DIR / "bin"
+        shown = dict(info)                  # what README / build_info.json record about the installed solvers
         for kind in ("gpu", "cpu"):
             if args.only and kind != args.only:
                 prev = out_bin / (GPU_EXE if kind == "gpu" else CPU_EXE)
                 if prev.is_file():
                     exes[prev.name] = prev
+                    if kind == "gpu":
+                        # the GPU solver is kept as it was built: the record names its architectures and CUDA (from
+                        # the stamp of the build it came from), not this run's --cuda-arch (review 2026-12-24)
+                        shown["cuda_arch"] = "not recorded (GPU solver kept from an earlier build)"
+                        built = SRC_DIR / "bin" / "windows" / GPU_EXE
+                        try:
+                            was = json.loads((WORK_DIR / "build_gpu" / "solverstudio_stamp.json").read_text())
+                            if built.is_file() and sha256(built) == sha256(prev):
+                                shown["cuda_arch"], shown["cuda"] = was["cuda_arch"], was["cuda"]
+                        except (OSError, ValueError, KeyError):
+                            pass
                 continue
             stamp = dict(info, kind=kind,
                          override=hashlib.sha256(CMAKE_OVERRIDE.encode()).hexdigest()[:16])
+            if kind == "cpu":
+                # the processor build does not depend on the CUDA architectures: another --cuda-arch must not rebuild
+                # it (review 2026-12-24)
+                stamp.pop("cuda_arch")
             exe = build_variant(kind, env, args, stamp)
             exes[exe.name] = exe
-        install(exes, info)
+        install(exes, shown)
         if not check(out_bin):
             raise BuildError("An installed solver does not start; see the lines above.")
         return 0

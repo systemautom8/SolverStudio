@@ -4,7 +4,7 @@ A1 Manufacturing study, Process panel: Air bending is offered; applying it makes
    t) and the tree says Fixtures / Loads are not used
 A2 a 0.8 mm stroke (DC04-like hardening, friction 0.1): CalculiX and OpenRadioss both run, the verdict is VERIFIED,
    the results text gives both angles and the force, the punch force graph has a curve per solver, the bent sheet
-   draws (released shape)
+   draws (released shape); OpenRadioss's result carries its static check (how much the sheet still vibrates)
 A3 a die opening too small for the radii is refused by the panel with the reason
 """
 import os
@@ -99,6 +99,9 @@ def main():
         check("A2 both solvers VERIFIED, text, force graph, the bent sheet", status == "verified" and len(names) == 2
               and "after release" in txt and cv and len(cv[0][2]) == 2 and rp.field.findData("ab_u") >= 0,
               f"{status} {names}; rows {[(k, [round(v, 2) for v in vals if v is not None]) for k, vals, _s in rows]}")
+        said = [n for r in ws.results if r.solver.startswith("OpenRadioss") for n in (r.notes or [])]
+        check("A2 OpenRadioss's static check is in the results", any("static check" in n for n in said),
+              "; ".join(said))
     ws.close_results()
     p = mfg_gui.ProcessPanel(ws)
     ws.show_panel(p)

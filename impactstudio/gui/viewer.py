@@ -61,7 +61,9 @@ class Viewer(QtInteractor):
         super().__init__(parent)
         self.sig = _Sig()
         self.set_background("#e9eef4", top="#ffffff")
-        self.enable_anti_aliasing("ssaa")
+        # FXAA, not SSAA: SSAA draws every view at several times its size, about 160 MB more for each open study tab
+        # (measured 2026-12-24)
+        self.enable_anti_aliasing("fxaa")
         self.add_axes(interactive=False, line_width=2, color="black")
         self.surface = None            # pv.PolyData with cell_data["face"]
         self.surface_actor = None
@@ -184,15 +186,17 @@ class Viewer(QtInteractor):
         b = np.array(self.surface.bounds).reshape(3, 2)
         return float(np.linalg.norm(b[:, 1] - b[:, 0])) / 14.0
 
-    def add_fixture_glyph(self, pts):
-        if len(pts) == 0:
+    def add_fixture_glyph(self, surf, faces):
+        """Held faces as SOLIDWORKS shows them: green arrows square to the face, tips on it, from outside the part."""
+        from .symbols import face_arrows
+        P, n = face_arrows(surf.nodes, surf.tris, surf.tri_face, faces, getattr(surf, "face_body", None))
+        if len(P) == 0:
             return
         s = self._scale()
-        pts = _subsample(pts, 60)
-        cone = pv.Cone(direction=(0, 0, 1), height=s * 0.6, radius=s * 0.22, resolution=12)
-        cloud = pv.PolyData(pts)
-        g = cloud.glyph(geom=cone, orient=False, scale=False)
-        self._add_glyph(g, color=FIX_COLOR)
+        arrow = pv.Arrow(start=(-1, 0, 0), direction=(1, 0, 0), tip_length=0.38, tip_radius=0.15, shaft_radius=0.05)
+        cloud = pv.PolyData(P)
+        cloud["v"] = -n
+        self._add_glyph(cloud.glyph(geom=arrow, orient="v", scale=False, factor=s * 0.9), color=FIX_COLOR)
 
     def add_arrow_glyph(self, pts, direction, color=LOAD_COLOR, inward=False):
         if len(pts) == 0:
@@ -595,6 +599,8 @@ class Viewer(QtInteractor):
         each part and fills it."""
         cam = None if reset else self.camera_position
         self.clear_all()
+        self.deform_scale = 1.0     # drawn at true scale: a probe click maps back 1:1 (review 2026-12-24: it kept the
+                                    # scale of the last colour plot, e.g. x10, and probed another element)
         self._ensure_studio(list(looks.values()))
         pid = np.asarray(grid.cell_data["PART_ID"]) if "PART_ID" in grid.cell_data else np.ones(grid.n_cells, int)
         pc = np.zeros(grid.n_cells, int) if pieces is None else np.asarray(pieces, int)

@@ -7,6 +7,29 @@ import struct
 import numpy as np
 
 
+# Round faces: facets to the full circle, and the smallest facet as a part of the picking size (1/40 of the model). 72
+# facets leave out 0.13 % of a cylinder and about 0.2 % of a sphere. Until 2026-12-25 the window's picking mesh was used
+# as it is (at least 12 facets): a cylinder of 80 mm lost 0.9 % of its volume and 1.8 % of its inertia, a small one more.
+CURVATURE, MIN_RATIO = 72, 0.05
+
+
+def load(geometry, workdir):
+    """The study's geometry from the CAD model: the surface of every body as triangles, and from the CAD kernel the
+    exact volume, centre and inertia of each (tess.mass_props; an STL file has none)."""
+    from ...core import mesher
+    return mesher.run_mesher(geometry, "tess", 2.0, MIN_RATIO, workdir, curvature=CURVATURE)
+
+
+def solid(tess, body, density_kg_m3):
+    """(mass kg, centre m, inertia about the centre kg m2) of a body as drawn: exact from the CAD kernel, from its
+    triangles where there is none (an STL file)."""
+    m = getattr(tess, "mass_props", None)
+    k = list(tess.bodies).index(body)
+    if m is not None and len(m) == len(tess.bodies) and np.isfinite(m[k]).all():
+        return m[k, 0] * 1e-9 * density_kg_m3, m[k, 1:4] * 1e-3, m[k, 4:13].reshape(3, 3) * 1e-15 * density_kg_m3
+    return mass_props(body_tris(tess, body), density_kg_m3)[:3]
+
+
 def body_tris(tess, body):
     """(T, 3, 3) triangles of one body's surface, mm, oriented outward."""
     fb = np.asarray(tess.face_body)
@@ -21,6 +44,68 @@ def body_tris(tess, body):
 
 def signed_volume(T):
     return float(np.einsum("ij,ij->i", T[:, 0], np.cross(T[:, 1], T[:, 2])).sum() / 6.0)
+
+
+def crossings(T, x, y):
+    """Where the upright lines at every (x[i], y[j]) cross the closed surface T: (line number i * len(y) + j, height, +1
+    where a line going up enters the body / -1 where it leaves it)."""
+    L, Z, S = [], [], []
+    A = T[:, 0]
+    p, q = T[:, 1] - A, T[:, 2] - A
+    d = p[:, 0] * q[:, 1] - p[:, 1] * q[:, 0]                                    # twice the area seen from above
+    i0, i1 = (np.searchsorted(x, f(T[:, :, 0], axis=1)) for f in (np.min, np.max))
+    j0, j1 = (np.searchsorted(y, f(T[:, :, 1], axis=1)) for f in (np.min, np.max))
+    for k in np.nonzero((np.abs(d) > 1e-12) & (i1 > i0) & (j1 > j0))[0]:
+        a, b, c = T[k]
+        X, Y = np.meshgrid(x[i0[k]:i1[k]], y[j0[k]:j1[k]], indexing="ij")
+        u = ((X - a[0]) * (c[1] - a[1]) - (Y - a[1]) * (c[0] - a[0])) / d[k]
+        v = ((Y - a[1]) * (b[0] - a[0]) - (X - a[0]) * (b[1] - a[1])) / d[k]
+        i, j = np.nonzero((u >= 0) & (v >= 0) & (u + v < 1))
+        L.append((i + i0[k]) * len(y) + j + j0[k])
+        Z.append(a[2] + u[i, j] * (b[2] - a[2]) + v[i, j] * (c[2] - a[2]))
+        S.append(np.full(len(i), -1 if d[k] > 0 else 1))
+    if not L:
+        return np.zeros(0, np.int64), np.zeros(0), np.zeros(0, np.int64)
+    return np.concatenate(L).astype(np.int64), np.concatenate(Z), np.concatenate(S).astype(np.int64)
+
+
+def contains(T, P):
+    """Which of the points P lie inside the closed surface T (parity of the crossings of a ray along +x)."""
+    out = np.zeros(len(P), bool)
+    a, b, c = T[:, 0], T[:, 1], T[:, 2]
+    e1, e2 = b - a, c - a
+    d = np.array([1.0, 0.0001234, 0.0002345])
+    d = d / np.linalg.norm(d)
+    h = np.cross(d, e2)
+    det = np.einsum("ij,ij->i", e1, h)
+    ok = np.abs(det) > 1e-18
+    inv = np.where(ok, 1.0 / np.where(ok, det, 1.0), 0.0)
+    # points x every triangle at a time: about 5e6 point-triangle pairs per chunk whatever the CAD (a fixed 400 points
+    # peaked at 2.6 GB with 50k triangles, and grew with the triangle count: review 2026-12-24)
+    n = max(1, int(5e6 // max(len(T), 1)))
+    for k in range(0, len(P), n):
+        p = P[k:k + n, None, :]
+        s = p - a[None]
+        u = np.einsum("nmi,mi->nm", s, h) * inv
+        q = np.cross(s, e1[None])
+        v = np.einsum("i,nmi->nm", d, q) * inv
+        t = np.einsum("nmi,mi->nm", q, e2) * inv
+        hit = ok & (u >= 0) & (v >= 0) & (u + v <= 1) & (t > 0)
+        out[k:k + n] = (hit.sum(1) % 2) == 1
+    return out
+
+
+def surface_points(T, h):
+    """Points on every triangle of T no farther than about h apart."""
+    out = [T.reshape(-1, 3)]
+    for a, b, c in T:
+        n = int(max(np.linalg.norm(b - a), np.linalg.norm(c - a), np.linalg.norm(c - b)) / h) + 1
+        if n <= 1:
+            continue
+        u, v = np.meshgrid(np.linspace(0, 1, n + 1), np.linspace(0, 1, n + 1))
+        m = (u + v) <= 1
+        out.append(a + np.outer(u[m], b - a) + np.outer(v[m], c - a))
+    return np.vstack(out)
 
 
 def thickness(T, n=400, q=10.0):

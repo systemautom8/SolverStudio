@@ -8,7 +8,7 @@ engine (core/native.py: native whenever installed, WSL only as the fallback; SOL
     slot 2  Kratos DEMApplication 10.4.4 (the pack's Python: DEM_D_Hertz_viscous_Coulomb, walls as RigidFace3D3N)
             <- Yade (WSL)
 
-    write_inputs(study, surf_mesh, workdir)  ->  particles.npy, walls.stl (open outlets removed)
+    write_inputs(study, surf_mesh, workdir)  ->  pos0.npy, rad.npy, walls.stl (open outlets removed), container.npz
     engines()                                ->  the engines a study runs on (two when both slots are filled)
     run(engine, study, workdir)              ->  DemResult
 """
@@ -22,7 +22,7 @@ import time
 import numpy as np
 
 from ...core import wsl
-from .model import DemStudy, DemResult, initial_particles
+from .model import DemStudy, DemResult, SOFTEST, impact, initial_particles, mpa
 
 WSL_ENGINES = ("LIGGGHTS", "Yade")
 NATIVE_ENGINES = ("LAMMPS", "Kratos DEM")
@@ -95,22 +95,65 @@ def start_positions(study, nodes, tris):
 
 
 def wall_mesh(study: DemStudy, workdir):
-    """Coarse wall triangulation (same CAD face ids as the picking tessellation)."""
+    """The container's walls as the engines get them (same CAD face ids as the picking tessellation): flat faces in as few
+    triangles as possible (every edge is a place where a ball can touch two of them), round ones in SIDES per circle but
+    none smaller than a quarter of the smallest particle. An opening wide enough to flow (four diameters and more) so
+    keeps all its sides: 0.5 % less area than the circle. Until 2026-12-25 a 12 mm hole in a 65 mm silo was a heptagon,
+    13 % less area and about 23 % less flow (tests/check_dem.py K2, tests/bench_dem_wall.py D4)."""
     from ...core import mesher
-    return mesher.run_mesher(study.geometry, "walls", 1.0, 0.3, os.path.join(workdir, "walls_mesh"))
+    d = study.diameter_mm * (1 - study.size_spread)
+    return mesher.run_mesher(study.geometry, "walls", 0.25 * d, 0.3, os.path.join(workdir, "walls_mesh"), curvature=SIDES)
+
+
+SIDES = 36          # triangle sides per full circle of a round wall
+
+
+def lowest_point(study: DemStudy, P) -> float:
+    """The container's lowest point (m) along the direction against gravity; P: its wall nodes (m)."""
+    return float((np.asarray(P, float) @ study.up()).min())
+
+
+MAX_GB = 4.0        # largest result (positions and velocities of all frames, two engines) that is kept in memory
+
+
+def refuse(study: DemStudy, height: float):
+    """Why this study cannot be run, with what to do instead, or None. height: the container's, along gravity (m)."""
+    gb = 2.0 * study.count * (study.frames + 1) * 48.0 / 1e9          # 3 coordinates, 3 speeds, 8 bytes each
+    if gb > MAX_GB:
+        return (f"{study.count} particles in {study.frames} frames need {gb:.0f} GB of memory. Choose at most "
+                f"{int(MAX_GB * 1e9 / 96.0 / study.count) - 1} frames, or fewer particles.")
+    deep, need = impact(study, height)
+    if deep > SOFTEST:
+        # (until 2026-12-25 such a study was started without a word, tests/check_dem.py K9)
+        limited = study.contact_E() < study.young * (1 - 1e-9)
+        return (f"The contacts are too soft: a particle that falls {height * 1000:.0f} mm would be pressed "
+                f"{deep * 100:.0f} % of its radius into the floor and could go through it. "
+                + (f"Set the contact stiffness limit to {mpa(need)} or more." if limited else
+                   f"This model needs a Young's modulus of {mpa(need)} or more."))
+    return None
 
 
 def write_inputs(study: DemStudy, surf, workdir):
-    """surf: any triangulation of the container (used for the inside test); walls use wall_mesh()."""
+    """surf: the container's surface when the study has no geometry of its own; else the walls come from wall_mesh().
+    The start positions are chosen inside the very walls the engines get."""
     os.makedirs(workdir, exist_ok=True)
+    z = np.asarray(surf.nodes, float) @ study.up() / 1000.0
+    why = refuse(study, float(z.max() - z.min()))
+    if why:
+        raise ValueError(why)
     from ...core.vtk_safe import off_thread       # VTK inside test: never in a worker thread (deadlock, 2026-12-13)
-    pos, rad = off_thread(start_positions, study, np.asarray(surf.nodes, float), np.asarray(surf.tris))
+    wm = wall_mesh(study, workdir) if study.geometry else surf
+    if walls_between(wm):
+        raise ValueError(f"The container is drawn as {len(wm.bodies)} solids that touch or overlap, and this study "
+                         "would put a wall between them. Create the study again from the same file (the solids are "
+                         "then joined), or join them in your CAD program.")
+    pos, rad = off_thread(start_positions, study, np.asarray(wm.nodes, float), np.asarray(wm.tris))
     np.save(os.path.join(workdir, "pos0.npy"), pos)
     np.save(os.path.join(workdir, "rad.npy"), rad)
-    wm = wall_mesh(study, workdir) if study.geometry else surf
     keep = ~np.isin(wm.tri_face, study.outlets)
     tris = wm.tris[keep]
     P = wm.nodes / 1000.0
+    np.savez(os.path.join(workdir, "container.npz"), nodes=P, tris=np.asarray(wm.tris), is_open=~keep)
     with open(os.path.join(workdir, "walls.stl"), "w") as fh:
         fh.write("solid walls\n")
         for a, b, c in tris:
@@ -121,14 +164,193 @@ def write_inputs(study: DemStudy, surf, workdir):
                 fh.write(f"   vertex {P[v, 0]:.9e} {P[v, 1]:.9e} {P[v, 2]:.9e}\n")
             fh.write("  endloop\n endfacet\n")
         fh.write("endsolid walls\n")
+    np.save(os.path.join(workdir, "floor.npy"), lowest_point(study, P))
     lo, hi = P.min(0), P.max(0)
     span = hi - lo
     box_lo = lo - 0.05 * span - 2 * rad.max()
     box_hi = hi + 0.05 * span + 2 * rad.max()
     if study.outlets:
-        box_lo = box_lo - 0.3 * span * (np.asarray(study.gravity) < 0)       # room to fall out below
+        box_lo = box_lo - 0.3 * span * (np.asarray(study.gravity) < 0)       # room to fall out below ...
+        box_hi = box_hi + 0.3 * span * (np.asarray(study.gravity) > 0)       # ... whichever way that is
     np.save(os.path.join(workdir, "box.npy"), np.r_[box_lo, box_hi])
     return pos, rad
+
+
+def walls_between(mesh):
+    """The faces that separate two solids which touch or overlap: just outside one solid, yet inside another."""
+    bodies = [int(b) for b in getattr(mesh, "bodies", [])]
+    if len(bodies) < 2:
+        return []
+    P, T = np.asarray(mesh.nodes, float), np.asarray(mesh.tris)
+    own = {b: np.isin(mesh.tri_face, mesh.face_body[mesh.face_body[:, 1] == b, 0]) for b in bodies}
+    q = P[T]
+    n = np.cross(q[:, 1] - q[:, 0], q[:, 2] - q[:, 0])
+    size = np.sqrt(np.linalg.norm(n, axis=1))
+    out = set()
+    for b in bodies:
+        some = []                                            # the eight largest triangles of every face of this solid
+        for f in np.unique(mesh.tri_face[own[b]]):
+            j = np.nonzero(mesh.tri_face == f)[0]
+            some += list(j[np.argsort(-size[j])[:8]])
+        some = np.array(some)
+        step = n[some] / np.maximum(size[some], 1e-300)[:, None] ** 2 * size[some, None] * 1e-3
+        for side in (1.0, -1.0):
+            p = q[some].mean(1) + side * step
+            free = ~_odd(P, T[own[b]], p)
+            other = np.any([_odd(P, T[own[c]], p) for c in bodies if c != b], axis=0)
+            out |= set(int(f) for f in mesh.tri_face[some[free & other]])
+    return sorted(out)
+
+
+def inside(nodes, tris, pos):
+    """(F, N) bool: which of the positions (F, N, 3) lie in the closed surface (openings included). NaN: False. VTK
+    decides by a few random rays and is wrong once in a great many points; where it says that a particle has left, a
+    second count checks it: one wrong point would condemn a good run (judge)."""
+    import pyvista as pv
+    lo, hi = nodes[np.unique(tris)].min(0), nodes[np.unique(tris)].max(0)
+    with np.errstate(invalid="ignore"):
+        ok = ((pos >= lo) & (pos <= hi)).all(2)
+    pts = pos[ok]
+    surf = pv.PolyData(nodes, np.hstack([np.full((len(tris), 1), 3), tris]).ravel())
+    sel = np.zeros(len(pts), bool)
+    for a in range(0, len(pts), 500000):
+        s = pv.PolyData(pts[a:a + 500000]).select_interior_points(surf, check_surface=False)
+        sel[a:a + 500000] = s["selected_points"].astype(bool)
+    out = np.zeros(ok.shape, bool)
+    out[ok] = sel
+    unsure = ok & ~out
+    while True:
+        k = np.argmin(out, axis=0)                               # each particle's first frame outside (0: none)
+        i = np.nonzero(unsure[k, np.arange(len(k))])[0]
+        k = k[i]
+        unsure[k, i] = False
+        back = _odd(nodes, tris, pos[k, i])
+        if not back.any():
+            return out
+        out[k[back], i[back]] = True
+
+
+def _odd(nodes, tris, pts):
+    """Which points see the closed surface an odd number of times (= are inside), along two directions that must
+    agree."""
+    got = np.ones(len(pts), bool)
+    a = nodes[tris[:, 0]]
+    e1, e2 = nodes[tris[:, 1]] - a, nodes[tris[:, 2]] - a
+    for ray in ((0.8230, 0.3911, 0.4120), (-0.2817, 0.6113, -0.7396)):       # (askew: along no edge of a drawn part)
+        p = np.cross(ray, e2)
+        det = (e1 * p).sum(1)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            for m in range(0, len(pts), 500):
+                j = m + np.nonzero(got[m:m + 500])[0]
+                s = pts[j, None] - a[None]
+                u = (s * p).sum(2) / det
+                q = np.cross(s, e1[None])
+                v = (q * ray).sum(2) / det
+                t = (q * e2).sum(2) / det
+                got[j] = ((u >= 0) & (v >= 0) & (u + v <= 1) & (t > 0)).sum(1) % 2 == 1
+    return got
+
+
+def opening_widths(nodes, tris):
+    """Width (4 x area / rim: a circle's diameter, a square's side) of every connected opening made of these
+    triangles."""
+    if not len(tris):
+        return []
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    E = np.sort(np.vstack([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]]), axis=1)
+    n = len(nodes)
+    _, lab = connected_components(coo_matrix((np.ones(len(E)), (E[:, 0], E[:, 1])), shape=(n, n)), directed=False)
+    U, cnt = np.unique(E, axis=0, return_counts=True)
+    rim = U[cnt == 1]
+    length = np.linalg.norm(nodes[rim[:, 0]] - nodes[rim[:, 1]], axis=1)
+    a, b, c = (nodes[tris[:, i]] for i in range(3))
+    area = 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1)
+    one = lab[tris[:, 0]]
+    return [4.0 * area[one == k].sum() / length[lab[rim[:, 0]] == k].sum() for k in np.unique(one)]
+
+
+def strays(times, pos, vel, within, radii, gravity, nodes, tris_open, speed):
+    """How many particles left the container other than through an opening. Closed container: all that are not inside
+    any more. With openings: from where a particle is first seen outside its fall is followed back to the plane of every
+    opening; one that crosses none of them within its own diameter of the opening broke through a wall. One that was
+    gone from the engines' box by the next frame, further than it could get at `speed` (m/s, the fastest fall), did so
+    too."""
+    left = within[0] & ~within.all(0)
+    if not left.any() or not len(tris_open):
+        return int(left.sum())
+    a, b, c = (nodes[tris_open[:, i]] for i in range(3))
+    nrm = np.cross(b - a, c - a)
+    nrm /= np.maximum(np.linalg.norm(nrm, axis=1), 1e-300)[:, None]
+    g = np.asarray(gravity, float)
+    bad = 0
+    for i in np.nonzero(left)[0]:
+        k = int(np.argmin(within[:, i]))                         # the first frame it is not inside
+        dt = times[k] - times[k - 1]
+        p, v = pos[k, i], vel[k, i]
+        if np.isnan(p[0]):                                       # gone within one frame: can it have come that far?
+            d = _to_triangles(pos[k - 1, i], a, b, c).min()
+            bad += bool(d > speed * dt + 0.5 * np.linalg.norm(g) * dt ** 2 + 2.0 * radii[i])
+            continue
+        # back along the fall: p - v s + g s^2 / 2 meets the plane of triangle j at the smallest s >= 0
+        A, B, C = 0.5 * nrm @ g, -(nrm @ v), ((p - a) * nrm).sum(1)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            root = np.sqrt(B * B - 4.0 * A * C)
+            s = np.stack([np.where(np.abs(A) > 1e-12, (-B - root) / (2.0 * A), -C / B),
+                          np.where(np.abs(A) > 1e-12, (-B + root) / (2.0 * A), -C / B)])
+        s = np.where(np.isfinite(s) & (s >= -1e-9) & (s <= 1.5 * dt + 1e-9), s, np.nan)
+        hit = False
+        for row in s:
+            j = np.isfinite(row)
+            if j.any():
+                q = p - v * row[j, None] + 0.5 * g * row[j, None] ** 2
+                hit |= bool((_to_triangles(q, a[j], b[j], c[j], pairs=True) < 2.0 * radii[i]).any())
+        bad += not hit
+    return bad
+
+
+def _to_triangles(p, a, b, c, pairs=False):
+    """Distance of the point p (or of point j to triangle j: pairs) from triangles a, b, c (n, 3)."""
+    p = p if pairs else np.broadcast_to(p, a.shape)
+    n = np.cross(b - a, c - a)
+    n = n / np.maximum(np.linalg.norm(n, axis=1), 1e-300)[:, None]
+    h = ((p - a) * n).sum(1)
+    q = p - h[:, None] * n
+    ins = np.ones(len(a), bool)
+    d = np.full(len(a), np.inf)
+    for u, w in ((a, b), (b, c), (c, a)):
+        e = w - u
+        ins &= (np.cross(e, q - u) * n).sum(1) >= 0
+        t = np.clip(((p - u) * e).sum(1) / np.maximum((e * e).sum(1), 1e-300), 0, 1)
+        d = np.minimum(d, np.linalg.norm(p - u - t[:, None] * e, axis=1))
+    return np.where(ins, np.abs(h), d)
+
+
+def judge(res: DemResult, study: DemStudy, workdir):
+    """Put into the result which particles are in the container, how wide the openings are and whether any particle went
+    through a wall - a closed container that lost one gives no result."""
+    f = os.path.join(workdir, "container.npz")
+    if not os.path.exists(f):
+        return res
+    from ...core.vtk_safe import off_thread
+    with np.load(f) as z:
+        nodes, tris, is_open = z["nodes"], z["tris"], z["is_open"]
+    res.inside = off_thread(inside, nodes, tris, res.pos)
+    res.opening = min(opening_widths(nodes, tris[is_open]), default=None)
+    h = nodes @ study.up()
+    g = float(np.linalg.norm(study.gravity))
+    fast = float(np.sqrt(2.0 * g * (h.max() - h.min())))
+    fast += float(np.nanmax(np.linalg.norm(res.vel[0], axis=1), initial=0.0))
+    res.strays = strays(res.times, res.pos, res.vel, res.within(), res.radii, study.gravity, nodes, tris[is_open], fast)
+    out0 = int((~res.within()[0]).sum())
+    n = res.strays + out0
+    if n and (not is_open.any() or n > 0.005 * len(res.radii)):
+        # (until 2026-12-25 such particles were only missing from "retained": both engines lose the same ball, and the
+        # study was VERIFIED - tests/check_dem.py K6)
+        raise RuntimeError(f"{res.engine}: {n} of {len(res.radii)} particles went through the container's walls, so "
+                           "this result is not used. Raise the contact stiffness limit (Particles) or look for gaps in "
+                           "the container.")
+    return res
 
 
 LIGGGHTS = """atom_style granular
@@ -152,7 +374,7 @@ fix cad all mesh/surface file walls.stl type 2
 fix walls all wall/gran model hertz tangential history mesh n_meshes 1 meshes cad
 fix grav all gravity {g} vector {gx} {gy} {gz}
 fix integr all nve/sphere
-dump d all custom {every} dump*.txt id x y z vx vy vz
+dump d all custom {every} frames.txt id x y z vx vy vz
 dump_modify d sort id
 run {steps}
 """
@@ -163,7 +385,11 @@ from yade import O, utils, ymport
 from yade.wrapper import *
 pos0 = np.load("pos0.npy"); rad = np.load("rad.npy"); box = np.load("box.npy")
 mat = O.materials.append(FrictMat(young={E}, poisson={nu}, density={rho}, frictionAngle=math.atan({mu})))
-wmat = O.materials.append(FrictMat(young={E}, poisson={nu}, density={rho}, frictionAngle=math.atan({muw})))
+# for a ball on a facet Yade takes half the ball's radius, as between two equal balls: a contact 1 / sqrt(2) as stiff as on
+# a plane (until 2026-12-25: it lasted 14.9 % too long, the force was 12.9 % too low). A wall modulus of E / (sqrt(2) - 1)
+# gives exactly Hertz and Mindlin on a plane, in both directions (tests/bench_dem_ref.py R1)
+wmat = O.materials.append(FrictMat(young={E} / (math.sqrt(2) - 1), poisson={nu}, density={rho},
+                                   frictionAngle=math.atan({muw})))
 O.bodies.append(ymport.stl("walls.stl", material=wmat, wire=True))
 ids = [O.bodies.append(utils.sphere(tuple(p), float(r), material=mat)) for p, r in zip(pos0, rad)]
 # particle-particle and particle-wall pairs each get their own restitution and friction (by material pair)
@@ -201,7 +427,8 @@ np.savez("yade_out.npz", t=np.array(T), p=np.array(P), v=np.array(V))
 # restitution (coeff_restitution: eta_n = -2 sqrt(5/6) ln(e) / sqrt(pi^2 + ln(e)^2) sqrt(3/2 k_nd m_eff), the same law as
 # LIGGGHTS' hertz model), tangential damping = normal (x_gamma,t 1); the walls are the STL's triangles as global surfaces
 # (fix surface/global, GRANSURF; a wall contact is Hertz on a flat surface with R_eff = the particle radius) with their own
-# restitution and friction. Every constant quoted in docs/research_no_wsl_dem.md.
+# restitution and friction. Every constant quoted in docs/research_no_wsl.md, section 11 "Granular (DEM)".
+# All frames go into one file: one file per frame (until 2026-12-25) took 83 of 147 s for a single ball in 2700 frames.
 LAMMPS = """# SolverStudio granular study - LAMMPS (GRANULAR + GRANSURF)
 units si
 atom_style sphere
@@ -218,31 +445,37 @@ pair_coeff * * hertz/material {E} {e} {nu} tangential mindlin NULL 1.0 {mu} damp
 fix walls all surface/global input stl 1 1 walls.stl model 1 1 granular hertz/material {E} {ew} {nu} tangential mindlin NULL 1.0 {muw} damping coeff_restitution
 {gravity}fix integr all nve/sphere
 timestep {dt}
-dump d all custom {every} dump*.txt id x y z vx vy vz
+dump d all custom {every} frames.txt id x y z vx vy vz
 dump_modify d sort id
 thermo {thermo}
 run {steps}
 """
 
 
-def _read_dumps(d, N, dt):
-    """LIGGGHTS / LAMMPS custom dumps dump<step>.txt (id x y z vx vy vz) -> times, positions, velocities (NaN once a
-    particle has left the box)."""
-    files = sorted(glob.glob(os.path.join(d, "dump*.txt")), key=lambda f: int(os.path.basename(f)[4:-4]))
-    T, Ps, Vs = [], [], []
-    for f in files:
-        step = int(os.path.basename(f)[4:-4])
-        p = np.full((N, 3), np.nan)
-        v = np.full((N, 3), np.nan)
-        lines = open(f).read().split("ITEM: ATOMS")[1].splitlines()[1:]
-        a = np.array([[float(x) for x in l.split()] for l in lines if l.strip()]).reshape(-1, 7)
-        if len(a):
+def _read_frames(d, N, dt):
+    """The frames LIGGGHTS / LAMMPS wrote (frames.txt: id x y z vx vy vz of every particle still in the box) -> steps,
+    times, positions, velocities (NaN once a particle has left the box). The file is deleted."""
+    import itertools
+    S, Ps, Vs = [], [], []
+    f = os.path.join(d, "frames.txt")
+    with open(f) as fh:
+        for line in fh:
+            if not line.startswith("ITEM: TIMESTEP"):
+                continue
+            S.append(int(next(fh)))
+            next(fh)                                            # ITEM: NUMBER OF ATOMS
+            n = int(next(fh))
+            while not next(fh).startswith("ITEM: ATOMS"):       # the box
+                pass
+            a = np.array(" ".join(itertools.islice(fh, n)).split(), float).reshape(-1, 7)
+            p = np.full((N, 3), np.nan)
+            v = np.full((N, 3), np.nan)
             idx = a[:, 0].astype(int) - 1
             p[idx], v[idx] = a[:, 1:4], a[:, 4:7]
-        T.append(step * dt)
-        Ps.append(p)
-        Vs.append(v)
-    return np.array(T), np.array(Ps), np.array(Vs)
+            Ps.append(p)
+            Vs.append(v)
+    os.remove(f)
+    return S, np.array(S) * dt, np.array(Ps), np.array(Vs)
 
 
 YADE_THREADS_FROM = 1000    # beads; Yade gets several OpenMP threads from here (measured 2026-12-10, dem_threads)
@@ -264,6 +497,18 @@ def dem_threads(n_particles, engine="Yade", cores=None):
     return int(max(1, min(4, cores // 4)))
 
 
+# seconds per particle and time step of runs on record: LAMMPS 0.6 (settling) to 1.0 us (silo), Kratos 6 to 7 us
+# (docs/research_no_wsl.md, section 11); 8000 beads in 35,061 steps: LIGGGHTS 74 s, Yade 309 s on 4 cores (dem_threads).
+# Good for "minutes or days", no better: a busy PC takes up to twice as long.
+COST = {"LAMMPS": 1.0e-6, "LIGGGHTS": 0.3e-6, "Kratos DEM": 7.0e-6, "Yade": 1.1e-6}
+
+
+def estimate(study: DemStudy, names=None):
+    """(time steps, {engine: seconds}) a run will roughly take."""
+    steps = int(round(study.end_time / study.timestep()))
+    return steps, {e: steps * study.count * COST[e] for e in (engines() if names is None else names)}
+
+
 def run(engine, study: DemStudy, workdir, threads=None):
     """threads: cores for this engine (LIGGGHTS: MPI processes, Yade / Kratos DEM: OpenMP threads, LAMMPS: one - its
     Windows build has no MPI); None = dem_threads()."""
@@ -278,6 +523,8 @@ def run(engine, study: DemStudy, workdir, threads=None):
     pos = np.load(os.path.join(d, "pos0.npy"))
     rad = np.load(os.path.join(d, "rad.npy"))
     box = np.load(os.path.join(d, "box.npy"))
+    fl = os.path.join(workdir, "floor.npy")
+    floor = float(np.load(fl)) if os.path.exists(fl) else None
     dt = study.timestep()
     steps = int(round(study.end_time / dt))
     every = max(1, steps // max(study.frames, 1))
@@ -290,12 +537,13 @@ def run(engine, study: DemStudy, workdir, threads=None):
         res = _run_native(engine, study, d, pos, rad, box, dt, every, frames, g, gd, E, nt)
         res.seconds = time.time() - t0
         res.threads = nt
-        return res
+        res.floor = floor
+        return judge(res, study, workdir)
     # each WSL engine in the distro that has it (found 2026-12-13: Yade was run in the LIGGGHTS distro - None
     # without LIGGGHTS, "yade: command not found" when they live in different distros)
     distro = wsl.distro_for("liggghts" if engine == "LIGGGHTS" else "yade")
     if engine == "LIGGGHTS":
-        for f in glob.glob(os.path.join(d, "dump*.txt")):
+        for f in glob.glob(os.path.join(d, "dump*.txt")) + glob.glob(os.path.join(d, "frames.txt")):
             os.remove(f)
         with open(os.path.join(d, "data.txt"), "w") as fh:
             fh.write(f"LIGGGHTS data\n\n{len(pos)} atoms\n2 atom types\n\n"     # type 2 = the walls
@@ -317,19 +565,27 @@ def run(engine, study: DemStudy, workdir, threads=None):
                                  ew=study.e_wall(), muw=study.mu_wall(),
                                  dt=dt, g=g, gx=gd[0], gy=gd[1], gz=gd[2], every=every, frames=frames))
         cmd = f"cd {wsl.q(d)} && yade -n -j {nt} -x run.py > log.txt 2>&1; echo rc=$?"
+    lp = os.path.join(d, "log.txt")
+    if os.path.exists(lp):
+        os.remove(lp)                       # (an older run's log is not this run's reason)
     r = wsl.run(distro, cmd)
     if "rc=0" not in r.stdout:
-        raise RuntimeError(f"{engine} failed:\n" + open(os.path.join(d, "log.txt"), errors="replace").read()[-2000:])
+        # the command can die before it makes log.txt (no such distro, the folder not reachable): then what WSL said
+        # - open(log.txt) raised FileNotFoundError over the real reason (review 2026-12-24)
+        txt = (open(lp, errors="replace").read() if os.path.exists(lp) else
+               (r.stdout or "") + (r.stderr or ""))
+        raise RuntimeError(f"{engine} failed:\n" + txt[-2000:])
     N = len(pos)
     if engine == "LIGGGHTS":
-        T, Ps, Vs = _read_dumps(d, N, dt)
+        _, T, Ps, Vs = _read_frames(d, N, dt)
         res = DemResult("LIGGGHTS 3.8", T, Ps, Vs, rad)
     else:
         z = np.load(os.path.join(d, "yade_out.npz"))
         res = DemResult("Yade 2026.1", z["t"], z["p"], z["v"], rad)
     res.seconds = time.time() - t0
     res.threads = nt
-    return res
+    res.floor = floor
+    return judge(res, study, workdir)
 
 
 def _fail(engine, d, r, log):
@@ -344,7 +600,7 @@ def _run_native(engine, study, d, pos, rad, box, dt, every, frames, g, gd, E, nt
     """LAMMPS (lmp.exe of the pack) or Kratos DEM (the pack's Python) on the inputs copied into folder d."""
     from ...core import native
     N = len(pos)
-    for f in glob.glob(os.path.join(d, "dump*.txt")) + [os.path.join(d, "kratos_out.npz")]:
+    for f in glob.glob(os.path.join(d, "dump*.txt")) + [os.path.join(d, x) for x in ("frames.txt", "kratos_out.npz")]:
         if os.path.exists(f):
             os.remove(f)
     if engine == "LAMMPS":
@@ -364,10 +620,15 @@ def _run_native(engine, study, d, pos, rad, box, dt, every, frames, g, gd, E, nt
             fh.write(LAMMPS.format(skin=rad.max(), E=E, nu=study.poisson, e=study.restitution, mu=study.friction,
                                    ew=study.e_wall(), muw=study.mu_wall(), dt=dt, gravity=grav, every=every,
                                    steps=steps, thermo=max(steps // 20, 1)))
-        r = native.run([exe, "-in", "in.dem", "-log", "log.txt", "-screen", "none", "-nocite"], cwd=d)
-        if r.returncode != 0 or not os.path.exists(os.path.join(d, f"dump{steps}.txt")):
+        # (its threads only help styles with a /omp twin, which these are not; the program's setting of 4 made them wait
+        # for each other in every step - 63 of 147 s for a single ball, 2026-12-25)
+        r = native.run([exe, "-in", "in.dem", "-log", "log.txt", "-screen", "none", "-nocite"], cwd=d,
+                       extra_env={"OMP_NUM_THREADS": "1"})
+        if r.returncode != 0 or not os.path.exists(os.path.join(d, "frames.txt")):
             _fail(engine, d, r, "log.txt")
-        T, Ps, Vs = _read_dumps(d, N, dt)
+        S, T, Ps, Vs = _read_frames(d, N, dt)
+        if not S or S[-1] != steps:
+            _fail(engine, d, r, "log.txt")
         ver = native.version("lammps") or "30Sep2026"
         return DemResult(f"LAMMPS {ver.split('_')[0]}", T, Ps, Vs, rad)
     # Kratos DEM: the script runs in the pack's Python, the job is the study's numbers

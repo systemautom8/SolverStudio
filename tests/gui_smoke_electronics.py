@@ -3,23 +3,26 @@ window, refusals, and runs to their verdict.
 
   G1 New Study > Structural > Electronics cooling opens a tab: tree (Board, Components, Heat Sink, Cooling, Mesh,
      Solvers, Results), the model drawn (board, two packages, heat-sink base and fins)
-  G2 Board panel: the layer table (add a copper layer, remove it), the effective conductivity note follows the table,
-     'every layer meshed'; OK keeps; the tree shows the stack
+  G2 Board panel: a new study starts with every layer meshed; the layer table (add a copper layer, remove it), the
+     effective conductivity note follows the table; 'one body' says what it does to the rise under every component, and
+     is refused where it makes one too cool (bare outer layers); OK keeps; the tree shows the stack
   G3 Components panel: pick U2, change its power; add U3 (block) and give it a place and power; switch U3 to the
      two-resistor model (Rjc / Rjb enabled, the package conductivity disabled); OK keeps; the tree shows 3 components
-  G4 Heat Sink panel: 'Sits on' lists the components; fins 5; the fins drawn while editing; OK keeps
+  G4 Heat Sink panel: 'Sits on' lists the components; fins 5; the fins drawn while editing, along the board's width
+     and length; OK keeps
   G5 Cooling panel: only the values that apply are shown (air speed for forced, h for a given film coefficient, the
      edge temperature when the edges are held); OK keeps
   G6 Mesh panel: OK keeps
-  G7 refusals: a component off the board, a heat sink hitting another component - OK refuses with a message, the old
-     values stay
+  G7 refusals: a component off the board, a heat sink hitting another component, fins across the forced air - OK
+     refuses with a message, the old values stay
   G8 run the default study: VERIFIED on scikit-fem, CalculiX and Elmer; the table has every component's junction,
      case and board temperature, the highest temperature and the heat-flow split; every view (model + one
-     temperature view per solver) and graph drawn; CSV and report written
+     temperature view per solver) and graph drawn; CSV and report written; under the verdict and in the report what
+     the agreement of the solvers does not cover
   G9 run the changed study (3 components, every layer meshed, forced air): VERIFIED
   G10 Reset every value: the default model again
-  G11 Cooling 'conjugate' (the air solved by OpenFOAM and Elmer): its note; refused with a plain message while a
-      package uses the two-resistor model (the conjugate runs themselves: bench_electronics_thermal E7, E8)
+  G11 Cooling 'conjugate' (the air solved by OpenFOAM and Elmer): its note (closed box, no radiation); refused with a
+      plain message while a package uses the two-resistor model (the conjugate runs: bench_electronics_thermal E7, E8)
 """
 import os
 import sys
@@ -158,14 +161,33 @@ def main():
     tbl._remove()
     pump(0.3)
     note2 = pan._note.text()
+    first = ws.p["board_model"]
+    w.grab().save(os.path.join(OUT, "g2_board.png"))
+    choose(pan, "board_model", "orthotropic")
+    one = pan._note.text()
+    w.grab().save(os.path.join(OUT, "g2_board_one_body.png"))
+    for r in (0, n0 - 1):                                # nothing but separate tracks on the outer layers
+        tbl.tbl.item(r, 2).setText("0")
+    pump(0.3)
+    nw = sum(1 for m in msgs if m[0] == "warning")
+    pan._ok()
+    pump(0.3)
+    no = ws.panel is not None and ws.p["board_model"] == "layers" and "one body" in msgs[-1][1] and \
+        sum(1 for m in msgs if m[0] == "warning") == nw + 1
+    why = msgs[-1][1][:160] if msgs else ""
+    for r in (0, n0 - 1):
+        tbl.tbl.item(r, 2).setText("30")
     choose(pan, "board_model", "layers")
     pan._ok()
     pump(0.4)
     kept = ws.panel is None and ws.p["board_model"] == "layers" and len(ws.p["layers"]) == n0
     tt = tree_text(ws, "board")
-    check("G2 Board panel: layer table add / remove, the effective-k note follows, every layer meshed, OK keeps",
-          isinstance(pan, ParamPanel) and n1 == n0 + 1 and note1 != note0 and note2 == note0 and kept
-          and f"{n0} layers" in tt, f"rows {n0} -> {n1} -> {n0}; note changed {note1 != note0}; kept {kept}; tree '{tt}'")
+    check("G2 Board panel: starts with every layer meshed, layer table add / remove, the effective-k note follows, OK "
+          "keeps", isinstance(pan, ParamPanel) and first == "layers" and n1 == n0 + 1 and note1 != note0 and
+          note2 == note0 and kept and f"{n0} layers" in tt,
+          f"starts with {first}; rows {n0} -> {n1} -> {n0}; note changed {note1 != note0}; kept {kept}; tree '{tt}'")
+    check("G2 the board as one body: its error under every component, refused where it is too cool",
+          "% under U1" in one and "% under U2" in one and no, f"note '...{one[-90:]}'; refused {no}: {why}")
     # ---------------------------------------------------------------- G3 Components panel
     pan = open_group(ws, "comps")
     ce = pan.custom
@@ -200,12 +222,21 @@ def main():
     pan.w["fins"].setValue(5)
     pump(0.5)
     n_fins = len([a for a in actors(v, "sink:") if "fin" in a])
+    run_x = {}
+    for d in ("y", "x"):
+        choose(pan, "fin_dir", d)
+        pump(0.4)
+        b = v.renderer.actors[next(a for a in actors(v, "sink:") if "fin" in a)].GetBounds()
+        run_x[d] = b[1] - b[0] > b[3] - b[2]
+        w.grab().save(os.path.join(OUT, f"g4_fins_{d}.png"))
+    gap = "Clear gap between two fins" in pan._note.text()
     pan._ok()
     pump(0.4)
     tt = tree_text(ws, "sink")
-    check("G4 Heat Sink panel: sits-on lists the components, 5 fins drawn while editing, OK keeps",
-          opts == ["none", "U1", "U2", "U3"] and n_fins == 5 and ws.p["fins"] == 5 and "5 fins" in tt,
-          f"options {opts}; fins drawn {n_fins}; tree '{tt}'")
+    check("G4 Heat Sink panel: sits-on lists the components, 5 fins drawn while editing, along x and y, OK keeps",
+          opts == ["none", "U1", "U2", "U3"] and n_fins == 5 and run_x == {"y": False, "x": True} and gap
+          and ws.p["fins"] == 5 and ws.p["fin_dir"] == "x" and "5 fins" in tt,
+          f"options {opts}; fins drawn {n_fins}; along x {run_x}; gap told {gap}; tree '{tt}'")
     # ---------------------------------------------------------------- G5 Cooling panel
     pan = open_group(ws, "cooling")
     nat = (not shown(pan, "U")) and (not shown(pan, "h_fixed")) and (not shown(pan, "edge_T"))
@@ -259,6 +290,16 @@ def main():
     if ws.panel is not None:
         ws.panel.done.emit(False)
     pump(0.2)
+    pan = open_group(ws, "sink")
+    choose(pan, "fin_dir", "y")                          # the air goes along x (G5)
+    nw = sum(1 for m in msgs if m[0] == "warning")
+    pan._ok()
+    pump(0.3)
+    refused.append(("fins across the forced air", ws.panel is not None and ws.p["fin_dir"] == "x"
+                    and sum(1 for m in msgs if m[0] == "warning") == nw + 1 and "fins" in msgs[-1][1]))
+    if ws.panel is not None:
+        ws.panel.done.emit(False)
+    pump(0.2)
     check("G7 refusals", all(r for _, r in refused), f"{refused}; last message {msgs[-1:]}")
     # ---------------------------------------------------------------- G8 the default study
     ws2 = w._new_param("electronics")
@@ -275,6 +316,12 @@ def main():
     for lab, vals, sp, tol, _ in (ws2.out or {}).get("rows", []):
         print(f"    {lab}: " + ", ".join("-" if x is None else f"{x:.6g}" for x in vals) +
               ("" if sp is None else f"  (spread {sp:.2g} / {tol:g})"))
+    say = " ".join((ws2.out or {}).get("notes", []))
+    rep = os.path.join(OUT, "g8_default_report.html")
+    rep = open(rep, encoding="utf-8").read() if os.path.exists(rep) else ""
+    want_say = ["share the grid", "still air is an estimate", "10 to 30 %"]
+    check("G8 what the agreement does not cover, under the verdict and in the report",
+          all(x in say for x in want_say) and all(x in rep for x in want_say), say[:300])
     # ---------------------------------------------------------------- G9 the changed study
     st, rp, views, graphs, msg, good = run_and_check(ws, "g9_changed")
     check("G9 changed study (3 components, every layer meshed, forced air): VERIFIED",
@@ -282,12 +329,13 @@ def main():
     # ---------------------------------------------------------------- G10 reset
     ws.reset_all()
     pump(0.4)
-    check("G10 Reset every value: the defaults again", len(ws.p["comps"]) == 2 and ws.p["board_model"] == "orthotropic"
+    check("G10 Reset every value: the defaults again", len(ws.p["comps"]) == 2 and ws.p["board_model"] == "layers"
           and ws.p["cooling"] == "natural" and ws.p["fins"] == 7, tree_text(ws, "comps"))
     # ---------------------------------------------------------------- G11 conjugate refused for 2R packages
     pan = open_group(ws2, "cooling")
     choose(pan, "cooling", "conjugate")
     note = pan._note.text() if pan._note is not None else ""
+    w.grab().save(os.path.join(OUT, "g11_conjugate.png"))
     nw = sum(1 for m in msgs if m[0] == "warning")
     pan._ok()
     pump(0.3)
@@ -297,7 +345,8 @@ def main():
         ws2.panel.done.emit(False)
     pump(0.2)
     check("G11 Cooling: conjugate (the air solved) explained, refused while a package is a two-resistor model",
-          refused and "OpenFOAM" in note, f"refused {refused}; message {msgs[-1:]}")
+          refused and "OpenFOAM" in note and "closed in a box" in note and "Radiation is not included" in note,
+          f"refused {refused}; message {msgs[-1:]}")
     check("no unhandled exception", not crashes, f"{crashes}")
     print("\nALL PASS" if ok else "\nSOME FAILED")
     w._quiet_close = True

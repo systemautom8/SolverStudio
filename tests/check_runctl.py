@@ -14,6 +14,7 @@ R6 Watchdog after a long stage: a child computes silently for 5 s and ends, then
    it is not stopped as hung (the processor-time baseline follows the ended child down; 2026-12-13 it stayed at the
    first child's total, so the second looked idle until it had used as much).
     python tests/check_runctl.py
+  (R10: every sign of a program's messages arrives, whatever the code page of this Windows)
 """
 import os
 import subprocess
@@ -127,7 +128,8 @@ else:
             done["stopped"] = True
     th = runctl.thread(body, run)
     t0, before = time.time(), []
-    while len(before) < 4 and time.time() - t0 < 60:       # the job's shell takes a few seconds to fork them
+    while len(before) < 4 and time.time() - t0 < 300:      # the job's shell takes a few seconds to fork them; it reads its
+        # profile first, and with every processor busy that took more than the 60 s allowed before (2026-12-25: 1 of 4 found)
         time.sleep(2)
         before = subprocess.run(["wsl.exe", "-d", distro, "--exec", "sh", "-c",
                                  FIND % f"{runctl.WSL_TAG}={run.tag}"], capture_output=True, text=True,
@@ -232,7 +234,8 @@ check("R5 a stopped run starts no new process", refused)
 check("R5 a stopped run's log call raises Stopped", raised)
 run.end()
 
-# ---------------------------------------------------------------- R7 solver processes below normal priority
+# ---------------------------------------------------------------- R7 solvers at normal priority, the window's thread first
+# (until 2026-12-25 they had to start below normal: Windows then kept them on a few cores, up to 50 times slower)
 if sys.platform == "win32":
     run = runctl.Run("R7", "test")
     with runctl.active(run):
@@ -251,9 +254,18 @@ if sys.platform == "win32":
     time.sleep(0.3)
     qn = psutil.Process(q.pid).nice()
     q.wait()
-    check("R7 a run's solver process starts below normal priority, its own child too; other processes normal",
-          pc == psutil.BELOW_NORMAL_PRIORITY_CLASS and cc == psutil.BELOW_NORMAL_PRIORITY_CLASS
-          and qn == psutil.NORMAL_PRIORITY_CLASS, f"solver {pc}, its child {cc}, outside a run {qn}")
+    check("R7 a run's solver process and its own child have the priority of any other program",
+          pc == qn and cc == qn, f"solver {pc}, its child {cc}, outside a run {qn} (normal {psutil.NORMAL_PRIORITY_CLASS})")
+    r = subprocess.run([PY, "-c", "import ctypes, sys, threading; sys.path.insert(0, sys.argv[1])\n"
+                        "from solverstudio.core import runctl\n"
+                        "k = ctypes.WinDLL('kernel32'); k.GetCurrentThread.restype = ctypes.c_void_p\n"
+                        "at = lambda: k.GetThreadPriority(ctypes.c_void_p(k.GetCurrentThread()))\n"
+                        "a, ok, b, c = at(), runctl.window_first(), at(), []\n"
+                        "t = threading.Thread(target=lambda: c.append(at())); t.start(); t.join()\n"
+                        "print(a, ok, b, c[0])", os.path.dirname(os.path.dirname(os.path.abspath(__file__)))],
+                       capture_output=True, text=True)
+    check("R7 window_first: the window's thread goes one step before them, its worker threads do not",
+          r.stdout.split() == ["0", "True", "1", "0"], f"before, set, after, a worker thread: {r.stdout.strip()} {r.stderr[-200:]}")
 
 # ---------------------------------------------------------------- R8 a solver never outlives a killed program
 if sys.platform == "win32":
@@ -288,6 +300,40 @@ own = runctl.run([PY, "-c", "import os; print(os.environ['OMP_NUM_THREADS'])"], 
                  env=dict(clean, OMP_NUM_THREADS="7")).stdout.strip()
 check("R9 a solver's maths library takes at most 4 threads (NumPy's and SciPy's copy each), unless a number is given",
       1 <= lim <= 4 and n_thr <= 2 * lim + 8 and own == "7", f"limit {lim}, threads {n_thr}, given 7 -> {own}")
+
+# ---------------------------------------------------------------- R10 signs outside the code page of Windows
+SIGNS = "cm³ Łożysko 日本 é"
+code = ("import sys; t = 'cm' + chr(179) + ' ' + ''.join(map(chr, (321, 111, 380, 121, 115, 107, 111, 32, 26085, 26412, 32, 233))); "
+        "print(t); print(t, file=sys.stderr)")
+cp_ = runctl.run([PY, "-c", code], capture_output=True, text=True)
+old_page = runctl.run([PY, "-c", "import sys; sys.stdout.buffer.write('cm³ é'.encode('" + __import__("locale").getencoding() + "'))"],
+                      capture_output=True, text=True).stdout
+check("R10 every sign of a program's messages arrives, whatever the code page of this Windows",
+      (cp_.stdout.strip(), cp_.stderr.strip(), old_page) == (SIGNS, SIGNS, "cm³ é"),
+      ascii((cp_.stdout.strip(), cp_.stderr.strip(), old_page)))
+
+# ---------------------------------------------------------------- R10 ... nor does what a solver starts at once
+if sys.platform == "win32":
+    # joining the job is slowed down to 1.5 s: until 2026-12-25 the process ran meanwhile, and its own child stayed outside
+    grand = "import time; time.sleep(60)"
+    child = ("import subprocess, sys, time; c = subprocess.Popen([sys.executable, '-c', " + repr(grand) + "]); "
+             "print(c.pid, flush=True); time.sleep(60)")
+    code = ("import subprocess, sys, time; sys.path.insert(0, sys.argv[1]); from solverstudio.core import runctl; "
+            "join = runctl._join_job; runctl._join_job = lambda p: (time.sleep(1.5), join(p)); "
+            "p = runctl.popen([sys.executable, '-c', " + repr(child) + "], stdout=subprocess.PIPE, text=True); "
+            "print(p.pid, p.stdout.readline().strip(), flush=True); time.sleep(60)")
+    parent = subprocess.Popen([PY, "-c", code, ROOT_], stdout=subprocess.PIPE, text=True)
+    spid, gpid = (int(x) for x in parent.stdout.readline().split())
+    before = alive(spid) and alive(gpid)
+    psutil.Process(parent.pid).kill()
+    t0 = time.time()
+    while (alive(spid) or alive(gpid)) and time.time() - t0 < 10:
+        time.sleep(0.2)
+    left = [q for q in (spid, gpid) if alive(q)]
+    for q in left:
+        psutil.Process(q).kill()
+    check("R10 a program that a solver starts in its first moment ends with it too", before and not left,
+          f"both alive before {before}, left after the kill: {len(left)}")
 
 print("ALL PASS" if not fails else "SOME FAIL: " + ", ".join(fails))
 sys.exit(0 if not fails else 1)

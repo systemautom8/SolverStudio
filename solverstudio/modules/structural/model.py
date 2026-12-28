@@ -101,7 +101,12 @@ class StructStudy:
     # fatigue
     load_ratio: float = -1.0                             # R = min/max load
     cycles: float = 1e6                                  # design life (cycles)
-    sn_custom: dict = field(default_factory=dict)        # {"N1","S1","N2","S2","endurance"} or {} = from material
+    # S-N line: {} = estimated from the material; {"family", "material", "uts"} = estimated for the kind of metal the
+    # user chose; {"N1", "S1", "N2", "S2", "endurance", "material", "uts"} = the user's points and what they are for
+    sn_custom: dict = field(default_factory=dict)
+    fat_surface: str = "machined"                        # surface of a steel part, for the estimate (fatigue.SURFACES)
+    fat_small: str = "elementary"                        # cycles below the endurance limit (fatigue.SMALL)
+    fat_dsum: float = 0.3                                # Miner's sum at which a load history breaks the part
     fat_method: str = "goodman"                          # mean-stress correction (fatigue.METHODS)
     fat_history: list = field(default_factory=list)      # variable amplitude: load multipliers of one repeating
     #                                                      block (empty = constant amplitude with load_ratio);
@@ -199,6 +204,7 @@ class StructStudy:
     creep_m: float = 0.0                                 # time hardening exponent (0 = steady creep)
     creep_hours: float = 1000.0
     creep_T: float = 550.0                               # degC, the temperature the constants are for
+    creep_E: float = 0.0                                 # GPa, Young's modulus at creep_T; 0 = the material's (room temp.)
     creep_src: str = ""
     # frequency study with the loads' stress-stiffening included (coupled static -> frequency)
     prestress: bool = False
@@ -248,6 +254,7 @@ class StructResult:
     vm: np.ndarray | None = None          # (N,) MPa nodal von Mises (solver's own recovery when given)
     peeq: np.ndarray | None = None        # (N,) equivalent plastic strain (nonlinear)
     ceeq: np.ndarray | None = None        # (N,) equivalent creep strain (creep)
+    vm0: np.ndarray | None = None         # (N,) MPa von Mises stress as the loads go on, before any creep (creep)
     fidx: np.ndarray | None = None        # (N,) composite failure index 1 / strength ratio (static, orthotropic)
     fracture: dict | None = None          # crack results (structural/fracture.evaluate): J, K_I along the front
     reaction: np.ndarray | None = None    # (3,) N, sum of reactions at fixtures
@@ -286,6 +293,9 @@ class StructResult:
     # curves, fusion zone, residual stress / distortion stage
     mfg: dict | None = None
     mag: dict | None = None               # 3-D magnetostatics (modules/mag3d/mag3d.evaluate): B, H, forces, energy
+    # pressure from a Flow study (pfield.state): "level" ok | bad | open | unconverged, "why" and "lines" (sentences for
+    # the user), "files" it was read from. The solvers share that pressure: their agreement says nothing about it
+    flow: dict | None = None
     notes: list = field(default_factory=list)
     seconds: float = 0.0
 
@@ -411,10 +421,8 @@ def key_outputs(study: StructStudy, r: StructResult) -> dict:
         if r.peeq is not None and study.plastic and not study.hyper:
             out["max plastic strain"] = float(np.max(r.peeq))
     if study.type == "fatigue" and r.vm is not None:
-        from .fatigue import study_life, life_unit
-        N, _ = study_life(r.vm, study)
-        out["max von Mises at peak load (MPa)"] = float(np.max(r.vm))
-        out[f"minimum life ({life_unit(study)})"] = float(np.min(N))
+        from .fatigue import outputs as fatigue_outputs
+        out.update(fatigue_outputs(study, r.vm))
     if study.type == "piezo" and r.disp is not None:
         out["max displacement (mm)"] = float(np.linalg.norm(r.disp, axis=1).max())
         vs = [l.value for l in study.loads if l.kind == "voltage"]
@@ -438,7 +446,7 @@ def key_outputs(study: StructStudy, r: StructResult) -> dict:
             mid = len(r.frames) // 2
             out[f"max temperature at t = {r.times[mid]:g} s (°C)"] = float(np.max(r.frames[mid]))
         # (the net reaction of a self-equilibrated thermal state is ~0: comparing it would compare round-off)
-        if r.reaction is not None and any(l.kind in ("force", "pressure", "gravity") for l in study.loads):
+        if r.reaction is not None and any(l.kind in MECH_LOADS for l in study.loads):  # (2026-12-25: flow pressure too)
             out["reaction force (N)"] = float(np.linalg.norm(r.reaction))
     if study.type == "contact" and r.disp is not None:
         out["max displacement (mm)"] = float(np.linalg.norm(r.disp, axis=1).max())
@@ -688,13 +696,18 @@ CONTACT_TYPES = ("static", "contact")       # the study types whose solvers take
 
 def connection_types(study_type: str) -> dict:
     """The interactions a study type solves - as SOLIDWORKS offers them: contact only where it is solved (Static;
-    Frequency, Buckling and Dynamics take Bonded and Free only); a thermal study's Free interface is Insulated."""
+    Frequency, Buckling and Dynamics take Bonded and Free only); a thermal study's Free interface is Insulated;
+    Manufacturing takes Bonded only."""
     if study_type in CONTACT_TYPES:
         return dict(CONNECTION_TYPES)
     if study_type == "thermal":
         return {"bonded": "Bonded (heat flows freely across)",
                 "resistance": "Contact resistance (a temperature drop across it: resistance x heat flux)",
                 "free": "Insulated (no heat flows across)"}
+    if study_type == "manufacturing":
+        # one mesh for all parts, joined wherever they touch: Free was offered here and taken as bonded without a word
+        # (found 2026-12-25)
+        return {"bonded": CONNECTION_TYPES["bonded"]}
     return {k: CONNECTION_TYPES[k] for k in ("bonded", "free")}
 
 

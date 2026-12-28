@@ -103,6 +103,9 @@ def refinement(paths, axis, lo, hi, h_tip, radius):
 def fronts(mesh, paths, axis):
     """front_geometry of every tip, from the mesh's front nodes nearest to that tip's line."""
     ax = _unit(axis)
+    if getattr(mesh, "crack_front", None) is None or len(mesh.crack_front) < 2:
+        # review 2026-12-24: (as mixed.disk_front) - a mesh without front nodes gave an IndexError
+        raise RuntimeError("The crack front was not found in the mesh (the crack surface did not cut the part).")
     F = mesh.nodes[mesh.crack_front]
     tips = [np.asarray(p[-1], float) for p in paths]
     # distance of every front node to every tip line (the line through the tip along the axis)

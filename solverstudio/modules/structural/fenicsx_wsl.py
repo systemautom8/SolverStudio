@@ -31,7 +31,6 @@ def main(job_path, mesh_path, out_path):
     import dolfinx
     from dolfinx import fem, mesh as dmesh, cpp
     from fenicsx_la import assemble_matrix, assemble_vector, LinearProblem, PETSc, xvec, BACKEND
-    from scipy.spatial import cKDTree
 
     job = json.load(open(job_path))
     st = job["study"]
@@ -49,8 +48,7 @@ def main(job_path, mesh_path, out_path):
         msh.topology.create_connectivity(tdim - 1, tdim)
         bfac = dmesh.exterior_facet_indices(msh.topology)
         f2v = dmesh.entities_to_geometry(msh, tdim - 1, bfac)[:, :4]
-        fc = msh.geometry.x[f2v].mean(axis=1)
-        tc = X[z["quads"][:, :4]].mean(axis=1)
+        ours = z["quads"][:, :4]
         tri_face = z["quad_face"]
     else:
         quad = tets.shape[1] == 10
@@ -62,15 +60,10 @@ def main(job_path, mesh_path, out_path):
         tdim = 3
         msh.topology.create_connectivity(tdim - 1, tdim)
         bfac = dmesh.exterior_facet_indices(msh.topology)
-        # tag boundary facets with our CAD face ids: facet centroid (corners) == our triangle centroid
+        # tag boundary facets with our CAD face ids: the facet's corner nodes == our triangle's corner nodes
         f2v = dmesh.entities_to_geometry(msh, tdim - 1, bfac)[:, :3]
-        fc = msh.geometry.x[f2v].mean(axis=1)
-        tc = X[tris].mean(axis=1)
-    tree = cKDTree(tc)
-    L = float(np.linalg.norm(X.max(0) - X.min(0)))
-    d, idx = tree.query(fc)
-    if d.max() > 1e-6 * L:
-        raise SystemExit(f"facet/face matching failed (max distance {d.max():.3g})")
+        ours = tris[:, :3]
+    idx = _facet_rows(msh, f2v, ours)
     tags = dmesh.meshtags(msh, tdim - 1, bfac, tri_face[idx].astype(np.int32))
     ds = ufl.Measure("ds", domain=msh, subdomain_data=tags)
 
@@ -282,10 +275,7 @@ def main(job_path, mesh_path, out_path):
         Lf = fem.Constant(msh, 0.0) * w * ufl.dx
         if st.get("heat_source"):                        # volumetric source (Joule heating), nodal W/mm^3
             Qf = fem.Function(V)
-            dq, iq = cKDTree(X).query(V.tabulate_dof_coordinates())
-            if dq.max() > 1e-6 * L:
-                raise SystemExit("heat source: dof / node matching failed")
-            Qf.x.array[:] = np.asarray(st["heat_source"], float)[iq]
+            Qf.x.array[:] = _from_nodes(V, st["heat_source"], X)
             Lf = Lf + Qf * w * ufl.dx
         bcs, groups = [], []
         for ld in st["loads"]:
@@ -335,7 +325,7 @@ def main(job_path, mesh_path, out_path):
             r = assemble_vector(fem.form(ufl.action(a, Th) - Lf))
         rr = r.array
         flows = [float(rr[g].sum()) for g in groups]
-        out["heat"] = float(sum(x for x in flows if x > 0))
+        out["heat"] = _throughput(flows)
         out["temp"] = _to_nodes(V, Th.x.array, 1, X)
         np.savez_compressed(out_path, **out)
         return
@@ -445,10 +435,7 @@ def main(job_path, mesh_path, out_path):
         elif ld["kind"] == "pressure_field":
             Vp = fem.functionspace(msh, ("Lagrange", deg))
             Pf = fem.Function(Vp)
-            dpf, ipf = cKDTree(X).query(Vp.tabulate_dof_coordinates())
-            if dpf.max() > 1e-6 * L:
-                raise SystemExit("pressure field: dof / node matching failed")
-            Pf.x.array[:] = np.asarray(st["pfield"], float)[ipf] * ld["value"]
+            Pf.x.array[:] = _from_nodes(Vp, st["pfield"], X) * ld["value"]
             Lf = Lf - Pf * ufl.inner(n, v) * dsum(ld["faces"])
     bcs, bdofs = [], []
     for fx in st["fixtures"]:
@@ -486,10 +473,7 @@ def main(job_path, mesh_path, out_path):
         # thermal expansion: sigma = C : (eps - alpha dT I)  ->  load  int (3 lam + 2 mu) alpha dT div(v) dx
         Vs = fem.functionspace(msh, ("Lagrange", deg))
         Tf = fem.Function(Vs)
-        dd, ii = cKDTree(X).query(Vs.tabulate_dof_coordinates())
-        if dd.max() > 1e-6 * L:
-            raise SystemExit("temperature field: dof / node matching failed")
-        Tf.x.array[:] = np.asarray(st["temp_field"], float)[ii] - st["t_ref"]
+        Tf.x.array[:] = _from_nodes(Vs, st["temp_field"], X) - st["t_ref"]
         Lf = Lf + (3 * lam + 2 * mu) * alpha * Tf * ufl.div(v) * ufl.dx
     if st["type"] == "nonlinear":
         import os as _os
@@ -546,9 +530,7 @@ def main(job_path, mesh_path, out_path):
             solve(solver_for(m_(u, v)), fem.form(gk * Lf), an)
         ksp = solver_for(lhs)
         rform = fem.form(rhs)
-        dd, idx = cKDTree(V.tabulate_dof_coordinates()).query(X)
-        if dd.max() > 1e-6 * L:
-            raise SystemExit("dof/node matching failed")
+        idx = _node_maps(V, X)[0]                # the dof block of every mesh node (by connectivity)
         every = max(nst // 60, 1)
         nd = np.zeros((len(X), 3))
         hist, fr, tm = [nd[probe].copy()], [nd.copy()], [0.0]
@@ -599,7 +581,9 @@ def main(job_path, mesh_path, out_path):
         B = assemble_matrix(fem.form(rho * ufl.inner(u, v) * ufl.dx), bcs=bcs, diag=0.0)
         B.assemble()
         nev = int(st["n_modes"])
-        if st.get("prestress") and any(l["kind"] in ("force", "pressure", "gravity") for l in st["loads"]):
+        # every mechanical load, the flow's pressure field too (as scikit-fem; review 2026-12-24: it was left out)
+        if st.get("prestress") and any(l["kind"] in ("force", "pressure", "gravity", "pressure_field")
+                                       for l in st["loads"]):
             # stress stiffening: K + K_g(sigma0) with sigma0 from the static solution under the loads
             prob0 = LinearProblem(a, Lf, bcs=bcs, petsc_options_prefix="ps",
                                   petsc_options={"ksp_type": "preonly", "pc_type": "lu"})
@@ -668,7 +652,6 @@ def phase_change(st, X, tets, tris, tri_face, out):
     import ufl
     from dolfinx import fem, mesh as dmesh
     from fenicsx_la import assemble_matrix, assemble_vector, set_bc, PETSc, BACKEND
-    from scipy.spatial import cKDTree
     tab = np.load(st["_phase"])                                  # per original tet: k, rho cp, rho L, Ts, Tl, has
     if tets.shape[1] == 10:
         T4 = np.concatenate([tets[:, list(s)] for s in _SUB8])
@@ -692,11 +675,7 @@ def phase_change(st, X, tets, tris, tri_face, out):
     tdim = 3
     msh.topology.create_connectivity(tdim - 1, tdim)
     bfac = dmesh.exterior_facet_indices(msh.topology)
-    fc = msh.geometry.x[dmesh.entities_to_geometry(msh, tdim - 1, bfac)].mean(axis=1)
-    L = float(np.linalg.norm(X.max(0) - X.min(0)))
-    d, idx = cKDTree(X[t3].mean(axis=1)).query(fc)
-    if d.max() > 1e-6 * L:
-        raise SystemExit(f"phase change: facet/face matching failed (max distance {d.max():.3g})")
+    idx = _facet_rows(msh, dmesh.entities_to_geometry(msh, tdim - 1, bfac)[:, :3], t3)     # by node ids
     tags = dmesh.meshtags(msh, tdim - 1, bfac, f3[idx].astype(np.int32))
     ds = ufl.Measure("ds", domain=msh, subdomain_data=tags)
     dx = ufl.Measure("dx", domain=msh)
@@ -744,8 +723,7 @@ def phase_change(st, X, tets, tris, tri_face, out):
             Rq = Rq + h * (T - ld["value2"]) * w * dsum(ld["faces"])
     if st.get("heat_source"):
         Qf = fem.Function(V)
-        dq, iq = cKDTree(X).query(V.tabulate_dof_coordinates())
-        Qf.x.array[:] = np.asarray(st["heat_source"], float)[iq]
+        Qf.x.array[:] = _from_nodes(V, st["heat_source"], X)
         R = R - Qf * w * dxv
         Rq = Rq - Qf * w * dxv
     Rf = fem.form(R)
@@ -812,8 +790,7 @@ def phase_change(st, X, tets, tris, tri_face, out):
     nst = max(int(st["n_steps"]), 1)
     dt = st["t_end"] / nst
     apply_held(T0)
-    dofX = V.tabulate_dof_coordinates()
-    _, node_of = cKDTree(dofX).query(X)                       # P1 dofs sit on the mesh nodes
+    node_of = _node_maps(V, X)[0]                              # P1 dofs sit on the mesh nodes (by connectivity)
     lump = assemble_vector(fem.form(w * dxv)).array            # int phi_i (vertex rule)
 
     def liquid_nodes():
@@ -834,7 +811,7 @@ def phase_change(st, X, tets, tris, tri_face, out):
     rq = assemble_vector(fem.form(Rq)).array
     flows = [float(rq[g].sum()) for g in groups]           # K T - f at the held faces, as the steady path
     out.update(temp=T.x.array[node_of].copy(), frames=np.array(fr), times=np.array(tm), liquid=lf[-1],
-               liquid_frames=np.array(lf), heat=float(sum(x for x in flows if x > 0)))
+               liquid_frames=np.array(lf), heat=_throughput(flows))
     out["solver"] = out["solver"] + " / linear tets (phase change)"
 
 
@@ -894,7 +871,6 @@ def harmonic(st, msh, V, a, Lf, bcs, rho, X, out):
     import ufl
     from dolfinx import fem
     from fenicsx_la import SLEPc, PETSc, assemble_matrix, assemble_vector, set_bc
-    from scipy.spatial import cKDTree
     u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
     K = assemble_matrix(fem.form(a), bcs=bcs, diag=1.0)
     K.assemble()
@@ -950,10 +926,7 @@ def harmonic(st, msh, V, a, Lf, bcs, rho, X, out):
         Phi[:, j] /= np.sqrt(float(Phi[:, j] @ yv.array))
     w = np.sqrt(lam)
     gam = Phi.T @ F
-    L = float(np.linalg.norm(X.max(0) - X.min(0)))
-    dd, idx = cKDTree(V.tabulate_dof_coordinates()).query(X)          # the dof block of every mesh node
-    if dd.max() > 1e-6 * L:
-        raise SystemExit("dof/node matching failed")
+    idx = _node_maps(V, X)[0]                                          # the dof block of every mesh node
     probe = int(st["_probe"])
     php = Phi.reshape(-1, 3, n)[idx[probe]].T                         # (n, 3): x, y, z of every mode at the probe
     z = float(st["harm_zeta"])
@@ -1010,7 +983,6 @@ def spectrum(st, msh, V, a, bcs, bdofs, rho, X, out):
     import ufl
     from dolfinx import fem
     from fenicsx_la import SLEPc, PETSc, assemble_matrix
-    from scipy.spatial import cKDTree
     u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
     mform = rho * ufl.inner(u, v) * ufl.dx
     K = assemble_matrix(fem.form(a), bcs=bcs, diag=1.0)
@@ -1087,10 +1059,7 @@ def spectrum(st, msh, V, a, bcs, bdofs, rho, X, out):
     def reaction(x):
         kr = mult(K0, x)
         return np.array([kr[held_c[c]].sum() for c in range(3)])
-    L = float(np.linalg.norm(X.max(0) - X.min(0)))
-    dd, idx = cKDTree(V.tabulate_dof_coordinates()).query(X)
-    if dd.max() > 1e-6 * L:
-        raise SystemExit("dof/node matching failed")
+    idx = _node_maps(V, X)[0]                                          # the dof block of every mesh node
     phis = np.array([Phi[:, j].reshape(-1, 3)[idx] for j in range(n)])
     react = np.array([reaction(Phi[:, j]) for j in range(n)])
     ksp = PETSc.KSP().create(MPI.COMM_SELF)
@@ -1112,16 +1081,84 @@ def spectrum(st, msh, V, a, bcs, bdofs, rho, X, out):
                              "phi^T M r with its consistent mass matrix."])
 
 
-def _to_nodes(V, arr, comps, X):
-    """Values at our mesh nodes: P2 dofs sit on the P2 geometry nodes -> match by coordinates."""
-    from scipy.spatial import cKDTree
+def _throughput(flows):
+    """Heat (current, charge) through the held faces from their net flows (+ = into the body): what enters through
+    them or, when none takes heat in (every held face a sink: a flux load in, one face held), what leaves - as
+    common.throughput in the other adapters. The entering sum alone gave 0 W there (review 2026-12-24)."""
+    p = sum(x for x in flows if x > 0)
+    n = -sum(x for x in flows if x < 0)
+    return float(p if p > 1e-9 * max(p, n) else n)
+
+
+def _facet_rows(msh, f2g, ours):
+    """Row of `ours` (our boundary triangles / quads by their corner node ids) for every facet given by its corner
+    geometry nodes f2g, matched by node ids (msh.geometry.input_global_indices = our node of each geometry node). By
+    ids, not by centroids: the two faces of a crack and the two sides of a split interface lie on top of each other,
+    and a centroid match gave both of them one side's face (review 2026-12-24)."""
+    igi = np.asarray(msh.geometry.input_global_indices, np.int64)
+    key = {r: i for i, r in enumerate(map(tuple, np.sort(np.asarray(ours, np.int64), axis=1).tolist()))}
+    rows = np.array([key.get(r, -1) for r in map(tuple, np.sort(igi[np.asarray(f2g)], axis=1).tolist())], np.int64)
+    if (rows < 0).any():
+        raise SystemExit(f"facet/face matching failed ({int((rows < 0).sum())} boundary facets are on no face)")
+    return rows
+
+
+def _geo_dofmap(msh):
+    """The geometry dofmap (cells x nodes): dofmaps[0] in DOLFINx 0.11 (dofmap is deprecated there), dofmap before."""
+    g = msh.geometry
+    dms = getattr(g, "dofmaps", None)
+    if dms is not None:
+        return np.asarray(dms(0) if callable(dms) else dms[0])
+    return np.asarray(g.dofmap)
+
+
+_MAPS = {}                                                 # id(V) -> (V, node -> dof block, dof block -> node)
+
+
+def _node_maps(V, X):
+    """(the dof block of V on every node of our mesh (row of X), the node of every dof block or -1), from the cell
+    connectivity: cell c's geometry nodes are our nodes input_global_indices[geometry dofmap[c]], and a Lagrange space
+    numbers its cell dofs in the geometry's local order (vertices first: a space of higher degree than the geometry
+    starts with them). Two nodes at one place - the faces of a crack, the sides of a split interface - keep their own
+    dofs; the nearest-coordinate match used before gave both one side's value (review 2026-12-24: no crack opening,
+    one side's temperature on both sides of an insulated interface). Checked against the dof coordinates."""
+    hit = _MAPS.get(id(V))
+    if hit is not None and hit[0] is V and len(hit[1]) == len(X):
+        return hit[1], hit[2]
+    msh = V.mesh
+    geo = _geo_dofmap(msh)
+    igi = np.asarray(msh.geometry.input_global_indices, np.int64)
+    cd = np.asarray(V.dofmap.list)
+    k = min(geo.shape[1], cd.shape[1])
+    nodes, dofs = igi[geo[:, :k]].ravel(), cd[:, :k].ravel()
+    n2d = np.full(len(X), -1, np.int64)
+    n2d[nodes] = dofs
+    im = V.dofmap.index_map
+    d2n = np.full(im.size_local + im.num_ghosts, -1, np.int64)
+    d2n[dofs] = nodes
     coords = V.tabulate_dof_coordinates()
-    tree = cKDTree(coords)
-    d, idx = tree.query(X)
-    if d.max() > 1e-6 * float(np.linalg.norm(X.max(0) - X.min(0))):
+    miss = n2d < 0
+    if miss.any():                 # a node on no cell (none in our meshes): the dof at its place, checked below
+        from scipy.spatial import cKDTree
+        n2d[miss] = cKDTree(coords).query(X[miss])[1]
+    if float(np.abs(coords[n2d] - X).max()) > 1e-6 * float(np.linalg.norm(X.max(0) - X.min(0))):
         raise SystemExit("dof/node matching failed")
+    _MAPS[id(V)] = (V, n2d, d2n)
+    return n2d, d2n
+
+
+def _to_nodes(V, arr, comps, X):
+    """Values at our mesh nodes: the dof on each node (_node_maps, by the cell connectivity)."""
     a = np.asarray(arr).reshape(-1, comps) if comps > 1 else np.asarray(arr)
-    return a[idx]
+    return a[_node_maps(V, X)[0]]
+
+
+def _from_nodes(V, vals, X):
+    """A nodal array of our mesh as the dof values of the scalar space V: every dof takes its own node's value."""
+    d2n = _node_maps(V, X)[1]
+    if (d2n < 0).any():
+        raise SystemExit("dof/node matching failed (a dof on no mesh node)")
+    return np.asarray(vals, float)[d2n]
 
 
 if __name__ == "__main__":

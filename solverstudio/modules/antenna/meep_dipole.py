@@ -54,7 +54,10 @@ Z = []
 for f in freqs:
     w = 2 * np.pi * f / C
     ph = np.exp(1j * w * ts)                      # Meep convention exp(-i w t): transform with +i w t
-    Vf, If = np.sum(V * ph), np.sum(I * np.exp(1j * w * (ts + 0.5 * sim.fields.dt)))   # H is half a step later
+    # H is half a step EARLIER: at meep_time() Meep's H is at t - dt/2 (measured on Meep 1.29 with a 1-D vacuum plane
+    # wave, E and H at one point: the phase of H/E is 0.01-0.12 deg with t - dt/2, and w dt = 5-13 deg with the
+    # t + dt/2 this read until review 2026-12-24)
+    Vf, If = np.sum(V * ph), np.sum(I * np.exp(1j * w * (ts - 0.5 * sim.fields.dt)))
     Z.append(Z0 * Vf / If)
 # Meep's time convention is exp(-i w t); antenna engineering uses exp(+j w t): Z_eng = conj(Z_meep)
 Z = np.conj(np.array(Z))

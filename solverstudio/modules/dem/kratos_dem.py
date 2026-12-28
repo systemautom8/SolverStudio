@@ -58,11 +58,14 @@ def materials(job):
 def parameters(job, box, rmin):
     dt = float(job["dt"])
     steps = int(job["steps"])
-    # neighbour search every `freq` steps with an absolute search margin of a quarter of the smallest radius: a particle
-    # moves less than that between two searches at the largest speed the study can reach (free fall over the box height
-    # plus 1 m/s)
+    # neighbour search every `freq` steps with an absolute search margin of a quarter of the smallest radius: two
+    # particles come closer by less than that between two searches at the largest speed the study can reach (free fall
+    # over the box height, one of the two thrown back by the floor). Until 2026-12-25 the speed of one particle was
+    # taken (plus 1 m/s): in containers higher than about 0.1 m the fastest hits were found when the two already
+    # overlapped, which throws them apart too fast (tests/bench_dem_ref.py R2, eight pairs at 8.4 m/s)
     tol = float(job.get("search_tol", 0.25)) * rmin
-    vmax = float(np.sqrt(2.0 * max(float(np.linalg.norm(job["g"])), 1e-12) * float(np.max(box[3:] - box[:3])))) + 1.0
+    fall = float(np.sqrt(2.0 * max(float(np.linalg.norm(job["g"])), 1e-12) * float(np.max(box[3:] - box[:3]))))
+    vmax = max(2.0 * fall, fall + 1.0)
     if job.get("vel0") is not None:
         vmax += float(np.max(np.linalg.norm(np.asarray(job["vel0"], float), axis=1)))
     freq = int(job.get("search_every") or max(1, min(50, tol / (vmax * dt))))

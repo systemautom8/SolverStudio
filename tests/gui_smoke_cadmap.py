@@ -7,6 +7,11 @@ K2 Replace CAD File with a version whose loaded end face is cut away (and the pa
 K3 the file changed on disk while the study was closed: opening the study (its saved fingerprint) remaps the faces
    by itself, with the message
 K4 the menus: Study > Replace CAD File and the study's right-click entry
+K5 a replacement file that does not load: the study keeps its file, geometry and set-up, and says so
+K6 a second Replace CAD while the first file loads is refused (the first one is loaded)
+K7 an assembly (three stacked blocks): untouched it has nothing to save; its lower interface set to Contact stays on that
+   interface when the new file builds the blocks in the other order (every face renumbered); a single block next:
+   no connection is left (review 2026-12-24)
 """
 import os
 import shutil
@@ -159,8 +164,64 @@ def main():
     cl4 = centre(ws4, saved.loads[0].faces[0])
     check("K3 file changed while closed: remapped on opening, with the message", "changed" in said
           and abs(cl4[0] - 240) < 1e-6, f"load at x {cl4[0]:.1f}")
+    # K5 a file that does not load
+    bad = os.path.join(OUT, "broken.step")
+    with open(bad, "w") as fh:
+        fh.write("this is not a STEP file\n")
+    before_path, before_fix = ws4.geometry["path"], [list(f.faces) for f in ws4.study.fixtures]
+    n0 = len(msgs)
+    ws4.replace_cad(bad)
+    t0 = time.time()
+    while not any("not replaced" in m[1] for m in msgs[n0:]) and time.time() - t0 < 300:
+        pump(0.1)
+    said = " ".join(m[1] for m in msgs[n0:])
+    check("K5 a file that does not load: the study keeps its file and set-up, and says so",
+          ws4.tess is not None and ws4.geometry["path"] == before_path and "not replaced" in said
+          and [list(f.faces) for f in ws4.study.fixtures] == before_fix, f"'{said[-160:]}'")
+    # K6 a second replace while the first loads
+    n0 = len(msgs)
+    ws4.replace_cad(v1)
+    ws4.replace_cad(v3)
+    said = " ".join(m[1] for m in msgs[n0:])
+    wait_tess(ws4)
+    pump(0.5)
+    check("K6 a second Replace CAD while the first loads is refused; the first one is loaded", "still loading" in said
+          and os.path.normcase(ws4.geometry["path"]) == os.path.normcase(v1) and ws4.tess is not None,
+          f"'{said[:100]}', now {os.path.basename(ws4.geometry['path'])}")
+    # K7 connections of an assembly
+    def stack(order):
+        return lambda o: [o.addBox(0, 0, 10 * k, 100, 30, 10) for k in order]
+    s1, s2 = step("stack1", stack((0, 1, 2))), step("stack2", stack((2, 1, 0)))
+    stp = os.path.join(OUT, "stack.step")
+    shutil.copy(s1, stp)
+    st5 = sm.StructStudy(name="Stack", type="static", material=mat, mesh_size=5.0)
+    ws5 = sw.StructuralWorkspace(st5, {"kind": "file", "path": stp, "scale_to_mm": 1.0, "fragment": True},
+                                 os.path.join(OUT, "ws5"))
+    w._add(ws5, st5.name, "load")
+    wait_tess(ws5)
+    pump(0.3)
+    untouched = not w._has_work(ws5)
+    zc = lambda ws_, f: round(float(centre(ws_, f)[2]))       # noqa: E731
+    for c in st5.connections:
+        if zc(ws5, c["face"]) == 10:
+            c["type"] = "contact"
+    ws5._changed()
+    k0 = {zc(ws5, c["face"]): c["type"] for c in st5.connections}
+    f0 = sorted(int(c["face"]) for c in st5.connections)
+    ws5.replace_cad(s2)
+    wait_tess(ws5)
+    pump(0.5)
+    k1 = {zc(ws5, c["face"]): c["type"] for c in st5.connections}
+    f1 = sorted(int(c["face"]) for c in st5.connections)
+    ws5.replace_cad(v1)
+    wait_tess(ws5)
+    pump(0.5)
+    check("K7 an untouched assembly has nothing to save; Contact stays on its interface through a renumbering; a "
+          "single part keeps no connection", untouched and k0 == {10: "contact", 20: "bonded"} and k1 == k0
+          and f1 != f0 and st5.connections == [], f"untouched {untouched}, {k0} faces {f0} -> {k1} faces {f1}, "
+          f"then {st5.connections}")
     check("no crashes", not crashes, "; ".join(crashes)[:300])
-    for x in (ws, ws4):
+    for x in (ws, ws4, ws5):
         x.dirty = False
     print("ALL PASS" if ok else "SOME FAIL", flush=True)
     os._exit(0 if ok else 1)
