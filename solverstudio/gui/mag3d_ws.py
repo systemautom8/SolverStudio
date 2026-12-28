@@ -94,6 +94,7 @@ class M3MaterialsPanel(Panel):
         self.table.setHorizontalHeaderLabels(["Body", "Kind"])
         self.table.verticalHeader().setVisible(False)
         self.tags = []
+        self._mu_of = {}              # body -> {kind: its mu_r}, while the panel is open (_kind_changed)
         for tag, name in _bodies(ws):
             r = self.table.rowCount()
             self.table.insertRow(r)
@@ -195,8 +196,15 @@ class M3MaterialsPanel(Panel):
                 self._store(r, kind=old)
             except ValueError:
                 pass                  # a B-H table with a mistake: kept as typed, shown again for that kind
-        if {old, new} == {"linear", "magnet"}:
-            k.pop("mu_r", None)       # one key, two quantities: a material's mu_r, a magnet's recoil permeability
+        if old != new:
+            # one key, two quantities: a material's mu_r, a magnet's recoil permeability. Each kind's own value is put
+            # aside when the kind is left and comes back with it (found 2026-12-25: linear -> nonlinear -> magnet, as the
+            # arrow keys step through the list, made a magnet of recoil permeability 100 out of a mu_r of 1000)
+            mine = self._mu_of.setdefault(self.tags[r], {})
+            if "mu_r" in k:
+                mine[old] = k.pop("mu_r")
+            if new in mine:
+                k["mu_r"] = mine[new]
         k["kind"] = new
         self.table.selectRow(r)
         self._select(r)

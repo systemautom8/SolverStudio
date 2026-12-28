@@ -94,7 +94,7 @@ def main(job_path, mesh_path, out_path):
         import os as _os2
         sys.path.insert(0, _os2.path.dirname(_os2.path.abspath(__file__)))
         import piezo_wsl
-        piezo_wsl.solve(st, msh, tags, dsum, area, deg, X, out)
+        piezo_wsl.solve(st, msh, tags, dsum, area, deg, X, out, _to_nodes)
         np.savez_compressed(out_path, **out)
         return
     if st["type"] == "em_cavity":

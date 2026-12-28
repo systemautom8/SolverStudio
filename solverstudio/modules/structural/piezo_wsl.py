@@ -7,12 +7,12 @@ implementation: one monolithic mixed variational form assembled by UFL / PETSc.
 import numpy as np
 
 
-def solve(st, msh, tags, dsum, area, deg, X, out):
+def solve(st, msh, tags, dsum, area, deg, X, out, to_nodes):
+    """to_nodes: fenicsx_wsl._to_nodes (V, dof values, components, X) -> values at our mesh nodes, by connectivity."""
     import basix.ufl
     import ufl
     from dolfinx import fem
     from fenicsx_la import LinearProblem, assemble_vector, PETSc
-    from scipy.spatial import cKDTree
     tdim = 3
     T = st["piezo_t"]
     C = fem.Constant(msh, np.array(T["C"], float))
@@ -96,14 +96,10 @@ def solve(st, msh, tags, dsum, area, deg, X, out):
                 R[c] += r[int(d_)]
     uh = wh.sub(0).collapse()
     ph = wh.sub(1).collapse()
-    Lb = float(np.linalg.norm(X.max(0) - X.min(0)))
 
+    # by the cell connectivity, not by the nearest dof: the two sides of a Free interface lie at one place, and both
+    # showed one side's displacement and potential (found 2026-12-25, repaired 2026-12-27)
     def nodes(fn, comps):
-        co = fn.function_space.tabulate_dof_coordinates()
-        dd, ii = cKDTree(co).query(X)
-        if dd.max() > 1e-6 * Lb:
-            raise SystemExit("piezo: dof / node matching failed")
-        arr = fn.x.array.reshape(-1, comps) if comps > 1 else fn.x.array
-        return arr[ii]
+        return to_nodes(fn.function_space, fn.x.array, comps, X)
     out.update(disp=nodes(uh, 3), temp=nodes(ph, 1), reaction=R, charges=np.array(charges))
     out["solver"] = str(out["solver"]) + " (u, phi)"

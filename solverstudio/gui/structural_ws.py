@@ -3958,6 +3958,7 @@ class StructuralWorkspace(QMainWindow):
         d = getattr(self, "_design", None)
         if d is not None and isValid(d):
             # one design study per study (review 2026-12-24: two dialogs ran at once in the same folders)
+            d.refresh()
             d.show()
             d.raise_()
             d.activateWindow()
@@ -4428,11 +4429,13 @@ class StructuralWorkspace(QMainWindow):
             QMessageBox.warning(self, "SolverStudio", cadfile.problem(path))
             return
         # the new file's own unit: that of the old one would enlarge a STEP file that replaces an STL in inches 25.4 times
-        scale = ask_unit(self, path, self.geometry.get("scale_to_mm") or 1.0) if self.tess is not None else 1.0
+        failed = self.tess is None and bool(getattr(self, "geo_error", None))
+        scale = ask_unit(self, path, self.geometry.get("scale_to_mm") or 1.0) if self.tess is not None or failed else 1.0
         if scale is None:
             return
-        if self.tess is None:
-            # (review 2026-12-24: a second replace while the first file loaded raced it)
+        if self.tess is None and not failed:
+            # (review 2026-12-24: a second replace while the first file loaded raced it. After a load that FAILED nothing
+            # is running, and another file is the way to repair the study: found 2026-12-25, it was refused too)
             QMessageBox.information(self, "SolverStudio", "The geometry is still loading - replace the CAD file when "
                                                           "it is shown.")
             return
@@ -4441,8 +4444,8 @@ class StructuralWorkspace(QMainWindow):
         # study on it, without geometry - "create the study again")
         back = (copy.deepcopy(self.geometry), copy.deepcopy(self.study), self.tess,
                 f"The CAD file was not replaced: the study keeps {os.path.basename(self.geometry.get('path') or '')}"
-                f" and its set-up.")
-        if not (self.study.geo_sig or {}).get("faces"):
+                f" and its set-up.") if not failed else None      # (no geometry to go back to)
+        if not failed and not (self.study.geo_sig or {}).get("faces"):
             from ..modules import cadmap
             self.study.geo_sig = dict(cadmap.signatures(self.tess), file_id="(before replace)")
         self.close_panel()
