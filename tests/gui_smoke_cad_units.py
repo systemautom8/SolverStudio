@@ -16,6 +16,7 @@ file is missing. Before, an STL file in inches or metres was read as millimetres
     python tests/gui_smoke_cad_units.py [--pictures] [structural] [granular] [illumination] ["free surface"] [impact] [flow]"""
 import json
 import os
+import re
 import sys
 import time
 import traceback
@@ -315,7 +316,8 @@ def main():
         q.run()
         done = wait(lambda: q.results_panel is not None or boxes, 900) and q.results_panel is not None
         page = export.report_html(q.results_panel, []) if done else ""
-        ok("W6", "with_surface.step. Import: The file also holds 1 loose face that belongs to no solid. It was left out." in page,
+        ok("W6", re.search(r"with_surface\.step; size over all .{5,80}? mm\. Import: The file also holds 1 loose face "
+                           r"that belongs to no solid\. It was left out\.", page),
            f"the report's Geometry line names it ({'report written' if done else boxes})")
     ok("--", not errs, f"errors in the window: {errs[:2] or 'none'}")
     ok("--", cad_unit.LABEL == "Unit of the file", "the label of the box")

@@ -325,6 +325,8 @@ def part_p():
     mid = beam(p, 1.0, 20.0)["mid"]
     check("P the study's formula, load on the top edge, against the published 0.396 N", abs(pct(top, 0.396)) <= 5,
           f"{top:.4f} N ({pct(top, 0.396):+.1f} %)")
+    # (the paper's eq. (1) takes a thin strip's J = h b^3 / 3; the study's J for 1 x 20 mm is 3 % smaller)
+    mid *= math.sqrt(1 / 3 / np.interp(1 / 20, RATIO, BETA))
     check("P eq. (1), load at mid-height: 0.423 N published", abs(mid - 0.423) < 0.002, f"{mid:.4f} N")
     for size in (3.0, 2.0):
         m, res, ver, sec = solid_beam("buckling", 200.0, 1.0, 20.0, 1.0, {"E": 2.1, "nu": p["nu"]}, size,

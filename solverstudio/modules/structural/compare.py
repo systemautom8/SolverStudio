@@ -143,7 +143,8 @@ def _peaks(study, mesh, v):
         k = int(nodes[np.argmax(v[nodes])])
         conn = mine[(mine == k).any(axis=1)]
         ids, local = np.unique(conn, return_inverse=True)
-        more = {"nu": min(float(body_material(study, tag).get("nu") or 0.3), 0.49),
+        nu = body_material(study, tag).get("nu")
+        more = {"nu": min(0.3 if nu is None else float(nu), 0.49),
                 "ref": mesh.hex_ref if getattr(mesh, "is_hex", False) else None}
         out.append({"name": name, "value": float(v[k]), "node": k, "at": mesh.nodes[k].tolist(), "ring": ids,
                     "X": mesh.nodes[ids], "conn": local.reshape(conn.shape), "mid": int(np.searchsorted(ids, k)), **more})

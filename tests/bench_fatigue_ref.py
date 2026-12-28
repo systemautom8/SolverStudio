@@ -803,7 +803,9 @@ def case_G():
     m, fc = bar("bar")
     g = 280e6 / (7850 * 0.1)                                         # m/s^2: 280 MPa at the top of a 100 mm bar
     fixtures = [model.Fixture("roller", [fc[k]]) for k in ("tip", "x0", "y0")]       # (the window's Roller/Slider)
-    st = points(model.StructStudy(type="fatigue", material=dict(STEEL), load_ratio=0.0, fixtures=fixtures,
+    # (Poisson's ratio 0: a bar under its own weight narrows unevenly, and the held flat end cannot follow. With 0.3 the
+    # stress there is 280.833 MPa on all five solvers, right for the part, but not the hand formula's 280)
+    st = points(model.StructStudy(type="fatigue", material=dict(STEEL, nu=0.0), load_ratio=0.0, fixtures=fixtures,
                                   loads=[model.Load("gravity", [], g, [0, 0, -1])]), *FALLING)
     hand = 1e6 * (200 / (140 / (1 - 140 / 500))) ** SLOPE
     rs = solve(st, m, "G")

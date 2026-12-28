@@ -261,7 +261,9 @@ def make_mesh(p, level, path):
         groups = {k: [] for k in range(1, 7)}
         solid_curves = {abs(c[1]) for c in gmsh.model.getBoundary([(2, solid)], oriented=False)}
         fluid_curves = {abs(c[1]) for c in gmsh.model.getBoundary([(2, fluid)], oriented=False)}
-        eps = 1e-7 * L
+        # (Gmsh's bounding boxes are 1e-7 wider than the curve whatever its size: with 1e-7 L no curve of a channel shorter
+        # than 1 m counted as its inlet, and there was no mesh; found 2026-12-28)
+        eps = 1e-6 * L + 3e-7
         for _d, c in gmsh.model.getEntities(1):
             bb = gmsh.model.getBoundingBox(1, c)
             x0, y0, x1, y1 = bb[0], bb[1], bb[3], bb[4]

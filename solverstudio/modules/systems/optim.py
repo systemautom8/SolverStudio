@@ -2,7 +2,8 @@
 every margin g(x) >= 0. Both know nothing about beams, so published test functions run through the same code as the
 user's design (tests/bench_optimise_ref.py).
 
-    slsqp(f, g, lo, hi)     gradient method (SciPy SLSQP) from many starting points, the best end point wins
+    slsqp(f, g, lo, hi)     gradient method (SciPy SLSQP) from many starting points and from the best points of a scan,
+                            the best end point wins
     genetic(f, g, lo, hi)   genetic algorithm (pymoo), its best point refined by COBYLA, which needs no gradients
 
 x[0], x[1] ... are numbers, or arrays with one entry per design: the genetic algorithm asks for a whole generation at
@@ -80,6 +81,10 @@ def slsqp(f, g, lo, hi, starts=24):
     d = len(lo)
     pts = _starts(starts, d)
     s = _Scaled(f, g, lo, hi, pts)
+    # where the designs that keep the limits fill a small part of the box, no start may lie near the best one
+    # (published problem G08: a valley beside it was returned, 2026-12-28)
+    scan = [u for u in _starts(1000, d) if s.good(u)]
+    pts += sorted(scan, key=s.f)[:5]
     ends = []
     for u0 in pts:
         r = minimize(s.f, u0, method="SLSQP", bounds=[(0.0, 1.0)] * d, constraints=[{"type": "ineq", "fun": s.g}],
