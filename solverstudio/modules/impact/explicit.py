@@ -789,6 +789,6 @@ def run(study, mesh, frames=None, log=None, stop=None):
             "energy_balance": np.array(hist["ebal"]),                  # J: energy that came from or went nowhere
             "contact_force": np.array(hist["fcon"]).transpose(0, 2, 1) * 1000.0,      # (nt, bodies, 3) N
             "n_self": n_self,
-            "hq": True in _dk.element_kinds(study),                           # OpenRadioss got its 6-dof elements, not this
+            "hq": bool(study.mesh.quadratic),                                 # OpenRadioss got its 6-dof elements, not this
             "info": f"{ne} tets, dt {dt_now[0] * 1000:.4f} us at the end, {step} steps, "
                     f"{ne - int(alive.sum())} eroded, {time.time() - t0:.0f} s"}

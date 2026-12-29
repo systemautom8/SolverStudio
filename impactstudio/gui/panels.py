@@ -779,16 +779,6 @@ class MeshPanel(Panel):
         self.hq.setToolTip("Tetra4 with rotational degrees of freedom and 4 integration points "
                            "(Radioss Itetra4=1). Recommended for thin or bending-dominated parts.")
         f.addRow(self.hq)
-        from .. import deck
-        brittle = self.brittle = [b.name for b in st.bodies if b.include and deck.is_brittle(b)]
-        if brittle:
-            note = QLabel(f"Brittle parts ({', '.join(brittle)}) always get standard elements: the high-accuracy ones break "
-                          "too early (a glass cube at 35 instead of 45 MPa).")
-            note.setWordWrap(True)
-            note.setStyleSheet("color:#8a5300;")
-            note.setVisible(self.hq.isChecked())
-            self.hq.toggled.connect(note.setVisible)
-            f.addRow(note)
         self.info = QLabel()
         self.info.setWordWrap(True)
         f.addRow(self.info)
@@ -821,7 +811,7 @@ class MeshPanel(Panel):
         if h > 0 and surf is not None and len(surf.tris) <= 40_000:       # (a larger surface would hold up the window)
             from .. import walls
             try:
-                w = walls.sentence(surf, self.hq.isChecked() and not self.brittle, h,
+                w = walls.sentence(surf, self.hq.isChecked(), h,
                                    [b.tag for b in self.main.study.bodies if b.include], vol)
             except Exception:  # noqa: BLE001 - a surface it cannot read: the panel works without this line
                 pass

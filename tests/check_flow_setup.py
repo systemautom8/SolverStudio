@@ -26,8 +26,9 @@ The parts are written as STEP files by Gmsh/OpenCASCADE here and loaded the way 
      rest, a negative yield stress); a paste's viscosity cap is automatic, and one typed too low is reported with what it costs
   S16 'Inside the part' of a housing in two halves (tube r 5 / 7 x 20, split along its axis): the bore, pi 5^2 20 = 1570.8 mm3, with
      two lids of 78.54 mm2; with a gap of 0.2 mm between the halves it is refused, and the message names the gap
-  S17 OpenFOAM's limited gradient serves the convection term alone: the shear rate of the viscosity and turbulence models is taken
-     from the plain one (it was too small beside the walls: pastes lost 11 to 26 % too much pressure, 2026-12-28)
+  S17 OpenFOAM's gradients: a laminar flow takes the shear rate of its viscosity model from the plain one (the limited one is too
+     small beside the walls: pastes lost 11 to 26 % too much pressure, 2026-12-28), a turbulent flow keeps the limited one its
+     wall functions are checked with (Spalart-Allmaras: +2.5 % with it, +12.3 % without); convection is limited in both
 Exit code 0 = every check passed. Arguments: names of single checks (S3 S7).
 """
 import json
@@ -519,9 +520,16 @@ def S16():
 
 
 def S17():
+    for turb in (False, True):
+        gradients(turb)
+
+
+def gradients(turb):
     import re
-    st, t = pipe()
-    _pl, d = write_case(st, t)
+    st, t = pipe(5e4 if turb else 10.0)
+    pl, d = write_case(st, t)
+    kind, want = ("turbulent", "cellLimited Gauss linear 1") if turb else ("laminar", "Gauss linear")
+    check(f"S17 the pipe is {kind}", pl["regime"] == kind, pl["regime"])
     found = 0
     for root, _dirs, files in os.walk(d):
         if "fvSchemes" not in files:
@@ -531,9 +539,9 @@ def S17():
             s = fh.read()
         grads = dict(re.findall(r"([\w()]+)\s+([^;{}]+);", re.search(r"gradSchemes\s*\{(.*?)\}", s, re.S).group(1)))
         conv = re.search(r"div\(phi,U\)\s+([^;]+);", s).group(1).split()[-1]
-        check("S17 the models get the plain gradient of the speed", grads.get("grad(U)", grads["default"]) == "Gauss linear", str(grads))
-        check("S17 convection gets a limited one", "cellLimited" in grads.get(conv, ""), f"{conv}: {grads.get(conv)}")
-    check("S17 a case was written", found > 0, f"{found} fvSchemes")
+        check(f"S17 {kind}: the models get '{want}'", grads.get("grad(U)", grads["default"]) == want, str(grads))
+        check(f"S17 {kind}: convection gets a limited one", "cellLimited" in grads.get(conv, ""), f"{conv}: {grads.get(conv)}")
+    check(f"S17 {kind}: a case was written", found > 0, f"{found} fvSchemes")
 
 
 def main(args):

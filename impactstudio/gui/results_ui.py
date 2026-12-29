@@ -465,7 +465,7 @@ def run_checks_of(main):
     from .. import solver, walls
     try:
         # what a coarse mesh and the rule against crushed elements did to this run (2026-12-25: nothing said either)
-        w = walls.sentence(main.mesh, deck.element_kinds(st) == {True}, bodies=[b.tag for b in st.bodies if b.include])
+        w = walls.sentence(main.mesh, st.mesh.quadratic, bodies=[b.tag for b in st.bodies if b.include])
         c = results.crushed_check(results.crushed(main.workdir()), deck.element_masses(st, main.mesh)) if mass else None
         out += [q for q in (w, c) if q]
     except Exception:  # noqa: BLE001 - no mesh in memory: the other checks

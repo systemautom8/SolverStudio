@@ -833,14 +833,16 @@ runTimeModifiable true;""")
 
 
 def _schemes(case_dir, turb):
-    # The limited gradient is for the convection term only, under a name of its own. Under "grad(U)" the shear rate of the
-    # viscosity models and the production of turbulence took it too, and it is too small beside a wall (2026-12-28:
-    # pastes lost 11 to 26 % too much pressure in tests/bench_flow_fluids.py).
+    # The limited gradient of the convection term has a name of its own. The viscosity models of a laminar flow need the
+    # plain gradient: the limited one is too small beside a wall (2026-12-28: pastes lost 11 to 26 % too much pressure in
+    # tests/bench_flow_fluids.py). The turbulence models keep the limited one, with which their wall functions are checked:
+    # with the plain one Spalart-Allmaras lost 12.3 instead of 2.5 % too much pressure (tests/verify_flow_turbpipe.py).
+    models = " grad(U) cellLimited Gauss linear 1;" if turb else ""
     tk = ("".join(f"    div(phi,{q}) bounded Gauss limitedLinear 1;\n" for q in ("k", "omega", "epsilon", "nuTilda"))
           if turb else "")
     _write(os.path.join(case_dir, "system", "fvSchemes"), "dictionary", "fvSchemes", f"""
 ddtSchemes      {{ default steadyState; }}
-gradSchemes     {{ default Gauss linear; convected cellLimited Gauss linear 1; }}
+gradSchemes     {{ default Gauss linear; convected cellLimited Gauss linear 1;{models} }}
 divSchemes
 {{
     default         none;

@@ -78,7 +78,7 @@ def break_times(rw):
     return out
 
 
-def first_break(st, mesh, work, own, stresses=False):
+def first_break(st, mesh, work, own):
     """(time of the first break or None, largest von Mises stress of the last frame in MPa, results)"""
     if own:
         from solverstudio.modules.impact import explicit
@@ -92,9 +92,6 @@ def first_break(st, mesh, work, own, stresses=False):
     assert "/FAIL/GENE1/" in txt, "no brittle card written"
     # the app's prescribed velocity drives only Z here: the pulled face is free sideways (one card)
     assert txt.count("/IMPVEL/") == sum(ld.kind == "velocity" for ld in st.loads), txt.count("/IMPVEL/")
-    if stresses:                            # every element's whole stress state in the frames
-        with open(os.path.join(rw, "model_0001.rad"), "a") as fh:
-            fh.write("/ANIM/BRICK/TENS/STRESS\n")
     _job(rw, t_run)
     fr = results.Frames(rw)
     tb = break_times(rw)
@@ -115,14 +112,14 @@ def faces_by_plane(mesh):
     return out
 
 
-def cube(tag, sign, v, t_end, glass, own=False, hq=False, stresses=False):
+def cube(tag, sign, v, t_end, glass, own=False, hq=False):
     from impactstudio import mesher as imesh
     work = os.path.join(OUT, tag)
     mesh = imesh.run_mesher({"kind": "box", "path": "", "dims": {"x": 10, "y": 10, "z": 10}, "scale_to_mm": 1.0},
                             "mesh", 2.5, 0.5, os.path.join(work, "mesh"))
     st = cube_study(tag, mesh, sign, v, t_end, glass)
     st.mesh.quadratic = hq
-    return first_break(st, mesh, work, own, stresses)
+    return first_break(st, mesh, work, own)
 
 
 def cube_study(tag, mesh, sign, v, t_end, glass):
@@ -136,29 +133,6 @@ def cube_study(tag, mesh, sign, v, t_end, glass):
                           curve="constant", name="pull")]
     st.run = imod.RunSettings(end_time_ms=t_end, frames=20, self_contact=False, auto_mass_scaling=False, debris=False)
     return st
-
-
-def other_element(glass):
-    """The high-accuracy element in the evenly pulled cube: when it breaks, and the stress state it reports before (not judged:
-    the program gives it to no brittle body, deck.high_accuracy)."""
-    from impactstudio import deck, results
-    deck.BRITTLE_STANDARD = False
-    try:
-        tb, _vm, rw = cube("b1_other", +1, 0.02, 0.45, glass, False, True, True)
-        for n in (2, 3):
-            print(f"   B4 for information, the high-accuracy element, {n} through the thickness: {bent_bar(n, True)}", flush=True)
-    finally:
-        deck.BRITTLE_STANDARD = True
-    s = glass["E"] * 1e3 * math.log1p(0.02 * tb / 10.0) if tb else float("nan")
-    print(f"   B1 for information, the high-accuracy element: first break at {s:.2f} MPa, entered 45", flush=True)
-    fr = results.Frames(rw)
-    i = max(k for k in range(len(fr)) if fr.times[k] < (tb or 1e9))
-    true = glass["E"] * 1e3 * math.log1p(0.02 * fr.times[i] / 10.0)
-    print(f"      at a true stress of {true:.2f} MPa (lengthwise only):", flush=True)
-    for name, a in fr.mesh(i).cell_data.items():
-        a = np.asarray(a, float).reshape(len(a), -1)
-        print(f"      {name}: mean {np.round(a.mean(0), 5).tolist()}, least {np.round(a.min(0), 5).tolist()}, "
-              f"most {np.round(a.max(0), 5).tolist()}", flush=True)
 
 
 def bent_bar(n, hq=False, own=False):
@@ -306,13 +280,9 @@ def main(args=()):
         try:
             tb, _vm, _r = cube("b1_hq", +1, 0.02, 0.45, glass, False, True)
             s = glass["E"] * 1e3 * math.log1p(0.02 * tb / 10.0) if tb else float("nan")
-            tell("B1 glass cube pulled, OpenRadioss, high accuracy chosen (a brittle body keeps the standard element)", abs(s / 45.0 - 1) <= 0.03, f"first break at {s:.2f} MPa, entered 45")
+            tell("B1 glass cube pulled, OpenRadioss, high accuracy", abs(s / 45.0 - 1) <= 0.03, f"first break at {s:.2f} MPa, entered 45")
         except Exception as e:  # noqa: BLE001
             tell("B1 high accuracy", False, f"ERROR {e}")
-        try:
-            other_element(glass)
-        except Exception as e:  # noqa: BLE001
-            print(f"   B1 for information: ERROR {e}", flush=True)
         for who, own in both:
             try:
                 tb, vm, _r = cube("b2_compression", -1, 0.02, 0.9, glass, own)

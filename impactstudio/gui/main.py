@@ -995,7 +995,7 @@ class MainWindow(QMainWindow):
             self.redraw(edges=True)
             thin = None
             with contextlib.suppress(Exception):          # (never in the way of a good mesh)
-                thin = walls.sentence(md, deck.element_kinds(st) == {True}, bodies=[b.tag for b in st.bodies if b.include],
+                thin = walls.sentence(md, st.mesh.quadratic, bodies=[b.tag for b in st.bodies if b.include],
                                       volume=self.model_volume())
             if thin is not None:
                 self.log(thin[1])
