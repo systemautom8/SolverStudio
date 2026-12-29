@@ -1393,15 +1393,24 @@ GROWTH = 1.5                # an element is at most this many times as large as 
 
 
 def limit_growth(gmsh, size, growth=GROWTH, background=None):
-    """Element sizes that grow from the small edges and round faces into the part by at most `growth` from one element to
+    """Element sizes that grow from the small round edges and faces into the part by at most `growth` from one element to
     the next (SOLIDWORKS: element size growth ratio). Gmsh makes the elements ALONG a small round edge small, but spaces
     the straight edges that leave it by their own ends: beside a 10 mm hole with 0.17 mm along its edge the first step
     into the plate was 0.44 mm, and the stress peak there came out 19 % low on every mesh (found 2026-12-28,
     tests/bench_laminate_hole.py). A first mesh of the edges and faces gives their sizes; distance fields carry them into the
     part. background: a size field already set (refinement balls); the smaller of the two counts. Returns whether anything
-    had to be limited."""
+    had to be limited.
+    Only what is round counts, and the first mesh is made without the refinement: straight thin edges (the plies of a laminate)
+    and the refined place itself, with its own growth, had started it too - 2.3 times the elements in a flat laminate, 2.9
+    times in a contact study, a crack study out of memory (2026-12-29)."""
     mesh, least = gmsh.model.mesh, gmsh.option.getNumber("Mesh.MeshSizeMin")
+    if background is not None:
+        even = mesh.field.add("MathEval")
+        mesh.field.setString(even, "F", f"{size:.9g}")
+        mesh.field.setAsBackgroundMesh(even)
     mesh.generate(2)
+    if background is not None:
+        mesh.field.setAsBackgroundMesh(background)
     tags, X, _ = mesh.getNodes()
     at = np.zeros(int(tags.max()) + 1, np.int64)
     at[tags.astype(np.int64)] = np.arange(len(tags))
@@ -1409,6 +1418,8 @@ def limit_growth(gmsh, size, growth=GROWTH, background=None):
     small = {}                                              # {dimension: [(tag, element size, edges along it)]}
     for dim in (1, 2):
         for _d, tag in gmsh.model.getEntities(dim):
+            if gmsh.model.getType(dim, tag) in ("Line", "Plane"):
+                continue
             L = []
             for et, _t, en in zip(*mesh.getElements(dim, tag)):
                 per = gmsh.model.mesh.getElementProperties(et)[3]
