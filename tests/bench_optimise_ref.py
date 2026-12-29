@@ -22,9 +22,11 @@ S  The study itself (domains.run) with every limit and bound ruling in turn. Lim
 K  Three final designs of S solved again as 3-D solids through the program's own path (sweep.run_once: mesher, study,
    solvers), two solvers each, two meshes: deflection of the tip within 1 % of the formula, stress at the wall (the
    straight part of the stress along the top, carried on to the wall) within 2 %, side-buckling load for a load at
-   mid-height within 5 % - and each limit of the design kept on each solver within the same margins. Reasons: 1 % and
-   2 % are half and all of what two solvers may differ in a static study here; 5 %: the published finite-element load of
-   the buckling formula's own example lies 4.2 % above it.
+   mid-height within 2 % of the beam equation with the warping of the section, which the wall prevents (warping_held) -
+   and each limit of the design kept on each solver within the same margins. Reasons: 1 % and 2 % are half and all of what
+   two solvers may differ in a static study here. Until 2026-12-28 the load was held against the formula without warping, 5 %:
+   the solids lay 7.57, 4.40 and 2.06 % above it, the equation with warping 7.7, 4.8 and 2.0 %. The study's own formula
+   leaves it out, which is on the safe side.
 P  That published example: L. N. Virgin, P. S. Harvey Jr., "A lateral-torsional buckling demonstration model using 3D
    printing", Engineering Structures 280 (2023) 115682, https://par.nsf.gov/servlets/purl/10410704: 1 x 20 mm, 200 mm
    long, E 2.1 GPa, G 0.76 GPa: eq. (1) 0.423 N, finite elements 0.441 N at mid-height, 0.396 N on the top edge. The
@@ -121,6 +123,22 @@ def beam(p, b, h):
     mid = 4.013 * math.sqrt(E * Iz * G * J) / L ** 2 / F
     return {"stress": F * L * (h / 2) / I, "defl": F * L ** 3 / 3 / E / I + 6 / 5 * F * L / G / A, "mid": mid,
             "side": mid * (1 - h / 2 / L * math.sqrt(E * Iz / G / J))}
+
+
+def warping_held(p, b, h):
+    """Side-buckling load at mid-height with the warping of the section held at the wall, over the one without. The twist f
+    along the beam: E Iw f'''' - G J f'' = (P (L - x))^2 / (E Iz) f, f = f' = 0 at the wall (S. P. Timoshenko, J. M. Gere,
+    Theory of Elastic Stability, 2nd ed., ch. 6), Iw = b^3 h^3 / 144 of a thin rectangle; polynomials (Ritz)."""
+    from scipy.linalg import eigh
+    b, h = min(b, h), max(b, h)
+    J = np.interp(b / h, RATIO, BETA) * h * b ** 3
+    chi2 = 2 * (1 + p.get("nu", 0.33)) * b ** 3 * h ** 3 / 144 / (J * p["L_mm"] ** 2)
+    x, w = np.polynomial.legendre.leggauss(80)
+    x, w, P = (x + 1) / 2, w / 2, np.polynomial.Polynomial
+    f = [P([0, 0, 1]) * np.polynomial.chebyshev.Chebyshev.basis(i, domain=[0, 1]).convert(kind=P) for i in range(14)]
+    f0, f1, f2 = (np.array([(g.deriv(d) if d else g)(x) for g in f]) for d in (0, 1, 2))
+    K = (f1 * w) @ f1.T + chi2 * (f2 * w) @ f2.T
+    return 1 / math.sqrt(eigh((f0 * w * (1 - x) ** 2) @ f0.T, K, eigvals_only=True)[-1]) / 4.013
 
 
 def part_a():
@@ -312,10 +330,11 @@ def part_k():
                                           f"buckling {h:.0f} {size:g}")
             for s, r in res.items():
                 f = float(np.min(np.abs(r.factors)))
-                good = abs(pct(f, v["mid"])) <= 5 and f >= p.get("SF_side", 2.0)
+                want = v["mid"] * warping_held(p, b, h)
+                good = abs(pct(f, want)) <= 2 and f >= p.get("SF_side", 2.0)
                 check(f"K buckling, {size:g} mm, {s}", good or size > 6,
-                      f"tips over at {f:.4f} x the load, formula for mid-height {v['mid']:.4f} "
-                      f"({pct(f, v['mid']):+.2f} %), asked {p.get('SF_side', 2.0):g}; {len(m.nodes)} nodes, {ver}, "
+                      f"tips over at {f:.4f} x the load, beam with its warping held {want:.4f} "
+                      f"({pct(f, want):+.2f} %; without that {v['mid']:.4f}), asked {p.get('SF_side', 2.0):g}; {len(m.nodes)} nodes, {ver}, "
                       f"{sec:.0f} s")
 
 

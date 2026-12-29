@@ -608,8 +608,9 @@ def spot_error(study, mesh, disp, node):
 def clamped(study, mesh):
     """(nodes, reach in mm) of the faces that a fixture also holds sideways: Fixed, Hinge, or Fixed X / Y / Z along
     the face. At their edge the exact stress is infinite, so what is computed there depends on the mesh. A roller
-    or a symmetry plane only stops the motion across the face and does no harm. The reach is the face's half width
-    (2 x area / perimeter)."""
+    or a symmetry plane only stops the motion across the face and does no harm. The reach is the face's width
+    (4 x area / perimeter): what an end that is held does to a bar dies away as exp(-4.2 z / width), 1.5 % of it is left
+    there. (Until 2026-12-28 half the width, where 12 % is left: a bar pulled at 200 MPa was given 210.)"""
     nodes, reach = [], 0.0
     for fx in study.fixtures:
         axis = {"fix_x": 0, "fix_y": 1, "fix_z": 2}.get(fx.kind)
@@ -625,7 +626,7 @@ def clamped(study, mesh):
                 continue
             e, c = np.unique(np.sort(t[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1), axis=0, return_counts=True)
             rim = np.linalg.norm(mesh.nodes[e[c == 1, 0]] - mesh.nodes[e[c == 1, 1]], axis=1).sum()
-            reach = max(reach, np.linalg.norm(n, axis=1).sum() / max(rim, 1e-30))
+            reach = max(reach, 2.0 * np.linalg.norm(n, axis=1).sum() / max(rim, 1e-30))
             nodes.append(np.unique(t))
     return (np.unique(np.concatenate(nodes)) if nodes else np.zeros(0, int)), reach
 

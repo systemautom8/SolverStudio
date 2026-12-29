@@ -434,6 +434,7 @@ def revolved(path, line, wall, R, c):
         return
     os.makedirs(os.path.dirname(path), exist_ok=True)
     s = np.unique(np.r_[np.linspace(line.breaks[0], line.breaks[-1], 241), line.breaks])
+    s = s[np.r_[True, np.diff(s) > 1e-9 * (s[-1] - s[0])]]       # (a break beside an even point: OpenCASCADE refuses two points in one place)
     X, N = line.f(s)
     gmsh.initialize()
     gmsh.option.setNumber("General.Terminal", 0)
@@ -605,7 +606,7 @@ def group_L():
         st, m, _t, _f = sph.model_for(dict(sph.TI, **AS4_S), lay, f"L_{size:g}", size)
         return st, m
     r = np.linspace(0, 1, 21)[:, None]
-    run_case("L", "octant of a sphere, plies without a direction in their plane", (1.2, 0.8, 0.6), build, field, places,
+    run_case("L", "octant of a sphere, plies without a direction in their plane", (1.2, 0.8, 0.4), build, field, places,
              exact_index(field, lambda z0, z1: (10 + z0 + r * (z1 - z0)) * d, AS4_S))
 
 

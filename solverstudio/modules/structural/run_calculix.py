@@ -65,6 +65,9 @@ def run_ccx(deck="job", thin=None, timeout=None, cwd=None):
         except OSError as e:
             return False, f"*ERROR CalculiX (Windows build) did not start: {e}", "native"
         log = (r.stdout or "") + (r.stderr or "")
+        if r.returncode and "*ERROR" not in log:       # it stopped without a reason (what it last wrote may be lost)
+            log += (f"\nCalculiX ended without giving a reason: exit code {r.returncode} (0x{r.returncode & 0xffffffff:08x}); "
+                    "the lines above are the last it wrote, perhaps not the last it reached.\n")
         with open(at("ccx.log"), "w", encoding="latin-1", errors="replace") as fh:
             fh.write(log)
         ok = r.returncode == 0 and os.path.exists(at(deck + ".dat"))
