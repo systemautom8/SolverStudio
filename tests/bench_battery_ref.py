@@ -190,14 +190,15 @@ def part_e():
     ref = {c: np.asarray(v) for c, v in ref.items()}
     pv = marquis()
     ov = marquis_overrides(pv)
+    runs = [(c, n) for n in (40, 80) for c in ref]
     cases = [{"label": f"Marquis {c:g}C, {n} cells per particle", "current_A": 24.0 * c, "soc0": 1.0, "v_cut": 2.0,
               "v_max": 4.4, "dt_s": max(1.0, 3600.0 / c / 600), "T_K": 298.15, "ramp": False, "grid": grid(n),
-              "overrides": ov} for n in (40, 80) for c in ref]
+              "overrides": ov} for c, n in runs]
     out = B.run_job(cases, tag="battmo_ref")
     curves = {}
-    for case, co in zip(cases, out["cases"]):
+    for (c, n), case, co in zip(runs, cases, out["cases"]):
         t, V, _I, _Q = B.series_of(co)
-        curves[("BattMo", case["current_A"] / 24.0, case["grid"]["r_n"])] = (t, V)
+        curves[("BattMo", c, n)] = (t, V)
         if abs(co["I_set"] - case["current_A"]) > 1e-9 * case["current_A"]:
             check("E0 BattMo's current", False, f"{co['I_set']} A instead of {case['current_A']} A")
     for n in (40, 80):

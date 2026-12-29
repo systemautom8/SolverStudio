@@ -945,7 +945,15 @@ def r5(which):
                 f"load (hand {ref:.5g}; Hashin alone {lam_h:.5g})",
             )
     # the viscous part of the peak: one ply across the fibres, a delay of 0.1 of the ramp (past what the study takes, so
-    # as a job). At the peak the ply holds (1 - dv) E e, without the delay (1 - d) E e
+    # as a job). At the peak the ply holds (1 - dv) E e. The delay's share: the work of the stresses with the damage the
+    # strains ask for, over the work with the delayed one, both at the strains of the peak - the thickness strain too, which
+    # is -nu23 (1 - dv) e there: held(1 - d) / held(1 - dv). (Until 2026-12-28 this said (1 - d) / (1 - dv), as if the ply
+    # could thin freely again: 24.8 % instead of 23.8 %.)
+    r23 = IM7["nu23"] ** 2 * IM7["E3"] / IM7["E2"]
+
+    def held(a, b):
+        return (a - 2 * a * b * r23 + r23 * b * b) / (1 - a * r23)
+
     lcv, end = 0.05, 0.03
     oo, _tess, m = block(IM7, [(h, 90)], (0.5, 0.5, h), 0.5, "R5_visc")
     st = study(
@@ -957,7 +965,7 @@ def r5(which):
         e = i * end / 300
         d = 0.0 if e <= e0 else ef * (e - e0) / (e * (ef - e0))
         dv = max(dv, (dv + dt / 0.1 * d) / (1 + dt / 0.1))
-        hand.append((e, 1 - (1 - d) / (1 - dv)))
+        hand.append((e, 1 - held(1 - d, 1 - dv) / held(1 - dv, 1 - dv)))
         best = max(best, ((1 - dv) * IM7["E2"] * 1e3 * e, hand[-1][1]))
     for n in names(which):
         job, arr = cdm.job_for(st, m, os.path.join(OUT, "R5_visc", n))

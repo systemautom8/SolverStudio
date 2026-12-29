@@ -454,11 +454,16 @@ def energy_factor(e, p, Lc, s=None) -> np.ndarray:
     without giving off more than G. For one stress component this is the crack band's lowered strength
     sqrt(2 E G / Lc) (research 10, NASA TM-2006-214282 eq. 41). 2026-12-25: the strength was lowered by the factor of
     pure transverse tension also in shear, where IM7-8552 allows 0.34 mm and not 1.30 mm: elements in between
-    dissipated up to 3.8 G. s: the effective stresses, when the ply is damaged already."""
+    dissipated up to 3.8 G. s: the effective stresses, when the ply is damaged already. inf for a mode the stress does not
+    load, as in hashin_factor. 2026-12-28: shear counts in both matrix modes, and the one the stress does not load got a factor
+    too: a ply in pure shear also began to crush across its fibres and broke at 0.91 of the strain its fracture energy
+    allows; under pressure and shear the tension mode, with its smaller energy, could start."""
     e = np.asarray(e, float)
-    dl, sg = equivalent(e, e @ Q0(p).T if s is None else s, Lc, p["alpha"])
+    s = clean(e @ Q0(p).T) if s is None else s
+    dl, sg = equivalent(e, s, Lc, p["alpha"])
     G = np.array([p["Gft"], p["Gfc"], p["Gmt"], p["Gmc"]])
-    return np.sqrt(2.0 * G / np.maximum(dl * sg, 1e-300))
+    loaded = np.stack([s[..., 0] >= 0, s[..., 0] < 0, s[..., 1] >= 0, s[..., 1] < 0], axis=-1)
+    return np.where(loaded, np.sqrt(2.0 * G / np.maximum(dl * sg, 1e-300)), np.inf)
 
 
 def cdm_update(state, e, p, Lc, commit=False, law="linear", visc=0.0, dt=0.0, lam0=None, d4=None):
