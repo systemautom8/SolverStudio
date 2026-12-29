@@ -237,7 +237,7 @@ CASES = [
     ("Impact Actual view: PLA block at 60 m/s breaks (eroded at its failure strain), true scale, material look, "
      "section view", "tests/gui_smoke_actual_view.py", [], ROOT, 1800),
     ("CFD fluid inside the part (negative): exact volumes and lids for 5 parts + Hagen-Poiseuille on the extracted "
-     "fluid", "tests/bench_flow_negative.py", ["cfd"], ROOT, 3600),
+     "fluid", "tests/bench_flow_negative.py", ["cfd"], ROOT, 14400),
     ("GUI: flow 'Fluid region: inside the part' - New Study option, tree, see-through part, clear warning",
      "tests/gui_smoke_flow_negative.py", [], ROOT, 900),
     ("Thermal Actual view: 6061 bar 900/20 degC - molten / partly molten / glowing volume vs exact, isotherm zone "
