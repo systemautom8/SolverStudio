@@ -342,6 +342,9 @@ def result_of(case_out, case, nominal_Ah, name=None):
                         "current_A": case_out.get("I_set"), "effective": case_out.get("effective", {})}}
 
 
+LOWEST_CUT = 2.5            # V, the maker's lowest voltage of this cell
+
+
 def solve(p):
     """The battery study's BattMo solver: one constant-current discharge of PyBaMM's Chen2020 cell."""
     pv = parameter_values()
@@ -352,4 +355,9 @@ def solve(p):
     out = run_job([case])
     c = out["cases"][0]
     name = f"{NAME} {out.get('battmo_version', '')} P2D".strip()
+    if len(series_of(c)[0]) == 0 and case["v_cut"] > LOWEST_CUT:
+        # No first step: also what happens when the load pulls the cell below the cut-off at once (100 % charge, 4 V at 2C:
+        # PyBaMM said so, BattMo only that its solver did not converge, 2026-12-28). Run to a lower voltage, the curve itself
+        # tells which: end_of_discharge reads the cut-off asked for from it.
+        c = run_job([dict(case, v_cut=LOWEST_CUT)])["cases"][0]
     return result_of(c, case, float(pv["Nominal cell capacity [A.h]"]), name=name)

@@ -29,7 +29,7 @@ UNKNOWN = 3600.0                                # s, assumed for the order of th
 LIMIT = 19000                                   # s, for a test file that has no time limit in run_all.py yet
 WORDS = {"geant4": re.compile("geant4|radiation", re.I), "battmo": re.compile("battmo|battery", re.I)}
 SPLIT = {                                       # one file on several machines: together they take longer than one job may
-    "tests/bench_flow_mesh.py": (["pipe", "duct", "micro"], ["bore"], ["stl", "halves", "layers", "goals"], ["beta"]),
+    "tests/bench_flow_mesh.py": (["pipe", "duct", "micro"], ["bore"], ["stl", "halves", "layers", "goals"]),
 }
 EVERY = re.compile(r"no_wsl|run_all|abuse|param|validation|bench_systems")     # they go through all study types
 

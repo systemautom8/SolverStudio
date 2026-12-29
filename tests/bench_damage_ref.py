@@ -918,6 +918,10 @@ def r5(which):
             en = float(np.trapezoid(cv[:, 1], cv[:, 2])) / h
             print(f"   R5 shear, {n}: {len(cv)} points, last at strain {cv[-1, 2]:.5g} of {end:.5g} with {cv[-1, 1] / h:.4g} MPa; "
                   f"driver at the end {cv[-1, 0]:.5g}", flush=True)
+            if rel(en, work) >= 0.01:                           # where the curves part (2026-12-29: FEniCSx ends early)
+                print("      strain, MPa, damage: " + "; ".join(f"{q[2]:.5g} {q[1] / h:.4g} {q[3]:.4g}" for q in cv[-25:])
+                      + f"; events {np.asarray(r.cdamage['events']).tolist()}, converged {np.asarray(r.cdamage['converged']).tolist()}"[:900],
+                      flush=True)
             check(
                 "R5",
                 rel(v["P_ult"] / h, top) < 5e-3 and rel(en, work) < 0.01,

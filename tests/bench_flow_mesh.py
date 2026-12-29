@@ -225,34 +225,6 @@ def su2_end(w2):
             f"{cfg['NUM_METHOD_GRAD'].lower()}, limiter {cfg['SLOPE_LIMITER_FLOW'].lower()}")
 
 
-def beta():
-    """Not a test of the program: what the speed of SU2's artificial pressure waves (BETA_FACTOR, 4.1 by itself, times the speed
-    of the flow squared) does in very slow flow, where the liquid's friction is far faster than the flow (2026-12-28)."""
-    from solverstudio.modules.cfd import su2
-    for name, lv, factors in (("micro", 2, (4.1, 4e2, 4e4, 4e6)), ("pipe", 1, (4.1, 4e2, 4e4)), ("duct", 2, (4.1, 4e2, 4e4))):
-        c = CASES[name]
-        st, t, wd = make(name, lv)
-        s2, t2, wd = quarter(*c["quarter"], f"{name}_{lv}_beta", case_plan(st, pipeline.surface(st, wd, t))["cell_mm"], c["U"], st.fluid_obj())
-        surf = pipeline.surface(s2, wd, t2)
-        p2 = case_plan(s2, surf)
-        w2 = os.path.join(wd, "su2")
-        su2.crosscheck_mesh(s2, p2, w2)
-        for f in factors:
-            su2.write_cfg(s2, p2, w2, surf=surf)
-            with open(os.path.join(w2, "su2.cfg"), "a") as fh:
-                fh.write(f"\nBETA_FACTOR= {f:g}\n")
-            t0 = time.time()
-            try:
-                su2.run(w2, threads=4)
-                names, h = su2.history_table(w2)
-                r = h[:, names.index("rms[P]")]
-                judge(f"{name} level {lv} BETA_FACTOR {f:g}", su2_slope(w2, c["axis"], *c["at"]), c["exact"] * MU * c["U"], None,
-                      f"{time.time() - t0:.0f} s; {su2_end(w2)}; residual on the way "
-                      + " ".join(f"{x:.1f}" for x in r[::max(len(r) // 12, 1)]))
-            except Exception as e:  # noqa: BLE001 - the next setting still runs
-                print(f"        {name} level {lv} BETA_FACTOR {f:g}: {type(e).__name__}: {e}"[-600:], flush=True)
-
-
 def case(name, levels, with_su2):
     c = CASES[name]
     exact = c["exact"] * MU * c["U"]
@@ -363,15 +335,13 @@ def goals():
 def main(args):
     levels = next(([int(x) for x in a[7:].split(",")] for a in args if a.startswith("levels=")), None)
     every = ["pipe", "duct", "micro", "bore", "stl", "halves", "layers", "goals"]
-    names = [a for a in args if a in every + ["beta"]] or every
+    names = [a for a in args if a in every] or every
     os.makedirs(OUT, exist_ok=True)
     for n in names:
         if n == "layers":
             layers()
         elif n == "goals":
             goals()
-        elif n == "beta":
-            beta()
         else:
             case(n, levels or {"pipe": [1, 2, 3, 4, 5], "duct": [2, 3, 4], "micro": [2, 3], "bore": [2, 3, 4],
                                 "stl": [1, 2, 3], "halves": [1, 2, 3]}[n],

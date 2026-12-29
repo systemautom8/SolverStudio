@@ -49,6 +49,9 @@ def thin_frd(path, every, n_steps):
     os.replace(path + ".thin", path)
 
 
+SINGULAR = "matrix found to be singular"        # SPOOLES' words, in spooles.out
+
+
 def run_ccx(deck="job", thin=None, timeout=None, cwd=None):
     """Run CalculiX on <deck>.inp in the folder `cwd` (default: the current folder); <deck>.dat / .frd and ccx.log
     end up there. Returns (ok, log text, solver note). thin=(every, n_steps): thin the .frd of a transient run
@@ -60,11 +63,17 @@ def run_ccx(deck="job", thin=None, timeout=None, cwd=None):
         return os.path.join(wd, name)
     exe = native.path("calculix")
     if exe:
+        if os.path.exists(at("spooles.out")):           # (an earlier run's)
+            os.remove(at("spooles.out"))
         try:
             r = native.run([exe, "-i", deck], cwd=wd, timeout=timeout, extra_env=CCX_ENV)
         except OSError as e:
             return False, f"*ERROR CalculiX (Windows build) did not start: {e}", "native"
         log = (r.stdout or "") + (r.stderr or "")
+        if r.returncode and os.path.exists(at("spooles.out")):      # its equation solver gives its reason only there
+            with open(at("spooles.out"), encoding="latin-1") as fh:
+                if SINGULAR in fh.read():
+                    log += f"\n*ERROR in the equation solver: {SINGULAR}\n"
         if r.returncode and "*ERROR" not in log:       # it stopped without a reason (what it last wrote may be lost)
             log += (f"\nCalculiX ended without giving a reason: exit code {r.returncode} (0x{r.returncode & 0xffffffff:08x}); "
                     "the lines above are the last it wrote, perhaps not the last it reached.\n")
@@ -542,7 +551,7 @@ def write_inp(st, mesh, path):
             L += ["*AMPLITUDE, NAME=AC", f"0., 0., {dt0:.9e}, 1., {th:.9e}, 1."]
             loads = [l + ", AMPLITUDE=AC" if l in ("*CLOAD", "*DLOAD") else l for l in loads]
             step = ["*STEP, INC=1000000", f"*VISCO, CETOL={CREEP['cetol']:.3e}",
-                    f"{dt0:.9e}, {th:.9e}, {1.1e-6 * th:.9e}, {th / 60.0:.9e}"]
+                    f"{dt0:.9e}, {th:.9e}, {1.1e-6 * th:.9e}, {CREEP['longest'] * th:.9e}"]
             prints = ["*NODE FILE, TIME POINTS=TP", "U", "*EL FILE, TIME POINTS=TP", "S, CEEQ"]
         elif st.type == "harmonic":
             # the decks (*FREQUENCY, STORAGE=YES + *STEADY STATE DYNAMICS) are composed by harmonic_run from the model
@@ -578,7 +587,7 @@ CREEP_CETOL = 2e-5            # *VISCO creep strain tolerance per increment (set
 # ... and at most this share of the elastic strain at the stress that creeps 0.1 % in the run: an absolute 2e-5 is
 # 4 MPa of steel, too coarse for a lightly stressed part (2026-12-25)
 CREEP_REL = 0.02
-CREEP = {"cetol": CREEP_CETOL, "frames": np.linspace(1 / 60.0, 1.0, 60)}      # set by creep_deck for write_inp
+CREEP = {"cetol": CREEP_CETOL, "frames": np.linspace(1 / 60.0, 1.0, 60), "longest": 1 / 60.0}      # set by creep_deck for write_inp
 
 
 def creep_deck(st, mesh):
@@ -587,16 +596,25 @@ def creep_deck(st, mesh):
     t^m at the end of each increment. Found 2026-12-25: the library's own law for 316 (A 1.6e-34 per hour) became 6e13
     times as fast and stopped with "increment size smaller than minimum"; a bar whose law has a time exponent crept
     1.9 to 3.2 % too little (m -0.33 and -0.5) or 1.6 % too much (m 1). A tolerance the first increments cannot meet
-    (the smallest increment is a millionth of the step) is made ten times wider, twice at most, and said."""
+    (the smallest increment is a millionth of the step) is made ten times wider, twice at most, and said.
+    Under a constant stress nothing limits the increments but the longest one allowed, and CalculiX does not take a
+    shorter one when its matrix becomes singular, it ends (NAFEMS R0027 10(a): 4 to 5 % of the time in one increment of
+    19 % strain, 2026-12-28): then the longest one is made four times shorter, three times at most."""
     from .creep import units, step_factor
     su, back = units(st)
     E = mm_units(su.material)[0]                                    # in units of the stress of creep.units()
     CREEP["frames"] = (np.arange(1, 61) / 60.0) ** (st.creep_m + 1.0)          # equal times in hours, not in tau
-    for k in range(3):
+    k = shorter = 0
+    while True:
         CREEP["cetol"] = min(CREEP_CETOL, CREEP_REL / E) * step_factor() * 10.0 ** k
+        CREEP["longest"] = 1 / 60.0 / 4 ** shorter
         write_inp(su, mesh, "job.inp")
         ok, log, _where = run_ccx("job")
-        if "increment size smaller than minimum" not in log:
+        if not ok and SINGULAR in log and shorter < 3:
+            shorter += 1
+        elif "increment size smaller than minimum" in log and k < 2:
+            k += 1
+        else:
             break
     back.note = [] if k == 0 else [f"CalculiX: the stress changes so fast after loading that its time steps had to be "
                                    f"{10 ** k} times coarser there; the end of the run is not affected."]
