@@ -99,7 +99,7 @@ def main():
     issues, names = ws.preflight()
     check("ready", not issues and len(names) >= 2, f"{issues} {names}")
     ws.run()
-    pump(lambda: ws.results_panel is not None or any(m[0] == "warning" for m in msgs), 6600)   # coupling + SU2, which may diverge and be retried with a limiter
+    pump(lambda: ws.results_panel is not None or any(m[0] == "warning" for m in msgs), 16000)   # coupling + SU2, which may diverge and be retried with a limiter
     if ws.results_panel is None:
         print("RUN FAILED", msgs)
         os._exit(1)

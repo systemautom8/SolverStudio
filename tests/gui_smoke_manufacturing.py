@@ -221,7 +221,7 @@ def main():
            f"without fixtures flagged {no_fix}, issues {issues3}, solvers {sol3}")
     # the welding chain (Goldak path on a 0.7-sigma mesh, then CalculiX thermo-plastic) took 570 s before the C5
     # follow-up and over 1500 s on a busy PC (2026-12-14: "status running" at 1500 s) - its own limit
-    if run_wait(ws3, "G3", limit=4500):
+    if run_wait(ws3, "G3", limit=9000):
         status, names_, rows, worst = ws3.verdict
         keys = [k for k, _v, _s in rows]
         rp = ws3.results_panel

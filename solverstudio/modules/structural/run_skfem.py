@@ -23,6 +23,9 @@ from .model import mm_units, element_materials
 # preconditioner gave the same answer to 1e-10 on a 57,000-unknown test in 3 s with 0.06 GB (SuperLU: 74 s, 2 GB).
 CG_ABOVE = 60000
 CG_RTOL = 1e-10
+# Iterations before multigrid takes over: fine elements around a small feature in a large part need tens of thousands
+# (143,000 unknowns: 818 s; 325,000: not solved in 50,000 iterations, tests/bench_auto_mesh.py SMALL, 2026-12-28).
+CG_FIRST = 3000
 
 
 def _block_jacobi(A, groups):
@@ -45,9 +48,43 @@ def _block_jacobi(A, groups):
     return spla.LinearOperator(A.shape, matvec=lambda r: P.T @ (Binv @ (P @ r)))
 
 
+def _multigrid_cg(b, K, f, I, x0=None, maxiter=3000):
+    """(u, converged) of K u = f with only the dofs I free: conjugate gradients with pyamg's smoothed aggregation, which is
+    given the six movements of a rigid body (without the rotations a slender part needs 50 times the iterations). The
+    held dofs stay in the matrix as rows of their own, so that every node keeps its 3 x 3 block."""
+    import pyamg
+    import scipy.sparse as sp
+    import scipy.sparse.linalg as spla
+    dofs = [np.atleast_2d(a) for a in (getattr(b, "nodal_dofs", None), getattr(b, "edge_dofs", None))
+            if a is not None and np.size(a)]
+    if any(a.shape[0] != 3 for a in dofs) or sum(a.size for a in dofs) != b.N:
+        return None, False
+    order = np.concatenate([a.T.ravel() for a in dofs])                      # node by node: x, y, z
+    free = np.zeros(b.N)
+    free[I] = 1.0
+    S = sp.diags(free)
+    A = S @ K @ S + sp.diags((1.0 - free) * float(np.mean(np.abs(K.diagonal()))))
+    A = sp.csr_matrix(A)[order][:, order]
+    X = b.doflocs[:, order[0::3]]
+    X = (X - X.mean(axis=1, keepdims=True)) / max(float(np.ptp(X, axis=1).max()), 1e-300)
+    B = np.zeros((b.N, 6))
+    for c in range(3):
+        B[c::3, c] = 1.0
+    B[1::3, 3], B[2::3, 3] = -X[2], X[1]
+    B[0::3, 4], B[2::3, 4] = X[2], -X[0]
+    B[0::3, 5], B[1::3, 5] = -X[1], X[0]
+    B *= free[order][:, None]
+    rhs = (f * free)[order]
+    ml = pyamg.smoothed_aggregation_solver(A.tobsr((3, 3)), B=B, max_coarse=300)
+    x, info = spla.cg(A, rhs, x0=None if x0 is None else (x0 * free)[order], rtol=CG_RTOL, maxiter=maxiter, M=ml.aspreconditioner())
+    u = np.zeros(b.N)
+    u[order] = x * free[order]
+    return u, info == 0 and bool(np.linalg.norm(A @ x - rhs) <= 10 * CG_RTOL * np.linalg.norm(rhs))
+
+
 def solve_static(fe, b, K, f, D):
-    """K u = f with the dofs D held at zero. Direct solve for small models; preconditioned CG (falls back to the
-    direct solve if it does not converge) above CG_ABOVE free unknowns."""
+    """K u = f with the dofs D held at zero. Direct solve for small models; above CG_ABOVE free unknowns preconditioned CG,
+    then multigrid where that is slow, then (not too large a model) the direct solve."""
     import scipy.sparse.linalg as spla
     I = b.complement_dofs(D)
     if len(I) <= CG_ABOVE:
@@ -63,8 +100,17 @@ def solve_static(fe, b, K, f, D):
     u = np.zeros(b.N)
     if not np.any(rhs):
         return u
-    x, info = spla.cg(A, rhs, rtol=CG_RTOL, maxiter=50000, M=_block_jacobi(A, grp[I]))
+    x, info = spla.cg(A, rhs, rtol=CG_RTOL, maxiter=CG_FIRST, M=_block_jacobi(A, grp[I]))
     if info != 0 or np.linalg.norm(A @ x - rhs) > 10 * CG_RTOL * np.linalg.norm(rhs):
+        u[I] = x
+        try:
+            um, good = _multigrid_cg(b, K, f, I, u)
+        except (ImportError, MemoryError, ValueError, ArithmeticError) as e:
+            um, good = None, False
+            print(f"scikit-fem: no multigrid ({type(e).__name__}: {e})", flush=True)
+        if good:
+            print(f"scikit-fem: solved by multigrid ({len(I):,} unknowns)", flush=True)
+            return um
         if len(I) > 4 * CG_ABOVE:
             raise RuntimeError(f"scikit-fem: the iterative solve did not converge ({info}) and the model is too "
                                f"large for the direct solver ({len(I):,} unknowns)")

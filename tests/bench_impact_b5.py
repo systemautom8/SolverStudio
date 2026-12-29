@@ -376,11 +376,15 @@ def erosion_case(tag, plane, t_end, D, exact_fn, debris=False):
 
 
 def erosion():
+    global V_PULL
     ok = True
     for tag, plane, t_end, D, ex in (
             ("E1", False, 0.9, D_TEST, lambda m: jc.failure_strain(D_TEST, 1 / 3)),
             ("E2", True, 0.7, D_TEST, lambda m: jc.failure_strain(D_TEST, 1 / math.sqrt(3))),
-            ("E3", False, 0.3, D_TI, lambda m: exact_ti(D_TI, 1.0, m))):
+            ("E3", False, 1.0, D_TI, lambda m: exact_ti(D_TI, 1.0, m))):
+        # E3 breaks at a strain of 0.13, where the waves of a sudden 10 m/s still scatter the first element 3.5 to 4 % early in
+        # time (the median strain was right). Pulled at 3 m/s: a third of the waves; the exact answer takes the slower rate
+        V_PULL = 3.0 if tag == "E3" else 10.0
         ok &= erosion_case(tag, plane, t_end, D, ex)[0]
     return ok
 

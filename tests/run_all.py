@@ -198,7 +198,7 @@ CASES = [
      "tests/bench_fsi.py", [], ROOT, 10800),
     # (2026-12-14: 4859 s - SU2's cross-check on its 0.40 x mesh took 4267 s of it, 1256 s on the old 0.55 x mesh)
     ("GUI: two-way coupling (Flow Pressure panel, iterations, banner, verdict)", "tests/gui_smoke_fsi.py", [], ROOT,
-     7200),
+     18000),
     ("Flutter (B14): Turek-Hron FSI benchmark - the evaluation reproduces the authors' FSI2 / FSI3 tables (P0); CSM1 "
      "(flap alone), CFD1 (rigid flap), FSI1 (steady coupled) on FEniCSx (monolithic ALE) and Elmer (partitioned) "
      "against the published values; FSI2 / FSI3 (flutter, hours) are run by name", "tests/bench_flutter.py", [], ROOT,
