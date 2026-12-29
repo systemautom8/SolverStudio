@@ -1,24 +1,29 @@
 """GUI smoke: the Flutter study (close-out B14) - 2-D transient fluid-structure interaction, FEniCSx + Elmer.
   G1 New Study lists "Flutter" under Fluid Flow; the tab opens with its tree (Channel, Cylinder, Flap, Fluid, Flap
      material, Analysis, Mesh, Solvers, Results) and the model drawn
-  G2 File > Examples loads Turek-Hron FSI1 / FSI2 / FSI3 (velocity, density, Young's modulus, analysis kind)
+  G2 File > Examples loads Turek-Hron FSI1 / FSI2 / FSI3: every value equals the authors' parameter tables, typed in
+     here (docs/research_flutter.md section 1: geometry, fluid, flap; E = 2 mu (1 + nu))
   G3 every property panel opens and applies (a changed flap length reaches the values and the tree); a flap thicker
-     than the cylinder is refused with a message and not applied
+     than the cylinder and a flow that would be turbulent are refused with a message and not applied
   G4 the Solvers panel lists FEniCSx and Elmer, each described
   G5 FSI1 (steady) on a coarse mesh runs on both solvers to its verdict: VERIFIED, the value table holds both solvers
-     and the published values, the banner says VERIFIED
-  G6 a short run over time (flap starting from rest, 0.3 s) on both solvers: a verdict and a note that no periodic
-     state was reached; the history graphs draw both solvers; the flap animation has frames and plays
-  G7 one solver switched off: the run is NOT shown as verified (one solver)
+     and the published values, the banner says VERIFIED and the page that such a run cannot show flutter; the values
+     read back from the CSV are those of the table
+  G6 a short run over time (flap starting from rest, 0.3 s) on both solvers: NOT FINISHED, with how each solver's
+     flap moved and what to change; the history graphs draw both solvers; the flap animation has frames and plays
+  G7 one solver switched off: the run is NOT shown as verified (one solver), though it matches the published values
   G8 Stop during a run: the run ends as stopped, its solver processes are gone
   G9 Run All with the tab (quiet): a row, no pop-ups
   G10 the results report (HTML) and the CSV export are written
     python tests/gui_smoke_flutter.py            (--panels: G1-G4 only, no solver runs)
 """
+import csv
 import os
 import sys
 import time
 
+if os.environ.get("QT_QPA_PLATFORM") == "offscreen":                                  # (boxes instead of letters else)
+    os.environ.setdefault("QT_QPA_FONTDIR", os.path.join(os.environ.get("WINDIR", "C:/Windows"), "Fonts"))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
@@ -85,14 +90,16 @@ def main():
     # ---- G2
     good = True
     seen = []
-    for case in ("FSI1", "FSI2", "FSI3"):
+    same = dict(L=2.5, H=0.41, cx=0.2, cy=0.2, r=0.05, flap_l=0.35, flap_h=0.02, rho_f=1e3, nu_f=1e-3, nu_s=0.4,
+                ramp=2.0)
+    table = {"FSI1": dict(same, U=0.2, rho_s=1e3, E_s=1.4e6), "FSI2": dict(same, U=1.0, rho_s=1e4, E_s=1.4e6),
+             "FSI3": dict(same, U=2.0, rho_s=1e3, E_s=5.6e6)}
+    for case, want in table.items():
         ws.example_actions[case].trigger()
         app.processEvents()
-        q = FL.preset(case)
-        E = 2 * q["mu_s"] * (1 + q["nu_s"])
-        good &= (abs(ws.p["U"] - q["U"]) < 1e-12 and abs(ws.p["rho_s"] - q["rho_s"]) < 1e-9 and
-                 abs(ws.p["E_s"] - E) < 1e-6 and ws.p["kind"] == q["kind"])
-        seen.append(f"{case}: U {ws.p['U']:g}, rho_s {ws.p['rho_s']:g}, E {ws.p['E_s']:.4g}, {ws.p['kind']}")
+        off = [k for k, v in want.items() if abs(ws.p[k] / v - 1) > 1e-9]
+        good &= not off and ws.p["kind"] == ("steady" if case == "FSI1" else "transient")
+        seen.append(f"{case} ({ws.p['kind']}): {len(want)} values, " + (f"WRONG {off}" if off else "all as published"))
     check("G2 File > Examples loads FSI1 / FSI2 / FSI3", good, "; ".join(seen))
     # ---- G3
     good, notes = True, []
@@ -122,7 +129,26 @@ def main():
         notes.append(str(e)[:80])
     ws.close_panel()
     good &= refused and abs(ws.p["flap_h"] - 0.02) < 1e-12
-    check("G3 every panel opens and applies; a flap thicker than the cylinder is refused", good, "; ".join(notes))
+    ws.edit_group(ws.spec.group("fluid"))
+    app.processEvents()
+    ws.panel.w["U"].setValue(12.5)
+    try:
+        ws.panel.apply()
+        good = False
+    except ValueError as e:
+        good &= "too fast" in str(e) and "Reynolds number" in str(e)
+        notes.append(str(e))
+        app.processEvents()
+        ws.panel.msg.setText(str(e))
+        ws.panel.grab().save(os.path.join(OUT, "g3_fluid_refused.png"))
+    ws.close_panel()
+    good &= ws.p["U"] < 12
+    check("G3 every panel opens and applies; a thick flap and a turbulent flow are refused", good, "; ".join(notes))
+    for g in ("channel", "analysis"):                                          # (what they say about the study's limits)
+        ws.edit_group(ws.spec.group(g))
+        app.processEvents()
+        ws.panel.grab().save(os.path.join(OUT, f"g3_{g}.png"))
+        ws.close_panel()
     # ---- G4
     ws.show_panel(SolversPanel(ws))
     app.processEvents()
@@ -155,6 +181,13 @@ def main():
           "UNVERIFIED" not in ban and rp is not None and rp.tbl.columnCount() >= 4, ban[:140])
     if rp is not None:
         w.grab().save(os.path.join(OUT, "g5_fsi1.png"))
+        with open(rp.export_csv(os.path.join(OUT, "fsi1.csv")), encoding="utf-8-sig", newline="") as fh:
+            got = {r[0]: r[1:3] for r in csv.reader(fh) if len(r) == 6}
+        back = [abs(float(a) / b - 1) for lab, vals, *_x in rows[:4] for a, b in zip(got.get(lab, ()), vals)]
+        check("G5 the CSV holds the values of the table", len(back) == 8 and max(back) < 1e-6,
+              f"{len(back)} values read back, largest difference {max(back or [1]) * 100:.1e} %")
+    said = " | ".join(out.get("notes", []))
+    check("G5 the page says that a steady run cannot show flutter", "cannot show flutter" in said, said)
     ws.close_results()
     # ---- G6 a short run over time
     ws.example_actions["FSI2"].trigger()
@@ -190,10 +223,12 @@ def main():
         except Exception as e:  # noqa: BLE001
             notes.append(str(e))
         w.grab().save(os.path.join(OUT, "g6_short.png"))
-    check("G6 a short run over time: verdict, no-periodic-state note, both histories, the flap animates",
-          done and out.get("status") in ("verified", "disagree") and any("periodic" in n for n in out.get("notes", []))
-          and graphs_ok and nframes > 1 and played,
-          f"{out.get('status')}, frames {nframes}, played {played}, graphs {graphs_ok}, {time.time() - t0:.0f} s")
+    said = " ".join(out.get("notes", []))
+    check("G6 a short run over time: NOT FINISHED and why, both histories, the flap animates",
+          done and out.get("status") == "unfinished" and "NOT FINISHED" in (out.get("headline") or "") and
+          "full swing" in said and "End time" in said and graphs_ok and nframes > 1 and played,
+          f"{out.get('status')}, frames {nframes}, played {played}, graphs {graphs_ok}, {time.time() - t0:.0f} s; "
+          f"{said}")
     report_ok = csv_ok = False
     if rp is not None:
         rpath = rp.export_report(os.path.join(OUT, "report.html"))
@@ -209,11 +244,9 @@ def main():
     ws._changed()
     done = run(ws, 3600)
     out = ws.out or {}
-    check("G7 one solver alone: not shown as verified unless it matches every published value",
-          done and out.get("names") == ["FEniCSx"] and (out.get("status") == "single" or
-                                                         (out.get("status") == "verified" and "published" in
-                                                          (out.get("headline") or ""))),
-          f"{out.get('status')}: {out.get('headline')}")
+    check("G7 one solver alone: never shown as verified, though it matches the published values",
+          done and out.get("names") == ["FEniCSx"] and out.get("status") == "single" and
+          any("matches the published" in n for n in out.get("notes", [])), f"{out.get('status')}: {out.get('notes')}")
     ws.disabled = set()
     ws._tree()
     # ---- G8 stop

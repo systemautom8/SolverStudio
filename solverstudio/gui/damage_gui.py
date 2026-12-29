@@ -3,6 +3,8 @@ load-displacement graph. The study itself: modules/structural/composite_damage.p
 are set in the Composite panel."""
 from __future__ import annotations
 
+import html
+
 import numpy as np
 from PySide6.QtWidgets import QComboBox, QLabel, QCheckBox
 
@@ -19,22 +21,28 @@ ENERGY_PRESETS = {
 THERMAL_PRESETS = {
     "IM7-8552 (Camanho et al. 2007)": dict(cte1=-5.5, cte2=25.8, dT=-155.0),
 }
-HELP = ("<span style='color:#555'>The laminate, its plies and the strengths Xt, Xc, Yt, Yc, S12 are set in "
-        "Composite. Initiation: Hashin's four modes (fibre / matrix, tension / compression) or Puck's action-plane "
-        "criterion (fibre fracture, inter-fibre modes A, B, C). Ply discount: a failed mode loses its stiffness at "
-        "once (fibre: E1; matrix: E2; both take G12 and nu12). Continuum damage: each mode softens after initiation, "
-        "linearly (Abaqus) or exponentially (Maimí et al.: the same fracture energy, twice the initial slope); its "
-        "fracture energy is spread over the element (characteristic length: the cube root of the element volume, "
-        "or the length given). An element too large for its energy (Lc > 2 E G / X²) either starts at the lowered "
-        "strength √(2 E G / Lc) or keeps its strength and fails at once (use that for coarse elements away from the "
-        "damage). The crack band needs the damage to localise into one element row: in a multidirectional "
-        "laminate much finer elements spread the fibre damage and overestimate the strength (carbon / epoxy "
-        "quasi-isotropic: about 1 mm). Viscous regularisation (Abaqus): damage follows its rate-independent value "
-        "with a delay η (a fraction of the load ramp) - a small η lets the steps converge where a matrix crack "
-        "pops in; η → 0 is rate-independent. Residual thermal stress: the temperature change from curing is "
-        "applied first with no load. First-"
-        "ply failure = the first mode that fails; ultimate = the largest load reached (converged). Two independent "
-        "solvers (scikit-fem, FEniCSx). No delamination; plane-stress ply criteria.</span>")
+HELP = (
+    "<span style='color:#555'><b>First-ply failure</b>: the first crack or fibre break anywhere in the part. Tests see it "
+    "later, because a thin ply between others holds more than a ply alone. <b>Ultimate load</b>: the largest load the part "
+    "carries.<br><br>"
+    "<b>Which model?</b> Ply discount: a failed ply loses its stiffness at once. It is quick and needs the five strengths "
+    "of the Composite panel only. Continuum damage: a failed ply softens while it takes up its fracture energy. Use it "
+    "for a part with a hole or a notch; it needs the four fracture energies as well.<br><br>"
+    "<b>Which loading?</b> Load control: your fixtures and your Force or Pressure, grown until the part fails. "
+    "Displacement control: the face of your Force moves like a grip; take it when the Force pulls on a cut edge of the "
+    "laminate. Laminate coupon: the plain flat laminate under Nx, Ny, Nxy, without your fixtures, loads, holes or "
+    "edges.<br><br>"
+    "<b>Mesh.</b> At a hole, a notch or a clamp the result depends on the element size: run the Mesh Convergence Check "
+    "in the results.<br><br>"
+    "<b>Not calculated</b>: layers coming apart (delamination), cracks starting at free edges, buckling.<br><br>"
+    "<b>Details.</b> Hashin: four modes (fibre / matrix, tension / compression). Puck: fibre fracture and the modes A, B, C "
+    "between the fibres. A failed fibre takes E1, G12 and ν12 away, a failed matrix E2, G12 and ν12. In continuum damage "
+    "the fracture energy is spread over what the element measures across the crack (or over the length you give). An element "
+    "longer than 2 E G / X² cannot do that: it starts to fail at a lower strength, √(2 E G / L), or keeps its strength and "
+    "fails at once. In laminates with several fibre directions, elements much finer than about 1 mm spread the fibre damage "
+    "and give too much strength. η: a small delay of the damage that helps the steps to converge where a crack pops in; the "
+    "results tell how much load it carries. Curing: the part cools without load and without its clamps, then the load comes. "
+    "Two independent solvers (scikit-fem, FEniCSx).</span>")
 
 
 class DamagePanel(Panel):
@@ -57,11 +65,20 @@ class DamagePanel(Panel):
         self.alpha = dspin(float(c["alpha"]), 0, 1, 2, "", 1)
         f.addRow("Hashin shear coefficient α (fibre tension)", self.alpha)
         self.st_ = dspin(float(c["ST"] or 0), 0, 1e5, 2, "MPa", 5)
-        f.addRow("Transverse shear strength S_T (0 = Yc / 2)", self.st_)
-        self.ppt = dspin(float(c["p_pl_t"] or clt.PUCK_CFRP["p_pl_t"]), 0.01, 1, 3, "", 0.05)
-        self.ppc = dspin(float(c["p_pl_c"] or clt.PUCK_CFRP["p_pl_c"]), 0.01, 1, 3, "", 0.05)
-        f.addRow("Puck p⊥∥(+) (CFRP 0.35, GFRP 0.30)", self.ppt)
-        f.addRow("Puck p⊥∥(−) (CFRP 0.30, GFRP 0.25)", self.ppc)
+        s23 = float((ws.study.ortho or {}).get("S23", 0) or 0)
+        # (2026-12-25: the label named Yc / 2 only; a S23 of the Composite panel was taken without a word)
+        self.st_.setSpecialValueText(f"automatic ({'S23 of Composite' if s23 > 0 else 'Yc / 2'})")
+        f.addRow("Transverse shear strength S_T (0 = automatic)", self.st_)
+        # 2026-12-25: the carbon slopes stood here for every fibre and were stored with the study; 0 = by the fibre
+        self.ppt = dspin(float(c["p_pl_t"] or 0), 0, 1, 3, "", 0.05)
+        self.ppc = dspin(float(c["p_pl_c"] or 0), 0, 1, 3, "", 0.05)
+        auto = clt.puck_slopes(float((ws.study.ortho or {}).get("E1", 0) or 0) * 1e3)
+        for w_, k_ in ((self.ppt, "p_pl_t"), (self.ppc, "p_pl_c")):
+            w_.setSpecialValueText(f"automatic ({auto[k_]:g})")
+            w_.setToolTip("How much pressure or tension across the fibres changes the shear strength. Published values: "
+                          "carbon 0.35 (+) and 0.30 (−), glass 0.30 and 0.25. Automatic takes them by E1.")
+        f.addRow("Puck slope p⊥∥(+), tension (0 = automatic)", self.ppt)
+        f.addRow("Puck slope p⊥∥(−), pressure (0 = automatic)", self.ppc)
         e = self.group("Fracture energies (continuum damage)")
         self.epre = QComboBox()
         self.epre.addItem("(values below)", "")
@@ -86,7 +103,8 @@ class DamagePanel(Panel):
             self.cband.addItem(v, k)
         self.cband.setCurrentIndex(max(self.cband.findData(c["crack_band"]), 0))
         e.addRow("Element larger than 2EG/X²", self.cband)
-        self.visc = dspin(float(c["visc"] or 0), 0, 1, 5, "", 1e-4)
+        self.visc = dspin(float(c["visc"] or 0), 0, cd.VISC_MAX, 5, "", 1e-4)
+        self.visc.setToolTip("Only if the steps do not converge: try 0.001. A longer delay makes the laminate look stronger.")
         e.addRow("Viscous regularisation η (0 = none)", self.visc)
         t = self.group("Residual thermal stress (curing)")
         self.tpre = QComboBox()
@@ -107,7 +125,8 @@ class DamagePanel(Panel):
         self.ctl.setCurrentIndex(max(self.ctl.findData(c["control"]), 0))
         g.addRow("Control", self.ctl)
         self.xmax = dspin(float(c["x_max"] or 0), -1e6, 1e6, 5, "", 0.1)
-        g.addRow("End of the load (factor / mm / strain; 0 = until failure)", self.xmax)
+        self.end_lab = QLabel("End of the load")
+        g.addRow(self.end_lab, self.xmax)
         self.steps = dspin(int(c["steps"]), 1, 10000, 0, "", 10)
         g.addRow("Increments (continuum damage)", self.steps)
         self.N = [dspin(float(x), -1e7, 1e7, 3, "N/mm", 10) for x in c["N"]]
@@ -120,7 +139,9 @@ class DamagePanel(Panel):
         lab.setWordWrap(True)
         self.body.addWidget(lab)
         self.method.currentIndexChanged.connect(self._enable)
+        self.crit.currentIndexChanged.connect(self._enable)
         self.ctl.currentIndexChanged.connect(self._enable)
+        self.strain_ctl.toggled.connect(self._enable)
         self._enable()
 
     def _energy_preset(self, *_):
@@ -140,9 +161,19 @@ class DamagePanel(Panel):
         if cdm:
             self.crit.setCurrentIndex(max(self.crit.findData("hashin"), 0))
         self.crit.setEnabled(not cdm)
+        puck = self.crit.currentData() == "puck"
+        for w in (self.ppt, self.ppc):
+            w.setEnabled(puck)
+        for w in (self.alpha, self.st_):
+            w.setEnabled(not puck)
         coup = self.ctl.currentData() == "coupon"
         for w in self.N + [self.strain_ctl]:
             w.setEnabled(coup)
+        # what the end value is, and whether 0 may stand there, goes with the loading
+        self.end_lab.setText("End of the load (" + (
+            ("mm, past the failure)" if cdm else "mm; 0 = until failure)") if self.ctl.currentData() == "disp" else
+            "strain, e.g. 0.02; negative = compression)" if coup and self.strain_ctl.isChecked() else
+            "× Nx, Ny, Nxy; 0 = until failure)" if coup else "× your loads; 0 = until failure)"))
 
     def apply(self):
         st = self.main.study
@@ -179,9 +210,20 @@ def _units(st):
     return "load factor", "mm"
 
 
+# why there is no ultimate load (composite_damage.numbers "why")
+NOT_REACHED = {
+    "end": "still carrying {} at the end of the load - raise 'End of the load' to find it",
+    "holding": "the load dropped after {} but had not fallen away when the run ended, it may still rise above that - raise "
+               "'End of the load' to find out",
+    "events": "the run stopped at its limit of failure steps, still carrying {} - take larger elements away from the "
+              "damage, or continuum damage",
+}
+
+
 def text(ws) -> str:
-    """Per solver: first-ply failure (ply, mode), ultimate load, the plies' damage at the ultimate (results panel)."""
-    st = ws.study
+    """Per solver: first-ply failure (ply, mode, place), ultimate load, the plies' damage at the ultimate, and what the
+    numbers do not say (results panel and report)."""
+    st = getattr(ws, "_st_run", None) or ws.study          # as solved
     pu, du = _units(st)
     from ..modules.structural import laminate
     plies = laminate.plies(st.ortho)
@@ -195,6 +237,8 @@ def text(ws) -> str:
         m_ = clt.MODES[int(c.get("fpf_mode", 0))]
         crit = cd.settings(st)["criterion"] if c.get("method") == "discount" else "hashin"
         where = (f"ply {k + 1} ({plies[k][1]:g}°), {clt.MODE_TEXT[m_]}" if 0 <= k < len(plies) else clt.MODE_TEXT[m_])
+        if c.get("fpf_at") is not None and c.get("control") != "coupon":
+            where += " near (" + ", ".join(f"{x:.3g}" for x in c["fpf_at"]) + ") mm"
         dmg = c.get("plies_peak") or []
         dtxt = ", ".join(f"{i + 1}: fibre {max(d[0], d[1]):.2f} / matrix {max(d[2], d[3]):.2f}"
                          for i, d in enumerate(dmg))
@@ -202,8 +246,9 @@ def text(ws) -> str:
                      f"{'Hashin' if crit == 'hashin' else 'Puck'}"
                      + ("" if v["fpf_reached"] else "; predicted - beyond the end of the load") + "); "
                      + (f"ultimate {v['P_ult']:.5g} {pu} at {v['U_ult']:.5g} {du}" if v["reached"] else
-                        f"<b>ultimate load not reached</b>: still carrying {v['P_ult']:.5g} {pu} at the end of the "
-                        "load - raise 'End of the load' to find it") + (f"; largest damage per ply at the ultimate - {dtxt}" if dtxt else ""))
+                        "<b>ultimate load not reached</b>: " + NOT_REACHED[v["why"]].format(f"{v['P_ult']:.5g} {pu}"))
+                     + (f"; largest damage per ply at the {'ultimate' if v['reached'] else 'largest load so far'} - {dtxt}"
+                        if dtxt else ""))
     c = cd.settings(st)
     meth = cd.METHODS.get(c["method"], "")
     if c["method"] == "cdm":
@@ -211,12 +256,14 @@ def text(ws) -> str:
     if float(c["dT"] or 0):
         meth += (f"; residual thermal stress of ΔT {float(c['dT']):g} °C (α1 {float(c['cte1'] or 0):g}, "
                  f"α2 {float(c['cte2'] or 0):g} ×10⁻⁶/°C) before the load")
-    return "<br>".join(lines) + f"<br><span style='color:#555'>{meth}. Damage 0 = intact, 1 = fully failed.</span>"
+    say = cd.remarks(st, ws.results)
+    return ("<br>".join(lines) + f"<br><span style='color:#555'>{meth}. Damage 0 = intact, 1 = fully failed.</span>"
+            + ("<br><b>Keep in mind</b><br>" + "<br>".join("&bull; " + html.escape(t) for t in say) if say else ""))
 
 
 def curves(ws):
     """[(title, yunit, [(solver, x, y)], xlabel)] the load-displacement curve of every solver."""
-    pu, du = _units(ws.study)
+    pu, du = _units(getattr(ws, "_st_run", None) or ws.study)
     rs = [r for r in ws.results if r.cdamage]
     if not rs:
         return []
@@ -226,7 +273,7 @@ def curves(ws):
     return out
 
 
-FIELDS = [("cd_fp", "Fibre damage at the ultimate load (largest of the plies at a node)", "fibre_peak"),
-          ("cd_mp", "Matrix damage at the ultimate load (largest of the plies at a node)", "matrix_peak"),
+FIELDS = [("cd_fp", "Fibre damage at the largest load (largest of the plies at a node)", "fibre_peak"),
+          ("cd_mp", "Matrix damage at the largest load (largest of the plies at a node)", "matrix_peak"),
           ("cd_fe", "Fibre damage at the end of the run", "fibre_end"),
           ("cd_me", "Matrix damage at the end of the run", "matrix_end")]

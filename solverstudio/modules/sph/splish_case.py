@@ -7,7 +7,8 @@ The tank of the study as a static wall (SPlisHSPlasH volume maps, Bender et al. 
 block of particles 2r = dx apart, gravity -9.81 m/s^2, and SPlisHSPlasH's own 2-D mode ("sim2D"). Pressure solver:
 DFSPH (Bender & Koschier 2015/2017: a constant-density solver plus a divergence-free solver) - an incompressible
 method, unlike the weakly compressible engines it is compared with. Viscosity: SPlisHSPlasH's standard (Morris /
-Monaghan Laplacian) viscosity with water's kinematic viscosity. Every value and its source: docs/research_no_wsl_sph.md.
+Monaghan Laplacian) viscosity with water's kinematic viscosity. Every value and its source: docs/research_no_wsl.md,
+section 9.
 
 Start: SPlisHSPlasH's walls need the particles 3 radii away at the start (closer, the column blows apart), which leaves
 the column hanging a radius off the floor and the walls. So the column first comes to rest in a closed box 3 radii
@@ -24,7 +25,7 @@ import sys
 
 import numpy as np
 
-NU_WATER = 1.0035e-6        # m^2/s, kinematic viscosity of water at 20 degC (docs/research_no_wsl_sph.md)
+NU_WATER = 1.0035e-6        # m^2/s, kinematic viscosity of water at 20 degC (docs/research_no_wsl.md, section 9)
 
 
 def scene(job, obj_path):
@@ -192,7 +193,11 @@ def main(job_path, mode="run"):
     o = np.empty(len(xs), object)
     o2 = np.empty(len(ys), object)
     o[:], o2[:] = xs, ys
-    np.savez(os.path.join(out, "frames.npz"), t=np.array(ts), x=o, y=o2, n_fluid=len(xs[0]) if xs else 0)
+    # under a temporary name, then renamed: a run killed while writing left a frames.npz cut short that the next run
+    # took for a finished one (review 2026-12-24)
+    tmp = os.path.join(out, "frames.part.npz")
+    np.savez(tmp, t=np.array(ts), x=o, y=o2, n_fluid=len(xs[0]) if xs else 0)
+    os.replace(tmp, os.path.join(out, "frames.npz"))
     print(f"frames {len(ts)}, fluid particles {len(xs[0]) if xs else 0}, last t {ts[-1] if ts else 0:.4f} s, "
           f"{time.time() - t0:.1f} s", flush=True)
     sys.stdout.flush()

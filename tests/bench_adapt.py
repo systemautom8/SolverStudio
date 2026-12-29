@@ -8,9 +8,11 @@ AD2 plate with a central hole in tension - a quarter model with true symmetry pl
       * Peterson's fit of Howland's solution for a finite-width strip, d/w = 0.25:
         Kt(net) = 2 + 0.284 (1 - d/w) - 0.600 (1 - d/w)^2 + 1.32 (1 - d/w)^3 = 2.432 -> 324.3 MPa peak
         (plane stress; a plate of finite thickness peaks a few % higher at mid-thickness) - within 5 %.
-    Checks: the estimated error falls on every pass and ends below the 3 % target; the adaptive mesh needs fewer
+    Checks: the estimated error falls on every pass and ends below the 1.5 % target; the adaptive mesh needs fewer
     than half the nodes of the uniform mesh; the result on the starting (coarse) mesh is visibly worse than the
-    adapted one.
+    adapted one: the stress all around the hole's edge (root mean square difference from the uniform mesh), which
+    must at least halve. The highest value alone cannot show that: with curved elements (2026-12-28) the coarse mesh
+    meets it within 0.04 % by chance.
 AD3 the final adaptive mesh is solved by every static solver: they must agree within 1 % on displacement and 2 %
     on the peak stress.
 """
@@ -40,6 +42,20 @@ def plate_step(path):
     occ.synchronize()
     gmsh.write(path)
     gmsh.finalize()
+
+
+def around_the_hole(folder, angles=np.linspace(5.0, 85.0, 81)):
+    """von Mises stress along the hole's edge in the middle of the plate's thickness (y = 0, a symmetry plane), from the
+    mesh and the result stored in the folder."""
+    import glob
+    z = np.load(os.path.join(folder, "mesh", "mesh2.npz"), allow_pickle=True)
+    r = np.load(glob.glob(os.path.join(folder, "**", "result.npz"), recursive=True)[0], allow_pickle=True)
+    P = z["nodes"]
+    vm = stress.nodal_stress(P, z["tets"], r["disp"], 200000.0, 0.3)[1]
+    e = np.flatnonzero((np.abs(np.hypot(P[:, 0], P[:, 2]) - RH) < 1e-4) & (np.abs(P[:, 1]) < 1e-6))
+    a = np.degrees(np.arctan2(P[e, 2], P[e, 0]))
+    o = np.argsort(a)
+    return np.interp(angles, a[o], vm[e][o])
 
 
 def main(which=None):
@@ -78,7 +94,8 @@ def main(which=None):
                                      model.Fixture("fix_y", [faces["sym_y"]])],
                            loads=[model.Load("force", [faces["end"]], gross * W2 * T2, [0, 0, 1])])
     solver = which[0] if which else None
-    res = adapt.refine(st, geo, os.path.join(OUT, "plate_adapt"), 5.0, solver=solver, target=0.03, passes=5)
+    # (3 % is met by the first mesh since mesher.limit_growth, 2026-12-28)
+    res = adapt.refine(st, geo, os.path.join(OUT, "plate_adapt"), 5.0, solver=solver, target=0.015, passes=5)
     for i, h in enumerate(res["history"]):
         print(f"    pass {i}: {h['cells']:7,d} elements {h['nodes']:7,d} nodes  estimated error {h['error'] * 100:6.2f} %  "
               f"peak von Mises {h['outputs']['max von Mises stress (MPa)']:.2f} MPa  [{h['seconds']:.0f} s]")
@@ -100,8 +117,12 @@ def main(which=None):
     check("AD2", abs(peak_a - peak_p) / peak_p < 0.05, f"vs Peterson / Howland {peak_p:.1f} MPa (Kt net {ktn:.3f}): "
           f"{(peak_a - peak_p) / peak_p * 100:+.2f} %")
     check("AD2", na < 0.5 * nu_, f"nodes: adaptive {na:,} vs uniform {nu_:,} ({na / nu_ * 100:.0f} %)")
-    check("AD2", abs(peak_0 - peak_u) > 2 * abs(peak_a - peak_u), f"starting mesh was off by "
-          f"{(peak_0 - peak_u) / peak_u * 100:+.2f} %, adapted mesh by {(peak_a - peak_u) / peak_u * 100:+.2f} %")
+    ref = around_the_hole(os.path.join(OUT, "plate_uniform"))
+    off = [float(np.sqrt(np.mean((around_the_hole(os.path.join(OUT, "plate_adapt", f"pass{i}")) - ref) ** 2))) / peak_u
+           for i in (0, len(errs) - 1)]
+    check("AD2", off[1] < 0.5 * off[0], f"stress around the hole's edge: starting mesh off by {off[0] * 100:.2f} % of the "
+          f"peak, adapted mesh by {off[1] * 100:.2f} % (highest value alone: {(peak_0 - peak_u) / peak_u * 100:+.2f} and "
+          f"{(peak_a - peak_u) / peak_u * 100:+.2f} %)")
 
     # ---- AD3
     m = res["mesh"]

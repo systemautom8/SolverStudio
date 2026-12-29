@@ -129,14 +129,15 @@ def main(job_path):
             log = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
             raise SystemExit("FEniCSx (Windows build) failed:\n" + "\n".join(log[-15:]))
         return
-    distro = wsl.distro_for("python3")
-    if not distro or not wsl.has("ccx"):     # the solver distro (has the apt packages)
-        distro = wsl.distro_for("ccx")
+    # the solver distro (has the apt packages): the one the availability check imports DOLFINx in (solvers._wsl_py:
+    # wsl.distro_for("ccx")). The first distro with a python3 was kept whenever ccx was anywhere, and it may have no
+    # DOLFINx (review 2026-12-24)
+    distro = wsl.distro_for("ccx") or wsl.distro_for("python3")
     if not distro:
         raise SystemExit("FEniCSx is not installed: neither the Windows solver pack nor WSL has it")
     here = wsl.path(os.getcwd())
-    cmd = (f"cd {__import__('shlex').quote(here)} && OMP_NUM_THREADS=4 python3 {wsl.q(script)} {wsl.q(job_path)} "
-           f"{wsl.q(job['mesh'])} {wsl.q(job['out'])} > fenicsx.log 2>&1; echo rc=$?")
+    cmd = (f"{wsl.fenicsx_ready(os.getcwd())}cd {__import__('shlex').quote(here)} && OMP_NUM_THREADS=4 python3 {wsl.q(script)} "
+           f"{wsl.q(job_path)} {wsl.q(job['mesh'])} {wsl.q(job['out'])} > fenicsx.log 2>&1; echo rc=$?")
     r = wsl.run(distro, cmd)
     if "rc=0" not in r.stdout:
         log = open("fenicsx.log", encoding="utf-8", errors="replace").read() if os.path.exists("fenicsx.log") else ""

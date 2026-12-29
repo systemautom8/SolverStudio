@@ -1,15 +1,23 @@
 """Benchmarks of the 3-D free-surface study on CAD (solverstudio/modules/sph3d): DualSPHysics 6.0 (GPU, unofficial build)
 and SPlisHSPlasH 3.0 on the same CAD model.
 
-F1 floating box (exact): a 100 mm cube of density 500 kg/m3 in a 300 x 300 mm tank of water 150 mm deep. In equilibrium it floats
-   with a draft (depth of its bottom below the water surface) of 500 / 1000 x 100 = 50 mm (Archimedes). The surface is
-   measured around the box (the top fluid particle of each column 60-140 mm from the box centre, + dp / 2), so each
-   engine's own water volume does not matter. Scored on the mean of the last second.
+F1 floating box (exact): a 100 mm cube of density 500 kg/m3 in a 300 x 300 mm tank of water 150 mm deep. In
+   equilibrium it floats with half of itself under water (Archimedes: OpenStax, University Physics vol. 1, sec. 14.4,
+   openstax.org/books/university-physics-volume-1/pages/14-4-archimedes-principle-and-buoyancy, opened 2026-12-25):
+   its centre at the water surface, so half its edge, 50 mm, below it - the "draft" here. That holds however the cube
+   lies (every plane through its centre halves it), and it does not stay upright: a cube of half the density of water
+   is unstable that way (S. Bogner and U. Ruede, arxiv.org/abs/1201.0351, sec. 3.3 and fig. 12; both engines turn it
+   by more than 20 degrees within the 3 s). A box that stays level, and its tilt: tests/bench_sph3d_ref.py, R1.
+   The surface is measured around the box, by weight (bench_sph3d_ref.surface; until 2026-12-25 the highest particle of
+   every column, which reads up to 0.45 dp low), so each engine's own water volume does not matter. Scored on the mean
+   of the last second.
    Run at 2 dp and dp: within 0.5 dp at dp, or the error shrinks and the draft extrapolated to dp -> 0 is within 5 %.
 F2 piston wavemaker (moving body, exact linear theory): a paddle moved x = S/2 sin(2 pi t / T) at one end of a
    narrow flume (2.5 m long, 100 mm wide, water 200 mm deep) makes waves of height H = S x 2 (cosh 2kh - 1) /
-   (sinh 2kh + 2kh) (Biesel transfer function, Dean & Dalrymple 1991, Water Wave Mechanics for Engineers and Scientists,
-   eq. 6.20), k from the dispersion relation w^2 = g k tanh kh. Measured 600 mm from the paddle over t = 2-3 s:
+   (sinh 2kh + 2kh) (Biesel transfer function; N. Karjanto, First- and second-order wave generation theory, Appl. Math.
+   Comput. Sci. 1(2) (2010) 181-197, remark 1 on p. 187, arxiv.org/abs/1704.08416, opened 2026-12-25; also Dean &
+   Dalrymple 1991, Water Wave Mechanics for Engineers and Scientists, eq. 6.20, not opened), k from the dispersion
+   relation w^2 = g k tanh kh. Measured 600 mm from the paddle over t = 2-3 s:
    the wave train is established there, and nothing reflected by the far wall can be back before 3.03 s (no wave is
    faster than sqrt(g h)). Until 2026-12-22 it was measured to 4.5 s; the saved SPlisHSPlasH run shows the waves at
    the far wall from 2.3 s and the height at the gauge growing from 36.5 to 42.4 mm in the last window. SPH damps a wave only a few particles high: run at dp and
@@ -33,8 +41,7 @@ import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-from solverstudio.core import mesher  # noqa: E402
-from solverstudio.modules.sph3d import dsph, splish  # noqa: E402
+from solverstudio.modules.sph3d import dsph, geom, splish  # noqa: E402
 from solverstudio.modules.sph3d.model import Sph3dStudy  # noqa: E402
 
 OUT = os.path.join(ROOT, "tests", "_out", "sph3d")
@@ -58,23 +65,12 @@ def tank(L=400.0, H=400.0, t=50.0, water=200.0, extra=()):
     return {"kind": "parts", "path": "", "scale_to_mm": 1.0, "fragment": False, "dims": {"parts": parts}}
 
 
-def surface(F, c, dp, r0=60.0, r1=160.0):
-    """Water surface height (mm) around (x, y) = c: the top particle of each dp column with r0 < max(|dx|, |dy|) < r1,
-    + dp / 2 (a particle stands for the cube of water around it), averaged."""
-    F = np.asarray(F, float)
-    r = np.maximum(np.abs(F[:, 0] - c[0]), np.abs(F[:, 1] - c[1]))
-    s = F[(r > r0) & (r < r1)]
-    key = np.floor(s[:, 0] / dp).astype(np.int64) * 100000 + np.floor(s[:, 1] / dp).astype(np.int64)
-    o = np.lexsort((s[:, 2], key))
-    last = np.r_[key[o][1:] != key[o][:-1], True]
-    return float(s[o][last, 2].mean()) + dp / 2
-
-
 def f1(dp, t_end, engines):
+    from bench_sph3d_ref import surface
     a, rho, L, h = 100.0, 500.0, 300.0, 150.0          # (Archimedes does not depend on the tank: kept small)
     geo = tank(L=L, water=h, extra=[{"kind": "box", "p0": [L / 2 - a / 2, L / 2 - a / 2, h - 20], "size": [a, a, a],
                                      "name": "Box"}])
-    tess = mesher.run_mesher(geo, "tess", 5.0, 0.3, os.path.join(OUT, "F1", "tess"))
+    tess = geom.load(geo, os.path.join(OUT, "F1", "tess"))                                  # (as the window loads it)
     names = dict(zip(tess.bodies, tess.body_names))
     st = Sph3dStudy(name="F1", dp=dp, t_end=t_end, out_dt=0.02)
     box = None
@@ -96,11 +92,13 @@ def f1(dp, t_end, engines):
         dr = []
         for k in np.nonzero(t > t[-1] - 1.0)[0]:
             c = R[k] @ centre0 + tr[k]
-            dr.append(surface(r["fluid"][k] * 1e3, c[:2], d, r1=L / 2 - d) - (c[2] - a / 2))
+            # (the cube's corners reach 71 mm from its centre when it lies on an edge)
+            dr.append(surface(np.asarray(r["fluid"][k], float) * 1e3, d, L, c, 0.71 * a) - (c[2] - a / 2))
         dr = np.array(dr)
+        turned = np.degrees(np.arccos(np.clip((np.trace(R[-1]) - 1) / 2, -1, 1)))
         print(f"  F1 {r['engine']}, dp {d:g} mm: draft over the last second {dr.mean():.2f} mm (swing {np.ptp(dr):.2f}), "
-              f"{dr.mean() - exact:+.2f} mm = {(dr.mean() - exact) / d:+.2f} dp; {r['n_fluid']:,} water particles, "
-              f"{r['device']}", flush=True)
+              f"{dr.mean() - exact:+.2f} mm = {(dr.mean() - exact) / d:+.2f} dp; the cube turned by {turned:.0f} "
+              f"degrees; {r['n_fluid']:,} water particles, {r['device']}", flush=True)
         return float(dr.mean()), r
 
     # Both engines hold the water off every surface by a fraction of the spacing (DualSPHysics' DBC wall about half a
@@ -154,7 +152,7 @@ def f2(dp, engines, t_end=3.1):
              {"kind": "box", "p0": [30, 0, 0], "size": [50, W, 400], "name": "Paddle"},
              {"kind": "box", "p0": [80, 0, 0], "size": [Lx - 80, W, h], "name": "Water"}]
     geo = {"kind": "parts", "path": "", "scale_to_mm": 1.0, "fragment": False, "dims": {"parts": parts}}
-    tess = mesher.run_mesher(geo, "tess", 10.0, 0.3, os.path.join(OUT, "F2", "tess"))
+    tess = geom.load(geo, os.path.join(OUT, "F2", "tess"))
     st = Sph3dStudy(name="F2", dp=dp, t_end=t_end, out_dt=0.02)
     for b, n in zip(tess.bodies, tess.body_names):
         if n.startswith("Paddle"):
@@ -216,7 +214,7 @@ def f3(dp):
         return
     a, rho = 100.0, 500.0
     geo = tank(extra=[{"kind": "box", "p0": [150, 150, 180], "size": [a, a, a], "name": "Box"}])
-    tess = mesher.run_mesher(geo, "tess", 5.0, 0.3, os.path.join(OUT, "F3", "tess"))
+    tess = geom.load(geo, os.path.join(OUT, "F3", "tess"))
     st = Sph3dStudy(name="F3", dp=dp, t_end=1.0, out_dt=0.02)
     box = None
     for b, n in zip(tess.bodies, tess.body_names):
@@ -255,7 +253,7 @@ def f4(dp, engines):
              {"kind": "box", "p0": [0, W, 0], "size": [Lx, t, 600], "name": "Wall y1"},
              {"kind": "box", "p0": [0, 0, 0], "size": [a, W, n2 * a], "name": "Water"}]
     geo = {"kind": "parts", "path": "", "scale_to_mm": 1.0, "fragment": False, "dims": {"parts": parts}}
-    tess = mesher.run_mesher(geo, "tess", 10.0, 0.3, os.path.join(OUT, "F4", "tess"))
+    tess = geom.load(geo, os.path.join(OUT, "F4", "tess"))
     st = Sph3dStudy(name="F4", dp=dp, t_end=0.45, out_dt=0.005)
     for b, nm in zip(tess.bodies, tess.body_names):
         st.bodies[str(b)] = {"role": "fluid" if nm.startswith("Water") else "wall"}

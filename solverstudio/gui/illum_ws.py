@@ -25,6 +25,7 @@ from ..modules.optics import illum_model as M, illum_scene as S, illum_trace as 
 from ..modules.optics import illum_example as EX
 from ..modules.optics import illum_ies as IES, illum_spectra as SP
 from . import crash
+from .cad_unit import UnitBox, chosen_file, show_remarks
 from .runguard import RunGuard, stop_button
 
 CURVATURE = 180          # elements per full circle on curved faces (2 degrees): lens and reflector shapes
@@ -34,6 +35,7 @@ VIEWS = ("Illuminance on the target (lux)", "Light paths (rays)", "Lit view (bri
 SCALES = ("Automatic", "Linear", "Logarithmic (dim light visible)")
 ROLE_RGB = {"other": (150, 158, 168), "mirror": (214, 222, 232), "diffuse": (246, 243, 236), "lens": (150, 205, 230),
             "source": (255, 213, 74), "target": (186, 226, 190)}
+GEO_LOADING = "The geometry is still loading - try again when the model is shown."     # (review 2026-12-24)
 
 
 def solvers_available():
@@ -69,6 +71,10 @@ class NewIllumDialog(QDialog):
         w = QWidget()
         w.setLayout(row)
         lay.addRow("File", w)
+        self.unit = UnitBox()                       # asked for only when the file does not state its unit
+        self.unit.add_to(lay)
+        self.unit.follow(self.path)
+        self.src.currentIndexChanged.connect(lambda *_a: self.unit.use(self.src.currentData() == "file"))
         note = QLabel("<span style='color:#555'>Then apply, from the toolbar: <b>Light Source</b> (lumens), "
                       "<b>Mirror</b>, <b>Lens</b>, <b>Reflective Surface</b> (matte) and <b>Target</b> (the face(s) "
                       "where the light is measured, flat or curved). Every face not set absorbs all light.</span>")
@@ -90,16 +96,10 @@ class NewIllumDialog(QDialog):
 
     def _ok(self):
         if self.src.currentData() == "file":
-            cad = self.path.text()
-            if not os.path.isfile(cad):
-                QMessageBox.warning(self, "New study", "Choose a geometry file.")
+            cad = chosen_file(self, self.path, self.unit)
+            if cad is None:
                 return
-            if cad.lower().endswith((".sldprt", ".sldasm")):
-                QMessageBox.warning(self, "SOLIDWORKS file", "SOLIDWORKS part and assembly files cannot be opened "
-                                    "directly. In SOLIDWORKS use File > Save As and choose STEP AP214 (*.step), then "
-                                    "open that STEP file here.")
-                return
-            geo = {"kind": "file", "path": cad, "dims": {}, "scale_to_mm": 1.0, "source": cad}
+            geo = {"kind": "file", "path": cad, "dims": {}, "scale_to_mm": self.unit.scale(), "source": cad}
         else:
             geo = EX.geometry()
         self.study = M.IllumStudy(name=self.name.text().strip() or "Illumination", geometry=geo)
@@ -472,9 +472,10 @@ class SettingsPanel(Panel):
                             "silica lenses bend each wavelength by its own index, and the results add each target's "
                             "colour (CIE 1931 x, y) and a colour view. Off: one colour, every glass at n_d.")
         g.addRow(self.col)
-        tip = QLabel("<span style='color:#555'>Mitsuba traces a quarter as many rays on the processor (as many on an "
-                     "NVIDIA graphics card). Both are Monte Carlo methods: the answer carries a statistical uncertainty "
-                     "that falls as 1 / sqrt(rays). The results say when there are too few rays on a target to check "
+        # (review 2026-12-24: "a quarter" alone was not true below 400,000 rays - the run's n_mi has a floor)
+        tip = QLabel("<span style='color:#555'>Mitsuba traces a quarter as many rays on the processor, but at least "
+                     "100,000 (as many on an NVIDIA graphics card). Both are Monte Carlo methods: the answer carries a "
+                     "statistical uncertainty that falls as 1 / sqrt(rays). The results say when there are too few rays on a target to check "
                      "the two solvers against each other; finer maps need more rays. With polarisation, colour, a lamp "
                      "from a photometric file or a curved target, Mitsuba's side is a light loop of this app on "
                      "Mitsuba's ray tracing and Mueller matrices (Mitsuba's own light tracer does not follow "
@@ -498,6 +499,7 @@ class IllumWorkspace(QMainWindow):
         self.scene = None
         self.results = []
         self.verdict = None
+        self.run_notes = []                      # what the last run's results must say (e.g. the Mitsuba check failed)
         self.outcome = None
         self.panel = None
         self.results_panel = None
@@ -575,6 +577,8 @@ class IllumWorkspace(QMainWindow):
                 QMessageBox.warning(self, "SolverStudio", f"Could not load the geometry:\n{crash.plain(err)}")
             return
         self.tess = t
+        if self.statusBar().currentMessage() == GEO_LOADING:
+            self.statusBar().clearMessage()           # (it has loaded: the note of show_panel no longer applies)
         st = self.study
         if st.geometry.get("source") == "example" and not (st.sources or st.mirrors or st.lenses or st.diffuse or
                                                            st.targets):
@@ -597,6 +601,7 @@ class IllumWorkspace(QMainWindow):
         f = QFont()
         f.setBold(True)
         root.setFont(0, f)
+        show_remarks(root, self.tess)
 
         def group(label, ic, kind, items):
             g = QTreeWidgetItem(root, [f"{label} ({len(items)})"])
@@ -699,6 +704,9 @@ class IllumWorkspace(QMainWindow):
             if self.is_running() and not self._quiet:
                 QMessageBox.information(self, "SolverStudio", "The study is running - stop the run (or wait for it "
                                                               "to finish) before changing it.")
+            elif self.tess is None:       # (review 2026-12-24: the panel did not open, without a word)
+                err = getattr(self, "geo_error", None)
+                self.statusBar().showMessage(f"Could not load the geometry: {err}" if err else GEO_LOADING, 15000)
             if p is not None:
                 p.deleteLater()
             return
@@ -823,7 +831,9 @@ class IllumWorkspace(QMainWindow):
     def run(self):
         if self.tess is None:
             if not self._quiet:
-                QMessageBox.information(self, "SolverStudio", "The geometry is still loading.")
+                err = getattr(self, "geo_error", None)      # (review 2026-12-24: a failed load said "still loading")
+                QMessageBox.information(self, "SolverStudio", f"Could not load the geometry: {err}" if err else
+                                        "The geometry is still loading.")
             return
         if self.is_running():
             if not self._quiet:
@@ -848,6 +858,9 @@ class IllumWorkspace(QMainWindow):
         except ValueError as e:
             if not self._quiet:
                 QMessageBox.warning(self, "SolverStudio", str(e))
+            # refused before it started: not the last run's stopped / failed state (review 2026-12-24: _run_done then
+            # showed a second error box, or said "stopped")
+            self.run_status = None
             self.bridge.done.emit(None, str(e))
             return
         st = self.study
@@ -884,6 +897,7 @@ class IllumWorkspace(QMainWindow):
         rays, seed, pol = int(st.rays), int(st.seed), bool(getattr(st, "polarized", False))
 
         def work(log):
+            notes = []                            # what the results must say about the run (the run log is closed)
             with runctl.stage("SolverStudio light tracer"):
                 res = [TR.run(sc, rays, seed=seed, record_paths=400, log=log, polarized=pol)]
             if MI.available():
@@ -898,7 +912,10 @@ class IllumWorkspace(QMainWindow):
                 except Exception as e:  # noqa: BLE001 - the own tracer's result stands, not cross-checked
                     # (found 2026-12-13: a failed check threw away the finished result of the first tracer)
                     log(f"Mitsuba check failed - the result is not cross-checked: {crash.plain(str(e))}")
-            return (sc, res)
+                    # ... and the results say so, with the reason (review 2026-12-24: only the closed run log had
+                    # it; the banner said Mitsuba was missing)
+                    notes.append(f"The Mitsuba check did not finish: {crash.plain(str(e), 300)}")
+            return (sc, res, notes)
         g.start(work)
         dlg.show()
 
@@ -932,12 +949,13 @@ class IllumWorkspace(QMainWindow):
                 self.outcome = ("failed", reason.splitlines()[0])
             self._tree()
             return
-        self.scene, self.results = payload
+        self.scene, self.results, self.run_notes = payload
         self.verdict = M.verdict(self.scene, self.results)
         status, names, rows = self.verdict
         ratios = [sp / tol for _k, _v, sp, tol, _n in rows if sp is not None and tol]
         self.outcome = (status, f"{len(names)} solver(s)" +
-                        (f", largest difference / tolerance {max(ratios):.2g}" if ratios else ""))
+                        (f", largest difference / tolerance {max(ratios):.2g}" if ratios else "") +
+                        "".join(f"; {n_[:1].lower()}{n_[1:]}" for n_ in self.run_notes))
         self._tree()
         self.show_results()
 
@@ -993,10 +1011,18 @@ class IllumResultsPanel(QWidget):
         lay = QVBoxLayout(self)
         status, names, rows = ws.verdict
         txt, col = STATUS_TEXT[status]
-        ban = QLabel(f"<b>{txt}</b>")
+        if status == "single" and MI.available():
+            # Mitsuba is there but gave no result (review 2026-12-24: the banner said it was missing; the reason was
+            # only in the closed run log)
+            txt = "NOT CROSS-CHECKED: the Mitsuba check gave no result - only SolverStudio's own light tracer did."
+        import html
+        why = "".join(f"<br>{html.escape(n_)}" for n_ in getattr(ws, "run_notes", []))
+        ban = QLabel(f"<b>{txt}</b>{why}")
         ban.setWordWrap(True)
         ban.setStyleSheet(f"color:white;background:{col};padding:8px;border-radius:4px;")
         lay.addWidget(ban)
+        from . import evidence
+        self.evidence = evidence.add(lay, "illumination", ws.study)
         from PySide6.QtWidgets import QHeaderView
         one = len(ws.scene.targets) == 1
         tbl = QTableWidget(len(rows), len(names) + 2)

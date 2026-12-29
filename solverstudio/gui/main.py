@@ -29,6 +29,7 @@ CATALOG = [
     ("Structural", "harmonic", "Harmonic / random vibration (frequency response, PSD)", "graph", None),
     ("Structural", "shock", "Response spectrum (shock / seismic base excitation, SRSS / CQC)", "graph", None),
     ("Structural", "buckling", "Buckling", "pressure", None),
+    ("Structural", "shell", "Shells: thin parts (sheet metal, walls) - static, frequency, buckling", "material", None),
     ("Structural", "thermal", "Thermal", "settings", None),
     ("Structural", "electronics", "Electronics cooling (boards, components, heat sinks)", "settings", None),
     ("Impact / Explicit", "impact", "Drop Test / Impact / Crush", "drop", None),
@@ -57,7 +58,8 @@ CATALOG = [
     ("Electromagnetics", "mag3d", "Magnetostatics on any CAD shape (3-D, with air: magnets, coils, iron; B, force, "
      "energy)", "magnet", None),
     ("Electromagnetics", "piezo", "Piezoelectric / pyroelectric", "settings", None),
-    ("Electromagnetics", "antenna", "Antennas (dipole impedance)", "settings", None),
+    ("Electromagnetics", "antenna", "Antennas (dipole, monopole, loop, Yagi-Uda: impedance, gain, pattern)", "settings",
+     None),
     ("Electromagnetics", "rf_wall", "Radio through a wall (Wi-Fi / phone signal loss)", "settings", None),
     ("Waves", "acoustic", "Acoustic modes (rooms, ducts)", "graph", None),
     ("Waves", "acoustic_harm", "Acoustic response (driven sweep)", "graph", None),
@@ -78,6 +80,29 @@ CATALOG = [
 
 # Coupled (multiphysics) studies: the physics a user can tick, and the chains that exist.
 # COUPLINGS: selection -> (study key or None if not built yet, description shown in the chooser)
+# short titles for the New Study buttons (the catalogue's full description is each button's tooltip): long titles
+# were cut off in the middle ("Flutter: an elastic flap vibrating in ...", seen 2026-12-24)
+SHORT_TITLE = {
+    "harmonic": "Harmonic / random vibration (PSD)",
+    "shock": "Response spectrum (shock, seismic)",
+    "shell": "Shells and frames (sheet, weldments)",
+    "electronics": "Electronics cooling (boards, heat sinks)",
+    "flutter": "Flutter (elastic flap in a flow, 2-D)",
+    "manufacturing": "Casting, welding, additive, forming",
+    "creep": "Creep over time (Norton)",
+    "composite_damage": "Composite damage (progressive)",
+    "sph3d": "Free surface 3-D on CAD (SPH)",
+    "magnet": "Permanent magnets (field, gauss)",
+    "fullwave": "Full-wave EM on CAD (S-params, RCS)",
+    "mag3d": "Magnetostatics 3-D on CAD",
+    "antenna": "Antennas (dipole, monopole, loop, Yagi)",
+    "rf_wall": "Radio through a wall (signal loss)",
+    "vibroacoustic": "Vibro-acoustics (sound + structure)",
+    "illumination": "Illumination (lamps, mirrors, lenses)",
+    "radiation": "Radiation shielding (gamma, neutrons)",
+    "corrosion": "Corrosion over the years (ISO 9224)",
+}
+
 COUPLED_PHYSICS = [("thermal", "Thermal"), ("stress", "Stress (static)"), ("electric", "Electric current"),
                    ("flow", "Fluid flow"), ("frequency", "Frequency")]
 COUPLINGS = {
@@ -94,6 +119,13 @@ COUPLINGS = {
     frozenset({"stress", "frequency"}): ("prestress_frequency", "Static -> frequency: natural frequencies of the "
                                                                 "loaded part (stress stiffening). 2 solvers."),
 }
+
+
+def _has_icon(name):
+    try:
+        return not icon(name).isNull()
+    except Exception:  # noqa: BLE001
+        return False
 
 
 class NewStudyDialog(QDialog):
@@ -128,7 +160,7 @@ class NewStudyDialog(QDialog):
             b.setIcon(icon(ic))
             b.setIconSize(QSize(28, 28))
             b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-            b.setText(label + ("" if status is None else chr(10) + "(not available)"))
+            b.setText(SHORT_TITLE.get(key, label) + ("" if status is None else chr(10) + "(not available)"))
             b.setToolTip(label if status is None else label + chr(10) + chr(10) + "Not available: " + status)
             b.setEnabled(status is None)
             b.setMinimumWidth(240)
@@ -269,8 +301,37 @@ class MainWindow(QMainWindow):
         a.setShortcut("Ctrl+N")
         a.triggered.connect(self.new_study)
         m.addAction(a)
+        a = QAction(icon("open"), "Open Study...", self)
+        a.setShortcut("Ctrl+O")
+        a.setToolTip("Open a study file (SolverStudio *.ssproj, Flow *.flow, Impact *.impact)")
+        a.triggered.connect(lambda: self.open_study())
+        m.addAction(a)
+        self._recent_menu = m.addMenu("Recent Studies")
+        self._recent_menu.aboutToShow.connect(self._fill_recent)
+        m.addSeparator()
+        a = QAction(icon("save") if _has_icon("save") else icon("study"), "Save Study", self)
+        a.setShortcut("Ctrl+S")
+        a.setToolTip("Save the study shown to its file (asks for a file the first time)")
+        a.triggered.connect(lambda: self.save_study())
+        m.addAction(a)
+        a = QAction("Save Study As...", self)
+        a.setShortcut("Ctrl+Shift+S")
+        a.triggered.connect(lambda: self.save_study(as_new=True))
+        m.addAction(a)
+        a = QAction("Close Study", self)
+        a.setShortcut("Ctrl+W")
+        a.triggered.connect(lambda: self.user_close_tab(self.tabs.currentIndex()) if self.tabs.count() else None)
+        m.addAction(a)
+        m.addSeparator()
         m.addAction(QAction("Exit", self, triggered=self.user_exit))
+        self.setAcceptDrops(True)                # a study file dropped on the window opens it
+        self.tabs.currentChanged.connect(lambda _i: self._update_title())
         s = self.menuBar().addMenu("&Study")
+        a = QAction(icon("run"), "Run This Study", self)
+        a.setShortcut("F5")
+        a.setToolTip("Runs the study shown (its Run button)")
+        a.triggered.connect(lambda: self.run_current())
+        s.addAction(a)
         a = QAction(icon("run"), "Run All Studies (one after another)", self)
         a.setShortcut("Ctrl+Shift+R")
         a.setToolTip("Runs every open study in turn (structural types, Flow, Impact, Granular, Free surface), unattended, "
@@ -283,7 +344,19 @@ class MainWindow(QMainWindow):
         a.triggered.connect(lambda: self.run_all(parallel=2))
         s.addAction(a)
         s.addSeparator()
+        a = QAction(icon("graph"), "Design Study (sweep a parameter / find a value)...", self)
+        a.setToolTip("Runs the study shown once per value of a load, material property, thickness, dimension or "
+                     "element size - every solver each time - and tabulates the results with each row's verdict")
+        a.triggered.connect(lambda: self.design_study())
+        s.addAction(a)
+        a = QAction(icon("open"), "Replace CAD File (keep loads and fixtures)...", self)
+        a.setToolTip("Use a new version of the part's CAD file: every load, fixture and other face pick is carried "
+                     "over by matching the faces; you are told what moved and what was lost")
+        a.triggered.connect(lambda: self.replace_cad())
+        s.addAction(a)
+        s.addSeparator()
         a = QAction(icon("stop"), "Stop This Study's Run", self)
+        a.setShortcut("Shift+F5")
         a.setToolTip("Stops the run of the study shown: ends the solver processes this study started (nothing else)")
         a.triggered.connect(lambda: self.stop_current())
         s.addAction(a)
@@ -307,6 +380,11 @@ class MainWindow(QMainWindow):
         a.triggered.connect(lambda: self.mass_properties())
         t.addAction(a)
         h = self.menuBar().addMenu("&Help")
+        a = QAction("Getting Started", self)
+        a.setShortcut("F1")
+        a.triggered.connect(lambda: self.user_guide())
+        h.addAction(a)
+        h.addSeparator()
         # through a lambda: 'triggered' hands its 'checked' flag (False) to a slot that takes an argument, which
         # solver_status would read as show=False - the menu item then built the dialog and never showed it
         h.addAction(QAction("Solvers and verification status", self, triggered=lambda: self.solver_status()))
@@ -324,7 +402,7 @@ class MainWindow(QMainWindow):
                        "https://github.com/systemautom8/SolverStudio. Third-party components keep their own "
                        "licences (THIRD_PARTY_NOTICES.md).")))
         self._welcome()
-        self.statusBar().showMessage("Ready - File > New Study")
+        self.statusBar().showMessage("Ready")
         import threading
         self._warm = threading.Thread(target=_warm_imports, name="warm-up imports", daemon=True)
         self._warm.start()
@@ -333,24 +411,200 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(2500, self._pack_check)
 
     def _welcome(self):
+        from . import projects
         w = QWidget()
         v = QVBoxLayout(w)
         v.addStretch(1)
-        t = QLabel("<h1>SolverStudio</h1><p>Structures, impact and fluid flow - more domains as solvers are "
-                   "installed.<br>Every result is cross-checked by independent solvers where possible.</p>")
+        t = QLabel("<h1>SolverStudio</h1><p>Structures, shells and frames, vibration, heat, fluid flow, impact, "
+                   "manufacturing, particles, electromagnetics, light and more - on open-source solvers.<br>"
+                   "Every result is cross-checked by independent solvers or exact answers.</p>")
         t.setAlignment(Qt.AlignCenter)
+        t.setWordWrap(True)
         v.addWidget(t)
-        b = QPushButton(icon("study"), "  New Study")
-        b.setIconSize(QSize(40, 40))
-        b.setFixedWidth(260)
-        b.clicked.connect(self.new_study)
         row = QHBoxLayout()
         row.addStretch(1)
-        row.addWidget(b)
+        for text, ic, slot in (("  New Study", "study", self.new_study), ("  Open Study...", "open", self.open_study)):
+            b = QPushButton(icon(ic), text)
+            b.setIconSize(QSize(40, 40))
+            b.setFixedWidth(260)
+            b.clicked.connect(lambda _=False, f=slot: f())
+            row.addWidget(b)
         row.addStretch(1)
         v.addLayout(row)
+        rec = projects.recent()
+        if rec:
+            lab = QLabel("<b>Recent studies</b>")
+            lab.setAlignment(Qt.AlignCenter)
+            v.addSpacing(18)
+            v.addWidget(lab)
+            for p in rec[:6]:
+                b = QPushButton(f"{os.path.splitext(os.path.basename(p))[0]}   ({os.path.dirname(p)})")
+                b.setFlat(True)
+                b.setCursor(Qt.PointingHandCursor)
+                b.setToolTip(p)
+                b.setStyleSheet("QPushButton { color: #1565c0; text-align: center; } "
+                                "QPushButton:hover { text-decoration: underline; }")
+                b.clicked.connect(lambda _=False, q=p: self.open_study(q))
+                v.addWidget(b, 0, Qt.AlignHCenter)
         v.addStretch(2)
         self.tabs.addTab(w, icon("study"), "Start")
+        self._update_title()
+
+    # ------------------------------------------------------------------ study files (projects.py)
+    def _update_title(self):
+        w = self.tabs.currentWidget() if hasattr(self, "tabs") else None
+        inner = getattr(w, "inner", w)
+        name = self.tabs.tabText(self.tabs.currentIndex()) if w is not None else ""
+        f = getattr(inner, "_project_file", None) or getattr(inner, "project_path", None)
+        title = APP if not name or name == "Start" else f"{name} - {APP}"
+        if f:
+            title = f"{name} ({os.path.basename(f)}) - {APP}"
+        self.setWindowTitle(title)
+
+    def _fill_recent(self):
+        from . import projects
+        m = self._recent_menu
+        m.clear()
+        rec = projects.recent()
+        if not rec:
+            a = m.addAction("(none yet)")
+            a.setEnabled(False)
+            return
+        for p in rec:
+            m.addAction(os.path.basename(p), lambda q=p: self.open_study(q)).setToolTip(p)
+
+    def open_study(self, path=None):
+        """File > Open Study: a SolverStudio study file, or a Flow / Impact project file. Returns the tab or None."""
+        from PySide6.QtWidgets import QFileDialog
+        from . import projects
+        if not path:
+            rec = projects.recent()
+            start = os.path.dirname(rec[0]) if rec else projects.DEFAULT_DIR
+            path, _ = QFileDialog.getOpenFileName(
+                self, "Open study", start, "Studies (*.ssproj *.flow *.impact);;SolverStudio study (*.ssproj);;"
+                                          "Flow study (*.flow);;Impact study (*.impact)")
+        if not path:
+            return None
+        if not os.path.isfile(path):
+            QMessageBox.warning(self, APP, f"{path} no longer exists.")
+            projects.forget(path)
+            return None
+        for i in range(self.tabs.count()):           # already open: show it
+            inner = getattr(self.tabs.widget(i), "inner", self.tabs.widget(i))
+            f = getattr(inner, "_project_file", None) or getattr(inner, "project_path", None)
+            if f and os.path.normcase(os.path.abspath(f)) == os.path.normcase(os.path.abspath(path)):
+                self.tabs.setCurrentIndex(i)
+                return self.tabs.widget(i)
+        ext = os.path.splitext(path)[1].lower()
+        try:
+            if ext in (".flow", ".impact"):
+                if ext == ".flow":
+                    from flowstudio.gui import main as fm
+                    w = fm.MainWindow()
+                else:
+                    from impactstudio.gui import main as im
+                    im.MainWindow._welcome = lambda self: None
+                    w = im.MainWindow()
+                w.setWindowFlags(Qt.Widget)
+                w.open_project(path)
+                if getattr(w, "study", None) is None:
+                    self._discard_window(w)
+                    return None
+                tab = self._add_flow_window(w) if ext == ".flow" else self._add_impact_window(w)
+                projects.remember(path)
+                return tab
+
+            def ask_cad(old):
+                from PySide6.QtWidgets import QFileDialog as _FD
+                if QMessageBox.question(self, APP, f"The study's CAD file was not found:\n{old}\n\nLocate it?",
+                                        QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Yes) != QMessageBox.Yes:
+                    return ""
+                q, _ = _FD.getOpenFileName(self, "Locate the CAD file", os.path.dirname(path),
+                                           "CAD (*.step *.stp *.iges *.igs *.brep *.stl)")
+                return q
+            ws = projects.open_into(self, path, ask_cad=ask_cad)
+        except ValueError as e:
+            QMessageBox.warning(self, APP, str(e))
+            return None
+        except Exception:  # noqa: BLE001 - a file that cannot be opened is reported, never a crash
+            rp = crash.report_exception("opening a study file")
+            QMessageBox.warning(self, APP, f"{os.path.basename(path)} could not be opened. A report was saved to "
+                                           f"{rp or crash.reports_dir()}.")
+            return None
+        self._update_title()
+        self.statusBar().showMessage(f"Opened {path}", 10000)
+        return ws
+
+    def save_study(self, ws=None, as_new=False):
+        """File > Save Study (As): the study shown (or `ws`) to its file. Returns the path, or None (cancelled)."""
+        from PySide6.QtWidgets import QFileDialog
+        from . import projects, recovery
+        w = ws if ws is not None else self.tabs.currentWidget()
+        inner = getattr(w, "inner", w)
+        if inner is None or getattr(inner, "study", None) is None:
+            QMessageBox.information(self, APP, "Open a study first: Save writes the study shown.")
+            return None
+        kind = recovery.kind_of(inner)
+        if kind in ("flow", "impact"):                # their own project files
+            ok = (inner.save_as() if as_new else inner.save_project()) if kind == "flow" else \
+                inner.save_project(as_new=as_new)
+            self._update_title()
+            return getattr(inner, "project_path", None) if ok else None
+        if hasattr(inner, "apply_open_panel") and not inner.apply_open_panel():
+            return None                               # a property panel with invalid input: fix it first
+        idx = next((i for i in range(self.tabs.count()) if self.tabs.widget(i) is w
+                    or getattr(self.tabs.widget(i), "inner", None) is w), -1)
+        title = self.tabs.tabText(idx) if idx >= 0 else getattr(inner.study, "name", "Study")
+        path = None if as_new else getattr(inner, "_project_file", None)
+        if not path:
+            name = "".join(c if c.isalnum() or c in " -_" else "_" for c in str(getattr(inner.study, "name", title))).strip()
+            start = os.path.join(os.path.dirname(getattr(inner, "_project_file", "") or "") or projects.DEFAULT_DIR,
+                                 (name or "Study") + projects.EXT)
+            os.makedirs(projects.DEFAULT_DIR, exist_ok=True)
+            path, _ = QFileDialog.getSaveFileName(self, "Save study", start, projects.FILTER)
+            if not path:
+                return None
+            if not path.lower().endswith(projects.EXT):
+                path += projects.EXT
+        try:
+            projects.write(inner, path, title)
+        except Exception as e:  # noqa: BLE001 - e.g. a read-only folder or a full disk
+            QMessageBox.warning(self, APP, f"The study could not be saved to {path}:\n{e}")
+            return None
+        projects.attach(self, inner, path)
+        self._update_title()
+        self.statusBar().showMessage(f"Saved {path}", 10000)
+        return path
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls() and any(u.toLocalFile().lower().endswith((".ssproj", ".flow", ".impact"))
+                                          for u in e.mimeData().urls()):
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        for u in e.mimeData().urls():
+            p = u.toLocalFile()
+            if p.lower().endswith((".ssproj", ".flow", ".impact")):
+                self.open_study(p)
+
+    def replace_cad(self):
+        from . import structural_ws as _sw
+        ws = self.tabs.currentWidget()
+        if not isinstance(ws, _sw.StructuralWorkspace) or ws.geometry.get("kind") != "file":
+            QMessageBox.information(self, "SolverStudio", "Open a study whose part is a CAD file first.")
+            return
+        ws.replace_cad()
+
+    def design_study(self):
+        """Design Study dialog for the structural / shell study shown (sweep_gui.py)."""
+        from . import structural_ws as _sw
+        from ..modules import sweep as _swp
+        ws = self.tabs.currentWidget()
+        if not isinstance(ws, _sw.StructuralWorkspace) or getattr(ws.study, "type", "") not in _swp.SWEEP_TYPES:
+            QMessageBox.information(self, "SolverStudio", "Open a Static, Frequency, Buckling, Thermal, Fatigue, "
+                                    "Thermal stress or Shell study first: the design study runs the study shown.")
+            return
+        ws.design_study()
 
     # ------------------------------------------------------------------ studies
     def new_study(self):
@@ -366,6 +620,8 @@ class MainWindow(QMainWindow):
             elif k == "manufacturing":              # casting / welding / additive (C5)
                 self._new_structural(k)
             elif k == "mag3d":                      # 3-D magnetostatics on CAD (B10)
+                self._new_structural(k)
+            elif k == "shell":                      # shells on CAD faces (P1)
                 self._new_structural(k)
             elif k == "composite":
                 self._new_structural("static")
@@ -573,7 +829,7 @@ class MainWindow(QMainWindow):
         self._add_flow_window(w)
 
     def _add_flow_window(self, w):
-        from flowstudio import foam as _foam
+        from flowstudio import checks as _checks, foam as _foam
         _inst = _foam.find_install()
         if _inst and _inst.get("native"):
             wrap = Banner(w, "Flow: meshed and solved by OpenFOAM v2412 for Windows (Windows solver pack, one process) "
@@ -586,10 +842,9 @@ class MainWindow(QMainWindow):
                              "Benchmarks on this solver: pipe -0.2 %, power-law pipe -0.3 %, sphere drag Re 100 +3 %, "
                              "lid-driven cavity Re 100 within 0.005 of Ghia. Trust results marked VERIFIED.", "#2e7d32")
         else:
-            wrap = Banner(w, "Flow: OpenFOAM 13 + SU2 cross-check. Warning: this OpenFOAM build is inaccurate for "
-                             "convection-dominated flows (cavity Re 100 -7 %, sphere drag +13 %); pipe pressure drops "
-                             "are exact. Install OpenFOAM v2412 (Help > Solvers) to fix this. Every result is "
-                             "compared with SU2 - trust only results marked VERIFIED.", "#c62828")
+            # (until 2026-12-25 OpenFOAM 13 alone solved behind this banner; now it is refused: checks.ONLY_13)
+            wrap = Banner(w, "Flow: no study can be solved yet. " + (
+                _checks.ONLY_13 if _inst else "OpenFOAM was not found (Help > Solvers shows how to install it)."), "#c62828")
         self._add(wrap, "Flow", "velocity")
         return wrap
 
@@ -677,8 +932,10 @@ class MainWindow(QMainWindow):
              "single": "not cross-checked (one solver)", "unsupported": "not cross-checked (not supported)",
              "failed": "not cross-checked (second solver failed)", "error": "failed",
              "noisy": "UNVERIFIED - too few rays to check", "stopped": "stopped",
-             "partial": "partly cross-checked (some results from one solver)",
+             "partial": "partly cross-checked (the study says what is not)",
              "unconverged": "NOT CONVERGED - no solution found",
+             "flow": "the flow pressure behind it is not verified",
+             "unfinished": "NOT FINISHED - the run was too short or its time step too large",
              "same_package": "consistent (two models of one package)", "standard": "the standard's model"}
 
     @staticmethod
@@ -727,7 +984,10 @@ class MainWindow(QMainWindow):
 
     def _queue_start_other(self, ws, kind, finish):
         """Start a Flow / Impact / DEM / SPH study; finish(status, detail) is called once when it has ended
-        (for Flow and Impact: when the second solver's comparison has ended too)."""
+        (for Flow and Impact: when the second solver's comparison has ended too). Returns None when it started (or
+        already ended), else why it did not start - then finish is never called (review 2026-12-24: a run() that
+        returned without starting left Run All waiting for good)."""
+        not_started = "it did not start (open the study to see why)"
         if kind in ("flow", "impact"):
             def cb(status, detail):
                 ws._queue_cb = None
@@ -738,10 +998,15 @@ class MainWindow(QMainWindow):
             except Exception:
                 ws._queue_cb = None
                 raise
-            return
+            if ws._queue_cb is cb and not self._running(ws):     # not ended, not running: it never started
+                ws._queue_cb = None
+                return not_started
+            return None
         ws._quiet = True
+        fired = []
 
         def done(*a):
+            fired.append(1)
             try:
                 ws.bridge.done.disconnect(done)
             except (RuntimeError, TypeError):
@@ -763,11 +1028,20 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, later)
         ws.bridge.done.connect(done)
         try:
-            ws.run()
+            started = ws.run()
         except Exception:
             ws._quiet = False
             ws.bridge.done.disconnect(done)
             raise
+        # (None = a workspace that does not say: it is running, or its end was already signalled, or it did not start)
+        if not fired and (started is False or (started is None and not self._running(ws))):
+            ws._quiet = False
+            try:
+                ws.bridge.done.disconnect(done)
+            except (RuntimeError, TypeError):
+                pass
+            return getattr(ws, "not_run", None) or not_started
+        return None
 
     def _queue_status(self):
         q = self._queue
@@ -827,9 +1101,12 @@ class MainWindow(QMainWindow):
             def finish(status, detail, i=i, name=name, t0=t0):
                 self._queue_finished(i, (name, self.WORDS.get(status, status), detail, time.time() - t0))
             try:
-                self._queue_start_other(ws, kind, finish)
+                why = self._queue_start_other(ws, kind, finish)
             except Exception as e:  # noqa: BLE001
                 q["rows"][i] = (name, "failed", str(e), 0.0)
+                return False
+            if why:                                 # it did not start: nothing will end it
+                q["rows"][i] = (name, "not run", why, 0.0)
                 return False
             return True
         name = ws.study.name
@@ -848,7 +1125,10 @@ class MainWindow(QMainWindow):
         self._queue_show(ws)
         t0 = time.time()
 
+        fired = []
+
         def done(payload, err, ws=ws, t0=t0, i=i):
+            fired.append(1)
             try:
                 ws.bridge.done.disconnect(done)
             except (RuntimeError, TypeError):
@@ -857,8 +1137,9 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, lambda: self._queue_record(i, ws, payload is not None, err, time.time() - t0))
         ws.bridge.done.connect(done)
         ws._quiet = True                      # a failed run is listed in the summary, not shown as a pop-up
+        ws.not_run = None
         try:
-            ws.run()
+            started = ws.run()
         except Exception as e:  # noqa: BLE001
             ws._quiet = False
             try:
@@ -866,6 +1147,18 @@ class MainWindow(QMainWindow):
             except (RuntimeError, TypeError):
                 pass
             q["rows"][i] = (name, "failed", str(e), 0.0)
+            return False
+        if not fired and (started is False or (started is None and not self._running(ws))):
+            # it returned without starting (a panel's change reloads the geometry, a new issue ...): its end never
+            # comes - listed now, the queue goes on (review 2026-12-24: Run All waited for good, Stop All could not
+            # end it, and the study stayed quiet). None = a workspace that does not say: it is running or not.
+            ws._quiet = False
+            try:
+                ws.bridge.done.disconnect(done)
+            except (RuntimeError, TypeError):
+                pass
+            q["rows"][i] = (name, "not run", getattr(ws, "not_run", None) or "it did not start (open the study to "
+                                                                              "see why)", 0.0)
             return False
         return True
 
@@ -933,9 +1226,10 @@ class MainWindow(QMainWindow):
         inner = getattr(w, "inner", w)
         if self._queue is None and w is not None and not self._running(inner) and self._session_only(inner) \
                 and self._has_work(inner):
-            if QMessageBox.question(self, APP, f"Close '{self.tabs.tabText(i)}'? This study has no project file: its "
-                                               "set-up and results are lost when it is closed.",
-                                    QMessageBox.Close | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Close:
+            a = QMessageBox.question(self, APP, f"Save '{self.tabs.tabText(i)}' before closing it? It has not been "
+                                                f"saved to a study file, so its set-up is lost when it is closed.",
+                                     QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Save)
+            if a == QMessageBox.Cancel or (a == QMessageBox.Save and self.save_study(w) is None):
                 return
         self.close_tab(i)
 
@@ -951,7 +1245,10 @@ class MainWindow(QMainWindow):
         import json
         from . import recovery
         try:
-            return json.dumps(recovery.to_record(inner, ""), sort_keys=True, default=str)
+            # key-normalised: through JSON once, so a dict with int keys (a fingerprint made now) and the same dict
+            # with str keys (read back from a file) give the same text (review 2026-12-24: sorted differently, every
+            # reopened CAD study looked changed)
+            return json.dumps(json.loads(json.dumps(recovery.to_record(inner, ""), default=str)), sort_keys=True)
         except Exception:  # noqa: BLE001
             return ""
 
@@ -1008,20 +1305,29 @@ class MainWindow(QMainWindow):
                                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 ev.ignore()
                 return
+        # the runs first, then the save questions (2026-12-27: a running Flow study that was never saved refused Save, because its
+        # folder may not move under a run, and the exit was cancelled). Nothing is stopped before every question is answered.
+        running = [self.tabs.tabText(i) for i in range(self.tabs.count())
+                   if self._running(getattr(self.tabs.widget(i), "inner", self.tabs.widget(i)))]
+        if running:
+            if QMessageBox.question(self, APP, f"{len(running)} stud{'y is' if len(running) == 1 else 'ies are'} "
+                                               f"running ({', '.join(running[:4])}). Stop and exit?\n\nOnly the "
+                                               "solver processes this program started are ended.") \
+                    != QMessageBox.Yes:
+                ev.ignore()
+                return
         # unsaved changes (found 2026-12-13: Exit discarded them without a word and then removed the autosave too):
         # Flow / Impact studies have project files - their own Save / Discard / Cancel; the other studies live only in
         # this session - they can be kept for the next start (the autosave stays and is offered back)
         keep = False
-        plain = []
+        plain, files = [], []
         asked = ev.spontaneous() or getattr(self, "_user_exit", False)   # the user's close (not a close() from code)
         for i in range(self.tabs.count() if asked else 0):
             inner = getattr(self.tabs.widget(i), "inner", self.tabs.widget(i))
             if self._session_only(inner):          # (parametric studies too: found 2026-12-21, they were not asked about)
                 plain.append(self.tabs.tabText(i))
             elif hasattr(inner, "_maybe_save"):
-                if not inner._maybe_save():
-                    ev.ignore()
-                    return
+                files.append(inner)
         if plain:
             a = QMessageBox.question(
                 self, APP, f"{len(plain)} open stud{'y has' if len(plain) == 1 else 'ies have'} no project file "
@@ -1032,15 +1338,18 @@ class MainWindow(QMainWindow):
                 ev.ignore()
                 return
             keep = a == QMessageBox.Yes
-        running = [self.tabs.tabText(i) for i in range(self.tabs.count())
-                   if self._running(getattr(self.tabs.widget(i), "inner", self.tabs.widget(i)))]
+        for inner in files:                    # last: after these nothing else can cancel but another one of them
+            was, path = self._running(inner), getattr(inner, "project_path", None)
+            inner._closing = was               # (it is about to be stopped, so it may be saved under a new name)
+            try:
+                if not inner._maybe_save():
+                    ev.ignore()
+                    return
+            finally:
+                inner._closing = False
+            if was and getattr(inner, "project_path", None) != path:
+                inner.stop_run()               # its folder has moved: it ends now, also if the next question is cancelled
         if running:
-            if QMessageBox.question(self, APP, f"{len(running)} stud{'y is' if len(running) == 1 else 'ies are'} "
-                                               f"running ({', '.join(running[:4])}). Stop and exit?\n\nOnly the "
-                                               "solver processes this program started are ended.") \
-                    != QMessageBox.Yes:
-                ev.ignore()
-                return
             self.stop_all(quiet=True)
             from ..core import runctl
             self.statusBar().showMessage("Stopping the runs...")
@@ -1066,6 +1375,41 @@ class MainWindow(QMainWindow):
             return bool(f()) if callable(f) else False
         except Exception:  # noqa: BLE001
             return False
+
+    def run_current(self):
+        """Study > Run This Study (F5): the Run button of the study shown."""
+        ws = self._current_ws()
+        # Flow and Impact windows have run_study, not run (review 2026-12-24: F5 there said "Open a study first")
+        f = getattr(ws, "run", None) if callable(getattr(ws, "run", None)) else getattr(ws, "run_study", None)
+        if ws is None or not callable(f):
+            self.statusBar().showMessage("Open a study first (File > New Study or Open Study)", 10000)
+            return
+        f()
+
+    def user_guide(self):
+        """Help > Getting Started (F1): the user guide (solverstudio/USER_GUIDE.md) in a window of its own."""
+        from PySide6.QtWidgets import QTextBrowser, QDialogButtonBox
+        # the guide lives in the package folder (the build copies the whole package: it is always there)
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "USER_GUIDE.md")
+        path = path if os.path.isfile(path) else None
+        d = QDialog(self)
+        d.setWindowTitle("SolverStudio - Getting Started")
+        d.resize(980, 820)
+        v = QVBoxLayout(d)
+        tb = QTextBrowser()
+        tb.setOpenExternalLinks(True)
+        if path:
+            with open(path, encoding="utf-8") as fh:
+                tb.setMarkdown(fh.read())
+        else:
+            tb.setPlainText("The user guide (USER_GUIDE.md) is not part of this installation.")
+        v.addWidget(tb)
+        bb = QDialogButtonBox(QDialogButtonBox.Close)
+        bb.rejected.connect(d.reject)
+        v.addWidget(bb)
+        d.setAttribute(Qt.WA_DeleteOnClose)
+        d.show()
+        self._guide = d
 
     def stop_current(self):
         """Study > Stop This Study's Run."""
@@ -1398,6 +1742,8 @@ def main():
     QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
     app = QApplication(sys.argv)
     app.setApplicationName(APP)
+    from ..core import runctl
+    runctl.window_first()
     from impactstudio.gui.main import apply_light_theme
     apply_light_theme(app)
     if sys.platform == "win32":
@@ -1433,6 +1779,10 @@ def main():
     from PySide6.QtCore import QTimer
     QTimer.singleShot(200, to_front)
     QTimer.singleShot(1500, to_front)
+    # a study file given on the command line (or opened from Explorer) opens once the window is up
+    files = [a for a in sys.argv[1:] if a.lower().endswith((".ssproj", ".flow", ".impact")) and os.path.isfile(a)]
+    for f_ in files:
+        QTimer.singleShot(1200, lambda q=f_: w.open_study(q))
 
     # one hook for every unexpected error (sys.excepthook, threading.excepthook, Qt's messages): a full report in
     # %LOCALAPPDATA%/SolverStudio/reports, a short plain message, the program keeps running (gui/crash.py)

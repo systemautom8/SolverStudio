@@ -1,9 +1,10 @@
 """Body-fitted tetra mesh for SU2 (child process):  python -m solverstudio.modules.cfd.su2_mesh job.json
 
 job: {"geometry": {...}, "mode": "internal"|"external", "patches": {name: [face ids]} (internal),
-      "domain": [xlo,ylo,zlo,xhi,yhi,zhi] mm, "axis": int, "sign": +-1 (external),
+      "domain": [xlo,ylo,zlo,xhi,yhi,zhi] mm, "axis": int, "sign": +-1, "ideal": [frictionless face ids] (external),
       "h_surf": mm, "h_far": mm, "out": path.su2}
-Markers: internal -> one per patch + "walls"; external -> "body", "inlet", "outlet", "farfield".
+Markers: internal -> one per patch + "walls"; external -> "body", "ideal", "inlet", "outlet", "farfield" (if they have
+faces).
 Coordinates are written in metres.
 """
 import json
@@ -14,17 +15,13 @@ import numpy as np
 
 def main(job_path):
     import gmsh
-    from solverstudio.core.mesher import _build, remove_sliver_faces  # noqa: F401  (same CAD build as everywhere)
+    from flowstudio.geometry import _build        # the build of the OpenFOAM surface: same faces, same numbers
     job = json.load(open(job_path))
     gmsh.initialize(interruptible=False)
     gmsh.option.setNumber("General.Terminal", 1)
     gmsh.option.setString("Geometry.OCCTargetUnit", "MM")
     gmsh.model.add("su2")
-    if job["geometry"].get("fluid_inside"):
-        from flowstudio.geometry import _build as _fluid_build     # the part's negative, as for OpenFOAM
-        _fluid_build(gmsh, job["geometry"])
-    else:
-        _build(gmsh, job["geometry"])
+    _build(gmsh, job["geometry"])
     occ = gmsh.model.occ
     hs, hf = float(job["h_surf"]), float(job["h_far"])
     if job["mode"] == "internal":
@@ -37,6 +34,17 @@ def main(job_path):
 
         rim = float(job.get("rim_refine", 0.0))
         inlets = [int(f) for f in job.get("inlets", [])]
+        narrow = job.get("narrow") or []
+        fields = []
+        for e in narrow:                    # smaller cells along the walls of narrow passages, as in OpenFOAM's mesh
+            fd = gmsh.model.mesh.field.add("Distance")
+            gmsh.model.mesh.field.setNumbers(fd, "SurfacesList", [int(f) for f in e["faces"]])
+            gmsh.model.mesh.field.setNumber(fd, "Sampling", 100)
+            th = gmsh.model.mesh.field.add("Threshold")
+            for k, v in (("InField", fd), ("DistMin", e["dist"]), ("DistMax", e["dist"] + 4.0 * hs), ("SizeMin", e["h"]),
+                         ("SizeMax", hs)):
+                gmsh.model.mesh.field.setNumber(th, k, v)
+            fields.append(th)
         if rim > 0 and inlets:
             # Fine cells along the rim of the velocity inlets (where the inlet meets the no-slip wall). SU2 is
             # vertex-based: the rim nodes belong to the wall and carry no velocity, so the inlet speed is scaled up
@@ -55,35 +63,52 @@ def main(job_path):
             gmsh.model.mesh.field.setNumber(th, "DistMax", 3.0 * hs)
             gmsh.model.mesh.field.setNumber(th, "SizeMin", rim * hs)
             gmsh.model.mesh.field.setNumber(th, "SizeMax", hs)
-            gmsh.model.mesh.field.setAsBackgroundMesh(th)
+            fields.append(th)
+        if len(fields) > 1:
+            mn = gmsh.model.mesh.field.add("Min")
+            gmsh.model.mesh.field.setNumbers(mn, "FieldsList", fields)
+            fields.append(mn)
+        if fields:
+            gmsh.model.mesh.field.setAsBackgroundMesh(fields[-1])
+        least = min([0.3, rim if rim > 0 and inlets else 0.3] + [e["h"] / hs for e in narrow])
 
         def sizes(k):
             gmsh.option.setNumber("Mesh.MeshSizeMax", hs * k)
-            gmsh.option.setNumber("Mesh.MeshSizeMin", hs * min(0.3, rim if rim > 0 and inlets else 0.3) * k)
+            gmsh.option.setNumber("Mesh.MeshSizeMin", hs * least * k)
     else:
         body = gmsh.model.getEntities(3)
+        # the part's faces get new numbers when it is cut out of the box: its Ideal faces are found again by centre and
+        # area (until 2026-12-25 SU2 gave them friction like every other face, while OpenFOAM left it out)
+        ideal = [(np.array(occ.getCenterOfMass(2, int(f))), occ.getMass(2, int(f))) for f in job.get("ideal", [])]
         lo, hi = np.array(job["domain"][:3]), np.array(job["domain"][3:])
         box = occ.addBox(*lo, *(hi - lo))
         out, _ = occ.cut([(3, box)], body, removeObject=True, removeTool=True)
         occ.synchronize()
         fluid = [t for d, t in out if d == 3]
         ax, sg = int(job["axis"]), float(job["sign"])
-        groups = {"body": [], "inlet": [], "outlet": [], "farfield": []}
+        groups = {"body": [], "ideal": [], "inlet": [], "outlet": [], "farfield": []}
         tol = 1e-6 * float(np.linalg.norm(hi - lo))
+
+        def is_ideal(f):
+            c, a = np.array(occ.getCenterOfMass(2, f)), occ.getMass(2, f)
+            return any(np.linalg.norm(c - c0) < tol and abs(a - a0) < 1e-6 * a0 for c0, a0 in ideal)
         for _, f in gmsh.model.getBoundary([(3, v) for v in fluid], oriented=False):
             b = np.array(gmsh.model.getBoundingBox(2, f))
             flo, fhi = b[:3], b[3:]
             on = [i for i in range(3) if (abs(flo[i] - lo[i]) < tol and abs(fhi[i] - lo[i]) < tol) or
                   (abs(flo[i] - hi[i]) < tol and abs(fhi[i] - hi[i]) < tol)]
             if not on:
-                groups["body"].append(int(f))
+                groups["ideal" if is_ideal(int(f)) else "body"].append(int(f))
             elif on[0] == ax:
                 upstream = abs(flo[ax] - (lo[ax] if sg > 0 else hi[ax])) < tol
                 groups["inlet" if upstream else "outlet"].append(int(f))
             else:
                 groups["farfield"].append(int(f))
+        if len(groups["ideal"]) != len(ideal):
+            raise RuntimeError(f"{len(ideal)} Ideal faces are set, {len(groups['ideal'])} were found again on the part in "
+                               "the flow")
         fd = gmsh.model.mesh.field.add("Distance")
-        gmsh.model.mesh.field.setNumbers(fd, "SurfacesList", groups["body"])
+        gmsh.model.mesh.field.setNumbers(fd, "SurfacesList", groups["body"] + groups["ideal"])
         L = float(job.get("L", 10 * hs))
         th = gmsh.model.mesh.field.add("Threshold")
         gmsh.model.mesh.field.setNumber(th, "InField", fd)

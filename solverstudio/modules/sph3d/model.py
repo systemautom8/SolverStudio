@@ -48,7 +48,6 @@ class Sph3dStudy:
     t_end: float = 1.0                                # s
     out_dt: float = 0.02                              # s between saved frames
     gpu: bool = True                                  # DualSPHysics on the graphics card when there is one
-    probes: list = field(default_factory=list)        # [[x, y] mm, ...] water height gauges
     margin: float = 0.5                               # domain above the highest body, x its height (splash room)
 
     def to_dict(self):
@@ -99,7 +98,7 @@ def issues(st: Sph3dStudy, tess=None) -> list:
             if not len(T):
                 continue
             thick = thickness(T)
-            if thick < MIN_WALL_DP * st.dp:
+            if thick < (1 - 1e-6) * MIN_WALL_DP * st.dp:     # (until 2026-12-25 a plate of just 4 spacings was refused)
                 out.append(f"Body {t} is about {thick:.3g} mm thick: a solid in this study must be at least "
                            f"{MIN_WALL_DP:g} particle spacings ({MIN_WALL_DP * st.dp:g} mm) thick, or water leaks "
                            "through it. Use a smaller particle spacing or a thicker body.")

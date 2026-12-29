@@ -50,6 +50,9 @@ def from_preset(name):
 
 
 class FlutterSpec(Spec):
+    reference = "the values published for this case by S. Turek and J. Hron, TU Dortmund"
+    fineness = ("To see whether the mesh and the time step are fine enough, run again with a finer Mesh, then with "
+                "half the Time step: the answer should hardly change.")
     key, short, icon, study_name = "flutter", "Flutter (FSI)", "velocity", "Flutter 1"
     title = "Flutter: an elastic flap behind a cylinder, vibrating in the flow (2-D transient fluid-structure interaction)"
 
@@ -76,16 +79,20 @@ class FlutterSpec(Spec):
                      tip="St. Venant-Kirchhoff material (large deflection), plane strain"),
             "nu_s": m("Flap Poisson's ratio", "nu_s", 0.0, 0.49, 3, 0.05, ""),
             "kind": Meta("Analysis", d["kind"], choices=["transient", "steady"], labels=KIND_LABELS),
-            "t_end": m("End time", "t_end", 0.001, 1000.0, 4, 1.0, "s"),
+            "t_end": m("End time", "t_end", 0.001, 1000.0, 4, 1.0, "s",
+                       tip="Long enough for the smooth start, for the swing to grow and for five equal swings after "
+                           "that"),
             "dt": m("Time step", "dt", 1e-5, 1.0, 5, 0.001, "s",
-                    tip="The benchmark: 0.01 s or less for FSI2, 0.002 s or less for FSI3"),
+                    tip=f"At least {FL.STEPS_PER_SWING} steps in one swing of the flap; the results say how many it "
+                        "had. Published cases: 0.01 s (FSI2), 0.002 s (FSI3)"),
             "level": Meta("Mesh", d["level"], choices=[1, 2, 3, 4],
                           labels={1: "Coarse (fast)", 2: "Normal", 3: "Fine", 4: "Very fine (slow)"}),
         }
         self.groups = [
             Group("channel", "Channel", "body", ["L", "H"], lambda p: f"{p['L']:g} x {p['H']:g} m (2-D)",
-                  note="A 2-D channel: parabolic inflow on the left, the outflow on the right is free of traction, "
-                       "top and bottom are walls."),
+                  note="A flat (2-D) channel: the flow enters on the left, faster in the middle than at the walls, and "
+                       "leaves freely on the right. This study has its own shape, a flap behind a cylinder; your own "
+                       "CAD part cannot be used here."),
             Group("cylinder", "Cylinder", "body", ["cx", "cy", "r"],
                   lambda p: f"r {p['r']:g} m at ({p['cx']:g}, {p['cy']:g}) m, fixed"),
             Group("flap", "Flap", "body", ["flap_l", "flap_h"],
@@ -93,14 +100,12 @@ class FlutterSpec(Spec):
                   note="The elastic flap is attached to the back of the cylinder along its whole thickness. Point A "
                        "(the middle of its free end) is where the displacement is reported."),
             Group("fluid", "Fluid", "velocity", ["rho_f", "nu_f", "U", "ramp"], self._fluid_text,
-                  note=lambda p: f"Reynolds number (mean velocity x diameter / viscosity): {self._re(p):.4g}."),
+                  note=lambda p: "Reynolds number (mean velocity x cylinder diameter / viscosity): "
+                                 f"{self._re(p):.4g}. This study computes smooth flow only, up to {FL.RE_MAX:g}."),
             Group("material", "Flap material", "material", ["rho_s", "E_s", "nu_s"],
                   lambda p: f"{p['rho_s']:g} kg/m³, E {p['E_s']:.4g} Pa, nu {p['nu_s']:g}"),
             Group("analysis", "Analysis", "graph", ["kind", "t_end", "dt"], self._analysis_text,
-                  visible=lambda p, k: k == "kind" or p["kind"] == "transient",
-                  note="Over time, the flap starts from rest and the inflow is raised smoothly; the mean, amplitude "
-                       "and frequency are taken from the last full period (run long enough for the vibration to "
-                       "settle - the benchmark's FSI2 needs about 15 s). Steady: the rest position under the flow."),
+                  visible=lambda p, k: k == "kind" or p["kind"] == "transient", note=self._analysis_note),
             Group("mesh", "Mesh", "mesh", ["level"], lambda p: self.meta["level"].choice_label(p["level"]).lower(),
                   note="Second-order triangles, fine on the flap and the cylinder. Both solvers use the same mesh."),
         ]
@@ -112,6 +117,20 @@ class FlutterSpec(Spec):
 
     def _fluid_text(self, p):
         return f"{p['rho_f']:g} kg/m³, nu {p['nu_f']:g} m²/s, inflow {p['U']:g} m/s (Re {self._re(p):.3g})"
+
+    @staticmethod
+    def _analysis_note(p):
+        if p["kind"] == "steady":
+            return "Steady: the rest position of the flap in the flow. A flap that flutters has none: choose Over time."
+        t = ""
+        if float(p["U"]) > 0:
+            T = FL.shedding_time(p)
+            t = (f" At this speed vortices leave the cylinder about every {T:.3g} s, and a flap that flutters swings "
+                 f"about as fast: use a Time step of {T / FL.STEPS_PER_SWING:.2g} s or less.")
+        return ("The flap starts from rest and the inflow is raised smoothly. Results come from the last full swing, "
+                "once five swings are equal; the published case FSI2 needs 15 s." + t +
+                " To find the speed at which flutter starts, run several inflow velocities: below it the flap comes to "
+                "rest, above it the swing stays.")
 
     def _analysis_text(self, p):
         if p["kind"] == "steady":
@@ -145,7 +164,10 @@ class FlutterSpec(Spec):
         keys = [k for k in ("fenicsx", "elmer") if FL.SOLVERS[k][0] not in disabled]
         q = to_params(p)
         res = FL.solve(q, workdir, solvers=keys, level=int(p["level"]), log=progress)
-        names = [r["name"] for r in res["results"]]
+        # the columns are the solvers that gave a result: FL.compare builds every row from those alone (review
+        # 2026-12-24: a failed solver kept its column, so the values stood under the wrong solver); the failures
+        # stay in "res" for the banner
+        names = [r["name"] for r in res["results"] if "error" not in r]
         out = {"status": res["status"], "rows": res["rows"], "names": names, "short": names,
                "res": [{k: v for k, v in r.items() if k in ("name", "error")} for r in res["results"]],
                "notes": list(res["notes"]), "headline": res.get("headline"), "case": res.get("case"),
@@ -268,8 +290,11 @@ class FlutterSpec(Spec):
                     ax.bar(range(len(vals)), [v for _n, v in vals], color=[COLOURS.get(n, "#555") for n, _v in vals])
                     ax.set_xticks(range(len(vals)))
                     ax.set_xticklabels([n for n, _v in vals])
-                    refv = next((row[4] for row in out.get("rows", []) if row[0].startswith(lab) and row[4] is not None),
-                                None)
+                    # the published value of this output, its row found by the output's key (review 2026-12-24: "Drag"
+                    # never matched the row "drag (cylinder + flap) [N/m]" - no published line on drag and lift)
+                    want = {f"{l_} [{u_}]" for k_, l_, u_, _r, _t in FL.scored(out.get("params") or to_params(p))[0]
+                            if k_ == key}
+                    refv = next((row[4] for row in out.get("rows", []) if row[0] in want and row[4] is not None), None)
                     if refv is not None:
                         ax.axhline(refv, color="black", ls="--", lw=1, label=f"published {refv:.5g}")
                     ax.set_ylabel(f"{lab} [{unit}]")

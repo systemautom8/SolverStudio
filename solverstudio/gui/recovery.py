@@ -187,15 +187,18 @@ def restore(window, rec):
         p = dict(ws.p)
         p.update({k: v for k, v in rec.get("p", {}).items() if k in p})
         try:
-            # a value set this version cannot use keeps the defaults: validate() lists the problems, it does not
-            # raise (found 2026-12-13: invalid restored values were kept)
-            if not ws.spec.validate(p):
-                ws.p = p
-        except Exception:  # noqa: BLE001
-            pass
+            issues = ws.spec.validate(p)
+        except Exception:  # noqa: BLE001 - values of another kind (e.g. text for a number): the defaults stay
+            issues = None
+        if issues is not None:
+            # values this version refuses are kept and named; Run refuses them with the reason. (2026-12-25: the study
+            # opened with the program's default values instead, without a word - a battery saved at 3C came back at 1C)
+            ws.p = p
         ws.disabled = set(rec.get("disabled", []))
         ws._tree()
         ws.redraw(reset=True)
+        if issues:
+            ws.statusBar().showMessage("Change this before you run the study: " + " ".join(issues))
         window._add(ws, name, spec.icon)
         return ws
     if kind == "flow":
@@ -261,7 +264,10 @@ class Recovery:
             name = uid + ".json"
             keep.add(name)
             rec["order"] = i
-            text = json.dumps(rec, default=_json_default, indent=1)
+            try:
+                text = json.dumps(rec, default=_json_default, indent=1)
+            except Exception:  # noqa: BLE001 - one study that cannot be written must not stop the others (review
+                continue       # 2026-12-24: a value json cannot write ended the autosave of every study after it)
             if self._written.get(name) == text:
                 continue
             self._ensure()

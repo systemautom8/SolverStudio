@@ -93,11 +93,13 @@ def main():
     html = open(os.path.splitext(rep)[0] + ".html", encoding="utf-8").read() if rep else ""
     ok = (in_catalog and len(issues0) >= 2 and round_trip and undamped and status == "verified" and len(names) == 3
           and abs(e) < 1.5 and rp.has_time and rp.hist is not None and not shot.isNull() and nfr == len(r.frames)
-          and bool(rep) and "largest deflection" in html and not any(m[0] in ("warning", "critical") for m in msgs))
+          and bool(rep) and "largest movement" in html and not any(m[0] in ("warning", "critical") for m in msgs))
     print(f"catalog {in_catalog}; preflight issues before set-up {len(issues0)}; panel round trip {round_trip}; "
           f"verdict {status} on {len(names)} solvers (spread {worst * 100:.3f} %); peak {peak:.5f} mm (series "
           f"{np.abs(ref).max():.5f}, {e:+.2f} %); slider '{labels[0]}'; video {nfr} frames of {len(r.frames)}; "
-          f"report {'ok' if rep else 'FAILED'}; messages {[m for m in msgs if m[0] != 'information']}  "
+          f"report {'ok' if rep else 'FAILED'}; messages {[m for m in msgs if m[0] != 'information']}; catalog {in_catalog}, undamped {undamped}, history "
+          f"{rp.has_time and rp.hist is not None}, picture {not shot.isNull()}, 'largest movement' in the report "
+          f"{'largest movement' in html}  "
           f"{'PASS' if ok else 'FAIL'}")
     print("ALL PASS" if ok else "SOME FAIL")
     os._exit(0 if ok else 1)

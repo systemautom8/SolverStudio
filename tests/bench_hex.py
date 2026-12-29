@@ -1,4 +1,5 @@
-"""Hexahedral-mesh benchmarks (CalculiX C3D20 vs FEniCSx Q2 on the same 27-node brick mesh).
+"""Hexahedral-mesh benchmarks (CalculiX C3D20 vs FEniCSx on the same brick mesh; since 2026-12-28 both with 20-node
+bricks in static and frequency studies, FEniCSx had 27-node ones before).
 
 X1 steel cantilever 10 x 10 x 100 mm, structured bricks, 100 N tip force: tip deflection (tet reference of the four
    tet solvers: 0.19996 mm; beam theory 0.20156), reaction 100.000 N, bending stress at the root 30 MPa x (1 - z/L).

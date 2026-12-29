@@ -100,6 +100,21 @@ def main():
                 crashes.append(f"[{stype}] tree item {it.value().text(0)!r}: " + traceback.format_exc()[-600:])
             it += 1
             n += 1
+        # (review 2026-12-24) the load panel's title is whole, a new gravity load is the earth's 9.81 m/s2, and the
+        # default study name has no stray colon ("Shells: 1")
+        lt = sw._load_panel_title(st)
+        if lt.count("(") != lt.count(")") or lt.endswith(","):
+            crashes.append(f"[{stype}] the load panel's title is cut: '{lt}'")
+        if "gravity" in sw._load_types(st):
+            gp = sw.LoadPanel(ws, None, "gravity")
+            if abs(gp.value.value() - 9.81) > 1e-9:
+                crashes.append(f"[{stype}] a new gravity load starts at {gp.value.value():g} m/s2, not 9.81")
+            gp.deleteLater()
+        nd = sw.NewStructDialog(w, stype)
+        if ":" in nd.name.text():
+            crashes.append(f"[{stype}] the default study name is '{nd.name.text()}'")
+        nd.deleteLater()
+        n += 3
         # preflight and results without a run must not crash either
         for fn in (ws.preflight, ws.show_results, ws.close_results):
             try:

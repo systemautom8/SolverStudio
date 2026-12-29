@@ -1,0 +1,136 @@
+# Measured tension tests of wrought steels, stainless steels and aluminium alloys at room temperature.
+# Source: Fatigue Design and Evaluation Committee of SAE, material database, University of Waterloo,
+# https://fde.uwaterloo.ca/Fde/Materials/dindex.html (read 2026-12-25); column file: the page under .../Fde/Materials/ , where the
+# laboratory and the report behind each set are named. ksi converted to MPa, engineering uniform strains to true ones.
+# Taken by rule, not by hand: every set of these families that gives the yield strength, a higher tensile strength and at least one of
+# reduction of area, true strain at break and measured (not guessed) uniform strain; no welds, no tests at other temperatures, no doubles.
+# K, n: the set's own fit of the monotonic curve, stress = K (true plastic strain)^n. Read by tests/bench_impact_materials.py measured.
+kind;name;yield_mpa;strength_mpa;E_gpa;reduction_of_area_pct;true_strain_at_break;true_uniform_strain;K_mpa;n;file
+aluminium;1100;97;117;68.95;87.5;;;;;Alum/AA1100/aa1100_non_os.html
+aluminium;2014-T6;461;510;68.9;25;;;;;Alum/AA2xxx/AA2014/aa2014-T6Smith_nonOS.html
+aluminium;2014-T6;507;556;74.3;9.8;0.185;;;;Alum/AA2xxx/AA2014/ramusatAA2014-T6.html
+aluminium;2024-T4;303;476;70.3;35;;;;;Alum/AA2xxx/aa2024T4_Endo_Morrow_non_os.html
+aluminium;2124-T851;440;508;73.5;28;;;;;Alum/AA2xxx/aa2124-T851-Hao-Str-2Nf.html
+aluminium;2017-T4;305;441;73.39;44.7;0.41;;;;Alum/AA2xxx/ramusatAA2017A-T4.html
+aluminium;5454-H34;256;301;69.77;23.8;;;;;Alum/AA5xxx/aa5454-H34_BrodrickSpiering_RT.html
+aluminium;5454-O;116;248;74.46;41.2;;;;;Alum/AA5xxx/aa5454-O_BrodrickSpiering_RT.html
+aluminium;5456-H31;234;400;68.95;34.6;0.42;;;;Alum/AA5xxx/aa5456-H31-Smith-NASA.html
+aluminium;5052-H32;167;231;69.6;61.5;0.95;;371;0.156;Alum/AA5xxx/wong5052H32.html
+aluminium;5454 cold forged;294;334;69.8;50;0.7;;;;Alum/AA5xxx/wong5454coldForged.html
+aluminium;6061-T651;276;298;69.64;45.4;;;;;Alum/AA6xxx/aa6061-T651_BrodrickSpiering_RT.html
+aluminium;Al-Mg-Si alloy;219;305;71;42;0.541;;;;Alum/AA6xxx/detert_Scheffel_AlMgSi.html
+aluminium;7075-T6511;559;620;70.46;18.31;0.202;;;;Alum/AA7xxx/aa7075-T6511_Arcari.html
+aluminium;7075-T6;469;578;71;33;;;;;Alum/AA7xxx/aa7075T6_Endo_Morrow_non_os.html
+aluminium;7249-T76511;568;607;69.89;26.8;0.312;;;;Alum/AA7xxx/aa7249-T76511_Arcari.html
+aluminium;7049-T6;616;649;69.6;20;0.234;;;;Alum/AA7xxx/ramusatAA7049A.html
+aluminium;7050-T7351;451;518;70.39;39.7;0.326;;;;Alum/AA7xxx/ramusatAA7050-T7351.html
+aluminium;7075-T651;492;553;69.01;37.6;0.408;;;;Alum/AA7xxx/ramusatAA7075T651.html
+steel;SAE 1020 135 BHN;295;502;203;63.5;1.01;;932.6;0.239;SMDIdbase/Steel/Lowcarbon/aisi1020_it023_Bhn=135.html
+steel;SAE 1022 195 BHN;457;604;205;68.7;1.16;;971.3;0.161;SMDIdbase/Steel/Lowcarbon/aisi1022_it025_Bhn=195.html
+steel;SAE 10B21 322 BHN;1062;1105;214.7;70.5;1.22;0.0373;1248;0.027;SMDIdbase/Steel/Lowcarbon/aisi10B21_it024_Bhn=322.html
+steel;SAE 1015;228;415;206.7;68;1.14;;;;SMDIdbase/Steel/Lowcarbon/sae1015_Keshevan.html
+steel;SAE 1038 163 BHN;331;582;216.4;54;0.8;;1106;0.26;SMDIdbase/Steel/MediumCarbon/Sae1038/aisi1038_it018_Bhn=163.html
+steel;SAE 1038 185 BHN;359;652;213.8;53;0.76;;1186;0.219;SMDIdbase/Steel/MediumCarbon/Sae1038/aisi1038_it019_Bhn=185.html
+steel;SAE 1038 245 BHN;560;743;212.7;69;1.16;0.117;1231;0.169;SMDIdbase/Steel/MediumCarbon/Sae1038/aisi1038_it020_Bhn=245.html
+steel;SAE 1045 222 BHN;510;747;204;62;;0.112;1334;0.199;SMDIdbase/Steel/MediumCarbon/Sae1045/aisiIt026sae1045_222BHN.html
+steel;SAE 1045 203 BHN;425;703;203.4;48.2;;;1692;0.237;SMDIdbase/Steel/MediumCarbon/Sae1045/sae1045_203BHN_CA_Bonnen-Chern.html
+steel;SAE 1045 277 BHN;621;945;199.3;38.5;;;;;SMDIdbase/Steel/MediumCarbon/Sae1045/sae1045_277BHN.html
+steel;SAE 1045 336 BHN;786;1324;216.5;20.8;;;;;SMDIdbase/Steel/MediumCarbon/Sae1045/sae1045_336BHN.html
+steel;SAE 1045 345 BHN;1013;1091;206.8;51.3;;;;;SMDIdbase/Steel/MediumCarbon/Sae1045/sae1045_345BHN.html
+steel;SAE 1045 410 BHN;865;1517;203.4;6.1;;;;;SMDIdbase/Steel/MediumCarbon/Sae1045/sae1045_410BHN.html
+steel;SAE 1045 563 BHN;1637;2296;204.8;17.6;;;;;SMDIdbase/Steel/MediumCarbon/Sae1045/sae1045_563BHN.html
+steel;SAE 1045 390 BHN;1275;1344;206.7;59;;;;;SMDIdbase/Steel/MediumCarbon/Sae1045/sae1045_landgraf_390BHN.html
+steel;SAE 1045 450 BHN;1515;1584;206.7;55;;;;;SMDIdbase/Steel/MediumCarbon/Sae1045/sae1045_landgraf_450BHN.html
+steel;SAE 1045 500 BHN;1688;1826;206.7;51;;;;;SMDIdbase/Steel/MediumCarbon/Sae1045/sae1045_landgraf_500BHN.html
+steel;SAE 1045 595 BHN;1860;2239;206.7;41;;;;;SMDIdbase/Steel/MediumCarbon/Sae1045/sae1045_landgraf_595BHN.html
+steel;SAE 1045 705 BHN;1826;2067;203.4;2;;;;;SMDIdbase/Steel/MediumCarbon/Sae1045/sae1045_landgraf_705BHN.html
+steel;SAE 1050M 180 BHN;450;821;211;49.6;;0.104;1819;0.274;SMDIdbase/Steel/MediumCarbon/Sae1050/aisi1050M_it003_Bhn=180.html
+steel;SAE 1050M 220 BHN;460;828;202;34.1;0.4;0.104;1309;0.163;SMDIdbase/Steel/MediumCarbon/Sae1050/aisi1050M_it004_Bhn=220.html
+steel;SAE 1050M 536 BHN;2100;2360;220;14.7;0.2;0.044;3045;0.072;SMDIdbase/Steel/MediumCarbon/Sae1050/aisi1050M_it005_Bhn=536.html
+steel;SAE 10V45 212 BHN;465;765;211;48;0.7;0.113;1456;0.223;SMDIdbase/Steel/MediumCarbon/Sae10V45/aisi10V45_it021_Bhn=212.html
+steel;SAE 10V45 269 BHN;606;909;211;42;0.5;0.088;1520;0.168;SMDIdbase/Steel/MediumCarbon/Sae10V45/aisi10V45_it022_Bhn=269.html
+steel;SAE 1522H;290;517;206.8;65;;;;;SMDIdbase/Steel/Sae1500/sae1522H_Bhn155Robins.html
+stainless;15-5PH H1050;1137;1172;200;56;;;;;SSteel/17-4_16-4_15-5PH/boeing15-5PH-H1050.html
+stainless;15-5PH H900;1207;1310;200;54;;;;;SSteel/17-4_16-4_15-5PH/boeing15-5PH-H900.html
+stainless;17-4PH H1050;1103;1117;200;58;;;;;SSteel/17-4_16-4_15-5PH/boeing17-4PH-H1050.html
+stainless;17-4PH H900;1103;1343;200;53.5;;;;;SSteel/17-4_16-4_15-5PH/boeing17-4PH-H900.html
+stainless;AISI 301 stainless, 1430 MPa;1250;1430;163;;;0.223;;;SSteel/AISI_301/aisi301-SS-M.Hirsch-20C-Su=1430.html
+stainless;AISI 304 stainless, hard;745;951;172.3;68.8;;;;;SSteel/AISI_304_stainless/aisi304ss_hard.html
+stainless;AISI 304 stainless, soft;255;745;186.2;74;;;;;SSteel/AISI_304_stainless/aisi304ss_soft.html
+stainless;AISI 304L;202;608;193;83;;;;;SSteel/AISI_304_stainless/colin-ss304L.html
+stainless;AISI 304L annealed;277;572;190.2;79;1.56;;;;SSteel/AISI_304_stainless/nachtigall-304L.html
+stainless;AISI 310 stainless, soft;221;641;192.9;63.5;;;;;SSteel/AISI_310_stainless/aisi310ss_soft.html
+stainless;AISI 316L;283;592;200;56.6;1.9;;;;SSteel/AISI_316/jacquelin_SS316L.html
+steel;RQC-100 plate, quenched and tempered;807;851;208;44;;;;;Steel/BoronSteel/keyholeRQC100str-2Nf.html
+steel;QStE380 (S355MC);516;562;200.1;68.51;1.16;;;;Steel/Hsla/DePrada/deprada_QStE380.html
+steel;QStE420 (S420MC);529;572;191;68.8;1.16;;;;Steel/Hsla/DePrada/deprada_QStE420.html
+steel;HSLA 50XF, stretched 0.20;579;606;204.5;;;0.0139;;;Steel/Hsla/Holt-ASM-ColdWork/holt-50XF-BBS=0.20.html
+steel;HSLA 50XF, stretched 0.40;644;675;204.5;;;0.0178;;;Steel/Hsla/Holt-ASM-ColdWork/holt-50XF-BBS=0.40.html
+steel;HSLA 50XF, stretched 0.60;661;713;204.5;;;0.0169;;;Steel/Hsla/Holt-ASM-ColdWork/holt-50XF-BBS=0.60.html
+steel;HSLA 50XF, cold rolled 0.20;553;564;204.5;;;0.0159;;;Steel/Hsla/Holt-ASM-ColdWork/holt-50XF-CR=0.20.html
+steel;HSLA 50XF, cold rolled 0.30;575;628;204.5;;;0.0169;;;Steel/Hsla/Holt-ASM-ColdWork/holt-50XF-CR=0.30.html
+steel;HSLA 50XF, cold rolled 0.57;673;696;204.5;;;0.0109;;;Steel/Hsla/Holt-ASM-ColdWork/holt-50XF-CR=0.57.html
+steel;HSLA 550 Cb-V-Si, hot rolled;642;719;210;;;0.133;;;Steel/Hsla/bhat-HSLA550-Cb+V+Si-Sy=642.html
+steel;HSLA 550 Cb-V, hot rolled;606;680;215;;;0.132;;;Steel/Hsla/bhat-HSLA550-Cb+V-Sy=606.html
+steel;HSLA 550 Cb, hot rolled;564;621;220;;;0.143;;;Steel/Hsla/bhat-HSLA550-Cb-Sy=564.html
+steel;SAE 950X;345;441;204.2;65;1.06;0.131;;;Steel/Hsla/watson950X-nonOS.html
+steel;SAE 980K (VAN80);579;686;198;68;1.15;0.103;;;Steel/Hsla/watsonVAN80-non+iniOS.html
+steel;SAE 945X cold rolled 61 %, along;715;752;207;;0.73;;;;Steel/Hsla/yuHSLA945X_Longt_coldRoll-61pc.html
+steel;SAE 945X cold rolled 30 %, across;662;702;207;;0.68;;;;Steel/Hsla/yuHSLA945X_Transv_coldRoll-30pc.html
+steel;SAE 945X cold rolled 61 %, across;775;836;207;;0.45;;;;Steel/Hsla/yuHSLA945X_Transv_coldRoll-61pc.html
+steel;SAE 945X hot rolled;361;458;207;;1.4;;;;Steel/Hsla/yuHSLA945XhotRolled.html
+steel;ASTM A36 hot rolled plate;224;414;190;69.7;1.19;0.131;780;0.258;Steel/Lowcarbon/A36/mattosA36.html
+steel;dual phase DP80, 4 % prestrained 12L;580;683;200.4;50.8;;;946;0.102;Steel/Lowcarbon/Holt-SAE-DP80/holtDP80-4pcPrestrain-12L.html
+steel;dual phase DP80, 5 % prestrained 14L;624;691;206.8;50.6;;;899;0.073;Steel/Lowcarbon/Holt-SAE-DP80/holtDP80-5pcPrestrain-14L.html
+steel;dual phase DP80, 8 % prestrained 16L;660;698;198.1;48.6;;;872;0.056;Steel/Lowcarbon/Holt-SAE-DP80/holtDP80-8pcPrestrain-16L.html
+steel;dual phase DP80, 8 % prestrained 16T;516;692;209.5;44.2;;;895;0.067;Steel/Lowcarbon/Holt-SAE-DP80/holtDP80-8pcPrestrain-16T.html
+steel;dual phase DP80, as rolled 01L;403;667;220.6;45.5;;;1106;0.193;Steel/Lowcarbon/Holt-SAE-DP80/holtDP80-AsRolled-01L.html
+steel;dual phase DP80, as rolled 13L;408;664;206.1;50.7;;;1063;0.172;Steel/Lowcarbon/Holt-SAE-DP80/holtDP80-AsRolled-13L.html
+steel;dual phase DP80, as rolled 13T;431;652;206.8;50.1;;;1025;0.162;Steel/Lowcarbon/Holt-SAE-DP80/holtDP80-AsRolled-13T.html
+steel;dual phase DP80, as rolled 18L;374;658;208.5;55.5;;;1065;0.188;Steel/Lowcarbon/Holt-SAE-DP80/holtDP80-AsRolled-18L.html
+steel;ASTM A36 hot rolled;351;540;210;66.8;;;;;Steel/Lowcarbon/devesA36.html
+steel;SAE 1018 normalized, along;200;422;206.7;61.8;0.968;;;;Steel/Lowcarbon/havardSAE1018-LongAir.html
+steel;SAE 1018 normalized, across;234;436;206.7;53.8;0.772;;;;Steel/Lowcarbon/havardSAE1018-TransvOil.html
+steel;SAE 1120 hot rolled;254;430;195;64.5;0.645;;;;Steel/Lowcarbon/iSmith1120_hotRolled.html
+steel;SAE 1028 / 1030;290;451;206.9;59;0.9;0.157;;;Steel/Lowcarbon/jMartinSAE1028.html
+steel;SAE 1012;227;368;206.7;71;1.22;;;;Steel/Lowcarbon/marshSAE1012.html
+steel;dual phase steel, intermediate quench;471;792;200;;;0.135;;;Steel/Lowcarbon/medirattaDualPhaseIQ.html
+steel;dual phase steel, repeated anneal between the phases;396;759;204;;;0.135;;;Steel/Lowcarbon/medirattaDualPhaseRIA.html
+steel;dual phase steel, step quench;386;725;204;;;0.125;;;Steel/Lowcarbon/medirattaDualPhaseSQ.html
+steel;SAE 1010 cold rolled 22 %, along;455;477;207;;1.1;;;;Steel/Lowcarbon/yuSAE1010_Longt_coldRoll-22pc.html
+steel;SAE 1010 cold rolled 56 %, along;500;525;207;;1;;;;Steel/Lowcarbon/yuSAE1010_Longt_coldRoll-56pc.html
+steel;SAE 1010 cold rolled 76 %, along;664;689;207;;0.65;;;;Steel/Lowcarbon/yuSAE1010_Longt_coldRoll-76pc.html
+steel;SAE 1010 cold rolled 22 %, across;480;504;207;;0.85;;;;Steel/Lowcarbon/yuSAE1010_Transv_coldRoll-22pc.html
+steel;SAE 1010 cold rolled 56 %, across;564;594;207;;0.56;;;;Steel/Lowcarbon/yuSAE1010_Transv_coldRoll-56pc.html
+steel;SAE 1010 cold rolled 76 %, across;710;747;207;;0.32;;;;Steel/Lowcarbon/yuSAE1010_Transv_coldRoll-76pc.html
+steel;ASTM A514;890;938;209;63;1;;1187;0.06;Steel/Other/Higashida/a514base_lawrenceFCP36.html
+steel;SAE 1038 quenched and tempered;807;972;194;57;;;;;Steel/Other/Joenoes/joenoes1038QT-BHN=290.html
+steel;microalloyed steel, 20 % cold work;690;758;201.5;64;;;;;Steel/Other/Joenoes/joenoesMAS-20pcCW-BHN=230.html
+steel;microalloyed steel, 40 % cold work, aged;814;896;201;60;;;;;Steel/Other/Joenoes/joenoesMAS-40pcCW+Aged-BHN=280.html
+steel;microalloyed steel, 40 % cold work;703;862;201;59;;;;;Steel/Other/Joenoes/joenoesMAS-40pcCW-BHN=260.html
+steel;microalloyed steel, hot rolled;490;690;200;68;;;;;Steel/Other/Joenoes/joenoesMAS-HotRolled-BHN=210.html
+steel;ASTM A533B;482;627;200;69;1.17;;;;Steel/Other/dowlingA533B.html
+steel;Ni-Cr-Mo-V steel;741;858;200;71;1.24;;;;Steel/Other/dowlingNiCrMoV_Su=858.html
+steel;microalloyed steel, coiled, 16.3 % drawn;786;855;193;54.2;0.78;;;;Steel/Other/reemsnyderMAS-Coiled-16.3pcRed.html
+steel;microalloyed steel, coiled, as rolled;408;766;193;62;0.97;;;;Steel/Other/reemsnyderMAS-Coiled-AsRolled.html
+steel;microalloyed steel, straight, 19.3 % drawn;710;855;204;60.3;0.92;;;;Steel/Other/reemsnyderMAS-Straight-19.3pcRed.html
+steel;microalloyed steel, straight, 2.7 % drawn;563;717;204;67.3;1.12;;;;Steel/Other/reemsnyderMAS-Straight-2.7pcRed.html
+steel;microalloyed steel, straight, as rolled;408;690;204;68.6;1.16;;;;Steel/Other/reemsnyderMAS-Straight-AsRolled.html
+steel;SAE 1038 annealed;347;610;207;;0.59;;994;0.23;Steel/Sae103x/sae1038Schwartz-Crespi.html
+steel;SAE 1045 326 BHN;1200;1271;205;42.5;0.55;;1470;0.033;Steel/Sae1045/MEZ/sae1045_MEZ_BHN=326_raw.html
+steel;SAE 1045 forged;625;827;204;58;0.87;;1316;0.152;Steel/Sae1045/fatemiForged1045.html
+steel;SAE 1045 187 BHN;368;654;206.8;50;;;;;Steel/Sae1045/sae1045_187BHN.html
+steel;SAE 1045 with vanadium, forged;530;845;195;43;;;;;Steel/Sae1045/subramanyaSAE1045H+V_257BHN.html
+steel;SAE 4130 259 BHN;778;896;220.5;67.3;;;;;Steel/Sae4130/sae4130_NASA_259BHN.html
+steel;SAE 4130 366 BHN;1358;1427;199.8;54.7;;;;;Steel/Sae4130/sae4130_NASA_366BHN.html
+steel;SAE 4142 380 BHN;1378;1413;206.7;48;;;;;Steel/Sae4142/sae4142_Landgraf_380BHN.html
+steel;SAE 4142 400 BHN;1447;1551;199.8;47;;;;;Steel/Sae4142/sae4142_Landgraf_400BHN.html
+steel;SAE 4142 450 BHN;1860;1929;199.8;37;;;;;Steel/Sae4142/sae4142_Landgraf_450BHN.html
+steel;SAE 4142 450 BHN;1584;1757;206.7;42;;;;;Steel/Sae4142/sae4142_Landgraf_450BHN_Def.html
+steel;SAE 4142 475 BHN;1895;2033;199.8;20;;;;;Steel/Sae4142/sae4142_Landgraf_475BHN.html
+steel;SAE 4142 560 BHN;1688;2239;206.7;27;;;;;Steel/Sae4142/sae4142_Landgraf_560BHN.html
+steel;SAE 4340, 1172 MPa;1103;1172;205.3;56;0.82;;;;Steel/Sae4340/dowling4340_Su=1172.html
+steel;SAE 4340 193 BHN;648;785;206.7;68;1.14;;;;Steel/Sae4340/dowlingSAE4340_Su=785.html
+steel;SAE 4340, 1240 MPa;1180;1240;179;57;0.84;;;;Steel/Sae4340/endo_morrowSAE4340_Su=1240mpa.html
+steel;SAE 4340 243 BHN;634;827;192.9;43.4;;;;;Steel/Sae4340/sae4340_NASA_243BHN.html
+steel;SAE 4340 409 BHN;1371;1468;199.8;38.1;;;;;Steel/Sae4340/sae4340_NASA_409BHN.html

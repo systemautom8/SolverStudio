@@ -87,7 +87,7 @@ def check(study, geometry, workdir, base_size, solver=None, levels=3, ratio=1.5,
     Returns dict(solver, sizes, cells, nodes, seconds, rows) with rows = [(name, [values coarse -> fine], richardson)].
     """
     from ...core import mesher
-    from . import model as sm, solvers, stress
+    from . import composite_failure, model as sm, solvers, stress
     st, geo = sm.effective_study(study, geometry)
     names = solvers.available_for(st)
     if not names:
@@ -115,23 +115,22 @@ def check(study, geometry, workdir, base_size, solver=None, levels=3, ratio=1.5,
     t0 = time.time()
     for i, h in enumerate(sizes):
         say(f"Mesh {i + 1} of {len(sizes)}: element size {h:.4g} mm ...")
+        # the elements along a weld path get smaller with the rest (until 2026-12-25 all three meshes had the same ones: the
+        # largest temperature and the fusion zone could not move, and were called mesh-converged)
+        finer = {"refine": [dict(q, size=float(q["size"]) / ratio ** i) for q in geo["refine"]]} if geo.get("refine") else {}
         wd = os.path.join(workdir, f"level{i + 1}")
         if st.element == "hex":
             from ...core import hexmesh
             m = hexmesh.run_hexmesher(geo, h, 0.4, os.path.join(wd, "mesh"))
             ncell = len(m.hexes)
         else:
-            m = mesher.run_mesher(geo, "mesh2" if st.quadratic else "mesh", h, 0.4, os.path.join(wd, "mesh"))
+            m = mesher.run_mesher(dict(geo, **finer), "mesh2" if st.quadratic else "mesh", h, 0.4, os.path.join(wd, "mesh"))
             ncell = len(m.tets)
         say(f"  {m.summary()}; solving with {solver} ...")
         r = solvers.run(solver, st, m, os.path.join(wd, solver.replace(" ", "_")))
         o = dict(sm.key_outputs(st, r))
-        if st.type in ("static", "fatigue") and r.disp is not None and not st.ortho and not st.temp_field:
-            vm_ = stress.study_stress(st, m, r.disp)[0]
-            o["max von Mises stress (MPa)"] = float(np.max(vm_))
-            if st.type == "fatigue":                     # (key_outputs needs the stress: as the run's _run_done)
-                r.vm = vm_
-                o = dict(sm.key_outputs(st, r), **o)
+        if st.type == "static" and r.disp is not None and not st.ortho and not st.temp_field:
+            o["max von Mises stress (MPa)"] = float(np.max(stress.study_stress(st, m, r.disp)[0]))
         outs.append(o)
         cells.append(ncell)
         nodes.append(len(m.nodes))
@@ -140,7 +139,18 @@ def check(study, geometry, workdir, base_size, solver=None, levels=3, ratio=1.5,
         if all(k in o for o in outs):
             vals = [o[k] for o in outs]
             rows.append((k, vals, richardson(vals, cells)))
-    return dict(solver=solver, sizes=sizes, cells=cells, nodes=nodes, seconds=time.time() - t0, rows=rows)
+    note = ("Only the displacement was followed, not the stresses: enter the composite's strengths to follow its first "
+            "failure too." if st.type == "static" and st.ortho and not composite_failure.has_strengths(st.ortho) else "")
+    lost = ""
+    if st.type == "composite_damage":
+        # (2026-12-25: a run that ends before the ultimate load gives none, and that row dropped out of the table without
+        # a word: "Mesh-converged" stood over a study whose ultimate load had not been followed)
+        n = sum(any("ultimate" in k for k in o) for o in outs)
+        if n < len(outs):
+            lost = (f"The ultimate load was reached on {n} of the {len(outs)} meshes, so it could not be followed. Raise 'End "
+                    "of the load' (Damage panel), or enter 0 = until failure where the panel offers it.")
+    return dict(solver=solver, sizes=sizes, cells=cells, nodes=nodes, seconds=time.time() - t0, rows=rows, note=note,
+                lost=lost)
 
 
 def describe(r, tol=0.02):
@@ -157,13 +167,23 @@ def summary(res, tol=0.02):
     a result that merely wobbles in the 4th digit still counts as converged, while one that keeps moving does not."""
     if not res["rows"]:                     # nothing comparable on all three meshes: no claim (found 2026-12-13)
         return "check", "No result was available on all three meshes - the convergence could not be judged."
-    worst = max((r["gci"] for _, _, r in res["rows"]), default=0.0)
-    bad = [(k, r) for k, _, r in res["rows"] if r["gci"] > tol]
+    # a fatigue life moves about ten times as much as the stress it comes from: the stress is judged, the life named
+    # (until 2026-12-25 the life had to hold 2 % too, which asks 0.2 % of the stress)
+    life = next((r["gci"] for k, _, r in res["rows"] if k.startswith("minimum life")), None)
+    also = "" if life is None else f" The life moves more than the stress: by up to {life * 100:.2g} %."
+    also += f" {res['note']}" if res.get("note") else ""
+    rows = [(k, r) for k, _, r in res["rows"] if not k.startswith("minimum life")]
+    worst = max((r["gci"] for _, r in rows), default=0.0)
+    bad = [(k, r) for k, r in rows if r["gci"] > tol]
+    if res.get("lost"):
+        also += f" {res['lost']}"
+        if not bad:
+            return "check", f"Only the other results have settled (within {worst * 100:.2g} %).{also}"
     if not bad:
         return "converged", (f"Mesh-converged: the estimated discretisation error of the finest mesh is at most "
-                             f"{worst * 100:.2g} % (limit {tol * 100:g} %).")
+                             f"{worst * 100:.2g} % (limit {tol * 100:g} %).{also}")
     names = ", ".join(f"{k} ({r['gci'] * 100:.2g} %)" for k, r in bad)
-    text = f"Not mesh-converged (limit {tol * 100:g} %): {names}."
+    text = f"Not mesh-converged (limit {tol * 100:g} %): {names}.{also}"
     if any(r["kind"] == "slowly converging" for _, r in bad):
         text += " The meshes are still too coarse for the trend to be extrapolated: use a much smaller element size."
     elif any(r["kind"] in ("oscillating", "not converging") for _, r in bad):

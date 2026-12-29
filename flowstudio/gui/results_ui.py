@@ -1,14 +1,17 @@
 """Results PropertyManager: cut plots, surface plots, flow trajectories, probe, goals."""
 from __future__ import annotations
 
+from html import escape
+
 import numpy as np
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QComboBox, QCheckBox, QGroupBox, QFormLayout,
     QSlider, QSpinBox, QTableWidget, QTableWidgetItem, QHeaderView, QButtonGroup, QRadioButton, QDialog,
-    QFileDialog, QDoubleSpinBox, QAbstractItemView,
+    QFileDialog, QDoubleSpinBox, QAbstractItemView, QFrame, QScrollArea,
 )
 
+from .. import checks, meshcheck
 from .. import results as R
 from .icons import icon
 from .panels import Header, note
@@ -28,6 +31,15 @@ class ResultsPanel(QWidget):
         h.ok.connect(self.closed.emit)
         h.cancel.connect(self.closed.emit)
         outer.addWidget(h)
+        # it scrolls, as the other panels do: verdict, mesh check and notes squeezed the rest flat in a low window (2026-12-25)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        inner = QWidget()
+        scroll.setWidget(inner)
+        outer.addWidget(scroll, 1)
+        outer = QVBoxLayout(inner)
+        outer.setContentsMargins(0, 0, 0, 0)
         self.settle_lab = QLabel(res.unsettled)
         self.settle_lab.setWordWrap(True)
         self.settle_lab.setStyleSheet("color:white;background:#c62828;padding:6px;border-radius:4px;font-weight:bold;")
@@ -37,8 +49,22 @@ class ResultsPanel(QWidget):
         self.cross_lab.setWordWrap(True)
         self.cross_lab.setVisible(False)
         outer.addWidget(self.cross_lab)
-        outer.addWidget(note(f"{res.n_cells:,} cells, {res.iterations} iterations. "
-                             f"Fluid: {res.study.fluid_obj().name}."))
+        self.mesh_lab = QLabel("")                      # the same study with cells twice as large (meshcheck.py)
+        self.mesh_lab.setWordWrap(True)
+        self.mesh_lab.setVisible(False)
+        outer.addWidget(self.mesh_lab)
+        said = checks.read_notes(res.workdir)           # what the set-up and the run's own files say (checks.py)
+        self.notes_lab = QLabel("<b>Before you use these numbers:</b>" + "".join(f"<br>- {t}" for t in map(escape, said)))
+        self.notes_lab.setWordWrap(True)
+        self.notes_lab.setStyleSheet("color:#7a4b00;background:#fdf5e6;padding:6px 8px;border-left:4px solid #b26a00;")
+        self.notes_lab.setVisible(bool(said))
+        outer.addWidget(self.notes_lab)
+        from solverstudio.gui import evidence
+        self.evidence = evidence.add(outer, "flow", res.study)
+        # (a gas study named the liquid that stands in the fluid list, "Water (20 °C)" - found 2026-12-25)
+        what = (f"Gas: γ {res.gas['gamma']:g}, R {res.gas['R']:g} J/(kg·K). Pressures are absolute." if res.gas else
+                f"Fluid: {res.study.fluid_obj().name}.")
+        outer.addWidget(note(f"{res.n_cells:,} cells, {res.iterations} iterations. {what}"))
 
         g = QGroupBox("Display")
         gl = QVBoxLayout(g)
@@ -101,6 +127,8 @@ class ResultsPanel(QWidget):
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         gv.addWidget(self.table)
+        self.goal_lab = note("")                # what the numbers mean, and the run's balances (Results.goal_notes)
+        gv.addWidget(self.goal_lab)
         outer.addWidget(gg, 1)
 
         p = QGroupBox("Probe")
@@ -125,6 +153,8 @@ class ResultsPanel(QWidget):
         outer.addLayout(row)
 
         self._fill_goals()
+        # as wide as its widest row and the bar: else the words of the banners were cut off at the right on a small screen
+        scroll.setMinimumWidth(inner.minimumSizeHint().width() + scroll.verticalScrollBar().sizeHint().width())
         for sig in (self.field.currentIndexChanged, self.axis.currentIndexChanged, self.edges.toggled,
                     self.ntraj.valueChanged, self.auto.toggled, self.vmin.valueChanged, self.vmax.valueChanged):
             sig.connect(self.redraw)
@@ -145,9 +175,9 @@ class ResultsPanel(QWidget):
                "failed": "#b26a00", "stopped": "#b26a00"}.get(status, "#b26a00")
         head = {"verified": f"VERIFIED: OpenFOAM and SU2 agree within {worst * 100:.2g} % (tolerance 5 %).",
                 "disagree": f"UNVERIFIED: OpenFOAM and SU2 differ by {worst * 100:.3g} % (tolerance 5 %). "
-                            "Do not use these numbers until the cause is found.",
-                "unconverged": "NOT CONFIRMED: " + msg + ". The two results are close, but at least one was still "
-                               "changing. Raise the iterations (Run settings) and run again.",
+                            "Do not use these numbers until the cause is found. Try a higher mesh level first.",
+                "unconverged": f"NOT CONFIRMED: OpenFOAM and SU2 are within {worst * 100:.2g} %, but that does not count "
+                               "yet. " + msg,
                 "running": "Cross-check running: " + msg,
                 "unsupported": "NOT CROSS-CHECKED: " + msg + " (OpenFOAM only).",
                 "stopped": "NOT CROSS-CHECKED: the SU2 cross-check was stopped (OpenFOAM only).",
@@ -155,11 +185,22 @@ class ResultsPanel(QWidget):
         tbl = "".join(f"<tr><td>{k}</td><td align=right>{'-' if a is None else f'{a:.5g}'}</td>"
                       f"<td align=right>{'-' if b is None else f'{b:.5g}'}</td>"
                       f"<td align=right>{'' if sp is None else f'{sp * 100:.2g} %'}</td></tr>" for k, a, b, sp in rows)
-        html = f"<b>{head}</b>" + (f"<table cellspacing=4><tr><th></th><th>OpenFOAM</th><th>SU2</th><th>diff</th></tr>"
-                                   f"{tbl}</table>" if rows else "")
+        # what the verdict covers (2026-12-25: a VERIFIED banner stood above plots and forces that nobody had compared)
+        only = ("This covers the results in this list, not the plots and the probe."
+                if status in ("verified", "unconverged") else "")
+        if any(sp is None and a is not None and b is not None for _k, a, b, sp in rows):
+            only += " Without a difference: a value you set yourself."
+        html = f"<b>{escape(head)}</b>" + (f"<table cellspacing=4><tr><th></th><th>OpenFOAM</th><th>SU2</th><th>diff</th>"
+                                           f"</tr>{tbl}</table>{only}" if rows else "")
         self.cross_lab.setText(html)
         self.cross_lab.setStyleSheet(f"color:white;background:{col};padding:6px;border-radius:4px;")
         self.cross_lab.setVisible(True)
+
+    def set_mesh_check(self, d):
+        head, col = meshcheck.sentence(d)
+        self.mesh_lab.setText(f"<b>{escape(head)}</b>")
+        self.mesh_lab.setStyleSheet(f"color:white;background:{col or '#546e7a'};padding:6px;border-radius:4px;")
+        self.mesh_lab.setVisible(bool(head))
 
     # ------------------------------------------------------------------
     def _default_axis(self):
@@ -200,7 +241,10 @@ class ResultsPanel(QWidget):
 
     def ghost(self):
         import pyvista as pv
-        walls = [m for n, m in self.res.patches.items() if n in ("walls", "body")]
+        # (the Ideal faces of a part belong to it; those of a duct are mostly planes of symmetry in the way of the view)
+        st = self.res.study
+        part = {f"bc{i}" for i, b in enumerate(st.boundaries) if b.kind == "slip_wall" and st.type == "external"}
+        walls = [m for n, m in self.res.patches.items() if n in ("walls", "body") or n in part]
         if not walls:
             return None
         g = walls[0].extract_surface()
@@ -263,6 +307,11 @@ class ResultsPanel(QWidget):
             self.table.setItem(r, 1, it)
             self.table.setItem(r, 2, QTableWidgetItem(unit))
         self.table.resizeRowsToContents()
+        tall = self.table.horizontalHeader().sizeHint().height() + self.table.verticalHeader().length() + 4
+        self.table.setMinimumHeight(min(tall, 420))         # every goal in sight, without a bar of its own
+        said = self.res.goal_notes(rows)
+        self.goal_lab.setText("<br>".join(map(escape, said)))
+        self.goal_lab.setVisible(bool(said))
 
     def _probe_mode(self, on):
         self.main.viewer.probe_mode = on
@@ -277,7 +326,9 @@ class ResultsPanel(QWidget):
             return
         self.probe_lab.setText(f"At ({xyz[0]:.3f}, {xyz[1]:.3f}, {xyz[2]:.3f}) mm:<br>"
                                f"velocity {np.linalg.norm(U):.5g} m/s  ({U[0]:.4g}, {U[1]:.4g}, {U[2]:.4g})<br>"
-                               f"pressure {float(p):.5g} Pa")
+                               f"pressure {float(p):.5g} Pa"
+                               + (f" absolute<br>Mach number {float(self.res.probe('Ma', xyz)):.4g}, temperature "
+                                  f"{float(self.res.probe('T', xyz)):.5g} K" if self.res.gas else ""))
 
     def save_image(self):
         p, _ = QFileDialog.getSaveFileName(self, "Save image", "flow.png", "PNG (*.png)")
@@ -336,6 +387,7 @@ def goal_series(res: R.Results):
     import os
     out = []
     labels = {f"bc{i}": b.name for i, b in enumerate(res.study.boundaries)}
+    labels["ideal"] = "Ideal walls"
     for d in sorted(glob.glob(os.path.join(res.workdir, "postProcessing", "*"))):
         name = os.path.basename(d)
         if name.startswith("forces"):
@@ -343,24 +395,30 @@ def goal_series(res: R.Results):
             # moment.dat side by side - read force.dat by name, its total; OpenFOAM 13's file has pressure(3) then
             # viscous(3), summed (found 2026-12-13: the sorted last file, moment.dat, was plotted, with the pressure
             # part counted twice)
-            esi = sorted(glob.glob(os.path.join(d, "*", "force.dat")))
+            esi = R.by_time(glob.glob(os.path.join(d, "*", "force.dat")))
             if esi:
                 rows = [r for r in R._last_numbers(esi[-1]) if len(r) >= 10]
-                a = np.array([[r[0], r[1]] for r in rows])
+                f = np.array([r[:4] for r in rows])
             else:
                 rows = res._dat(name)
-                a = np.array([[r[0], r[1] + r[4]] for r in rows if len(r) >= 7])
+                f = np.array([[r[0], r[1] + r[4], r[2] + r[5], r[3] + r[6]] for r in rows if len(r) >= 7])
+            # the largest component at the end (it was always X: for a flow along Y or Z that is noise divided by noise,
+            # found 2026-12-25)
+            k = 1 + int(np.argmax(np.abs(f[-1, 1:]))) if len(f) else 1
+            axis, a = "XYZ"[k - 1], f[:, [0, k]] if len(f) else f
         else:
             rows = res._dat(name)
             if not rows or name == "residuals":
                 continue
             a = np.array([r[:2] for r in rows if len(r) >= 2])
-        if len(a) < 2:
+        # only the goals' own folders: any other function object (the viscous gas's wallShear, written once per patch)
+        # was a KeyError here once it had two rows (review 2026-12-24)
+        tag = {"avg": "pressure", "flow": "flow rate", "forces": "force"}.get(name.split("_")[0])
+        if tag is None or "_" not in name or len(a) < 2:
             continue
         final = a[-1, 1] if abs(a[-1, 1]) > 1e-30 else 1.0
         if name.startswith("avg_") and abs(a[-1, 1]) < 1e-12:
             continue      # an outlet held at 0 Pa
-        tag = {"avg": "pressure", "flow": "flow rate", "forces": "force X"}[name.split("_")[0]]
         who = labels.get(name.split("_", 1)[1], name.split("_", 1)[1])
-        out.append((f"{who} {tag}", (a[:, 0], a[:, 1] / final)))
+        out.append((f"{who} {tag}" + (f" {axis}" if tag == "force" else ""), (a[:, 0], a[:, 1] / final)))
     return out

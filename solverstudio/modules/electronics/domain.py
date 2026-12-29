@@ -2,6 +2,9 @@
 the conduction solvers scikit-fem, CalculiX and Elmer on the same grid with the film coefficients from the published
 correlations; with conjugate cooling the air itself is solved by OpenFOAM and Elmer (cht.py).
 
+The three share the grid, the film coefficients and the package data: their agreement says nothing about those. They are
+held against exact, published and measured references in tests/bench_electronics_ref.py.
+
 register() adds it to modules.systems.domains.DOMAINS under the key "electronics" (nothing else there changes)."""
 from __future__ import annotations
 
@@ -37,6 +40,7 @@ def _conduction(p, solver):
     g = prob["grid"]
     out["_field"] = {"nodes": g.nodes, "hexes": g.hexes, "body": g.body, "T": r["T"], "u": r["u"],
                      "flows": r["flows"], "iterations": r["iterations"], "h_air": r["h_air"],
+                     "gap_flows": r["gap_flows"],
                      "air_names": [a["name"] for a in prob["air"]], "P_total": r["P_total"], "seconds": r["seconds"]}
     return out
 
@@ -88,15 +92,15 @@ PARAMS = [("board_L", "Board length (x)", 100.0, "mm"), ("board_W", "Board width
           ("tim_t", "Interface pad thickness", 100.0, "µm"), ("tim_k", "Interface pad conductivity", 5.2, "W/(m·K)"),
           ("mesh_h", "Largest cell size along the board", 2.0, "mm"),
           ("mesh_hz", "Largest cell size across the board (height)", 1.0, "mm"),
-          ("board_cells", "Cells through the board's thickness (orthotropic board)", 6, ""),
+          ("board_cells", "Least cells through the board (board as one body)", 6, ""),
           ("comp_cells", "Least cells across a component", 4, "")]
 
 DOMAIN = {
     "title": "Electronics cooling: board with a layer stack, components (two-resistor model), heat sink, convection "
              "and radiation",
     "params": PARAMS,
-    "choices": {"board_model": ["orthotropic", "layers"], "cooling": ["natural", "forced", "fixed", "conjugate"],
-                "orientation": ["horizontal", "vertical"]},
+    "choices": {"board_model": ["layers", "orthotropic"], "cooling": ["natural", "forced", "fixed", "conjugate"],
+                "orientation": ["horizontal", "vertical"], "fin_dir": ["x", "y"]},
     "solvers": [elec_skfem, elec_ccx, elec_elmer, elec_foam, elec_elmer_cht],
     "exact": exact,
     "outputs_for": M.output_list,

@@ -135,21 +135,21 @@ def c_nonlinear():
 
 
 def c_fatigue():
-    from solverstudio.modules.structural import fatigue, stress
+    from solverstudio.modules.structural import fatigue
     m = beam()
     mat = materials.Material("bench steel", 7850, 200.0, 0.3, 300, 500, 0.1, 0.3, "Steel").to_dict()   # S_ut 500
     st = model.StructStudy(name="nw fat", type="fatigue", material=mat, load_ratio=-1.0,
+                           sn_custom={"N1": 1e3, "S1": 450.0, "N2": 1e6, "S2": 250.0, "endurance": True,
+                                      "material": "bench steel", "uts": 500.0},
                            fixtures=[model.Fixture("fix_z", [m.find_face([0, 0, 0])]),
                                      model.Fixture("fix_x", [m.find_face([-5, 0, 50])]),
                                      model.Fixture("fix_y", [m.find_face([0, -5, 50])])],
                            loads=[model.Load("force", [m.find_face([0, 0, 100])], 350.0 * 100.0, [0, 0, 1])])
-    curve = fatigue.default_curve(mat)
-    b = math.log10(250 / 450) / 3                    # default curve (1e3, 0.9 S_ut), (1e6, 0.5 S_ut) - bench_fatigue F2
+    b = math.log10(250 / 450) / 3                    # own points (1e3, 450 MPa), (1e6, 250 MPa) - bench_fatigue F2
     Nh = (350.0 / (450 / 1e3 ** b)) ** (1 / b)
 
     def life(r):
-        _, vm = stress.nodal_stress(m.nodes, m.tets, r.disp, 200000.0, 0.3)
-        return float(fatigue.life(vm, -1.0, curve)[0].min())
+        return float(fatigue.study_life(r.vm, st)[0].min())
     return struct("fatigue", st, m, life, Nh, 0.01, what="life at 350 MPa, R = -1 (cycles)")
 
 

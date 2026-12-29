@@ -11,22 +11,41 @@ from PySide6.QtWidgets import QCheckBox, QComboBox, QLabel, QLineEdit, QListWidg
 
 from impactstudio.gui.panels import Panel, dspin
 from ..modules.manufacturing import process as mp
+from ..modules.structural.model import body_material as sm_body
 
+# radiation as a convection coefficient: 0.8 x 5.670e-8 (T^4 - T0^4) / (T - T0), T0 = 293 K
+# (tests/check_review_1224_mfg.py M29 works the numbers out again)
+RADIATION = ("Heat lost by radiation is not in the model. Raise the convection coefficient of hot faces for it: with the room "
+             "at 20 °C and a dark surface (emissivity 0.8) add 11 W/m²K at 200 °C, 33 at 500 °C, 121 at 1000 °C, 257 at "
+             "1400 °C.")
 HELP = {
     "casting": "The casting body is poured at the pour temperature into the mould bodies (every other body, at the mould "
                "temperature, with their own material - pick a mould material below or give each body its own). The "
                "latent heat comes from the casting material's melting data. Interface coefficient 0 = perfect contact; "
                "otherwise the casting-mould interfaces carry q = h (T_casting - T_mould) (sand 800-1300, permanent "
                "mould 1000-4000 W/m²K). Thermal Loads on the mould's outside (convection to the room, or a held "
-               "temperature); faces without a load are insulated.",
-    "welding": "A Goldak double-ellipsoid heat source (net power = arc efficiency x voltage x current) moves along the "
-               "path at the travel speed: a = half width, b = depth, cf / cr = front / rear length, ff + fr = 2 "
-               "(b = 0: uniform through the thickness - a thin plate). Melting uses the material's melting data. "
-               "Probes give thermal cycles; the fusion zone is where the peak reached the liquidus. Keep the elements "
-               "near the path smaller than half the source size (Mesh).",
+               "temperature); faces without a load are insulated.<br><b>Not in the model:</b> flow in the melt, and the gap "
+               "that opens as the metal shrinks (give a lower interface coefficient for it). " + RADIATION,
+    "welding": "A Goldak double-ellipsoid heat source moves along the path at the travel speed: a = half width, b = depth, "
+               "cf / cr = front / rear length, ff + fr = 2 (b = 0: uniform through the thickness - a thin plate). Net power "
+               "= efficiency x voltage x current; usual efficiencies: TIG and plasma 0.6, MIG/MAG, stick and flux-cored "
+               "0.8, submerged arc 1.0 (TWI). Source size: about the size of the real melt pool. Melting uses the "
+               "material's melting data. Probes give thermal cycles; the fusion zone is where the peak reached the "
+               "liquidus. The mesh is refined along the path by itself. Time steps are short and equal while the source moves "
+               "and grow while the part cools: give a process time long enough for it to get cold.<br><b>Not in the "
+               "model:</b> flow and boiling in "
+               "the melt (temperatures inside it come out too high), and steel that hardens and swells as it cools. "
+               + RADIATION,
     "am": "The part is built in layers on the build plate along the build direction: each layer's elements join the "
           "model at their time (layer number x time per layer) at the deposition temperature; the plate is there from "
-          "the start. Thermal Loads: hold the plate's bottom or cool it by convection.",
+          "the start. Deposition temperature: at or above the liquidus for metal laid molten. Thermal Loads: hold the "
+          "plate's bottom or cool it by convection; a load on a face of the part starts when that face is built. The "
+          "elements must not be larger than a layer; thin layers may be laid together (their thickness and time added up). "
+          "Every layer gets the same number of time steps, and longer ones follow while the finished part cools; for "
+          "stresses each layer is laid in a load step of its own."
+          "<br><b>Not in the model:</b> the laser or arc itself (the heat of a layer is what it holds at the deposition "
+          "temperature), heat lost from the top of a layer that is covered later, and cutting the part off its plate: the "
+          "distortion is that of the part still on it. " + RADIATION,
     "springback": "A strip of a wide sheet (plane strain: no edge effects across the width) is bent in pure bending - "
                   "both ends turned until the bend angle between them is reached, the bend radius is length / angle - "
                   "and then released; it springs back. Material from Apply Material (E, Poisson's ratio, yield "
@@ -35,6 +54,17 @@ HELP = {
                   "thickness below): no Fixtures, Thermal Loads or Mesh are needed. Applying this process makes the "
                   "study's part the strip (length x width x thickness). Solved by FEniCSx and CalculiX (finite-strain "
                   "plasticity); the results show the exact pure-bending answer of the same strip next to them.",
+    "airbend": "A sheet is bent in a V-die by a punch (plane strain: a wide sheet, no edge effects), then the punch "
+               "goes back and the sheet springs back. The tools are rigid: the die's shoulder radius and V angle, the "
+               "punch's tip radius and angle; friction between the sheet and both tools. Hardening: true stress = a + b "
+               "x (plastic strain)^n. Results: punch force over the stroke, the bend angle under load and after "
+               "release, the springback, the bent sheet. Solved by CalculiX (implicit, contact elements) and "
+               "OpenRadioss (explicit, rigid cylinder walls - the tools' flanks are not in that model, so keep the "
+               "bend above the tools' angles); they agree within 2 % on the exact limit load, and within 5-8 % in force "
+               "and about 2-3 deg in angle with hardening (verdict: forces 10 %, angles 2 %). No Fixtures, Loads or Mesh "
+               "are needed: the process sets them. E and Poisson's ratio come from Apply Material. Applying this "
+               "process makes the study's part the sheet (2 x half length by width by thickness): a CAD part is "
+               "replaced by it.",
 }
 
 
@@ -118,6 +148,10 @@ class ProcessPanel(Panel):
         w.addRow("Front fraction ff (fr = 2 - ff)", self.ff)
         self.t_w0 = dspin(float(c["t_weld0"]), 0, 1e8, 3, "s", 1)
         w.addRow("Source starts at", self.t_w0)
+        self.path_size = dspin(float(c["path_size"]), 0, 1e4, 3, "mm (0 = automatic)", 0.5)
+        self.path_size.setToolTip("Element size along the weld path. Automatic: small enough for the largest temperature and "
+                                  "the fusion zone. Larger elements make a long weld possible.")
+        w.addRow("Elements along the path", self.path_size)
         # additive
         a = self.group("Additive manufacturing")
         self.g_am = a.parentWidget()
@@ -160,6 +194,30 @@ class ProcessPanel(Panel):
         self.sb_mat.setTextFormat(Qt.PlainText)
         self.sb_mat.setStyleSheet("color:#555")
         sbf.addRow(self.sb_mat)
+        # air bending in a V-die (airbend.py)
+        from ..modules.manufacturing import airbend as abm
+        ab = abm.settings(c)
+        abf = self.group("Air bending: sheet, V-die and punch (plane strain)")
+        self.g_ab = abf.parentWidget()
+        self.ab = {"t": dspin(float(ab["t"]), 0.05, 50, 4, "mm", 0.1), "L": dspin(float(ab["L"]), 1, 5000, 2, "mm", 5),
+                   "width": dspin(float(ab["width"]), 0.1, 1e4, 2, "mm", 5),
+                   "W": dspin(float(ab["W"]), 1, 2000, 3, "mm", 1), "Rd": dspin(float(ab["Rd"]), 0.1, 200, 3, "mm", 0.5),
+                   "Rp": dspin(float(ab["Rp"]), 0.1, 200, 3, "mm", 0.5),
+                   "die_angle": dspin(float(ab["die_angle"]), 30, 170, 1, "°", 1),
+                   "punch_angle": dspin(float(ab["punch_angle"]), 20, 170, 1, "°", 1),
+                   "stroke": dspin(float(ab["stroke"]), 0.001, 500, 3, "mm", 0.1),
+                   "mu": dspin(float(ab["mu"]), 0, 1, 3, "", 0.05),
+                   "a": dspin(float(ab["jc"][0]), 1, 1e5, 2, "MPa", 10), "b": dspin(float(ab["jc"][1]), 0, 1e5, 2, "MPa", 10),
+                   "n": dspin(float(ab["jc"][2]), 0.01, 1.5, 4, "", 0.05)}
+        for k, lab in (("t", "Sheet thickness"), ("L", "Half length of the sheet"), ("width", "Sheet width"),
+                       ("W", "Die opening (shoulder to shoulder)"), ("Rd", "Die shoulder radius"),
+                       ("die_angle", "Die V angle"), ("Rp", "Punch tip radius"), ("punch_angle", "Punch angle"),
+                       ("stroke", "Punch stroke"), ("mu", "Friction coefficient"), ("a", "Yield stress a"),
+                       ("b", "Hardening b"), ("n", "Hardening exponent n")):
+            abf.addRow(lab, self.ab[k])
+        self.ab["a"].setToolTip("True stress = a + b x (plastic strain)^n")
+        self.ab["stroke"].setToolTip("Punch travel after it touches the sheet. Keep the bend under load at least 5 deg "
+                                     "above the tools' angles (no bottoming).")
         r = self.group("Residual stress and distortion")
         self.g_mech = r.parentWidget()
         self.mech = QCheckBox("Solve residual stress and distortion (thermo-elastic-plastic; needs Fixtures)")
@@ -167,6 +225,16 @@ class ProcessPanel(Panel):
         self.mech_steps = dspin(int(c["mech_steps"]), 2, 2000, 0, "load steps", 10)
         r.addRow(self.mech)
         r.addRow("Load steps (temperature frames)", self.mech_steps)
+        # what strength the hot metal gets: until 2026-12-25 the room-temperature value up to melting, and only the README
+        # said so
+        from ..modules.manufacturing import hot
+        used = {str(m.get("name", "?")): m for m in ([sm_body(st, b) for b in tess.bodies] if tess is not None else [mat])}
+        self.mech_note = QLabel("<span style='color:#555'>" + "<br>".join(hot.words(m) for m in used.values())
+                                + "<br>Stiffness, expansion, conductivity and specific heat stay the same at every "
+                                "temperature. Metal that melts forgets its earlier hardening. The fixtures hold to the end: "
+                                "taking the part out of its clamps is not in the model.</span>")
+        self.mech_note.setWordWrap(True)
+        r.addRow(self.mech_note)
         p = self.group("Probes (cooling curves / thermal cycles)")
         self.g_probes = p.parentWidget()
         self.g_proc = g
@@ -208,9 +276,11 @@ class ProcessPanel(Panel):
         self.g_am.setVisible(k == "am")
         self.g_mech.setVisible(k in ("welding", "am"))
         self.g_sb.setVisible(k == "springback")
-        self.g_probes.setVisible(k != "springback")
-        for wdg in (self.t_end, self.n_steps, self.t_init):          # (springback: no time - it is a forming step)
-            self.g_proc.setRowVisible(wdg, k != "springback")
+        self.g_ab.setVisible(k == "airbend")
+        forming = k in ("springback", "airbend")
+        self.g_probes.setVisible(not forming)
+        for wdg in (self.t_end, self.n_steps, self.t_init):          # (forming: no time - a forming step)
+            self.g_proc.setRowVisible(wdg, not forming)
         self.help.setText(f"<span style='color:#555'>{HELP.get(k, '')}</span>")
 
     def apply(self):
@@ -219,11 +289,37 @@ class ProcessPanel(Panel):
         k = self.proc.currentData()
         c = dict(st.mfg or {})
         c["process"] = k
-        if k != "springback":
+        if k not in ("springback", "airbend"):
             c["probes"] = _parse_pts(self.probes.text(), "Probes")
         if k == "springback":
             self._apply_springback(ws, st, c)
             st.mfg = c
+            return
+        if k == "airbend":
+            v = {kk: w.value() for kk, w in self.ab.items()}
+            c["airbend"] = {kk: v[kk] for kk in ("t", "L", "width", "W", "Rd", "Rp", "die_angle", "punch_angle",
+                                                  "stroke", "mu")}
+            c["airbend"]["jc"] = [v["a"], v["b"], v["n"]]
+            old_mfg, st.mfg = st.mfg, c
+            from ..modules.manufacturing import airbend as abm
+            bad = abm.issues(st)
+            if bad:
+                st.mfg = old_mfg
+                raise ValueError("\n".join(bad))
+            geo = {"kind": "box", "path": "", "dims": {"x": 2 * v["L"], "y": v["width"], "z": v["t"]},
+                   "scale_to_mm": 1.0}
+            if ws.geometry != geo:                          # the study's part is the sheet (as the results show it)
+                was_cad = ws.geometry.get("kind") == "file"
+                ws.geometry = geo
+                if st.fixtures or st.loads or st.connections:
+                    st.fixtures, st.loads, st.connections = [], [], []
+                    ws.statusBar().showMessage("Air bending: the part is now the sheet - fixtures, loads and "
+                                               "connections of the old part were removed (the process sets them).", 15000)
+                elif was_cad:                               # (said, not silent: review 2026-12-24)
+                    ws.statusBar().showMessage(f"Air bending: the study's part is now the sheet ({2 * v['L']:g} x "
+                                               f"{v['width']:g} x {v['t']:g} mm) - the CAD part is not used.", 15000)
+                ws.tess = None
+                threading.Thread(target=ws._load_geo, daemon=True).start()
             return
         if k == "casting":
             cb = self._checked(self.cast)
@@ -253,6 +349,7 @@ class ProcessPanel(Panel):
                 raise ValueError("The net power and the travel speed must be positive.")
             c.update(power=self.power.value(), speed=self.speed.value(), path=path, depth_dir=dd[0],
                      t_weld0=self.t_w0.value(), ff=self.ff.value(), fr=2.0 - self.ff.value(),
+                     path_size=self.path_size.value(),
                      **{kk: self.sz[kk].value() for kk in self.sz})
         else:
             bd = _parse_pts(self.bdir.text(), "Build direction")
@@ -342,10 +439,24 @@ def springback_text(ws) -> str:
     return "<br>".join(lines)
 
 
+def airbend_text(ws) -> str:
+    lines = []
+    for r in ws.results:
+        m = r.mfg or {}
+        lines.append(f"<b>{r.solver}</b>: bend angle under load {m.get('angle_loaded', float('nan')):.2f}°, after "
+                     f"release {m.get('angle_released', float('nan')):.2f}° (springback "
+                     f"{m.get('springback', float('nan')):.2f}°); largest punch force {m.get('max_force', 0):.0f} N"
+                     + (" - <b style='color:#c62828'>the sheet is bottoming: outside this model</b>"
+                        if m.get("bottoming") else ""))
+    return "<br>".join(lines)
+
+
 def text(ws) -> str:
     """Per solver: the process's main numbers (results panel)."""
     if ws.results and (ws.results[0].mfg or {}).get("process") == "springback":
         return springback_text(ws)
+    if ws.results and (ws.results[0].mfg or {}).get("process") == "airbend":
+        return airbend_text(ws)
     lines = []
     for r in ws.results:
         m = r.mfg or {}
@@ -360,8 +471,13 @@ def text(ws) -> str:
         elif m.get("process") == "welding":
             bits.append(f"peak temperature {m.get('Tmax', float('nan')):.5g} °C")
             if "fz_width" in m:
-                bits.append(f"fusion zone {m['fz_width']:.3g} mm wide, {m['fz_depth']:.3g} mm deep (peak above the "
-                            f"liquidus {m['t_liquidus']:g} °C)")
+                own = m.get("t_liquidus_all") or [m["t_liquidus"]]
+                wide = f"{m['fz_width']:.3g} mm wide"
+                if m.get("fz_one_side"):            # the path runs along the model's edge
+                    wide = (f"reaches {m['fz_width']:.3g} mm to one side of the path ({2 * m['fz_width']:.3g} mm wide if the "
+                            "model is one half of the weld)")
+                bits.append(f"fusion zone {wide}, {m['fz_depth']:.3g} mm deep (peak above "
+                            + (f"the liquidus {own[0]:g} °C)" if len(own) == 1 else "each metal's own liquidus)"))
             else:
                 bits.append("no melting (the peak stayed below the liquidus)")
         elif m.get("process") == "am" and r.temp is not None:
@@ -370,6 +486,8 @@ def text(ws) -> str:
             bits.append(f"residual stress ({m['mech_solver']}): von Mises up to {float(np.max(r.vm)):.4g} MPa, "
                         f"distortion up to {float(np.linalg.norm(r.disp, axis=1).max()):.4g} mm")
         lines.append(f"<b>{r.solver.split(' ')[0]}</b>: " + "; ".join(bits))
+    said = next(((r.mfg or {}).get("said") for r in ws.results if (r.mfg or {}).get("said")), [])
+    lines += [f"<span style='color:#555'>{s}</span>" for s in said]
     return "<br>".join(lines)
 
 
@@ -377,6 +495,11 @@ def curves(ws):
     """[(title, unit, [(solver, x, y)], logy, xlabel)]: cooling curves / thermal cycles at the probes; springback: the
     tangential stress through the thickness after release and under load, every solver and the exact answer."""
     out = []
+    ab = [r for r in ws.results if (r.mfg or {}).get("process") == "airbend"]
+    if ab:
+        out.append(("Punch force over the stroke", "N", [(r.solver.split(" ")[0], np.asarray(r.mfg["stroke"]),
+                                                          np.asarray(r.mfg["force"])) for r in ab], False, "mm"))
+        return out
     sb = [r for r in ws.results if (r.mfg or {}).get("process") == "springback" and "res_profile" in r.mfg]
     if sb:
         ex = next((r.mfg["exact"] for r in sb if r.mfg.get("exact")), None)

@@ -203,7 +203,7 @@ impactstudio/, flowstudio/ the verified apps, embedded as modules
 | SOLIDWORKS .sldprt / .sldasm | - | - | not opened directly (removed 2026-12-10: the live export through a running SOLIDWORKS was not reliable). Save the part or assembly as STEP AP214 in SOLIDWORKS and open the STEP file; choosing a .sldprt / .sldasm says so |
 | Export Video / Export Report | - | 48-frame MP4 / GIF of the animated plot; one-page PDF + HTML with verdict, set-up, results per solver, peak stress, factor of safety | Results panel buttons |
 
-| Hexahedral elements (27-node bricks) | CalculiX C3D20 + FEniCSx Q2 | cantilever tip 0.19994 / 0.20004 mm (tet solvers 0.19996), bending stress 30.000 MPa, f1 813.3 / 813.0 Hz (tets 813.2), heat 5.0000 W, pressure on a subdivided cylinder: reaction 3141.57 N (pi r^2 p = 3141.59) | Mesh > Element type; structured where every body is a six-faced block, otherwise subdivided; Static / Frequency / Thermal |
+| Hexahedral elements (27-node bricks) | CalculiX C3D20 + FEniCSx (20-node bricks; heat: 27-node) | cantilever tip 0.19994 / 0.20004 mm (tet solvers 0.19996), bending stress 30.000 MPa, f1 813.3 / 813.0 Hz (tets 813.2), heat 5.0000 W, pressure on a subdivided cylinder: reaction 3141.57 N (pi r^2 p = 3141.59) | Mesh > Element type; structured where every body is a six-faced block, otherwise subdivided; Static / Frequency / Thermal |
 
 Tetrahedra remain the default (all solvers, all study types).
 
@@ -565,8 +565,8 @@ Plies stacked radially about an axis, angles measured from the axis (0 = axial, 
 winding). The part is cut by cylinders at the ply interfaces; the fibre direction follows the hoop direction and
 is evaluated at every integration point. `tests/bench_laminate_tube.py`, exact layered thick-tube solution under
 internal pressure: [90/0/90] and [0/90] within 0.2 % on CalculiX and FEniCSx (displacements, hoop stresses, radial
-stress), scikit-fem within 0.4 % except the radial stress next to an interface (1.3 % - its elements have straight
-edges); frequency study: three solvers within 0.02 %.
+stress), scikit-fem within 0.4 % except the radial stress next to an interface (1.3 % - its elements had straight
+edges until 2026-12-28); frequency study: three solvers within 0.02 %.
 
 ### Two-way fluid-structure coupling (Static > Flow Pressure > Two-way coupling)
 Flow on the deformed wall -> wall pressure -> structure -> wall displacement, repeated with under-relaxation until
@@ -592,8 +592,7 @@ every study type its two Windows-native solvers (see "no WSL dependency" below);
 ### Still not built after 2026-12-08
 Turbulence models for gas flow; a second solver that confirms viscous-gas wall friction; crack growth for curved
 fronts or changing direction; transient (vibrating) fluid-structure coupling; laminates on doubly curved shapes;
-Elmer and openEMS hookup (Elmer needs a source build that was not permitted from this session; openEMS has its
-engine built in WSL but is not wired in); the Linux solvers inside the all-in-one exe (not possible, see above).
+Elmer and openEMS hookup (Elmer needs a source build; openEMS has its engine built in WSL but is not wired in); the Linux solvers inside the all-in-one exe (not possible, see above).
 
 ### Full test run after the 2026-12-08 additions
 `python tests/run_all.py --fresh`, 2026-12-08 10:50 - 15:45: 78 of 79; the one failure was the new viscous

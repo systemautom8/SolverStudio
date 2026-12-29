@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
     QScrollArea, QMessageBox,
 )
 
-from .. import fluids, model
+from .. import checks, fluids, model
 from .icons import icon
 
 AXES = [("+X", (1, 0, 0)), ("-X", (-1, 0, 0)), ("+Y", (0, 1, 0)), ("-Y", (0, -1, 0)), ("+Z", (0, 0, 1)),
@@ -200,8 +200,13 @@ class BoundaryPanel(Panel):
         super().__init__("Boundary Condition", BC_ICON.get(bc.kind, "inlet"), main)
         f = self.group("Type")
         self.kind = QComboBox()
+        self.around = st.type == "external"
+        self.can = checks.conditions(st)
+        if index is None and bc.kind not in self.can:
+            bc.kind = self.can[0]
         for k, (lab, unit, tip) in model.BC_TYPES.items():
-            self.kind.addItem(icon(BC_ICON[k]), lab, k)
+            if k in self.can or k == bc.kind:
+                self.kind.addItem(icon(BC_ICON[k]), lab, k)
         self.kind.setCurrentIndex(self.kind.findData(bc.kind))
         f.addRow(self.kind)
         self.tip = note("")
@@ -216,11 +221,24 @@ class BoundaryPanel(Panel):
         n.addRow(self.name)
         self.kind.currentIndexChanged.connect(self._kind)
         self._kind()
-        if main.study.gas.enabled:
+        if not self.can:
+            self.body.addWidget(note("Flow around a part: speed and direction are set in Flow & Domain. Nothing can be set on the "
+                                     "faces of the part, they all have friction. Close this panel and delete the condition: "
+                                     "right-click it in the study tree."))
+        elif self.around:
+            self.body.addWidget(note("Flow around a part: speed and direction are set in Flow & Domain. On the faces of the "
+                                     "part only an Ideal wall can be set: it takes the friction away there. All other faces "
+                                     + ("are frictionless too (gas without viscosity)."
+                                        if st.gas.enabled and not st.gas.viscous else "have friction.")))
+        elif main.study.gas.enabled:
+            # the walls as the gas case writes them (gas.py: no-slip and adiabatic with viscous gas) - this said
+            # "frictionless" for viscous gas too (review 2026-12-24)
+            walls = ("Faces without a boundary condition are no-slip, adiabatic walls (viscous gas); an Ideal wall is "
+                     "frictionless." if main.study.gas.viscous else "All walls are frictionless.")
             self.body.addWidget(note("Compressible gas: pressures are ABSOLUTE (ambient = 101325 Pa). Subsonic "
                                      "inflow: total pressure inlet. Supersonic inflow: inlet velocity (above the "
                                      "speed of sound). Outflow: static pressure if subsonic, supersonic outlet if "
-                                     "faster than sound. All walls are frictionless."))
+                                     "faster than sound. " + walls))
         else:
             self.body.addWidget(note("Faces without a boundary condition are walls (no slip). For internal "
                                      "flow every opening needs an inlet or a pressure condition; at least "
@@ -243,6 +261,10 @@ class BoundaryPanel(Panel):
         if not faces:
             raise ValueError("Select at least one face.")
         k = self.kind.currentData()
+        if k not in self.can:
+            raise ValueError("In a flow around a part " + (
+                "only an Ideal wall can be set on its faces. Choose Ideal wall, or delete" if self.can else
+                "nothing can be set on its faces, they all have friction. Delete") + " this condition in the study tree.")
         if k.startswith("inlet") and self.value.value() <= 0:
             raise ValueError("Inflow must be positive.")
         if k in model.GAS_ONLY and not self.main.study.gas.enabled:
@@ -312,11 +334,9 @@ class ExternalPanel(Panel):
             raise ValueError("Lift direction must be perpendicular to the flow.")
         if self.main.study.gas.enabled:
             from .. import gas as _gas
-            if self.speed.value() < 1.1 * _gas.state(self.main.study)["a"]:
-                raise ValueError("Compressible gas flow around a part is solved without friction, which only gives "
-                                 "a meaningful drag above the speed of sound (wave drag): use Mach 1.1 or more. "
-                                 "Below about Mach 0.3 switch Compressible gas off (Fluid) - the viscous "
-                                 "incompressible solver is the right tool there.")
+            slow = _gas.too_slow(self.main.study, self.speed.value())
+            if slow:
+                raise ValueError(slow)
         e.direction, e.lift_direction = d_, l_
         e.speed, e.upstream, e.downstream, e.sides = (self.speed.value(), self.up.value(), self.down.value(),
                                                       self.side.value())
@@ -352,8 +372,18 @@ class MeshPanel(Panel):
         self.layers.setValue(m.boundary_layers)
         self.layers.setSpecialValueText("Off")
         a.addRow("Wall layers", self.layers)
+        if main.study.gas.enabled and not main.study.gas.viscous:
+            self.layers.setEnabled(False)               # (kept in the study, not used: case.write_case)
+            self.layers.setToolTip("A gas without friction has no layer at the wall.")
+        self.check = QCheckBox("Check the mesh after the run")
+        self.check.setChecked(bool(getattr(m, "check", True)))
+        self.check.setToolTip("Solves the study once more with cells twice as large (about an eighth of the cells) and shows how "
+                              "much the results change: that is about how far they still depend on the mesh.")
+        a.addRow(self.check)
         self.est = note("")
         self.body.addWidget(self.est)
+        self.warn = note("")                            # too few cells across the narrowest passage
+        self.body.addWidget(self.warn)
         self.level.valueChanged.connect(self._est)
         self.size.valueChanged.connect(self._est)
         self._est()
@@ -366,9 +396,15 @@ class MeshPanel(Panel):
         try:
             pl = self.main.plan_preview()
             if pl:
-                self.est.setText(f"<span style='color:#555'>Cell size {pl['cell_mm']:.3g} mm, roughly "
-                                 f"{pl['est_cells']:,.0f} cells (the mesher refines curved faces, so the real "
-                                 f"count differs).</span>")
+                txt = (f"Cell size {pl['cell_mm']:.3g} mm, roughly {pl['est_cells']:,.0f} cells (the mesher refines curved "
+                       "faces, so the real count differs).")
+                few = [t for t in checks.cautions(st, pl) if t.startswith(checks.GAP_TEXT)]
+                if pl.get("gap_mm"):
+                    lev = max(pl.get("narrow") or {0: 0})
+                    txt += (f" Narrowest passage between two walls: {pl['gap_mm']:.3g} mm, about {pl['gap_cells']:.2g} cells across"
+                            + (f" (cells up to {2 ** lev} times smaller there)" if lev else "") + ".")
+                self.est.setText(f"<span style='color:#555'>{txt}</span>")
+                self.warn.setText(f"<span style='color:#b23b00'><b>{few[0]}</b></span>" if few else "")
         finally:
             st_mesh.level, st_mesh.cell_size_mm = old
         self.lvl_lab.setText(f"Level {self.level.value()}")
@@ -376,10 +412,17 @@ class MeshPanel(Panel):
     def apply(self):
         m = self.main.study.mesh
         m.level, m.cell_size_mm, m.boundary_layers = self.level.value(), self.size.value(), self.layers.value()
+        if self.check.isEnabled():
+            m.check = self.check.isChecked()
         return True
 
 
 # ======================================================================= solver settings
+def _gas_iterations(study):
+    from .. import gas
+    return gas.ITERATIONS[study.type]
+
+
 class SolvePanel(Panel):
     def __init__(self, main):
         super().__init__("Calculation Control", "settings", main)
@@ -389,7 +432,8 @@ class SolvePanel(Panel):
         self.iters.setRange(10, 100000)
         self.iters.setValue(s.max_iterations)
         f.addRow("Maximum iterations", self.iters)
-        self.goal = dspin(s.goal_tolerance * 100, 0.001, 10, 3, "%", 0.05)
+        # (up to 10 % until 2026-12-25: that stops a run while its results still move - checks.MAX_GOAL_TOL)
+        self.goal = dspin(s.goal_tolerance * 100, 0.001, checks.MAX_GOAL_TOL * 100, 3, "%", 0.05)
         f.addRow("Goals converged when change <", self.goal)
         g = self.group("Flow")
         self.turb = QComboBox()
@@ -404,9 +448,17 @@ class SolvePanel(Panel):
         g.addRow("Turbulence model", self.tmodel)
         self.turb.currentIndexChanged.connect(lambda *_: self.tmodel.setEnabled(self.turb.currentData() != "laminar"))
         self.tmodel.setEnabled(self.turb.currentData() != "laminar")
-        self.body.addWidget(note("Turbulence models use wall functions (no need to resolve the wall layer). Smooth "
-                                 "pipe at Re 50,000, pressure drop against the Petukhov correlation: k-omega SST "
-                                 "-3 %, k-epsilon -2 %, realizable k-epsilon -5 %, Spalart-Allmaras +3 %."))
+        self.warn = note("")                            # what this flow type means for this study (checks.py)
+        self.body.addWidget(self.warn)
+        self.turb.currentIndexChanged.connect(self._say)
+        self._say()
+        if main.study.gas.enabled:                      # (they do not apply: they stood there and could be chosen)
+            g.parentWidget().setVisible(False)
+            self.warn.setVisible(False)
+        else:
+            self.body.addWidget(note("Turbulence models use wall functions (no need to resolve the wall layer). Smooth "
+                                     "pipe at Re 50,000, pressure drop against the Petukhov correlation: k-omega SST "
+                                     "-3 %, k-epsilon -2 %, realizable k-epsilon -5 %, Spalart-Allmaras +3 %."))
         p = self.group("Computer")
         self.threads = QSpinBox()
         self.threads.setRange(0, 256)
@@ -418,8 +470,33 @@ class SolvePanel(Panel):
         if _inst and _inst.get("native"):
             self.threads.setEnabled(False)          # kept in the study (a PC with WSL's OpenFOAM uses it)
             self.body.addWidget(note(_foam.SERIAL_NOTE))
-        self.body.addWidget(note("Steady-state, incompressible, isothermal. The run stops when every goal "
-                                 "(pressures, flow rates, forces) has settled, or at the iteration limit."))
+        # what the study solves: a gas study was described as incompressible and isothermal (review 2026-12-24)
+        gs = main.study.gas
+        what = ("Steady-state, incompressible, isothermal." if not gs.enabled else
+                "Compressible gas, " + ("with friction (laminar)" if gs.viscous else "without friction") + ", steady. It takes "
+                f"thousands of small steps: keep at least {_gas_iterations(main.study):,} iterations.")
+        self.body.addWidget(note(what + " The run stops when every goal (pressures, flow rates, forces) has settled, "
+                                        "or at the iteration limit."))
+
+    def _say(self, *_):
+        """Under the flow type: the regime this study gets, and why the choice is refused or doubtful."""
+        st = self.main.study
+        if st.gas.enabled:
+            return
+        old = st.solve.turbulence
+        st.solve.turbulence = self.turb.currentData()
+        try:
+            pl = self.main.plan_preview()
+            bad = checks.refusals(st, pl)
+            said = bad or [t for t in (checks.regime_cautions(st, pl) if pl else [])]
+        finally:
+            st.solve.turbulence = old
+        if said:
+            self.warn.setText(f"<span style='color:#b23b00'><b>{' '.join(said)}</b></span>")
+        elif pl and pl.get("Re"):
+            self.warn.setText(f"<span style='color:#555'>Reynolds number about {pl['Re']:,.3g}: solved as {pl['regime']} flow.</span>")
+        else:
+            self.warn.setText("")
 
     def apply(self):
         s = self.main.study.solve
@@ -467,11 +544,21 @@ class FluidDialog(QDialog):
         self.tau0 = dspin(0, 0, 1e6, 4, "Pa", 1)
         self.muinf = dspin(0, 0, 1e6, 6, "Pa·s", 1e-3)
         self.lam = dspin(0, 0, 1e6, 4, "s", 0.1)
+        # limits of the power law: hidden until 2026-12-25 and silently those of the library entry picked before
+        self.mumin = dspin(0, 0, 1e9, 6, "Pa·s", 1e-3)
+        self.mumax = dspin(0, 0, 1e9, 4, "Pa·s", 10)
+        self.cap_tip = ("Below its yield stress the paste is solved as very stiff instead of rigid. 0 = automatic: the viscosity it has "
+                        "at 1 % of the flow's shear rate. A lower value lets the paste creep where it should stand still.")
+        for w in (self.mumin, self.mumax):
+            w.setSpecialValueText("None")
+            w.setToolTip("Only if the real fluid has such a limit (the flat ends of its measured viscosity curve). 0 = none.")
         self.rows = {}
         for key, lab, w in (("rho", "Density", self.rho), ("mu", "Dynamic viscosity", self.mu),
                             ("K", "Consistency K", self.K), ("n", "Flow index n", self.n),
                             ("tau0", "Yield stress", self.tau0), ("muinf", "Infinite-shear viscosity", self.muinf),
-                            ("lam", "Time constant λ", self.lam)):
+                            ("lam", "Time constant λ", self.lam),
+                            ("mumin", "Viscosity never below", self.mumin),
+                            ("mumax", "Viscosity never above", self.mumax)):
             lab_w = QLabel(lab)
             form.addRow(lab_w, w)
             self.rows[key] = (lab_w, w)
@@ -479,7 +566,8 @@ class FluidDialog(QDialog):
         self.src = note("")
         right.addWidget(self.src)
         gs = study.gas
-        self.gas_box = QGroupBox("Compressible gas (ideal gas, no friction: shocks, nozzles, supersonic flow)")
+        # (no "no friction" in the title: the viscous option below has friction - review 2026-12-24)
+        self.gas_box = QGroupBox("Compressible gas (ideal gas: shocks, nozzles, supersonic flow)")
         self.gas_box.setCheckable(True)
         self.gas_box.setChecked(bool(gs.enabled))
         gf = QFormLayout(self.gas_box)
@@ -494,6 +582,9 @@ class FluidDialog(QDialog):
         from PySide6.QtWidgets import QCheckBox as _QCheckBox
         self.g_visc = _QCheckBox("Viscous gas: friction and heat conduction (walls no-slip, adiabatic)")
         self.g_visc.setChecked(bool(getattr(gs, "viscous", False)))
+        if study.type == "external" and not self.g_visc.isChecked():        # refused at the start (gas_notes.refusals)
+            self.g_visc.setEnabled(False)
+            self.g_visc.setToolTip("Not available for the flow around a part: it has never been checked against a known result.")
         gf.addRow(self.g_visc)
         self.g_mu = dspin(getattr(gs, "mu", 1.81e-5) * 1e6, 1e-3, 1e6, 4, "µPa·s", 0.1)
         self.g_Pr = dspin(getattr(gs, "Pr", 0.71), 0.01, 100, 3, "", 0.01)
@@ -523,25 +614,15 @@ class FluidDialog(QDialog):
         self.g_visc.toggled.connect(_vis)
         self.g_turb.currentIndexChanged.connect(_vis)
         _vis()
-        gf.addRow(note("Air: γ 1.4, R 287.05, viscosity 18.1 µPa·s, Prandtl number 0.71. Temperature and pressure "
-                       "are the free stream (flow around a part), the supersonic inlet state, and the starting state "
-                       "inside the part; the temperature is also the reservoir (total) temperature of total-pressure "
-                       "inlets. Density and viscosity of the list above are not used. Without 'Viscous gas' the walls "
-                       "are frictionless. With it the boundary layers are laminar: above a Reynolds number of "
-                       "roughly 500 000 along a wall real layers turn turbulent and laminar friction is then too "
-                       "low. Turbulent gas (k-ω SST with wall functions) is built but not available yet: it failed "
-                       "its Mach 2 flat-plate benchmark (wall friction 28 % low). The viscosity is constant, and the "
-                       "mesh must resolve the laminar layer (about 20 cells across). Solved by OpenFOAM v2412 (rhoCentralFoam) and "
-                       "cross-checked with SU2. Wall friction of viscous gas is UNVERIFIED:<br>"
-                       "- Mach 2 laminar flat-plate benchmark, on its structured wall-resolved grid: SU2 matches "
-                       "boundary-layer theory (friction within 2.4 %, wall temperature within 0.1 %). OpenFOAM's "
-                       "central scheme does not resolve the compressible laminar layer: its friction comes out "
-                       "15-18 % high, even fully converged, and a finer wall grid makes it worse. Its wall "
-                       "temperature is within 1 %.<br>"
-                       "- On the tetrahedral meshes of ordinary studies SU2 needs a more dissipative set-up, and "
-                       "its friction depends on that (23 % low on a tetrahedral plate; OpenFOAM 13 % high there).<br>"
-                       "So neither code's wall friction is confirmed on a general mesh. The cross-check compares "
-                       "pressures and mass flows."))
+        # (this note told of accuracies of 15 to 28 % that had been measured before the solvers and the meshes changed; the
+        # numbers now stand where they are read from the recorded tests: Help and the report - 2026-12-25)
+        gf.addRow(note("Air: γ 1.4, R 287.05, viscosity 18.1 µPa·s, Prandtl number 0.71. The list of fluids is not used for a gas.<br>"
+                       "Temperature and pressure are those of the free stream around a part, or of the gas at a supersonic inlet. "
+                       "A total-pressure inlet takes its gas at this temperature, at rest.<br>"
+                       "Without 'Viscous gas' there is no friction: good for pressures, shock waves, mass flow and pressure "
+                       "forces. With it the walls slow the gas down in a thin layer. That layer must be smooth (laminar) and many "
+                       "cells thick; a run where it is not is refused, with what to change.<br>"
+                       "OpenFOAM solves a gas study, SU2 checks it. It gets at least 8,000 iterations (16,000 around a part)."))
         right.addWidget(self.gas_box)
         right.addStretch(1)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -555,7 +636,7 @@ class FluidDialog(QDialog):
 
     def _vis(self):
         m = self.model.currentData()
-        show = {"newtonian": {"rho", "mu"}, "powerLaw": {"rho", "K", "n"},
+        show = {"newtonian": {"rho", "mu"}, "powerLaw": {"rho", "K", "n", "mumin", "mumax"},
                 "HerschelBulkley": {"rho", "mu", "K", "n", "tau0"},
                 "BirdCarreau": {"rho", "mu", "muinf", "lam", "n"}}[m]
         for k, (lab, w) in self.rows.items():
@@ -563,6 +644,8 @@ class FluidDialog(QDialog):
             w.setVisible(k in show)
         self.rows["mu"][0].setText({"newtonian": "Dynamic viscosity", "HerschelBulkley": "Viscosity cap (below yield)",
                                     "BirdCarreau": "Zero-shear viscosity"}.get(m, "Dynamic viscosity"))
+        self.mu.setSpecialValueText("Automatic" if m == "HerschelBulkley" else "")
+        self.mu.setToolTip(self.cap_tip if m == "HerschelBulkley" else "")
 
     def _pick(self, it, _prev=None):
         if it is not None and it.data(0, Qt.UserRole):
@@ -578,27 +661,27 @@ class FluidDialog(QDialog):
         self.tau0.setValue(f.tau0)
         self.muinf.setValue(f.mu_inf)
         self.lam.setValue(f.lam)
-        self._extra = (f.mu_min, f.mu_max, f.category, f.note)
+        self.mumin.setValue(f.mu_min)
+        self.mumax.setValue(f.mu_max)
+        self._extra = (f.category, f.note)
         self.src.setText(f"<span style='color:#7a4b00'>{f.note}</span>" if f.note else "")
         self._vis()
 
     def fluid(self) -> fluids.Fluid:
         m = self.model.currentData()
-        mu_min, mu_max, cat, nt = self._extra
-        mu = self.mu.value()
+        cat, nt = self._extra
+        mu, limits = self.mu.value(), (0.0, 0.0)
         if m == "powerLaw":
             mu = max(self.K.value(), 1e-9)     # reference value only
+            limits = (self.mumin.value(), self.mumax.value())
         return fluids.Fluid(self.name.text().strip() or "Custom fluid", self.rho.value(), mu, m, self.K.value(),
-                            self.n.value(), self.tau0.value(), self.muinf.value(), self.lam.value(), mu_min, mu_max,
-                            cat, nt)
+                            self.n.value(), self.tau0.value(), self.muinf.value(), self.lam.value(), *limits, cat, nt)
 
     def _ok(self):
         f = self.fluid()
-        if f.model == "newtonian" and f.viscosity <= 0:
-            QMessageBox.warning(self, "Fluid", "Viscosity must be positive.")
-            return
-        if f.model in ("powerLaw", "HerschelBulkley") and f.K <= 0:
-            QMessageBox.warning(self, "Fluid", "Consistency K must be positive.")
+        wrong = [] if self.gas_box.isChecked() else fluids.problems(f)      # (a gas study does not use these values)
+        if wrong:
+            QMessageBox.warning(self, "Fluid", " ".join(wrong))
             return
         self.study.fluid = f.to_dict()
         gs = self.study.gas
@@ -607,10 +690,9 @@ class FluidDialog(QDialog):
                                                        self.g_p.value())
         gs.viscous, gs.mu, gs.Pr = self.g_visc.isChecked(), self.g_mu.value() * 1e-6, self.g_Pr.value()
         gs.turbulence, gs.turb_intensity = self.g_turb.currentData(), self.g_ti.value() / 100.0
-        # density-based solver: thousands of cheap iterations (external flow runs at half the Courant number)
-        need = 16000 if self.study.type == "external" else 8000
-        if gs.enabled and self.study.solve.max_iterations < need:
-            self.study.solve.max_iterations = need
+        if gs.enabled:                                  # (the note in this dialog says so)
+            s = self.study.solve
+            s.max_iterations = max(s.max_iterations, _gas_iterations(self.study))
         self.accept()
 
 
@@ -662,10 +744,10 @@ class NewStudyDialog(QDialog):
         self.file_w = QWidget()
         self.file_w.setLayout(frow)
         gf.addRow("File", self.file_w)
-        self.units = QComboBox()
-        for lab, sc in (("Millimetres (as in the file)", 1.0), ("Metres", 1000.0), ("Inches", 25.4)):
-            self.units.addItem(lab, sc)
-        gf.addRow("STL units", self.units)
+        from solverstudio.gui.cad_unit import UnitBox      # one box and one check for every New Study dialog
+        self.units = UnitBox()                             # asked for only when the file does not state its unit
+        self.units.add_to(gf)
+        self.units.follow(self.path)
         self.region = QComboBox()
         self.region.addItem("The part is the fluid volume (modelled as a solid)", False)
         self.region.addItem("Inside the part - its negative (openings closed with lids)", True)
@@ -709,7 +791,7 @@ class NewStudyDialog(QDialog):
             lw.setVisible(on)
             w.setVisible(on)
         is_stl = self.path.text().lower().endswith(".stl")
-        self.units.setVisible(k == "file" and is_stl)
+        self.units.use(k == "file")
         b = self.types.checkedButton() if hasattr(self, "types") else None
         internal = b is not None and b.property("key") == "internal"
         on = k == "file" and not is_stl and internal
@@ -729,11 +811,11 @@ class NewStudyDialog(QDialog):
         k = self.shape.currentData()
         st = model.Study(name=self.name.text().strip() or "Flow 1", type=self.types.checkedButton().property("key"))
         if k == "file":
-            if not os.path.isfile(self.path.text()):
-                QMessageBox.warning(self, "New study", "Choose a geometry file.")
+            from solverstudio.gui.cad_unit import chosen_file
+            if chosen_file(self, self.path, self.units) is None:
                 return
             is_stl = self.path.text().lower().endswith(".stl")
-            sc = self.units.currentData() if is_stl else 1.0
+            sc = self.units.scale()
             st.geometry = model.Geometry(kind="file", path=self.path.text(), scale_to_mm=sc,
                                          fluid_inside=bool(self.region.currentData()) and st.type == "internal"
                                          and not is_stl)

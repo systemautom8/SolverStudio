@@ -619,8 +619,17 @@ def main(job_path):
             step = alpha * float(np.linalg.norm(d)) / max(float(np.linalg.norm(x)), 1e-300)
             say(f"  {kind} {iters}: residual {rel:.3e} (start {rn0:.3e}), step {step:.3e}, alpha {alpha:.3g} "
                 f"({n_ls} residual evaluations)")
-            if rel < tol or step < 1e-10:
+            if rel < tol:
                 break
+            if step < 1e-10:
+                # the update is at round-off: an answer only if the equations are met there too (review 2026-12-24:
+                # a stalled Newton was counted as converged whatever its residual)
+                if rel < 10.0 * tol:
+                    say(f"  Newton: the update is at round-off with the residual {rel:.3e} (tolerance {tol:.1e}): "
+                        "accepted")
+                    break
+                raise SystemExit(f"FEniCSx: Newton stalled at step {iters} - the update is at round-off but the "
+                                 f"residual is {rel:.3e} (tolerance {tol:.1e}); no result from FEniCSx")
         else:
             raise SystemExit(f"Newton did not converge in {iters} iterations (residual {rel:.3e})")
         say(f"  nonlinear: {iters} steps ({n_picard} Picard), CG iterations {stats['cg']}, CG {stats['pcg_seconds']:.0f} s"

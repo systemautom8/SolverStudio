@@ -9,7 +9,7 @@ import threading
 
 import numpy as np
 from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QFont
+from PySide6.QtGui import QAction, QColor, QFont
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
                                QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
                                QProgressBar, QPushButton, QSlider, QSplitter, QStackedWidget, QTableWidget,
@@ -19,13 +19,17 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
 from impactstudio.gui.icons import icon
 from impactstudio.gui.panels import Panel, dspin
 from impactstudio.gui.viewer import Viewer
-from ..core import mesher, runctl
-from ..modules.sph3d import compare, dsph, splish
+from ..core import runctl
+from ..modules.sph3d import compare, dsph, geom, splish
 from ..modules.sph3d.model import MOTIONS, ROLES, Sph3dStudy, issues as study_issues
 from . import crash
+from .cad_unit import UnitBox, chosen_file, show_remarks
 from .runguard import RunGuard, stop_button
 
 KIND_LABEL = "Free surface 3-D (SPH)"
+# (bench F2, tests/bench_sph3d.py: a wave paddle against wave theory, 2026-12-22)
+WAVES = ("Waves come out too low when few particles share their height: 22 - 26 % too low with 4 particles over the "
+         "wave height, 10 - 12 % with 8 (our wave paddle test).")
 
 
 def engines_available():
@@ -78,7 +82,7 @@ class BodiesPanel(Panel):
             for k, lab in ROLES.items():
                 cb.addItem(lab, k)
             cb.setCurrentIndex(max(cb.findData(self.data[str(b)].get("role", "wall")), 0))
-            cb.currentIndexChanged.connect(lambda _i, row=r: self._select(row))
+            cb.currentIndexChanged.connect(lambda _i, row=r: self._role_changed(row))
             self.table.setCellWidget(r, 1, cb)
         self.body.addWidget(self.table)
         g = self.group("Selected body")
@@ -115,11 +119,24 @@ class BodiesPanel(Panel):
     def _role(self, r):
         return self.table.cellWidget(r, 1).currentData()
 
-    def _store(self, r):
+    def _role_changed(self, r):
+        """A body's Role changed (review 2026-12-24: on the selected row the values typed were dropped - the details
+        were reloaded without storing them; on another row the details switched to that body while the table still
+        showed the first one selected)."""
+        if self.cur == r:
+            try:
+                self._store(r, role=self.data[str(self.tags[r])].get("role", "wall"))  # under the role typed for
+            except ValueError:
+                pass                      # (shown again on OK, with the reason)
+        self.table.selectRow(r)           # another row: becomes the selected one (its details below)
+        self._select(r)
+
+    def _store(self, r, role=None):
+        """The detail widgets into the data of row r (role: the role they were filled in for; None = the row's)."""
         if r is None or not 0 <= r < len(self.tags):
             return
         d = self.data[str(self.tags[r])]
-        d["role"] = self._role(r)
+        d["role"] = role or self._role(r)
         if d["role"] == "floating":
             d["density"] = self.density.value()
         if d["role"] == "moving":
@@ -199,7 +216,8 @@ class SettingsPanel(Panel):
         try:
             n = particles_estimate(st, self.ws.tess)
             self.est.setText(f"<span style='color:#555'>About {n:,.0f} particles. Half the spacing gives about 8 times "
-                             f"as many, and twice the time steps.</span>")
+                             f"as many, and twice the time steps.<br>{WAVES} Run the study with two spacings: what "
+                             f"changes between them is not exact yet.</span>")
         except Exception:  # noqa: BLE001
             self.est.setText("")
 
@@ -211,7 +229,7 @@ class SettingsPanel(Panel):
 
 
 # ------------------------------------------------------------------------------------------------- new study
-EXAMPLES = {"floating": "Example: a box floating in a tank (cube 100 mm, 500 kg/m³)",
+EXAMPLES = {"floating": "Example: a flat box floating in a tank (160 x 160 x 80 mm, 500 kg/m³)",
             "dambreak": "Example: dam break against an obstacle"}
 
 
@@ -225,8 +243,10 @@ def tank_parts(L=400.0, W=400.0, H=400.0, t=50.0):
 
 def example(k, st):
     if k == "floating":
+        # (until 2026-12-25 a cube of 100 mm: at half the density of water it does not float with a face up at all - its
+        # metacentric height is -8.3 mm, the smallest push turns it over; this box has +33 mm)
         parts = tank_parts() + [{"kind": "box", "p0": [0, 0, 0], "size": [400, 400, 200], "name": "Water"},
-                                {"kind": "box", "p0": [150, 150, 180], "size": [100, 100, 100], "name": "Box"}]
+                                {"kind": "box", "p0": [120, 120, 180], "size": [160, 160, 80], "name": "Box"}]
         st.dp, st.t_end = 10.0, 3.0
     else:
         parts = tank_parts(L=800.0, W=400.0) + [
@@ -270,9 +290,13 @@ class NewSph3dDialog(QDialog):
         w = QWidget()
         w.setLayout(row)
         lay.addRow("File", w)
-        note = QLabel("<span style='color:#555'>Model the water at the start as a body of its own (it may overlap the "
-                      "solids: they are taken out of it). Gravity acts along -z. Solids must be at least 4 particle "
-                      "spacings thick.</span>")
+        self.unit = UnitBox()                       # asked for only when the file does not state its unit
+        self.unit.add_to(lay)
+        self.unit.follow(self.path)
+        note = QLabel("<span style='color:#555'>Shows where water and floating bodies go. It gives <b>no pressures and "
+                      "no forces</b> on walls or bodies.<br>Model the water at the start as a body of its own (it may "
+                      "overlap the solids: they are taken out of it). The liquid is water, 1000 kg/m³. Gravity acts "
+                      "along -z. Solids must be at least 4 particle spacings thick.</span>")
         note.setWordWrap(True)
         lay.addRow(note)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -294,15 +318,10 @@ class NewSph3dDialog(QDialog):
         k = self.src.currentData()
         st = Sph3dStudy(name=self.name.text().strip() or "Free surface")
         if k == "file":
-            cad = self.path.text()
-            if not os.path.isfile(cad):
-                QMessageBox.warning(self, "New study", "Choose a geometry file.")
+            cad = chosen_file(self, self.path, self.unit)
+            if cad is None:
                 return
-            if cad.lower().endswith((".sldprt", ".sldasm")):
-                QMessageBox.warning(self, "SOLIDWORKS file", "Part and assembly files of SOLIDWORKS cannot be opened "
-                                    "directly: save the model as STEP AP214 (*.step) and open that file here.")
-                return
-            self.geometry = {"kind": "file", "path": cad, "dims": {}, "scale_to_mm": 1.0, "source": cad}
+            self.geometry = {"kind": "file", "path": cad, "dims": {}, "scale_to_mm": self.unit.scale(), "source": cad}
         else:
             self.geometry, st = example(k, st)
         self.study = st
@@ -316,14 +335,14 @@ class Sph3dWorkspace(QMainWindow):
         self.study, self.geometry, self.workdir = study, geometry, workdir
         self.tess = None
         self.geo_error = None
-        self.results, self.verdict, self.notes = [], None, []
+        self.results, self.verdict, self.notes, self.reasons, self._judged = [], None, [], [], None
         self.panel = self.results_panel = None
         self._guard = self._dlg = None
         self.run_status = None
         self.bridge = _Bridge()
         self.bridge.tess.connect(self._tess_done)
         self.bridge.done.connect(self._run_done)
-        self.bridge.gpu.connect(lambda: self._tree() if getattr(self, "tree", None) is not None else None)
+        self.bridge.gpu.connect(self._gpu_known)
         if dsph.gpu_known() is None:      # which processor / graphics card: asked off the window's thread
             threading.Thread(target=lambda: (dsph.has_gpu(), self.bridge.gpu.emit()), daemon=True).start()
         self.viewer = Viewer(self)
@@ -358,6 +377,14 @@ class Sph3dWorkspace(QMainWindow):
     def mesh_for_picking(self):
         return self.tess
 
+    def _gpu_known(self):
+        """The graphics-card probe has answered: the tree names the device. A bound method, so the connection goes
+        with the window, and the tree is checked - review 2026-12-24: a lambda ran on the deleted tree of a tab closed
+        during the probe (RuntimeError)."""
+        from shiboken6 import isValid
+        if isValid(self) and getattr(self, "tree", None) is not None and isValid(self.tree):
+            self._tree()
+
     # ---- tree
     def _tree(self):
         t = self.tree
@@ -379,6 +406,7 @@ class Sph3dWorkspace(QMainWindow):
                                                                          if r.role == "moving" else "")
             it = QTreeWidgetItem(bi, [f"{n}: {ROLES[r.role].split(' (')[0]}{extra}"])
             it.setData(0, Qt.UserRole, "bodies")
+        show_remarks(bi, self.tess)
         it = QTreeWidgetItem(root, [f"Settings: particles {st.dp:g} mm apart, {st.t_end:g} s, a frame every "
                                     f"{st.out_dt:g} s, " + ("graphics card" if st.gpu else "processor")])
         it.setIcon(0, icon("settings"))
@@ -387,8 +415,8 @@ class Sph3dWorkspace(QMainWindow):
         it = QTreeWidgetItem(root, ["Engines: " + (" + ".join(lab for _k, lab in eng) or "none installed")])
         it.setIcon(0, icon("settings"))
         it.setData(0, Qt.UserRole, "engines")
-        words = {"verified": " - VERIFIED", "disagree": " - UNVERIFIED (engines disagree)", "single": " - one engine",
-                 "error": " - failed"}
+        words = {"verified": " - VERIFIED", "disagree": " - NOT VERIFIED (see the reasons)", "single": " - one engine",
+                 "partial": " - partly checked (see the reasons)", "error": " - failed"}
         lab = words.get(self.verdict[0], "") if self.verdict else \
             {"running": " (running...)", "stopped": " - stopped", "failed": " - run failed"}.get(self.run_status,
                                                                                                 " (not run)")
@@ -466,8 +494,7 @@ class Sph3dWorkspace(QMainWindow):
     def _load_geo(self):
         self.geo_error = None
         try:
-            self.bridge.tess.emit(mesher.run_mesher(self.geometry, "tess", 2.0, 0.3,
-                                                    os.path.join(self.workdir, "geometry")), "")
+            self.bridge.tess.emit(geom.load(self.geometry, os.path.join(self.workdir, "geometry")), "")
         except Exception as e:  # noqa: BLE001
             self.bridge.tess.emit(None, str(e))
 
@@ -565,6 +592,9 @@ class Sph3dWorkspace(QMainWindow):
                 res.append(r)
             if not any("error" not in r for r in res):
                 raise RuntimeError("; ".join(r["error"] for r in res))
+            log("Checking the results against each other and against the answers that are known...")
+            # (here, not in the window's thread: a few seconds for a fine model)
+            self._judged = (res, compare.verdict(st, tess, [r for r in res if "error" not in r]))
             return res
         g.start(work)
         if not getattr(self, "_quiet", False):
@@ -594,16 +624,12 @@ class Sph3dWorkspace(QMainWindow):
             return
         self.results = [r for r in res if "error" not in r]
         failed = [r for r in res if "error" in r]
-        status, rows, notes = compare.verdict(self.study, self.tess, self.results)
-        self.notes = (notes + [f"{r['engine']}: {r['note']}" for r in self.results if r.get("note")] +
+        done, judged = self._judged or (None, None)
+        self._judged = None
+        status, rows, notes = judged if done is res else compare.verdict(self.study, self.tess, self.results)
+        self.reasons = notes                       # why it is not VERIFIED, in plain words (in the banner)
+        self.notes = ([f"{r['engine']}: {r['note']}" for r in self.results if r.get("note")] +
                       [f"{r['engine']} did not finish: {r['error']}" for r in failed])
-        if self.results and any(self.study.role(b).role == "floating" for b in self.tess.bodies):
-            # bench F1 (100 mm box, 2026-12-22): the draft is short by 1.6 / 0.4 spacings on DualSPHysics at 10 / 5 mm
-            # and by 1.9 / 1.95 on SPlisHSPlasH - a resolution error both engines have in the same direction, so
-            # their agreement does not show it
-            self.notes.append(f"Accuracy: both engines hold the water a little off every surface, so a floating body "
-                              f"rides high - by up to about 2 particle spacings in our benchmark (here "
-                              f"{2 * self.study.dp:g} mm). A smaller spacing makes the error smaller.")
         # (status, engine names, rows (label, values, spread, tolerance)): the shape Run All reads (as DEM's)
         self.verdict = (status, [r["engine"] for r in self.results], rows)
         self.run_status = "done"
@@ -632,6 +658,13 @@ class Sph3dWorkspace(QMainWindow):
 
 
 # ------------------------------------------------------------------------------------------------- results
+# What the results can and cannot tell, under every verdict.
+LIMITS = ["Checked: where water and bodies are at the end of the run (mean of the last 20 %). Not checked: the way "
+          "there - how high a wave or a splash was, how fast a body moved.",
+          "This study gives no pressures and no forces on walls or bodies.",
+          WAVES]
+
+
 class Sph3dResultsPanel(QWidget):
     def __init__(self, ws: Sph3dWorkspace):
         super().__init__()
@@ -639,30 +672,49 @@ class Sph3dResultsPanel(QWidget):
         self.ws = ws
         lay = QVBoxLayout(self)
         status, names, rows = ws.verdict
-        txt = {"verified": f"VERIFIED: {' and '.join(names)} agree on every compared output",
-               "disagree": "UNVERIFIED: the engines disagree (see the table). Do not use these numbers until the "
-                           "cause is found.",
+        both = " and ".join(n.split(" (")[0] for n in names)
+        missed = [r for r in rows if r.exact is not None and not r.ok]
+        txt = {"verified": f"VERIFIED: {both} agree with each other at the end of the run, and each of them with the "
+                           "answers that are known without a simulation.",
+               "partial": f"PARTLY CHECKED: {both} agree at the end of the run, but something could not be checked.",
+               "disagree": "NOT VERIFIED: " + ("a result misses an answer that is known without a simulation" if missed
+                                               else "the engines disagree") +
+                           " (red in the table). Do not use these numbers.",
                "single": "NOT CROSS-CHECKED: only one engine gave a result.",
                "error": "The run failed on every engine."}[status]
-        col = {"verified": "#1e7d32", "disagree": "#c62828", "single": "#b26a00", "error": "#c62828"}[status]
-        self.ban = QLabel(f"<b>{txt}</b>")
+        col = {"verified": "#1e7d32", "partial": "#b26a00", "disagree": "#c62828", "single": "#b26a00",
+               "error": "#c62828"}[status]
+        self.ban = QLabel(f"<b>{txt}</b>" + "".join(f"<br>{x}" for x in ws.reasons))
         self.ban.setWordWrap(True)
         self.ban.setStyleSheet(f"color:white;background:{col};padding:8px;border-radius:4px;")
         lay.addWidget(self.ban)
-        if ws.notes:
-            n = QLabel("<br>".join("&bull; " + x for x in ws.notes))
-            n.setWordWrap(True)
-            n.setStyleSheet("color:#455a64;background:#eceff1;padding:6px;border-radius:4px;")
-            lay.addWidget(n)
-        tbl = QTableWidget(len(rows), 2 + len(names))
-        tbl.setHorizontalHeaderLabels(["Output"] + [n.split(" (")[0] for n in names] + ["Difference / tolerance"])
-        for i, (k, vals, sp, tol) in enumerate(rows):
-            tbl.setItem(i, 0, QTableWidgetItem(k))
-            for j, v in enumerate(vals):
-                tbl.setItem(i, 1 + j, QTableWidgetItem("-" if v is None else f"{v:.5g}"))
-            tbl.setItem(i, 1 + len(vals), QTableWidgetItem("" if sp is None else
-                                                           f"{sp:.3g} mm / " + (f"{tol:.3g} mm" if tol else "-")))
+        from . import evidence
+        self.evidence = evidence.add(lay, "sph3d", ws.study)
+        self.about = QLabel("<br>".join("&bull; " + x for x in ws.notes + LIMITS))
+        self.about.setWordWrap(True)
+        self.about.setStyleSheet("color:#455a64;background:#eceff1;padding:6px;border-radius:4px;")
+        lay.addWidget(self.about)
+        tbl = self.table = QTableWidget(len(rows), 3 + len(names))
+        tbl.setHorizontalHeaderLabels(["Output"] + [n.split(" (")[0] for n in names] + ["Known answer",
+                                                                                        "Off by / allowed"])
+        num = lambda v: "-" if v is None else f"{v:.4g}" if abs(v) >= 5e-3 else f"{v:.1g}" if v else "0"   # noqa: E731
+        for i, row in enumerate(rows):
+            k, vals, sp, tol = row
+            cells = [k] + [num(v) for v in vals] + ["" if row.exact is None else num(row.exact)] + [
+                "" if sp is None else num(sp) + ("" if tol is None else f" / {num(tol)}")]
+            for j, c in enumerate(cells):
+                it = QTableWidgetItem(c)
+                it.setToolTip(c)
+                if not row.ok:
+                    it.setForeground(QColor("#c62828"))
+                    f = it.font()
+                    f.setBold(True)
+                    it.setFont(f)
+                tbl.setItem(i, j, it)
+        tbl.setWordWrap(True)
+        tbl.resizeColumnsToContents()
         tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        tbl.resizeRowsToContents()
         tbl.verticalHeader().setVisible(False)
         tbl.setEditTriggers(QTableWidget.NoEditTriggers)
         lay.addWidget(tbl, 1)

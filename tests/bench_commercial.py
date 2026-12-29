@@ -353,8 +353,8 @@ def c9():
     work = os.path.join(OUT, "rod")
     mesh = imesh.run_mesher({"kind": "cylinder", "path": "", "dims": {"r": 3.2, "h": 32.4}, "scale_to_mm": 1.0},
                             "mesh", 0.8, 0.5, os.path.join(work, "mesh"))
-    cu = im.Material("Copper, elastic - perfectly plastic (Abaqus 1.3.10)", 8970, 110.0, 0.3, 314.0, 300.0, 0.01, 0.0)
-    assert cu.jc_params()[1] == 0.0                      # no hardening
+    cu = im.Material("Copper, elastic - perfectly plastic (Abaqus 1.3.10)", 8970, 110.0, 0.3, 314.0, 314.0, 0.01, 0.0)
+    assert cu.hardening().flat                           # tensile strength = yield strength: no hardening
     st = imod.Study(name="rod", type="impact")
     st.geometry = imod.Geometry(kind="cylinder", dims={"r": 3.2, "h": 32.4})
     st.bodies = [imod.BodySetup(tag=t, name=nm, material=cu.to_dict(), initial_velocity=[0, 0, -227.0])

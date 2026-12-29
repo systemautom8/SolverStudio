@@ -26,6 +26,34 @@ os.environ["SOLVERSTUDIO_NO_NATIVE"] = "1"      # this tests the Linux pack: a W
 from solverstudio.core import solverpack as sp, wsl  # noqa: E402
 
 fails = []
+MADE = []           # set once this run may have made the distro NAME: only then is it removed at the end
+
+
+def listed():
+    """The registered WSL distros, or None when that cannot be known (then nothing may be removed at the end)."""
+    try:
+        r = sp._wsl(["-l", "-q"], timeout=60)
+        if r.returncode == 0:
+            return [ln.strip() for ln in sp._text(r.stdout).splitlines() if ln.strip()]
+    except (OSError, sp.subprocess.TimeoutExpired):
+        pass
+    # wsl.exe also fails when no distro is registered at all: then the user's registry list decides
+    import winreg
+    try:
+        k = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Lxss")
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return None
+    names = []
+    with k:
+        for i in range(winreg.QueryInfoKey(k)[0]):
+            try:
+                with winreg.OpenKey(k, winreg.EnumKey(k, i)) as s:
+                    names.append(winreg.QueryValueEx(s, "DistributionName")[0])
+            except OSError:
+                return None
+    return names
 
 
 def check(what, ok, detail=""):
@@ -60,13 +88,18 @@ def main():
           f"{(raw or 0) / 1024 ** 3:.2f} GB unpacked, {os.path.getsize(PACK) / 1024 ** 3:.2f} GB packed")
     ok, why = sp.wsl_ready()
     check("WSL is ready on this PC", ok, why)
-    check(f"no distro named {NAME} before the test", not sp.installed(NAME))
+    names = listed()
+    check("the registered WSL distros can be listed", names is not None)
+    check(f"no distro named {NAME} before the test", names is not None and NAME not in names, ", ".join(names or []))
     if fails:
         return
+    # from here on a distro named NAME can only be this run's own: the end removes it - never one the user had (review
+    # 2026-12-24: a failed check above removed the user's own distro of that name)
+    MADE.append(NAME)
 
     # ---- refusals
     err, _, _ = gui_install(os.path.join(tempfile.gettempdir(), "no_such_pack.tar.xz"), NAME, 60)
-    check("missing file: plain message", "not found" in err, err.splitlines()[0])
+    check("missing file: plain message", "not found" in err, (err.splitlines() or [""])[0])
     cut = os.path.join(tempfile.gettempdir(), "ss_cut_pack.tar.xz")
     with open(PACK, "rb") as a, open(cut, "wb") as b:
         b.write(a.read(40 * 1024 * 1024))
@@ -137,9 +170,11 @@ except Exception:  # noqa: BLE001
     traceback.print_exc()
     fails.append("exception")
 finally:
-    if not KEEP or fails:
+    if (not KEEP or fails) and MADE:
         if sp.installed(NAME):
             sp.remove(NAME)
             print("test distro removed")
+    elif not MADE:
+        print(f"nothing removed: this run made no distro (a distro named {NAME} is not touched)")
 print("RESULT:", "ALL PASS" if not fails else f"{len(fails)} FAILED: {fails}")
 sys.exit(1 if fails else 0)

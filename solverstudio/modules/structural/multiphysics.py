@@ -93,8 +93,8 @@ def issues(st) -> list:
     if has_body_materials(st):
         out.append("Two-way coupling needs one material for all bodies.")
     if st.ortho or st.element == "hex" or st.tcr or st.contact_pairs or st.fsi or st.adaptive:
-        out.append("Two-way coupling runs on plain tetrahedra with one isotropic material (no composite, hexahedra, "
-                   "contact, contact resistance, flow coupling or adaptive refinement).")
+        out.append("Two-way coupling runs on plain tetrahedra with one isotropic material: switch composite, hexahedra, "
+                   "contact, contact resistance, flow coupling and adaptive refinement off.")
     if any(l.kind == "pressure_field" for l in st.loads):
         out.append("Two-way coupling: a flow pressure field is not taken - use forces / pressures.")
     if c.get("deform") and st.transient:
@@ -104,6 +104,21 @@ def issues(st) -> list:
     if el and not any(l.kind == "voltage" for l in el):
         out.append("Give a voltage to at least one face (the electrical reference).")
     return out
+
+
+# review 2026-12-24: steady Joule heat with no way out has no steady state; without thermal loads scikit-fem then
+# skipped the current (the part at its uniform temperature) while Elmer solved it - different outputs. run() refuses
+# it before either solver starts, as the one-way chain does (solvers.run_thermal_stress); the window's preflight says
+# the same words for every Coupled study (gui/structural_ws.py), so issues() does not repeat them
+JOULE_TRAPPED = ("Joule heating needs a temperature or convection condition that carries the heat away (or solve "
+                 "over time: Thermal Properties > Over time).")
+
+
+def joule_trapped(st) -> bool:
+    """A steady study with Joule heat and no temperature / convection condition to carry it away."""
+    from .model import ELECTRIC_LOADS
+    return (any(l.kind in ELECTRIC_LOADS for l in st.loads) and not st.transient
+            and not any(l.kind in ("temperature", "convection") for l in st.loads))
 
 
 # ------------------------------------------------------------------------------------- material laws (shared)
@@ -201,6 +216,8 @@ def run(name, study, mesh, workdir, log=None):
     """One solver's coupled solve -> StructResult (temp, volt, disp, vm, reaction, joule_w, current_a, coupling)."""
     from .common import run_child
     settings(study)                                     # refuse bad values before a child is started
+    if joule_trapped(study):
+        raise ValueError(JOULE_TRAPPED)
     return run_child(MODULES[name], study, mesh.path, workdir, log=log)
 
 

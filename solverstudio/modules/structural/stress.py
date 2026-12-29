@@ -158,8 +158,11 @@ def nodal_stress_hex(nodes, hexes, ref, disp, E, nu, dT=None, alpha=0.0):
 
 def study_stress(study, mesh, disp, temp=None, C=None):
     """(von Mises (N,) MPa, yield strength (N,) MPa - 0 where unknown) of a displacement field, each body with its own
-    material (Parts > a body > Apply Material). A node on the joint of two bodies takes the larger stress and the
-    smaller yield (the safer factor of safety). temp: nodal temperatures (thermal expansion from study.t_ref)."""
+    material (Parts > a body > Apply Material). A node on the joint of two bodies takes the larger stress, and the yield
+    strength that gives, with this stress, the smallest factor of safety any body has there. (Until 2026-12-25 it took the
+    smaller yield strength of the two: a steel part at 100 MPa bonded to an aluminium one at 33 MPa was reported with a
+    factor of 0.95 = 95 / 100 instead of 2.86 = 95 / 33.) temp: nodal temperatures (thermal expansion from study.t_ref).
+    """
     from .model import body_material, has_body_materials, body_expansion
     P = mesh.nodes
     dT = None if temp is None else np.asarray(temp, float) - study.t_ref
@@ -170,7 +173,7 @@ def study_stress(study, mesh, disp, temp=None, C=None):
             kw["C"] = C
         _, vm = mesh_stress(mesh, disp, mat["E"] * 1000.0, mat["nu"], **kw)
         return vm, np.full(len(P), float(mat.get("yield_mpa", 0) or 0))
-    vm = np.zeros(len(P))
+    vm, used = np.zeros(len(P)), np.zeros(len(P))        # used: the largest share of a body's own yield strength
     sy = np.full(len(P), np.inf)
     for b in sorted({int(x) for x in mesh.tet_body}):
         mb = body_material(study, b)
@@ -179,8 +182,12 @@ def study_stress(study, mesh, disp, temp=None, C=None):
         _, vb = nodal_stress(P, tb, disp, mb["E"] * 1000.0, mb["nu"], **kw)
         nb = np.unique(tb)
         vm[nb] = np.maximum(vm[nb], vb[nb])
-        sy[nb] = np.minimum(sy[nb], float(mb.get("yield_mpa", 0) or 0) or np.inf)
+        own = float(mb.get("yield_mpa", 0) or 0)
+        if own > 0:
+            sy[nb] = np.minimum(sy[nb], own)
+            used[nb] = np.maximum(used[nb], vb[nb] / own)
     sy[~np.isfinite(sy)] = 0.0
+    sy[used > 0] = vm[used > 0] / used[used > 0]
     return vm, sy
 
 

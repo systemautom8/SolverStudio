@@ -73,6 +73,9 @@ if __name__ == "__main__":
     o = np.empty(len(xs), object)
     o2 = np.empty(len(ys), object)
     o[:], o2[:] = xs, ys
-    np.savez(os.path.join(JOB["outdir"], "frames.npz"), t=np.array(ts), x=o, y=o2,
-             n_fluid=len(xs[0]) if xs else 0)
+    # under a temporary name, then renamed: a run killed while writing left a frames.npz cut short that the next run
+    # took for a finished one (review 2026-12-24)
+    tmp = os.path.join(JOB["outdir"], "frames.part.npz")
+    np.savez(tmp, t=np.array(ts), x=o, y=o2, n_fluid=len(xs[0]) if xs else 0)
+    os.replace(tmp, os.path.join(JOB["outdir"], "frames.npz"))
     print("frames", len(ts))

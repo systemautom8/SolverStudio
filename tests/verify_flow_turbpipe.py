@@ -1,18 +1,23 @@
 """Flow verification 5: fully developed turbulent flow in a smooth round pipe, Re = 50,000.
 
 D = 20 mm, L = 1000 mm (50 D), water rho = 1000 kg/m^3, mu = 0.001 Pa s, U = 2.5 m/s.
-Reference friction factor (smooth pipe): Petukhov f = (0.79 ln Re - 1.64)^-2 = 0.02096 (within 1 % of Colebrook
-and of the Princeton superpipe data at this Re) -> dp/dz = f / D * rho U^2 / 2 = 3275 Pa/m.
-RANS with wall functions on a mesh that does not resolve the viscous sublayer: the accepted accuracy of this
-approach is +/- 10 %, which is the tolerance here. Checked between z = 30 D and 45 D (developed flow), plus mass
-conservation. Run for each turbulence model given on the command line (default: all).
+Reference friction factor (smooth pipe): Colebrook's formula, 1/sqrt(f) = -4.0 log10(4.67 / (Re sqrt(f))) + 2.28 (f: Fanning,
+Darcy's is 4 f = 0.02090): F. A. Morrison, "Data Correlation for Friction Factor in Smooth Pipes", Michigan Technological
+University 2013, equation 1, https://pages.mtu.edu/~fmorriso/DataCorrelationForSmoothPipes2013.pdf
+-> dp/dz = 4 f / D * rho U^2 / 2 = 3265 Pa/m. (Until 2026-12-25 Petukhov's formula stood here without a source; it is 0.3 % higher.)
+Limit 10 %, the reason: such formulas hold "within an accuracy of +-15 %" (NPTEL, Viscous Incompressible Flow, module 5 lecture 5,
+after White 2003, https://archive.nptel.ac.in/content/storage2/courses/101103004/module5/lec5/5.html); a model may not use that up.
+Pressure gradient: least-squares line through all cells between z = 30 D and 45 D (developed flow; until 2026-12-25 from two cuts
+through cell values, which are up to half a cell off at each end), plus mass conservation. Run for each turbulence model given on
+the command line (default: all). Several Reynolds numbers and meshes, a separated flow: tests/bench_flow_turbulent.py.
 """
-import math
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from flowstudio import model, fluids, pipeline, results  # noqa: E402
+from bench_flow_mesh import foam_slope  # noqa: E402
+from bench_flow_turbulent import colebrook  # noqa: E402
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_out")
 
@@ -37,9 +42,9 @@ def run(tm, level=4):
         return False
     r = results.Results(work, st)
     Re = rho * U * D / mu
-    f_ref = (0.79 * math.log(Re) - 1.64) ** -2
+    f_ref = 4.0 * colebrook(Re)
     g_ref = f_ref / D * rho * U ** 2 / 2
-    g = (r.section_average("p", [0, 0, 600], [0, 0, 1]) - r.section_average("p", [0, 0, 900], [0, 0, 1])) / 0.300
+    g = foam_slope(r, 2, 600.0, 900.0)
     f = g * D / (rho * U ** 2 / 2)
     e = (g - g_ref) / g_ref * 100
     q_in, q_out = abs(r.flow_rate("bc0")), abs(r.flow_rate("bc1"))
@@ -47,7 +52,7 @@ def run(tm, level=4):
     ucl = float(r.probe("U", [0, 0, 800])[2])
     ok = abs(e) < 10 and abs(e_q) < 0.5 and pl["regime"] == "turbulent"
     print(f"{tm}: cells {r.n_cells:,} iterations {r.iterations}  Re {Re:.0f} {pl['regime']}  dp/dz {g:.0f} Pa/m "
-          f"(Petukhov {g_ref:.0f}, {e:+.1f} %)  f {f:.5f} (ref {f_ref:.5f})  U_axis/U {ucl / U:.3f} "
+          f"(Colebrook {g_ref:.0f}, {e:+.1f} %)  f {f:.5f} (ref {f_ref:.5f})  U_axis/U {ucl / U:.3f} "
           f"(measured ~1.19-1.22)  imbalance {e_q:+.3f} %  {'PASS' if ok else 'FAIL'}")
     return ok
 

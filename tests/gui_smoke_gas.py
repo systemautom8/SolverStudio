@@ -4,10 +4,15 @@ Loads the 'Supersonic ramp' example (Mach 2, 10 degree ramp), opens the fluid di
 panel and the mesh panel, checks the pre-flight messages for wrong set-ups, runs the study on OpenFOAM v2412, shows
 Mach number / pressure / temperature plots, reads the goals, waits for the SU2 cross-check and writes the report.
 Checks: ramp pressure ratio from the result within 1.5 % of the exact oblique-shock value; cross-check 'verified'.
+Since 2026-12-25 also what the window says about a gas: no flow type and no turbulence model to choose (they do not apply), no
+wall layers without friction, the mesh check runs, the results name the gas and not the liquid of the fluid list, every number of
+the table has a second value, a point picked in the plot gives Mach number, temperature and absolute pressure, and the report
+types no accuracy of its own.
 Exit code 0 = every step worked.
 """
 import math
 import os
+import re
 import sys
 import time
 
@@ -15,7 +20,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from PySide6.QtCore import Qt  # noqa: E402
-from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
+from PySide6.QtWidgets import QApplication, QLabel, QMessageBox  # noqa: E402
 
 from flowstudio import gas, model  # noqa: E402
 from flowstudio.gui import main as gm  # noqa: E402
@@ -39,6 +44,11 @@ def shot(w, name):
     w.viewer.render()
     w.grab().save(os.path.join(OUT, f"{name}.png"))
     print("shot", name, flush=True)
+
+
+def words(w):
+    """All words a user can read in this widget now."""
+    return " | ".join(re.sub("<[^>]+>", " ", x.text()) for x in w.findChildren(QLabel) if x.isVisibleTo(w))
 
 
 def main():
@@ -118,6 +128,20 @@ def main():
     print("external panel Mach read-out:", txt, "| subsonic refused:", refused, "ok" if good else "FAILED")
     ok &= good
 
+    # what does not apply to a gas is not offered
+    w.edit_solve()
+    shot(w, "04_calculation_control")
+    p = w.panel
+    good = not p.turb.isVisibleTo(p) and not p.tmodel.isVisibleTo(p) and "8,000 iterations" in words(p)
+    w.close_panel()
+    w.edit_mesh()
+    shot(w, "05_mesh_panel")
+    p = w.panel
+    good &= not p.layers.isEnabled() and p.check.isEnabled() and p.check.isChecked()
+    w.close_panel()
+    print("panels for a gas:", "ok" if good else "FAILED")
+    ok &= good
+
     w.run_study()
     wait(app, lambda: w.results_panel is not None or (w._job is None and any(m[0] == "warning" for m in msgs)
                                                        and w.res is None), 2400)
@@ -164,7 +188,27 @@ def main():
     good = w.cross[0] == "verified"
     ok &= good
     shot(w, "13_ramp_crosscheck")
+    # beside the results: the gas by its name, the mesh check, a second value for every number of the verdict's table
+    t = words(w.results_panel)
+    names = [k for k, a, b, _s in w.cross[1] if a is not None and b is not None]
+    good = "Gas: γ 1.4" in t and "Fluid:" not in t and "MESH CHECKED" in t and all(
+        any(k.startswith(n) for k in names) for n in ("Pressure drop", "Outlet Mach", "Outlet pressure", "Outlet temperature",
+                                                      "Outlet total pressure", "Force on the walls"))
+    print("results panel:", "ok" if good else "FAILED", "|", t[:900])
+    ok &= good
+    rp = w.results_panel
+    rp.probe_btn.setChecked(True)
+    rp._probe((10.0, 40.0, r["lz"] / 2))                 # ahead of the shock: the inlet's own state
+    t = re.sub("<[^>]+>", " ", rp.probe_lab.text())
+    good = "absolute" in t and re.search(r"Mach number (1\.9[89]|2(\.0)?\b)", t) is not None and re.search(r"temperature 28[78]", t) is not None
+    print("probe:", t, "ok" if good else "FAILED")
+    ok &= good
     w.make_report()
+    with open(os.path.join(w.workdir(), "report", "report.html"), encoding="utf-8") as fh:
+        t = fh.read()
+    good = "Force on walls X (absolute pressure" in t and "MESH CHECKED" in t and "within about 1 %" not in t
+    print("report:", "ok" if good else "FAILED")
+    ok &= good
     w.close_results()
     print("messages:", msgs)
     w.dirty = False

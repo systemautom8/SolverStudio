@@ -791,6 +791,8 @@ def main():
             w._new_sph3d()
         elif key == "illumination":
             w._new_illum()
+        elif key == "shell":
+            w._new_structural("shell")
         else:
             w._new_param(key)
         tabw = w.tabs.currentWidget()

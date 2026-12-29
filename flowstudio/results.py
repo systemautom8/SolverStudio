@@ -7,6 +7,7 @@ converted back to mm so results line up with the CAD and the picking tessellatio
 from __future__ import annotations
 
 import glob
+import json
 import os
 import re
 
@@ -41,6 +42,37 @@ def surface_size(study) -> float:
     return 0.0
 
 
+def by_time(files):
+    """postProcessing/<name>/<time>/<file> paths in time order (then by name): sorted as text, a run's "500" came after
+    its "1000" (review 2026-12-24)."""
+    def key(f):
+        t = os.path.basename(os.path.dirname(f))
+        try:
+            return (0, float(t), os.path.basename(f))
+        except ValueError:
+            return (-1, 0.0, f)                 # (not a time folder: before every time)
+    return sorted(files, key=key)
+
+
+def averaged(workdir):
+    """{"iterations", "swing"} when the results of a run are averages over its last iterations (foam.GoalMonitor.swing)."""
+    try:
+        with open(os.path.join(workdir, "averaged.json"), encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def last_rows(workdir, path):
+    """_last_numbers of a file of this run; where its results are averages, the last row is the average as well."""
+    rows = _last_numbers(path)
+    a = averaged(workdir) if rows else None
+    if a:
+        tail = [r for r in rows[-int(a["iterations"]):] if len(r) == len(rows[-1])]
+        rows[-1] = [rows[-1][0]] + np.mean([r[1:] for r in tail], axis=0).tolist()
+    return rows
+
+
 def _last_numbers(path):
     """Rows of a postProcessing .dat file as lists of floats (vectors flattened)."""
     rows = []
@@ -54,6 +86,17 @@ def _last_numbers(path):
     except OSError:
         pass
     return rows
+
+
+def _face_areas(pm):
+    """Area vectors (mm2) of a patch's polygons, each split into triangles from its first corner."""
+    f, P = np.asarray(pm.faces), np.asarray(pm.points, float)
+    out, i = [], 0
+    while i < len(f):
+        c = P[f[i + 1:i + 1 + f[i]]]
+        out.append(0.5 * np.cross(c[1:-1] - c[0], c[2:] - c[0]).sum(0))
+        i += f[i] + 1
+    return np.array(out).reshape(-1, 3)
 
 
 class Results:
@@ -154,12 +197,28 @@ class Results:
         return float((v * a).sum() / a.sum())
 
     def probe(self, src, point_mm):
-        import pyvista as pv
-        pt = pv.PolyData(np.asarray([point_mm], float))
+        """Value of a field at a point of the fluid (mm), None outside. The result files hold the solver's values at the
+        corners of the cells too, with those of the walls (speed 0): the value is taken between them. Until 2026-12-25 it was
+        that of the whole cell around the point: in a pipe the speed at half the radius came out 5.3 % and 3.6 % too low at
+        mesh levels 2 and 4 (tests/bench_flow_results.py, pipe)."""
         cid = self.mesh.find_containing_cell(point_mm)
         if cid < 0:
             return None
-        return np.asarray(self.mesh.cell_data[src])[cid]
+        whole = np.asarray(self.mesh.cell_data[src])[cid]
+        if src == "Ma" and self.gas and "T" in self.mesh.point_data:
+            T = max(float(self.probe("T", point_mm)), 1e-9)
+            return float(np.linalg.norm(self.probe("U", point_mm))) / float(np.sqrt(self.gas["gamma"] * self.gas["R"] * T))
+        if src not in ("U", "p", "T") or src not in self.mesh.point_data or "U" not in self.mesh.point_data:
+            return whole
+        import vtk
+        cell, near = self.mesh.GetCell(int(cid)), [0.0] * 3
+        n = cell.GetNumberOfPoints()
+        w, ids = [0.0] * n, [cell.GetPointId(i) for i in range(n)]
+        cell.EvaluatePosition([float(x) for x in point_mm], near, vtk.reference(0), [0.0] * 3, vtk.reference(0.0), w)
+        if "nut" in self.mesh.cell_data and not np.abs(np.asarray(self.mesh.point_data["U"])[ids]).sum(1).all():
+            return whole                    # wall functions: the speed does not fall evenly to 0 in the cell at the wall
+        v = np.tensordot(np.asarray(w), np.asarray(self.mesh.point_data[src], float)[ids], axes=1)
+        return v * self.rho if src == "p" and not self.gas else v
 
     # ------------------------------------------------------------------ trajectories
     def point_mesh(self):
@@ -181,10 +240,11 @@ class Results:
             # nudge the seeds just inside the fluid
             c = np.asarray(self.mesh.center)
             return pts + (c - pts) * 0.01
-        body = self.patches.get("body")
-        if body is None:
+        # the part: its faces with friction and its Ideal ones (a part with Ideal faces only had no trajectories, 2026-12-25)
+        part = [np.array(m.bounds).reshape(3, 2) for k, m in self.patches.items() if k not in ("inlet", "outlet", "farfield")]
+        if not part:
             return np.zeros((0, 3))
-        lo, hi = np.array(body.bounds).reshape(3, 2).T
+        lo, hi = np.min([b[:, 0] for b in part], axis=0), np.max([b[:, 1] for b in part], axis=0)
         d = np.asarray(st.external.direction, float)
         ax = int(np.argmax(np.abs(d)))
         others = [i for i in range(3) if i != ax]
@@ -214,8 +274,8 @@ class Results:
 
     # ------------------------------------------------------------------ goals
     def _dat(self, name):
-        fs = sorted(glob.glob(os.path.join(self.workdir, "postProcessing", name, "*", "*.dat")))
-        return _last_numbers(fs[-1]) if fs else []
+        fs = by_time(glob.glob(os.path.join(self.workdir, "postProcessing", name, "*", "*.dat")))
+        return last_rows(self.workdir, fs[-1]) if fs else []
 
     def flow_rate(self, patch):
         rows = self._dat(f"flow_{patch}")
@@ -236,16 +296,57 @@ class Results:
         a = np.asarray(pm.compute_cell_sizes(length=False, volume=False).cell_data["Area"])
         return float((v * a).sum() / a.sum())
 
-    def forces(self):
-        """Total (pressure + viscous) force on the walls in N, and its split, from the last iteration."""
-        esi = sorted(glob.glob(os.path.join(self.workdir, "postProcessing", "forces_walls", "*", "force.dat")))
+    def flow_average(self, patch, key):
+        """Average of a field over an opening, weighted with the flow through it: a total pressure is carried by the
+        fluid, and an even average would count the slow edge of the stream as much as its fast middle."""
+        pm = self.patches.get(patch)
+        v = None if pm is None else self.values(key, pm)
+        if v is None or "U" not in pm.cell_data or not len(v):
+            return float("nan")
+        q = np.einsum("ij,ij->i", np.asarray(pm.cell_data["U"], float), _face_areas(pm))
+        return float((v * q).sum() / q.sum()) if abs(q.sum()) > 1e-12 * np.abs(q).sum() else float("nan")
+
+    def patch_area(self, patch):
+        """Area of a boundary patch in m2."""
+        pm = self.patches.get(patch)
+        return float("nan") if pm is None else float(np.linalg.norm(_face_areas(pm), axis=1).sum()) * 1e-6
+
+    def drag_split(self):
+        """(front, rear) pressure drag in N of a gas flow around a part: what pushes on the faces that meet the flow, and what
+        the low pressure behind the part pulls (gas.facing_drag). None for a liquid or without the part's pressure."""
+        from . import gas
+        if not self.gas:
+            return None
+        d = gas.part_drag([m.scale(1e-3) for n, m in self.patches.items() if n not in ("inlet", "outlet", "farfield")],
+                          self.study.external.direction, self.gas["p"])
+        return None if d is None else d[:2]
+
+    def total_loss(self, openings):
+        """Total pressure (static + rho U^2 / 2) the fluid loses between the openings, Pa: what it carries in less what
+        it carries out, per volume. The static pressure drop is not that where the openings differ in size: part of it
+        only speeds the fluid up. nan without the fields of the openings (a table made from the histories alone)."""
+        if not getattr(self, "patches", None):
+            return float("nan")
+        q = [self.flow_rate(p) for p in openings]
+        inn = -sum(x for x in q if x < 0)
+        return -sum(x * self.flow_average(p, "p_total") for x, p in zip(q, openings)) / inn if inn > 0 else float("nan")
+
+    def balance(self):
+        """Flow in against flow out and the force on the walls against the openings (balance.py); None without them."""
+        from . import balance
+        return balance.read(self.study, self.workdir)
+
+    def forces(self, walls="forces_walls"):
+        """Total (pressure + viscous) force on the no-slip walls ("forces_ideal": on the Ideal walls) in N, and its
+        split, from the last iteration."""
+        esi = by_time(glob.glob(os.path.join(self.workdir, "postProcessing", walls, "*", "force.dat")))
         if esi:                                   # OpenFOAM v2412: Time, total(3), pressure(3), viscous(3)
-            rows = [r for r in _last_numbers(esi[-1]) if len(r) >= 10]
+            rows = [r for r in last_rows(self.workdir, esi[-1]) if len(r) >= 10]
             if not rows:
                 return None
             r = rows[-1]
             return {"total": np.array(r[1:4]), "pressure": np.array(r[4:7]), "viscous": np.array(r[7:10])}
-        rows = self._dat("forces_walls")
+        rows = self._dat(walls)
         if not rows:
             return None
         r = rows[-1]
@@ -289,7 +390,7 @@ class Results:
         return out
 
     def _residuals(self):
-        fs = sorted(glob.glob(os.path.join(self.workdir, "postProcessing", "residuals", "*", "residuals.dat")))
+        fs = by_time(glob.glob(os.path.join(self.workdir, "postProcessing", "residuals", "*", "residuals.dat")))
         if not fs:
             return self._residuals_from_log()
         with open(fs[-1], encoding="utf-8") as fh:
@@ -300,6 +401,24 @@ class Results:
             return {}
         a = np.array(rows)
         return {n: a[:, i] for i, n in enumerate(names)}
+
+    def goal_notes(self, rows) -> list:
+        """Sentences under the table: what its numbers mean and what they leave out, and the balances of the run."""
+        from . import balance
+        st, g = self.study, {n: v for n, v, _u in rows}
+        out = []
+        drop, loss = g.get("Pressure drop (inlets - outlets, static)"), g.get("Total pressure loss (inlets - outlets)")
+        if drop is not None and loss is not None and abs(drop - loss) > 0.01 * max(abs(drop), abs(loss)):
+            out.append("The pressure drop compares static pressures: it also changes where the fluid only speeds up or "
+                       "slows down. The total pressure loss is what a pump has to make up for.")
+        kinds = [b.kind for b in st.boundaries if b.kind != "slip_wall"]
+        if st.type == "internal" and max(sum(k.startswith(s) for k in kinds) for s in ("inlet", "outlet")) > 1:
+            out.append("With several inlets or outlets the pressure drop is the plain average over them: read the "
+                       "pressure of each opening.")
+        if not self.gas and any(b.kind == "slip_wall" and b.faces for b in st.boundaries):
+            out.append("Drag and lift include the Ideal faces of the part." if st.type == "external" else
+                       "The force on Ideal walls is listed apart: such a wall is often only a plane of symmetry.")
+        return out + balance.lines(self.balance())
 
     def goal_table(self, plan=None):
         """[(name, value, unit)] in the order the GUI shows them."""
@@ -314,35 +433,57 @@ class Results:
             p = self.patch_pressure(patch)
             ps[patch] = p
             (inlets if kind.startswith("inlet") else outlets).append(patch)
+            # which way the fluid really goes: a static-pressure opening sucks or blows as the pressures decide, and the
+            # table gave the amount only (until 2026-12-25)
+            way = "in" if q < 0 else "out"
             if self.gas:                             # phi is the mass flux; pressures are absolute
                 out.append((f"{label}: average static pressure", p, "Pa abs"))
-                out.append((f"{label}: mass flow", abs(q), "kg/s"))
+                out.append((f"{label}: average total pressure", self.patch_average(patch, "p_total"), "Pa abs"))
+                out.append((f"{label}: average temperature", self.patch_average(patch, "T"), "K"))
+                out.append((f"{label}: mass flow", abs(q), f"kg/s {way}"))
                 out.append((f"{label}: average Mach number", self.patch_average(patch, "Ma"), ""))
                 continue
             out.append((f"{label}: average static pressure", p, "Pa"))
-            out.append((f"{label}: volume flow", abs(q) * 60000.0, "L/min"))
-            out.append((f"{label}: mass flow", abs(q) * self.rho, "kg/s"))
+            out.append((f"{label}: volume flow", abs(q) * 60000.0, f"L/min {way}"))
+            out.append((f"{label}: mass flow", abs(q) * self.rho, f"kg/s {way}"))
         if inlets and outlets:
             dp = np.mean([ps[i] for i in inlets]) - np.mean([ps[o] for o in outlets])
             out.insert(0, ("Pressure drop (inlets - outlets, static)", dp, "Pa"))
-        f = self.forces()
-        if f is not None:
-            tot = f["total"]
+            loss = self.total_loss(list(ps))         # (a gas carries it per kg, a liquid per volume: both are the flux phi)
+            if np.isfinite(loss):
+                out.insert(1, ("Total pressure loss (inlets - outlets)", loss, "Pa"))
+        # Ideal (frictionless) faces: their own force since 2026-12-25; before, the drag of a part left them out unsaid.
+        # (Gas results made before that day have them among the walls.)
+        f, fi = self.forces(), self.forces("forces_ideal")
+        ideal = not self.gas and any(b.kind == "slip_wall" and b.faces for b in st.boundaries)
+        part = " (without the Ideal faces)" if ideal and fi is None else ""
+        if f is not None or (fi is not None and st.type == "external"):
+            tot = np.sum([x["total"] for x in ((f, fi) if st.type == "external" else (f,)) if x is not None], axis=0)
             if st.type == "external":
                 ext = st.external
                 d = np.asarray(ext.direction, float)
                 d /= np.linalg.norm(d)
                 drag = float(np.dot(tot, d))
-                out.insert(0, ("Drag force", drag, "N"))
+                out.insert(0, ("Drag force" + part, drag, "N"))
                 lift_dir = np.asarray(ext.lift_direction, float)
                 lift_dir = lift_dir - np.dot(lift_dir, d) * d
                 if np.linalg.norm(lift_dir) > 0:
-                    out.insert(1, ("Lift force", float(np.dot(tot, lift_dir / np.linalg.norm(lift_dir))), "N"))
+                    out.insert(1, ("Lift force" + part, float(np.dot(tot, lift_dir / np.linalg.norm(lift_dir))), "N"))
                 if plan and plan.get("Aref_mm2"):
                     q = 0.5 * self.rho * ext.speed ** 2 * plan["Aref_mm2"] * 1e-6
-                    out.insert(1, ("Drag coefficient Cd (frontal area)", drag / q, ""))
+                    # (with a typed area it was called "frontal area" too, until 2026-12-25)
+                    area = "your reference area" if ext.ref_area_mm2 > 0 else "frontal area"
+                    out.insert(1, (f"Drag coefficient Cd ({area}){part}", drag / q, ""))
+                split = self.drag_split() if self.gas else None
+                if split:                          # the front is computed well, the wake is not (gas_notes.run_notes)
+                    out.insert(1, ("Drag of the faces that meet the flow", split[0], "N"))
+                    out.insert(2, ("Drag of the faces behind", split[1], "N"))
             else:
-                out.append(("Force on walls X", float(tot[0]), "N"))
-                out.append(("Force on walls Y", float(tot[1]), "N"))
-                out.append(("Force on walls Z", float(tot[2]), "N"))
+                # (the pressure of a gas is absolute, and so is this force: what stands on the outside of the part is not in it)
+                of = " (absolute pressure, outside air not subtracted)" if self.gas else ""
+                out += [(f"Force on walls {a}{of}", float(v), "N") for a, v in zip("XYZ", tot)]
+        if self.gas and f is not None and st.gas.viscous:
+            out.append(("Friction force on walls", float(np.linalg.norm(f["viscous"])), "N"))
+        if fi is not None and st.type == "internal":     # apart: an Ideal wall is often a symmetry plane, not the part
+            out += [(f"Force on Ideal walls {a}", float(v), "N") for a, v in zip("XYZ", fi["total"])]
         return out

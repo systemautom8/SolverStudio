@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
     QProgressBar, QHBoxLayout, QPushButton, QWidget,
 )
 
-from .. import __version__, case, fluids, foam, model, pipeline, results
+from .. import __version__, case, checks, fluids, foam, meshcheck, model, pipeline, results
 from .icons import icon
 from .panels import (BC_ICON, BoundaryPanel, ExternalPanel, FluidDialog, MeshPanel, NewStudyDialog, SolvePanel)
 from .results_ui import ResultsPanel
@@ -185,6 +185,7 @@ class MainWindow(QMainWindow):
         self.project_path: str | None = None
         self.tess = None
         self.res: results.Results | None = None
+        self.mesh_check = None              # meshcheck.compare's answer for these results ({"status": ...}), or None
         self.plan: dict | None = None
         self.dirty = False
         self.panel = None
@@ -265,7 +266,12 @@ class MainWindow(QMainWindow):
         for k, (lab, _, tip) in model.BC_TYPES.items():
             a = menu.addAction(icon(BC_ICON[k]), lab)
             a.setToolTip(tip)
+            a.setData(k)
             a.triggered.connect(lambda _=False, kk=k: self.edit_boundary(None, kk))
+        self.bc_none = menu.addAction("Flow around a part: nothing to set, all its faces have friction")
+        self.bc_none.setEnabled(False)
+        self.bc_none.setVisible(False)
+        menu.aboutToShow.connect(self._offer_conditions)
         bc.setMenu(menu)
         self.bc_button = bc
         tb.addWidget(bc)
@@ -315,7 +321,12 @@ class MainWindow(QMainWindow):
 
     def _check_openfoam(self, refresh=False, quiet=True):
         inst = foam.find_install(refresh=refresh)
-        if inst:
+        if inst and not foam.esi_env(inst):         # OpenFOAM 13 alone makes meshes but is refused as solver (checks.ONLY_13)
+            self.statusBar().showMessage(checks.ONLY_13)
+            if not quiet:
+                QMessageBox.warning(self, APP, checks.ONLY_13)
+                return None
+        elif inst:
             self.statusBar().showMessage(foam.describe(inst))
         elif not quiet or not refresh:
             QMessageBox.warning(self, APP, "OpenFOAM was not found.\n\nSolverStudio's Windows solver pack carries "
@@ -359,6 +370,10 @@ class MainWindow(QMainWindow):
             it.setIcon(0, icon("fluid"))
             it.setToolTip(0, fluid_inside_text(fi))
             g.setExpanded(True)
+        for txt in getattr(self.tess, "notes", None) or []:      # what the import changed: thin faces removed, bodies joined
+            it = QTreeWidgetItem(g, [txt])
+            it.setIcon(0, icon("body"))
+            it.setToolTip(0, txt)
         fl = st.fluid_obj()
         it = QTreeWidgetItem(root, [f"Fluid: {fl.name}"])
         it.setIcon(0, icon("fluid"))
@@ -499,12 +514,62 @@ class MainWindow(QMainWindow):
             return
         self.tess = t
         fi = getattr(t, "fluid_info", None) if getattr(self.study.geometry, "fluid_inside", False) else None
-        self.statusBar().showMessage(fluid_inside_text(fi) if fi else f"Geometry: {len(t.faces)} faces")
+        said = " ".join(getattr(t, "notes", None) or [])
+        self.statusBar().showMessage((fluid_inside_text(fi) if fi else f"Geometry: {len(t.faces)} faces")
+                                     + (". " + said if said else ""))
+        if said:
+            self.log(said)
         self._rebuild_tree()
         self.redraw(reset=True)
+        self._check_faces(t)
         if getattr(self, "_after_tess", None):
             f, self._after_tess = self._after_tess, None
             f()
+
+    def _face_signature(self, t):
+        """{"n": faces, "faces": {id: [area mm2, centroid x, y, z]}} of the faces the boundary conditions use, on the
+        picking tessellation (whose face numbers they hold); saved with the study (model.Study.geo_sig)."""
+        have = set(t.faces)
+        used = sorted({int(f) for b in self.study.boundaries for f in b.faces} & have)
+        return {"n": len(have), "faces": {str(f): [round(float(t.face_area([f])), 6)] +
+                                          [round(float(c), 6) for c in t.face_centroid(f)] for f in used}}
+
+    def _check_faces(self, t):
+        """The faces the boundary conditions were saved on, against the geometry loaded now: a CAD file exported again
+        renumbers its faces, and the conditions went to other faces without a word (review 2026-12-24). Says which
+        condition's face is gone, moved or resized; the fingerprint is renewed at the next Save. The limits (area 5 %,
+        centroid 1 % of the part's diagonal) leave room for the coarse picking surface of another Gmsh version; a face
+        number given to another face moves far more."""
+        old = getattr(self.study, "geo_sig", None) or {}
+        if not old.get("faces"):
+            return
+        have = set(t.faces)
+        P = np.asarray(t.nodes, float)
+        diag = float(np.linalg.norm(P.max(0) - P.min(0))) or 1.0
+        bad = []
+        for b in self.study.boundaries:
+            for f in b.faces:
+                o = old["faces"].get(str(int(f)))
+                if o is None:
+                    continue
+                if int(f) not in have:
+                    bad.append(f"{b.name}: face {f} is not in the geometry any more")
+                elif (abs(t.face_area([f]) - o[0]) > 0.05 * max(o[0], 1e-12)
+                      or float(np.linalg.norm(t.face_centroid(f) - np.asarray(o[1:4], float))) > 0.01 * diag):
+                    bad.append(f"{b.name}: face {f} is a different face now (moved or resized)")
+        if not bad:
+            return
+        n = old.get("n")
+        txt = ("The geometry file has changed since this study was saved"
+               + (f" (it has {len(have)} faces now, {n} then)" if n and n != len(have) else "")
+               + ". Boundary conditions refer to faces by number, and a CAD system renumbers the faces when a part is "
+                 "edited:\n\n- " + "\n- ".join(bad[:12]) + ("\n- ..." if len(bad) > 12 else "")
+               + "\n\nCheck the boundary conditions and pick their faces again where needed before running.")
+        self.log(txt)
+        if getattr(self, "_queue_cb", None) is None:
+            QMessageBox.warning(self, APP, txt)
+        else:                                       # Run All: no pop-up
+            self.statusBar().showMessage("The geometry file has changed: check the boundary conditions' faces", 30000)
 
     def plan_preview(self):
         """Mesh/flow plan from the picking tessellation (fast, for estimates shown in panels)."""
@@ -541,7 +606,7 @@ class MainWindow(QMainWindow):
             elif b.kind.startswith("outlet"):
                 self.viewer.add_arrow_glyph(pts + n * self.viewer._scale() * 1.4, n, color="#e07b16")
             else:
-                self.viewer.add_fixture_glyph(pts)
+                self.viewer.add_fixture_glyph(t, b.faces)
         if st.type == "external":
             c = t.nodes.mean(0)
             span = np.ptp(t.nodes, axis=0).max()
@@ -578,8 +643,18 @@ class MainWindow(QMainWindow):
         if self.panel is not None and self.panel.faces is not None:
             self.panel.faces.toggle(face)
 
+    def _offer_conditions(self):
+        """The conditions this study can have (checks.conditions)."""
+        can = checks.conditions(self.study)
+        for a in self.bc_button.menu().actions():
+            a.setVisible(a.data() in can)
+        self.bc_none.setVisible(not can)
+
     def edit_boundary(self, index=None, kind="inlet_velocity"):
         if self._need_study():
+            if index is None and not checks.conditions(self.study):
+                self.statusBar().showMessage(self.bc_none.text() + ".", 10000)
+                return
             self.close_results()
             self.show_panel(BoundaryPanel(self, index, kind))
 
@@ -617,12 +692,9 @@ class MainWindow(QMainWindow):
             from .. import gas as _gas
             try:
                 _gas.check(st)
-                if st.type == "external" and st.external.speed < 1.1 * _gas.state(st)["a"]:
-                    raise ValueError("Compressible gas flow around a part needs Mach 1.1 or more (Flow Around the "
-                                     "Part > Speed); below about Mach 0.3 switch Compressible gas off.")
             except ValueError as e:
-                issues.append(str(e))
-            return issues
+                return [str(e)]
+            return checks.refusals(st, self.plan_preview())
         if any(b.kind in model.GAS_ONLY for b in st.boundaries):
             issues.append("Total-pressure inlets and supersonic outlets need Fluid > Compressible gas.")
         if st.type == "internal":
@@ -631,7 +703,7 @@ class MainWindow(QMainWindow):
                 issues.append("Add an inlet (Boundary Conditions > Inlet velocity / volume flow / mass flow).")
             if "outlet_pressure" not in kinds:
                 issues.append("Add an outlet with a static pressure (Boundary Conditions > Static pressure).")
-        return issues
+        return issues + checks.refusals(st, self.plan_preview())
 
     def run_study(self):
         if not self._need_study():
@@ -655,7 +727,7 @@ class MainWindow(QMainWindow):
         dlg = RunDialog(self, f"Solver: {st.name}")
         dlg.goal_names = {f"p:bc{i}": f"{b.name} pressure" for i, b in enumerate(st.boundaries)}
         dlg.goal_names.update({f"q:bc{i}": f"{b.name} flow" for i, b in enumerate(st.boundaries)})
-        dlg.goal_names["F"] = "Force on walls"
+        dlg.goal_names.update(F="Force on walls", V="Friction on walls")
         br = Bridge()
         br.line.connect(dlg.log.appendPlainText)
         br.progress.connect(dlg.set_progress)
@@ -692,14 +764,17 @@ class MainWindow(QMainWindow):
                 self.plan = holder.get("plan")
                 quiet = getattr(self, "_queue_cb", None) is not None     # Run All: no pop-ups (2026-12-13)
                 self.cross = None                  # (the last run's verdict must not be saved with these results)
-                self._load_results(quiet=quiet)
+                # from the folder the run wrote into (wd, fixed at Run): the window's folder follows the project path
+                # (review 2026-12-24: a Save As during the run read "No results" from the new, empty one)
+                self._load_results(quiet=quiet, workdir=wd)
+                self.mesh_check = None
                 if self.res is not None:
                     self._write_setup()
                 dlg.accept()
                 self.cross = None
                 if self.res is not None or not quiet:
                     self.show_results()
-                self._start_crosscheck(holder.get("surf"))
+                self._start_mesh_check(holder.get("surf"), wd)
             else:
                 dlg.show_log.setChecked(True)
                 dlg.msg.setText("Solver did not finish. " + msg.splitlines()[0])
@@ -719,6 +794,7 @@ class MainWindow(QMainWindow):
             try:
                 br.progress.emit(0.0, "Preparing geometry and case...")
                 with (rc.stage("meshing") if rc is not None else contextlib.nullcontext()):
+                    meshcheck.forget(wd)
                     surf, pl, n = pipeline.prepare(st, wd, inst, tess=self.tess,
                                                    log=lambda s: None)
                 holder["plan"] = pl
@@ -726,6 +802,8 @@ class MainWindow(QMainWindow):
                 br.line.emit(f"Plan: cell {pl['cell_mm']:.3g} mm, about {pl['est_cells']:,.0f} cells, "
                              f"Re {pl['Re']:.4g} ({pl['regime']}), "
                              + (f"{n} parallel processes" if n > 1 else "one process") + f"; {foam.describe(inst)}")
+                for txt in pl.get("cautions") or []:
+                    br.line.emit("Note: " + txt)
                 job = pipeline.make_job(st, wd, inst, n, on_line=br.line.emit, on_progress=br.progress.emit,
                                         on_iter=br.iteration.emit, on_goals=br.goals.emit, on_done=br.done.emit)
                 holder["job"] = job
@@ -788,9 +866,74 @@ class MainWindow(QMainWindow):
             run.end()
         self._rebuild_tree()
 
+    # ------------------------------------------------------------------ mesh check (cells twice as large)
+    def _start_mesh_check(self, surf, run_wd=None):
+        """After the run: the study once more with every cell twice as large (an eighth of the cells), the change shown
+        under the verdict; then the second solver. Part of the same run: Stop ends it."""
+        ok, why = meshcheck.wanted(self.study)
+        if self.res is None or not ok:
+            if self.res is not None:
+                self.mesh_check = {"status": "off", "why": why}
+                self._mesh_check_ready()
+            self._start_crosscheck(surf, run_wd)
+            return
+        wd = run_wd or self.workdir()
+        st, tess, run = self.study, self.tess, self._run
+        self.mesh_check = {"status": "running"}
+        self._mesh_check_ready()
+        br = Bridge()
+        self._mesh_bridge = br
+        got = {}
+
+        def done(okk, msg):
+            if not _alive(self):                # the tab was closed meanwhile
+                return
+            if self.res is None:                # the set-up was changed meanwhile: these checks belong to nothing any more
+                self.mesh_check = None
+                self.cross = ("failed", [], 0.0, "the set-up was changed while the result was being checked")
+                if self._run is run:
+                    self._end_run("done")
+                self._cross_ready()
+                return
+            stopped = run is not None and run.state in ("stopped", "hung")
+            self.mesh_check = got.get("d") or {"status": "stopped" if stopped else "failed", "why": (
+                "the second run was stopped" if stopped else "the second run failed (" + _plain(msg).splitlines()[0] + ")")}
+            self._mesh_check_ready()
+            if stopped:
+                self.cross = ("stopped", [], 0.0, "SU2 cross-check stopped")
+                if self._run is run:
+                    self._end_run("done")
+                self._cross_ready()
+                return
+            self._start_crosscheck(surf, run_wd)
+        br.done.connect(done)
+
+        def work():
+            try:
+                got["d"] = meshcheck.run(st, wd, foam.find_install(), tess=tess)
+                br.done.emit(True, "")
+            except Exception as e:  # noqa: BLE001 - the flow result stands; the check is reported as not made
+                br.done.emit(False, str(e) or type(e).__name__)
+            except BaseException as e:          # SolverStudio's run control: the run was stopped
+                if type(e).__name__ != "Stopped":
+                    raise
+                br.done.emit(False, "Stopped by user")
+        rc = _runctl()
+        if rc is not None and run is not None:
+            rc.thread(work, run)
+        else:
+            threading.Thread(target=work, daemon=True).start()
+
+    def _mesh_check_ready(self):
+        if self.res is not None and self.mesh_check and self.mesh_check["status"] != "running":
+            meshcheck.save(self.mesh_check, self.res.workdir)       # a study opened again shows it, also why it was not made
+        if self.results_panel is not None and hasattr(self.results_panel, "set_mesh_check"):
+            self.results_panel.set_mesh_check(self.mesh_check)
+
     # ------------------------------------------------------------------ second solver (SU2)
-    def _start_crosscheck(self, surf):
-        """Run SU2 on its own body-fitted mesh and compare the goals with OpenFOAM (SolverStudio)."""
+    def _start_crosscheck(self, surf, run_wd=None):
+        """Run SU2 on its own body-fitted mesh and compare the goals with OpenFOAM (SolverStudio). run_wd: the folder
+        the OpenFOAM run wrote into (its VTK is SU2's mesh source; its su2 folder takes SU2's run)."""
         try:
             from solverstudio.modules.cfd import su2, crosscheck
         except ImportError:
@@ -805,7 +948,8 @@ class MainWindow(QMainWindow):
             self._end_run("done")
             self._cross_ready()
             return
-        wd = os.path.join(self.workdir(), "su2")
+        base = run_wd or self.workdir()
+        wd = os.path.join(base, "su2")
         self.cross = ("running", [], 0.0, "SU2 is solving the same study on its own mesh...")
         self._cross_ready()
         br = Bridge()
@@ -838,7 +982,7 @@ class MainWindow(QMainWindow):
 
         def work():
             try:
-                su2.crosscheck_mesh(st, plan, wd, os.path.join(self.workdir(), "VTK"))
+                su2.crosscheck_mesh(st, plan, wd, os.path.join(base, "VTK"))
                 if st.gas.enabled:
                     su2.write_cfg(st, plan, wd, surf=surf)
                     t = su2.run(wd, threads=max(4, (os.cpu_count() or 8) // 2))
@@ -865,13 +1009,17 @@ class MainWindow(QMainWindow):
 
     def _write_setup(self):
         """Beside the results: the set-up they were computed for and the cross-check's verdict, so a project opened
-        again never shows old results as those of a changed set-up (found 2026-12-21)."""
+        again never shows old results as those of a changed set-up (found 2026-12-21); and the run's plan, so it shows
+        them with the run's own Cd reference area, Reynolds number and cell size (review 2026-12-24: they were computed
+        anew from the coarse picking surface). In the results' own folder."""
         import json as _json
         try:
-            p = os.path.join(self.workdir(), self._SETUP_FILE)
+            p = os.path.join(self.res.workdir if self.res is not None else self.workdir(), self._SETUP_FILE)
             cross = self.cross if self.cross and self.cross[0] != "running" else None
+            plan = {k: (v.item() if isinstance(v, np.generic) else v) for k, v in (self.plan or {}).items()
+                    if isinstance(v, (bool, int, float, str, np.integer, np.floating))}    # numbers and words only
             with open(p + ".part", "w", encoding="utf-8") as fh:
-                _json.dump({"setup": self._setup_key(), "cross": cross}, fh, default=float)
+                _json.dump({"setup": self._setup_key(), "cross": cross, "plan": plan}, fh, default=float)
             os.replace(p + ".part", p)
         except OSError:
             pass
@@ -894,9 +1042,13 @@ class MainWindow(QMainWindow):
                                          20000)
             self._rebuild_tree()
             return
+        if rec is not None and rec.get("plan"):
+            self.plan = dict(rec["plan"])            # the run's plan (else, from older versions: the picking surface)
         self._load_results(quiet=True)
         if self.res is None:
             return
+        self.mesh_check = meshcheck.load(self.workdir()) or {
+            "status": "off", "why": "the version that made these results did not do it"}
         if rec is None:
             self.statusBar().showMessage("These results come from an earlier version that did not record their set-up: "
                                          "run the study again if it was changed since.", 20000)
@@ -918,14 +1070,17 @@ class MainWindow(QMainWindow):
         import dataclasses
         import json as _json
         try:
-            return _json.dumps(dataclasses.asdict(self.study), sort_keys=True, default=str)
+            d = dataclasses.asdict(self.study)
+            d.pop("geo_sig", None)          # (the fingerprint of the picked faces, renewed on Save: not the set-up)
+            d.get("mesh", {}).pop("check", None)    # (whether the mesh is checked after the run changes no result)
+            return _json.dumps(d, sort_keys=True, default=str)
         except Exception:  # noqa: BLE001
             return None
 
-    def _load_results(self, quiet=False):
+    def _load_results(self, quiet=False, workdir=None):
         self._res_key = self._setup_key()
         try:
-            self.res = results.Results(self.workdir(), self.study)
+            self.res = results.Results(workdir or self.workdir(), self.study)
         except Exception as e:  # noqa: BLE001
             self.res = None
             if not quiet:
@@ -946,6 +1101,7 @@ class MainWindow(QMainWindow):
             self.left.addWidget(rp)
             if getattr(self, "cross", None):
                 rp.set_cross(self.cross)
+            rp.set_mesh_check(self.mesh_check)
         self.left.setCurrentWidget(self.results_panel)
 
     def close_results(self, *_):
@@ -963,6 +1119,45 @@ class MainWindow(QMainWindow):
             os.startfile(self.workdir())
 
     # ================================================================== report
+    def _checks_html(self):
+        """The mesh check and the notes of the run, as the results panel shows them."""
+        head, col = meshcheck.sentence(self.mesh_check)
+        out = f"<p style='color:{col}'><b>{html.escape(head)}</b></p>" if head else ""
+        rows = (self.mesh_check or {}).get("rows") or []
+        if rows:
+            out += ("<table><tr><th>Result</th><th>This mesh</th><th>Cells twice as large</th><th>Change</th></tr>" + "".join(
+                f"<tr><td>{html.escape(k)}</td><td style='text-align:right'>{a:.5g} {u}</td><td style='text-align:right'>"
+                f"{b:.5g} {u}</td><td style='text-align:right'>{d * 100:.2g} %</td></tr>" for k, u, a, b, d in rows)
+                + "</table>")
+        notes = checks.read_notes(self.res.workdir)
+        if notes:
+            out += ("<h3>Before you use these numbers</h3><ul class='warn'>"
+                    + "".join(f"<li>{html.escape(t)}</li>" for t in notes) + "</ul>")
+        return out
+
+    def _cross_html(self):
+        """The second solver's part of the report: the same words and rows as the banner in the results panel."""
+        cr = getattr(self, "cross", None)
+        if not cr:
+            return ""
+        status, rows, worst, msg = cr
+        head = {"verified": f"VERIFIED (largest difference {worst * 100:.2f} %, tolerance 5 %)",
+                "disagree": f"NOT VERIFIED - the two solvers disagree (largest difference {worst * 100:.2f} %, tolerance "
+                            "5 %)",
+                "unconverged": f"NOT CONFIRMED - the two solvers are within {worst * 100:.2f} %, but that does not count "
+                               f"yet. {msg}"}.get(status)
+        if head is None:
+            return f"<h2>Second solver (SU2)</h2><p class='warn'>Not cross-checked: {html.escape(str(msg))}</p>"
+
+        def num(v, form="{:.5g}"):
+            return f"<td style='text-align:right'>{'-' if v is None else form.format(v)}</td>"
+        body = "".join(f"<tr><td>{html.escape(k)}</td>{num(a)}{num(b)}"
+                       f"{num(None if sp is None else sp * 100, '{:.2f} %')}</tr>" for k, a, b, sp in rows)
+        return (f"<h2>Second solver (SU2)</h2><p style='color:{'#1e7d32' if status == 'verified' else '#b00020'}'><b>"
+                f"{html.escape(head)}</b></p><table><tr><th>Result</th><th>OpenFOAM</th><th>SU2</th><th>Difference</th></tr>"
+                f"{body}</table><p>The verdict covers the results in this list, not the plots. No difference is given for a "
+                "value that was set in the study, or that only one solver gives.</p>")
+
     def make_report(self):
         if self.res is None:
             QMessageBox.information(self, APP, "Run the study first.")
@@ -1029,48 +1224,57 @@ class MainWindow(QMainWindow):
             ext = (f"<p>Free stream {e.speed:g} m/s along {e.direction}; domain {e.upstream:g} lengths upstream, "
                    f"{e.downstream:g} downstream, {e.sides:g} to the sides.</p>")
         imgs = "".join(f"<h3>{t}</h3><img src='{f}' style='width:100%;max-width:1100px'>" for t, f in shots)
-        esi = bool(foam.esi_env(foam.find_install()))
         if st.gas.enabled:
             from .. import gas as _gas
             gs = _gas.state(st)
-            study_line = (f"{model.ANALYSIS_TYPES[st.type][0]}, steady, compressible ideal gas without friction "
-                          f"(Euler equations). Reference Mach number {pl.get('mach', float('nan')):.3g}.")
+            # as the gas case is solved (gas.py): viscous gas has friction, heat conduction and no-slip adiabatic walls;
+            # behind reservoir inlets the Mach number is not known beforehand - the report said "without friction",
+            # "frictionless walls" and "Reference Mach number 1" for every gas study (review 2026-12-24)
+            visc = bool(getattr(st.gas, "viscous", False))
+            mach = float(pl.get("mach", float("nan")))
+            study_line = (f"{model.ANALYSIS_TYPES[st.type][0]}, steady, compressible ideal gas "
+                          + (f"with friction and heat conduction (Navier-Stokes equations, "
+                             f"{'turbulent (k-omega SST)' if _gas.turbulent(st) else 'laminar'} boundary layers)"
+                             if visc else "without friction (Euler equations)") + ". "
+                          + (f"Reference Mach number {mach:.3g}." if mach == mach else
+                             "Mach number: set by the flow from the reservoir (total-pressure) inlet - see the "
+                             "results."))
             fluid_line = (f"Gas: ratio of specific heats {gs['gamma']:g}, gas constant {gs['R']:g} J/(kg K), "
                           f"temperature {gs['T']:g} K, pressure {gs['p']:g} Pa absolute (density {gs['rho']:.4g} kg/m³, "
-                          f"speed of sound {gs['a']:.1f} m/s). Pressures in this report are absolute.")
-            walls_line = "All other faces: frictionless walls."
-            limits = ("Inviscid ideal gas: no wall friction, no boundary layers, no heat transfer, no separation "
-                      "caused by friction. Use the results for pressures, shock positions, Mach numbers, mass flow "
-                      "and pressure (wave) forces. Verification: oblique shock on a 10 degree ramp at Mach 2, a Laval "
-                      "nozzle (fully expanded and with a normal shock) and a cone at Mach 2 match the exact solutions "
-                      "within about 1 % on OpenFOAM v2412 and on SU2.")
+                          f"speed of sound {gs['a']:.1f} m/s)"
+                          + (f", viscosity {st.gas.mu * 1e6:.4g} µPa·s (constant), Prandtl number {st.gas.Pr:g}"
+                             if visc else "") + ". Pressures in this report are absolute.")
+            walls_line = ("All other faces: no-slip, adiabatic walls (an Ideal wall is frictionless)." if visc
+                          else "All other faces: frictionless walls.")
+            if visc:
+                # (no typed accuracy here either: "15-18 % high", "SU2 23 % low" stood here long after the solvers and
+                # the meshes had changed - 2026-12-25)
+                limits = ("Ideal gas with friction and constant viscosity. The gas that a wall slows down is taken as a smooth (laminar) "
+                          "layer: far enough along a wall a real one turns turbulent, and its friction is then several times "
+                          "larger. The friction force and the wall temperature are only as good as the mesh next to the walls: "
+                          "the notes above say how many cells lie across the layer. What has been compared with known answers, "
+                          "and how far off it was, is listed below.")
+            else:
+                # (no accuracy numbers here either: "within about 1 %" stood here for a cone whose drag the two solvers gave
+                # 38 % apart. The section below reads them from the recorded tests - 2026-12-25)
+                limits = ("Ideal gas without friction: no boundary layers, no heat transfer, no flow that comes off a wall because of "
+                          "friction, and no drag that friction or a wake causes. Use the results for pressures, shock waves, Mach "
+                          "numbers, mass flow and the pressure force on faces that meet the flow. What has been compared with known "
+                          "answers, and how far off it was, is listed below.")
         else:
             study_line = (f"{model.ANALYSIS_TYPES[st.type][0]}, steady, incompressible, isothermal. "
                           f"Flow regime: {pl.get('regime', '?')} (Reynolds number {pl.get('Re', float('nan')):.4g}).")
             fluid_line = (f"Fluid: {html.escape(fl.name)} - density {fl.density:g} kg/m³, {fluids.MODELS[fl.model]}"
                           + ("" if not fl.newtonian else f", viscosity {fl.viscosity:g} Pa·s") + ".")
-            walls_line = "All other faces: no-slip walls."
-            limits = ("Steady incompressible isothermal flow only (no heat transfer, no free surface). Verification "
-                      "status: internal laminar Newtonian and power-law pipe flow match closed-form solutions within "
-                      "0.3 % (pressure gradient); "
-                      + ("external drag on a sphere at Re = 100 is within about 3 % of published values."
-                         if esi else "external drag on a sphere at Re = 100 is 11-14 % above published values with "
-                         "OpenFOAM 13 alone, so treat external drag/lift as approximate (install OpenFOAM v2412)."))
-        cross_html = ""
-        cr = getattr(self, "cross", None)
-        if cr and cr[0] in ("verified", "disagree"):
-            rows_c = "".join(
-                f"<tr><td>{html.escape(k)}</td><td style='text-align:right'>{'-' if a is None else f'{a:.5g}'}</td>"
-                f"<td style='text-align:right'>{'-' if b is None else f'{b:.5g}'}</td>"
-                f"<td style='text-align:right'>{'-' if sp is None else f'{sp * 100:.2f} %'}</td></tr>"
-                for k, a, b, sp in cr[1])
-            col = "#1e7d32" if cr[0] == "verified" else "#b00020"
-            word = "VERIFIED" if cr[0] == "verified" else "NOT VERIFIED - the two solvers disagree"
-            cross_html = (f"<h2>Second solver (SU2)</h2><p style='color:{col}'><b>{word}</b> (largest difference "
-                          f"{cr[2] * 100:.2f} %).</p><table><tr><th>Result</th><th>OpenFOAM</th><th>SU2</th>"
-                          f"<th>Difference</th></tr>{rows_c}</table>")
-        elif cr:
-            cross_html = f"<h2>Second solver (SU2)</h2><p class='warn'>Not cross-checked: {html.escape(str(cr[3]))}</p>"
+            ideal = any(b.kind == "slip_wall" for b in st.boundaries)
+            walls_line = ("All other faces: walls with friction (no slip)."
+                          + (" An Ideal wall is frictionless." if ideal else ""))
+            # no accuracy numbers here: two typed ones (0.3 % and 3 %) were better than the recorded -0.5 % and +3.7 %
+            # (found 2026-12-25). The section below reads them from the recorded tests.
+            limits = ("Steady incompressible isothermal flow only: no heat transfer, no free surface, no wake that swings "
+                      "with time. What has been compared with known answers, and how far off it was, is listed below.")
+        from solverstudio.gui import evidence
+        said = "".join(f"<li>{html.escape(t)}</li>" for t in r.goal_notes(r.goal_table(self.plan)))
         doc = f"""<!DOCTYPE html><html><head><meta charset='utf-8'><title>{html.escape(st.name)} - FlowStudio report</title>
 <style>body{{font-family:Segoe UI,Arial;margin:30px;color:#1d232b}}table{{border-collapse:collapse}}
 td,th{{border:1px solid #ccd;padding:4px 8px}}th{{background:#eef1f5}}.warn{{color:#7a4b00}}</style></head><body>
@@ -1082,11 +1286,13 @@ td,th{{border:1px solid #ccd;padding:4px 8px}}th{{background:#eef1f5}}.warn{{col
 <p>{walls_line}</p>
 <h2>Mesh and solution</h2><p>{r.n_cells:,} cells (level {st.mesh.level}, cell size {pl.get('cell_mm', 0):.3g} mm),
 {r.iterations} iterations.</p>{f"<p class='warn'><b>{html.escape(r.unsettled)}</b></p>" if r.unsettled else ""}
-<h2>Goals</h2><table><tr><th>Goal</th><th>Value</th><th>Unit</th></tr>{goals}</table>
-{cross_html}
+{self._checks_html()}
+<h2>Goals</h2><table><tr><th>Goal</th><th>Value</th><th>Unit</th></tr>{goals}</table>{f"<ul>{said}</ul>" if said else ""}
+{self._cross_html()}
 {"<h2>Convergence</h2><img src='convergence.png' style='width:100%;max-width:1000px'>" if conv else ""}
 <h2>Plots</h2>{imgs}
 <h2>Limits</h2><p class='warn'>{limits}</p>
+{evidence.report_section("flow", st)}
 </body></html>"""
         out = os.path.join(rep, "report.html")
         with open(out, "w", encoding="utf-8") as fh:
@@ -1113,14 +1319,61 @@ td,th{{border:1px solid #ccd;padding:4px 8px}}th{{background:#eef1f5}}.warn{{col
             return False
         if not self.project_path:
             return self.save_as()
+        if self.tess is not None:
+            self.study.geo_sig = self._face_signature(self.tess)      # the faces the conditions are on (_check_faces)
         self.study.save(self.project_path)
         self.dirty = False
         self.setWindowTitle(f"{APP} - {os.path.basename(self.project_path)} - {self.study.name}")
         self.statusBar().showMessage(f"Saved {self.project_path}")
         return True
 
+    def _folder_in_use(self):
+        """True while a run (or its SU2 check) still writes into the study folder and has not been asked to stop: a new
+        project path moves the folder, so it waits (review 2026-12-24: Save As during a run moved the folder under the
+        job, and the finished run showed "No results"). Closing the window (it stops the run) may save anew."""
+        if not self.is_running() or getattr(self, "_closing", False):
+            return False
+        run, job = self._run, self._job
+        return not ((run is not None and run.state != "running") or (job is not None and job._cancel))
+
+    # what a project opened again reads from its study folder (results.Results, _read_setup), besides the log.* files
+    _RESULT_FILES = ("VTK", "postProcessing", foam.UNSETTLED, "results_setup.json", checks.NOTES, meshcheck.FILE)
+
+    def _copy_results(self, old, new):
+        """The results in folder `old` to folder `new` for Save As: first into a folder beside `new`, then they replace
+        its own results (an earlier project saved under that name) - a failed copy (a full disk) leaves both projects as
+        they were, and no two studies' result files are mixed. The run folders (native, su2, case) stay behind: nothing
+        reads them after the run (review 2026-12-24: the window took the new path first and copied everything - a
+        failed copy left it on the new path with half the files)."""
+        import shutil
+
+        def wanted(n):
+            return n in self._RESULT_FILES or n.startswith("log.")
+        names = [n for n in os.listdir(old) if wanted(n)]
+        tmp = os.path.normpath(new) + ".part"
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(tmp)
+        try:
+            for n in names:
+                src = os.path.join(old, n)
+                (shutil.copytree if os.path.isdir(src) else shutil.copy2)(src, os.path.join(tmp, n))
+            os.makedirs(new, exist_ok=True)
+            for n in os.listdir(new):
+                if wanted(n):
+                    q = os.path.join(new, n)
+                    shutil.rmtree(q) if os.path.isdir(q) else os.remove(q)
+            for n in names:
+                os.replace(os.path.join(tmp, n), os.path.join(new, n))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def save_as(self):
         if self.study is None:
+            return False
+        if self._folder_in_use():
+            QMessageBox.information(self, APP, "The study is running. Saving it under a new name moves its results "
+                                               "folder, which the run is still writing: save it when the run has "
+                                               "finished (its results then go with it), or stop the run first.")
             return False
         base = os.path.join(os.path.expanduser("~"), "Documents", "FlowStudio Projects")
         os.makedirs(base, exist_ok=True)
@@ -1128,11 +1381,25 @@ td,th{{border:1px solid #ccd;padding:4px 8px}}th{{background:#eef1f5}}.warn{{col
                                            "FlowStudio (*.flow)")
         if not p:
             return False
-        old = self.workdir() if self.res else None
+        # the results go first, and only then the window takes the new path (review 2026-12-24)
+        old, new = (self.res.workdir if self.res is not None else None), self.study.work_dir(p)
+        if old and os.path.isdir(old) and os.path.normcase(os.path.abspath(old)) != os.path.normcase(os.path.abspath(new)):
+            self.statusBar().showMessage("Copying the results to the new project folder...")
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                self._copy_results(old, new)
+                err = None
+            except OSError as e:
+                err = e
+            finally:
+                QApplication.restoreOverrideCursor()
+            if err is not None:
+                self.statusBar().showMessage("Save As failed: the results could not be copied", 15000)
+                QMessageBox.warning(self, APP, f"The results could not be copied to\n{new}\n\n{err}\n\nThe study was "
+                                               f"not saved under the new name.")
+                return False
+            self.res.workdir = new                 # (the results' files are now those of the new folder)
         self.project_path = p
-        if old and os.path.isdir(old) and os.path.abspath(old) != os.path.abspath(self.workdir()):
-            import shutil
-            shutil.copytree(old, self.workdir(), dirs_exist_ok=True)
         return self.save_project()
 
     def open_project(self, path=None):
@@ -1186,7 +1453,8 @@ td,th{{border:1px solid #ccd;padding:4px 8px}}th{{background:#eef1f5}}.warn{{col
                 return
             st.geometry = model.Geometry(kind="file", path=step)
             st.mesh.cell_size_mm = 1.5 if kind == "ramp" else 1.2
-            st.solve.max_iterations = 8000
+            # (the friction on the walls settles last: at 8,000 the ramp's still moved by 0.31 %, 2026-12-28)
+            st.solve.max_iterations = 16000
         else:
             st.name, st.type = "Sphere in water", "external"
             st.geometry = model.Geometry(kind="sphere", dims={"r": 10})
@@ -1225,14 +1493,21 @@ td,th{{border:1px solid #ccd;padding:4px 8px}}th{{background:#eef1f5}}.warn{{col
         self.load_geometry(then=setup)
 
     def closeEvent(self, e):
-        if self.is_running():
-            if QMessageBox.question(self, APP, "A run is in progress. Stop it and exit?") != QMessageBox.Yes:
-                e.ignore()
-                return
-            self.stop_run()
-        if not self._maybe_save():
+        running = self.is_running()
+        if running and QMessageBox.question(self, APP, "A run is in progress. Stop it and exit?") != QMessageBox.Yes:
             e.ignore()
             return
+        # the save question before the run is stopped: Cancel there keeps the window open with its run going (it was
+        # stopped first, review 2026-12-24); the run is about to end, so a new project path may be chosen
+        self._closing = running
+        try:
+            if not self._maybe_save():
+                e.ignore()
+                return
+        finally:
+            self._closing = False
+        if running:
+            self.stop_run()
         self.viewer.close()
         e.accept()
 
@@ -1261,6 +1536,8 @@ def main():
     QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
     app = QApplication(sys.argv)
     app.setApplicationName(APP)
+    from solverstudio.core import runctl
+    runctl.window_first()                                  # the window goes before the solvers
     apply_light_theme(app)
     from PySide6.QtGui import QIcon
     ico = os.path.join(os.path.dirname(os.path.abspath(__file__)), "flowstudio.ico")

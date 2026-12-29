@@ -286,6 +286,9 @@ def run_foam(st, work, log=print):
     done, res = threading.Event(), {}
     job = foam.Job(inst, work, 1, st.solve.max_iterations, goal_tol=st.solve.goal_tolerance,
                    on_done=lambda ok, m: (res.update(ok=ok, msg=m), done.set()))
+    # kept: the turbulent plate's coarse run is mapped onto the full grid from <work>/native/esi
+    # (tests/bench_gas_plate.py start_from_coarse); an application run removes it (foam.Job._native_fetch)
+    job.keep_run_folder = True
     job.start()
     done.wait()
     log(f"OpenFOAM: {res}")

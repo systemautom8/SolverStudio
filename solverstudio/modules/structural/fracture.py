@@ -89,9 +89,15 @@ def front(mesh, crack_faces, ligament_faces):
 
 
 def _plane_normal(mesh, faces):
-    """Unit outward normal of the (flat) faces, and the largest deviation of a triangle normal from it."""
+    """Unit normal of the (flat) faces, and the largest deviation of a triangle normal from it. Every triangle's
+    normal is turned to agree with the largest one's (as plane_of): the picking tessellation's triangles are not
+    oriented, and summed as they were they cancelled - "not in one plane" for a flat crack plane (review 2026-12-24).
+    On a solve mesh (triangles oriented outward) this is the outward normal, as before."""
     P, t = mesh.nodes, mesh.face_tris(faces)
     nn = np.cross(P[t[:, 1]] - P[t[:, 0]], P[t[:, 2]] - P[t[:, 0]])
+    ln = np.linalg.norm(nn, axis=1)
+    nn = nn[ln > 0]
+    nn = nn * np.where(nn @ nn[int(np.argmax(ln[ln > 0]))] >= 0, 1.0, -1.0)[:, None]
     n = nn.sum(0)
     n /= np.linalg.norm(n)
     dev = float(np.max(1.0 - (nn @ n) / np.linalg.norm(nn, axis=1)))
@@ -887,6 +893,12 @@ def paris_cycles(depth, K, C, m, R, Kc=0.0):
     the integral of da / (C dK^m) by 400 sub-steps per interval.
     With Kc > 0 the integration ends where K reaches Kc. Returns (N (n,), depth at the end, reason)."""
     a, K = np.asarray(depth, float), np.asarray(K, float)
+    if not np.all(np.isfinite(K) & (K > 0)):
+        # review 2026-12-24: K = 0 (no opening) went into log(K) and 1 / K^m - cycles NaN / inf without a word
+        i = int(np.argmax(~(np.isfinite(K) & (K > 0))))
+        raise ValueError(f"Crack growth: K_I is zero at a crack depth of {a[i]:.4g} mm - the load does not open the "
+                         "crack there (a compressive load, or one along the crack plane): there is no fatigue growth "
+                         "to count.")
     N = np.zeros(len(a))
     curve = None
     if len(a) >= 3:                       # smooth, shape-preserving curve through ln K against ln a
@@ -1010,6 +1022,10 @@ def _grow_curved(study, geometry_dict, tess, workdir, solver, size, gs, first, l
             fr["nodes"] = len(m.nodes)
         mesh_now = m if m is not None else tess
         Kq = _k_at(fr, mesh_now, c, Q)
+        if not np.all(np.isfinite(Kq)) or float(Kq.max()) <= 0:
+            # review 2026-12-24: K / K.max() was NaN here and moved the whole front to NaN (the next mesh failed)
+            raise ValueError(f"Crack growth: K_I is zero all along the front (crack +{lead:.4g} mm) - the load does "
+                             "not open the crack (a compressive load, or one along the crack plane): it does not grow.")
         rows.append((lead, size0 + lead, float(Kq.max()), fr["J_mean"], fr["path_spread"], fr.get("nodes", 0),
                      float(Kq.min() / Kq.max())))
         say(f"  {solver}: front +{lead:.4g} mm at its leading point: K_I {Kq.min():.4g} .. {Kq.max():.4g} MPa sqrt(m),"
@@ -1046,6 +1062,16 @@ def _grow_curved(study, geometry_dict, tess, workdir, solver, size, gs, first, l
     return out
 
 
+def _held_along(study, normal) -> set:
+    """Faces held along the crack plane's normal: a Roller / Slider (the solvers take its axis from the face), or a
+    Fixed X / Y / Z whose axis is that normal. Review 2026-12-24: any Fixed X / Y / Z was taken, so a ligament held
+    in its own plane (not a symmetry condition) was computed with the half model's factor 2, without a word."""
+    n = np.abs(np.asarray(normal, float))
+    return {int(f) for fx in study.fixtures
+            if fx.kind == "roller" or (fx.kind in ("fix_x", "fix_y", "fix_z") and n["xyz".index(fx.kind[-1])] > 0.999)
+            for f in fx.faces}
+
+
 def check(study, tess):
     """Raise ValueError when the crack set-up cannot be evaluated (called before the run)."""
     c = study.crack
@@ -1056,7 +1082,7 @@ def check(study, tess):
     if set(c["faces"]) & set(c["ligament"]):
         raise ValueError("Crack: a face cannot be both crack face and ligament.")
     g = geometry(tess, c)
-    held = {int(f) for fx in study.fixtures if fx.kind in ("roller", "fix_x", "fix_y", "fix_z") for f in fx.faces}
+    held = _held_along(study, g["normal"])
     if not set(int(f) for f in c["ligament"]) <= held:
         raise ValueError("Crack: the ligament is the symmetry plane ahead of the crack - give it a Roller/Slider "
                          "fixture (or Fixed X / Y / Z along its normal).")
@@ -1088,7 +1114,7 @@ def _check_embedded(study, tess):
     if "angles" not in c or "normal" not in c:
         raise ValueError("Crack: open the Crack panel and press OK once (the crack is checked against the geometry).")
     plane = {int(f) for f in c["plane"]}
-    held = {int(f) for fx in study.fixtures if fx.kind in ("roller", "fix_x", "fix_y", "fix_z") for f in fx.faces}
+    held = _held_along(study, fr["normal"])
     if not plane <= held:
         raise ValueError("Crack: the crack plane is a symmetry plane of the model - give its face(s) a Roller/Slider "
                          "fixture (or Fixed X / Y / Z along its normal). Inside the crack the faces are left free "

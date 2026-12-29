@@ -211,6 +211,10 @@ def field_map_shapes(gx, gz, G, lines, title="|B| [gauss]"):
 
 # ======================================================================= base spec
 class Spec:
+    # shown under the table of results: what the Reference column holds, and how fine the calculation is (2026-12-25:
+    # the user guide sent everybody to the Mesh Convergence Check, which only structural studies have)
+    reference = "the exact or published answer for these values, where one is known"
+    fineness = "This kind of study has no Mesh Convergence Check."
     key = ""
     title = ""
     short = ""
@@ -303,7 +307,12 @@ class SystemsSpec(Spec):
                  for r in res]
         worst = [sp / tol for _l, _v, sp, tol, _e in rows if sp is not None and tol]
         return {"status": status, "res": res, "rows": rows, "names": names, "short": short,
+                "notes": self.notes(p, status, res),
                 "detail": ", ".join(names) + (f"; largest difference / tolerance {max(worst):.2g}" if worst else "")}
+
+    def notes(self, p, status, res):
+        """Plain sentences under the verdict: what this result does not cover."""
+        return []
 
     def bar_graph(self, out, key, label):
         """Graph: one output of every solver as bars, with the reference value if there is one."""
@@ -328,50 +337,106 @@ class SystemsSpec(Spec):
 class RotorSpec(SystemsSpec):
     key, short, icon, study_name = "rotor", "Rotor dynamics", "settings", "Rotor 1"
     names = {"rotor_ross": ("ROSS", "ROSS 3.0 rotor-dynamics package"),
-             "rotor_beam": ("Beam FE (own)", "Independent beam finite elements with the disk's gyroscopic effect, "
-                                             "written for this app")}
+             "rotor_beam": ("Beam FE (own)", "Independent beam finite elements with shear, rotary inertia and "
+                                             "gyroscopic effects, written for this app")}
 
     def __init__(self):
         super().__init__({"L_m": dict(lo=0.01, hi=100, dec=4, step=0.1), "d_mm": dict(lo=0.1, hi=5000, dec=2),
                           "E_GPa": dict(lo=0.001, hi=2000, dec=3), "rho": dict(lo=1, hi=50000, dec=1, step=100),
+                          "nu": dict(lo=0, hi=0.49, dec=3, step=0.01),
                           "disk_kg": dict(lo=0, hi=1e6, dec=3), "disk_d_mm": dict(lo=1, hi=1e5, dec=2),
+                          "disk_w_mm": dict(lo=0, hi=1e5, dec=2, step=5),
                           "overhang_mm": dict(lo=0, hi=1e5, dec=1, step=10),
                           "bearing_kN_mm": dict(lo=0, hi=1e7, dec=3, step=1),
                           "speed_max_rpm": dict(lo=100, hi=1e6, dec=0, step=1000),
-                          "elements": dict(lo=4, hi=400, integer=True)})
+                          # (to 2026-12-25 up to 400: ROSS would have needed hours for it)
+                          "elements": dict(lo=4, hi=100, integer=True)})
         self.groups = [
             Group("shaft", "Shaft", "body", ["L_m", "d_mm"],
                   lambda p: f"Ø{p['d_mm']:g} mm, {p['L_m'] * 1000:g} mm long"),
-            Group("material", "Material", "material", ["E_GPa", "rho"],
+            Group("material", "Material", "material", ["E_GPa", "nu", "rho"],
                   lambda p: f"E {p['E_GPa']:g} GPa, density {p['rho']:g} kg/m³"),
-            Group("disk", "Disk", "contact", ["disk_kg", "disk_d_mm", "overhang_mm"],
+            Group("disk", "Disk", "contact", ["disk_kg", "disk_d_mm", "disk_w_mm", "overhang_mm"],
                   lambda p: "none" if p["disk_kg"] <= 0 else
-                  f"{p['disk_kg']:g} kg, Ø{p['disk_d_mm']:g} mm, " +
+                  f"{p['disk_kg']:g} kg, Ø{p['disk_d_mm']:g} x {self._disk_t(p):.3g} mm, " +
                   ("at mid-span" if p.get("overhang_mm", 0) <= 0 else f"overhung {p['overhang_mm']:g} mm"),
-                  note="A rigid thin disk (mass, diametral and polar inertia - its gyroscopic effect is included). "
-                       "Overhang 0: the disk sits half way between the bearings; otherwise the second bearing moves in "
-                       "by the overhang and the disk sits at the free end of the shaft. Mass 0 = no disk."),
+                  note="One rigid disk. Its thickness counts: the spin steadies a thick disk less, so an overhung "
+                       "thick disk has a lower critical speed. Thickness 0: worked out from the mass, the diameter and "
+                       "the shaft's density. Overhang 0: the disk sits half way between the bearings; otherwise the "
+                       "second bearing moves in by the overhang and the middle of the disk sits at the free end of the "
+                       "shaft. Mass 0 = no disk."),
             Group("bearings", "Bearings", "fixture", ["bearing_kN_mm"],
                   lambda p: "rigid (pinned)" if p.get("bearing_kN_mm", 0) <= 0 else
                   f"{p['bearing_kN_mm']:g} kN/mm each, both directions",
                   note="Two bearings, at the left end and at the shaft length minus the overhang, with the same "
-                       "stiffness sideways in both directions (0 = rigid: pinned). Bearing damping is not modelled."),
+                       "stiffness sideways in both directions (0 = rigid: pinned). If yours are softer in one "
+                       "direction, run the study with the softer and with the stiffer value: the first two critical "
+                       "speeds of your machine lie between the backward one of the softer run and the forward one of the "
+                       "stiffer run. Damping, oil-film and seal forces are not modelled."),
             Group("speed", "Speed", "velocity", ["speed_max_rpm"],
                   lambda p: f"0 to {p['speed_max_rpm']:g} rpm",
                   note="The whirl frequencies are computed from rest up to this speed (Campbell diagram); a "
-                       "critical speed is where a forward whirl frequency equals the running speed."),
-            Group("mesh", "Mesh", "mesh", ["elements"], lambda p: f"{int(p['elements'])} beam elements"),
+                       "critical speed is where a forward whirl frequency equals the running speed. The first critical "
+                       "speeds are given even when they lie above it."),
+            Group("mesh", "Mesh", "mesh", ["elements"], lambda p: f"{int(p['elements'])} beam elements",
+                  note="20 is enough for these shafts; more only takes longer."),
         ]
 
     def check(self, p):
         out = []
+        ov = p.get("overhang_mm", 0.0)
+        span = p["L_m"] * 1000 - ov
+        if ov > 900 * p["L_m"]:
+            out.append("The overhang must be shorter than 90 % of the shaft.")
+        elif span < 2 * p["d_mm"]:
+            # (until 2026-12-25 only the whole shaft was looked at: two bearings half a diameter apart were accepted)
+            out.append("The bearings are less than two shaft diameters apart - that is a block, not a shaft: the beam "
+                       "models do not apply. Use a solid model (natural frequencies) for it.")
         if p["disk_kg"] > 0 and p["disk_d_mm"] <= p["d_mm"]:
             out.append("The disk must be larger than the shaft.")
-        if p["d_mm"] / 1000 > p["L_m"] / 2:
-            out.append("The shaft is shorter than twice its diameter - not a beam; the beam models do not apply.")
-        if p.get("overhang_mm", 0) / 1000 > 0.9 * p["L_m"]:
-            out.append("The overhang must be shorter than 90 % of the shaft.")
+        elif p["disk_kg"] > 0:
+            t = self._disk_t(p)
+            own = "" if p.get("disk_w_mm", 0) > 0 else (
+                " (worked out from its mass, its diameter and the shaft's density: type the real thickness if it is "
+                "made of something else)")
+            if t / 2 >= (ov if ov > 0 else span / 2):
+                out.append(f"A disk {t:.4g} mm thick{own} reaches the bearing: there is no room for it.")
+            dens = p["disk_kg"] / (math.pi / 4 * (p["disk_d_mm"] ** 2 - p["d_mm"] ** 2) * t) * 1e9
+            if dens > 22600:                           # osmium, the densest metal
+                out.append(f"A disk of this mass and size would weigh {dens:,.0f} kg/m³, more than any metal: its "
+                           "thickness, its diameter or its mass is wrong.")
         return out
+
+    def solve(self, p, workdir, disabled, progress):
+        out = super().solve(p, workdir, disabled, progress)
+        out["notes"] = self._notes(p, out)
+        return out
+
+    def _notes(self, p, out):
+        """What the critical speeds mean for the machine and what to do. (Until 2026-12-25 a critical speed just above
+        the sweep was not mentioned at all: the table simply had no such line.)"""
+        rr = [r for r in ok_results(out) if r.get("Nc1")]
+        if not rr:
+            return []
+        top = p["speed_max_rpm"]
+        r = min(rr, key=lambda x: x["Nc1"])
+        nc, n2 = r["Nc1"], r.get("Nc2")
+        # NASA SP-8101 (1972), Liquid rocket engine turbopump shafts and couplings, 3.2.1.2.1, p. 79: the lowest
+        # critical speed "should be no lower than 125 percent of the normal operating speed"; one that is passed on the
+        # way up must be "no higher than 85 percent of the lowest steady-state operating speed"
+        slow, fast = f"below {nc / 1.25:,.0f} rpm", f"above {nc / 0.85:,.0f} rpm"
+        if nc > 1.25 * top:
+            t = (f"No critical speed up to your highest speed of {top:,.0f} rpm: the first one lies at {nc:,.0f} rpm, "
+                 f"{100 * (nc / top - 1):.0f} % above it.")
+        elif nc > top:
+            t = (f"The first critical speed, {nc:,.0f} rpm, lies only {100 * (nc / top - 1):.0f} % above your highest "
+                 f"speed. NASA's design rule (SP-8101) asks for 25 %: run {slow}, or make the shaft thicker or shorter.")
+        else:
+            t = (f"The first critical speed, {nc:,.0f} rpm, lies inside your speed range: there even a well-balanced "
+                 f"shaft bends and shakes strongly. NASA's design rule (SP-8101) is to run {slow}, or to pass it quickly "
+                 f"and run {fast}" + (f", away from the next one at {n2:,.0f} rpm." if n2 else "."))
+        return [t, "The study finds the speeds at which the shaft shakes, not how strongly: unbalance, bearing damping "
+                   "and oil-film forces are not in it."]
 
     def _bearing_x(self, p):
         return [0.0, (p["L_m"] * 1000 - max(p.get("overhang_mm", 0.0), 0.0))]
@@ -381,10 +446,11 @@ class RotorSpec(SystemsSpec):
         return xb / 2 if p.get("overhang_mm", 0.0) <= 0 else p["L_m"] * 1000
 
     def _disk_t(self, p):
-        r = p["disk_d_mm"] / 2000
-        return min(p["disk_kg"] / (p["rho"] * math.pi * r * r) * 1000, 0.25 * p["L_m"] * 1000)
+        """Thickness in mm, the one the solvers use (until 2026-12-25 the picture had its own)."""
+        from ..modules.systems.rotor import disk_width
+        return disk_width(p) * 1000
 
-    def geometry(self, p, deflect=None, scale=0.0, ghost=False):
+    def geometry(self, p, deflect=None, scale=0.0, ghost=False, amp=None):
         L, d = p["L_m"] * 1000, p["d_mm"]
         sh = []
         if deflect is None:
@@ -393,14 +459,17 @@ class RotorSpec(SystemsSpec):
             x, w = deflect
             pts = np.c_[x, w * scale, np.zeros_like(x)]
             tube = pv.Spline(pts, max(len(x) * 4, 60)).tube(radius=d / 2, n_sides=36, capping=True)
-            tube.point_data["Deflection"] = np.abs(np.asarray(tube.points)[:, 1]) / (abs(scale) or 1)
+            # the colour: the centreline's deflection at each surface point's place along the shaft (the mode is
+            # normalised to 1) times the part of the full swing (amp) shown - review 2026-12-24: |y| of the tube's
+            # surface held the radius, so the straight shaft at phase 0 / 180 showed the maximum everywhere
+            frac = abs(scale) / amp if amp else 1.0
+            tube.point_data["Deflection"] = np.abs(np.interp(np.asarray(tube.points)[:, 0], x, w)) * frac
             sh.append(field("shaft", tube, "Deflection", (0, 1), "Relative deflection", cap="solid"))
             sh.append(solid("shaft_rest", cylinder((L / 2, 0, 0), (1, 0, 0), d / 2, L), STEEL, opacity=0.12,
                             cap=None))
         if p["disk_kg"] > 0:
-            t = max(self._disk_t(p), 0.5)
+            t = max(self._disk_t(p), 1e-3 * p["disk_d_mm"])
             xd = self._disk_x(p)
-            xd = min(xd, L - t / 2)
             yc = 0.0 if deflect is None else float(np.interp(xd, deflect[0], deflect[1])) * scale
             sh.append(solid("disk", cylinder((xd, yc, 0), (1, 0, 0), p["disk_d_mm"] / 2, t), "#8f9aa6"))
         hb = max(1.4 * d, 0.02 * L)
@@ -423,7 +492,7 @@ class RotorSpec(SystemsSpec):
             n = 24
 
             def shapes(k, sh=sh, n=n, amp=amp):
-                return self.geometry(p, deflect=(x, sh), scale=amp * math.sin(2 * math.pi * k / n))
+                return self.geometry(p, deflect=(x, sh), scale=amp * math.sin(2 * math.pi * k / n), amp=amp)
             vs.append(View(f"Mode {i + 1} shape: {f:.4g} Hz (beam FE; deflection exaggerated)", shapes, frames=n,
                            start=n // 4, frame_text=lambda k, n=n: f"phase {360 * k / n:.0f}°"))
         return vs
@@ -600,20 +669,40 @@ class BatterySpec(SystemsSpec):
     D_MM, H_MM = 21.0, 70.0          # 21700 format: 21 mm diameter, 70 mm long
 
     def __init__(self):
-        super().__init__({"SOC0": dict(lo=5.0, hi=100.0, dec=1, step=5.0),
-                          "C_rate": dict(lo=0.05, hi=5.0, dec=3, step=0.1), "V_cut": dict(lo=2.5, hi=4.0, dec=3, step=0.05)})
+        super().__init__({"SOC0": dict(lo=5.0, hi=100.0, dec=1, step=5.0,
+                                       tip="100 %: as a charger leaves the cell, 4.18 V at rest; 0 %: 2.5 V at rest"),
+                          "C_rate": dict(lo=0.05, hi=5.0, dec=3, step=0.1,
+                                         tip="1C = 5 A, the current that empties the cell in about an hour"),
+                          "V_cut": dict(lo=2.5, hi=4.0, dec=3, step=0.05)})
         self.groups = [
             Group("cell", "Cell", "body", [], lambda p: "LG M50 21700, 5 Ah nominal (Chen 2020 parameters)",
                   toolbar=False,
-                  note="The cell's parameters come from Chen et al. 2020 (PyBaMM set 'Chen2020', an LG M50 21700 "
-                       "cell). Two independent codes solve the same Doyle-Fuller-Newman model of it: PyBaMM and "
+                  note="This study knows one cell only, a new LG M50: do not use its results for another cell or for "
+                       "an aged one. The cell's parameters come from Chen et al. 2020 (PyBaMM set 'Chen2020'). "
+                       "Two independent codes solve the same Doyle-Fuller-Newman model of it: PyBaMM and "
                        "BattMo.jl (SINTEF), which is given PyBaMM's values and initial state; PyBaMM's simpler SPMe "
                        "model is shown for reference. Both compute through the electrode thickness (1-D: 20 cells per "
                        "electrode and separator, 40 per particle up to 1C and 80 above); the 3-D view colours the whole "
                        "cell by its state of charge - no variation along the cell is computed."),
             Group("discharge", "Discharge", "graph", ["SOC0", "C_rate", "V_cut"],
-                  lambda p: f"from {p['SOC0']:g} % charge, {p['C_rate']:g} C until {p['V_cut']:g} V"),
+                  lambda p: f"from {p['SOC0']:g} % charge, {p['C_rate']:g} C until {p['V_cut']:g} V",
+                  note=f"Up to {D.BATT_MAX_RATE:g}C. The calculation holds the cell at 25 °C, but a real cell heats "
+                       "up: in published tests in 25 °C air this cell's surface reached 29 to 35 °C at 0.5C, 34 to "
+                       "46 °C at 1C and 52 to 58 °C at 1.5C to 2C. The maker allows 60 °C and 7.3 A (about 1.45C) in "
+                       "steady use. Check the cooling before you discharge a real cell faster than 1C."),
         ]
+
+    def check(self, p):
+        # refused here and not only by the field's range, so that the reason can be read (2026-12-25)
+        if p["C_rate"] > D.BATT_MAX_RATE + 1e-9:
+            top = f"{D.BATT_MAX_RATE:g}C"
+            return [f"Discharge rate: {p['C_rate']:g}C is too fast for this study. Above {top} the second solver can "
+                    "stop early, and a real cell gets too hot for a calculation at 25 °C. "
+                    f"Enter {top} ({D.BATT_MAX_RATE * D.BATT_1C:g} A) or less."]
+        return []
+
+    def notes(self, p, status, res):
+        return D.batt_notes(p, status, res)
 
     def ready_text(self):
         """BattMo needs the Windows solver pack: without it the study still runs, on PyBaMM alone, and its result is
@@ -643,7 +732,7 @@ class BatterySpec(SystemsSpec):
         for r in rr:
             s = r["_series"]
             Q, V, t = (np.asarray(s[k], float) for k in ("Q_Ah", "V", "t_h"))
-            qn = float(s.get("nominal_Ah") or 0) or max(float(Q[-1]), 1e-12)     # the parameter set's nominal capacity
+            qn = float(s.get("cell_Ah") or s.get("nominal_Ah") or 0) or max(float(Q[-1]), 1e-12)    # 0 to 100 % charge
             n = 60
             ks = np.linspace(0, len(t) - 1, n).round().astype(int)
 
@@ -653,8 +742,9 @@ class BatterySpec(SystemsSpec):
 
             def text(k, t=t, V=V, Q=Q, ks=ks, qn=qn):
                 i = ks[k]
-                return (f"t = {t[i] * 60:.4g} min, voltage {V[i]:.4g} V, discharged {Q[i]:.4g} Ah of {qn:g} Ah "
-                        f"nominal")
+                left = float(p.get("SOC0", 100.0)) - 100.0 * Q[i] / qn
+                return (f"t = {t[i] * 60:.4g} min, voltage {V[i]:.4g} V, {Q[i]:.4g} Ah taken out, "
+                        f"{max(left, 0.0):.0f} % charge left")
             vs.append(View(f"State of charge during the discharge ({r['name']})", shapes, frames=n,
                            frame_text=text, start=n - 1))
         return vs
@@ -771,6 +861,8 @@ class PendulumSpec(SystemsSpec):
 # ======================================================================= optimisation (cantilever)
 class OptimiseSpec(SystemsSpec):
     key, short, icon, study_name = "optimise", "Design optimisation", "graph", "Optimisation 1"
+    reference = "the best section of the same beam formulas, worked out directly without an optimiser"
+    fineness = "Beam formulas, no mesh: there is nothing to refine."
     names = {"opt_scipy": ("SciPy SLSQP", "Gradient-based optimiser (SciPy SLSQP), several starts"),
              "opt_pymoo": ("pymoo GA", "Genetic algorithm (pymoo) with a local polish - an independent method")}
 
@@ -779,17 +871,27 @@ class OptimiseSpec(SystemsSpec):
         super().__init__({"F_N": dict(lo=0.001, hi=1e9, dec=3), "L_mm": dict(lo=1, hi=1e6, dec=2),
                           # E: three decimals, or the field rounds its minimum 0.001 to 0 (check divided by it)
                           "E_GPa": dict(lo=0.001, hi=2000, dec=3), "S_MPa": dict(lo=0.001, hi=1e5, dec=3),
-                          "dmax_mm": dict(lo=1e-4, hi=1e5, dec=4), "bmin": rng, "bmax": rng, "hmin": rng, "hmax": rng})
+                          "dmax_mm": dict(lo=1e-4, hi=1e5, dec=4), "bmin": rng, "bmax": rng, "hmin": rng, "hmax": rng,
+                          "nu": dict(lo=0.0, hi=0.49, dec=3, step=0.01),
+                          "SF_side": dict(lo=1.0, hi=100.0, dec=2, step=0.1,
+                                          tip="2: the perfect beam would tip over sideways at twice the load")})
+        self.meta["S_MPa"].tip = "The yield strength of the material divided by your safety factor"
         self.groups = [
             Group("load", "Load", "load", ["F_N", "L_mm"],
                   lambda p: f"{p['F_N']:g} N at the tip of a {p['L_mm']:g} mm cantilever"),
-            Group("material", "Material", "material", ["E_GPa"], lambda p: f"E {p['E_GPa']:g} GPa"),
-            Group("limits", "Constraints", "warning", ["S_MPa", "dmax_mm"],
-                  lambda p: f"bending stress ≤ {p['S_MPa']:g} MPa, tip deflection ≤ {p['dmax_mm']:g} mm"),
+            Group("material", "Material", "material", ["E_GPa", "nu"],
+                  lambda p: f"E {p['E_GPa']:g} GPa, Poisson's ratio {p['nu']:g}",
+                  note="For example aluminium 70 GPa and 0.33, steel 210 GPa and 0.3."),
+            Group("limits", "Constraints", "warning", ["S_MPa", "dmax_mm", "SF_side"],
+                  lambda p: f"stress ≤ {p['S_MPa']:g} MPa, deflection ≤ {p['dmax_mm']:g} mm, sideways buckling at "
+                            f"{p['SF_side']:g} x load",
+                  note="A thin, high beam tips over sideways long before the material yields. The safety against it is "
+                       "there because no real beam is perfectly straight and no wall perfectly stiff."),
             Group("space", "Design space", "graph", ["bmin", "bmax", "hmin", "hmax"],
                   lambda p: f"width {p['bmin']:g}-{p['bmax']:g} mm, height {p['hmin']:g}-{p['hmax']:g} mm",
                   note="Goal: the lightest solid rectangular section (least area). The model shows the largest "
-                       "section, where the optimisers start."),
+                       "section, where the optimisers start. The formulas are those of a slender beam: width and "
+                       "height may be at most half the length."),
         ]
 
     def check(self, p):
@@ -798,15 +900,31 @@ class OptimiseSpec(SystemsSpec):
             out.append("Width: the minimum must be below the maximum.")
         if p["hmin"] >= p["hmax"]:
             out.append("Height: the minimum must be below the maximum.")
-        F, L, E, S = p["F_N"], p["L_mm"], p["E_GPa"] * 1000, p["S_MPa"]
-        b, h = p["bmax"], p["hmax"]
-        if min(E, b, h) <= 0:
-            out.append("Young's modulus and the largest width and height must be above zero.")
+        L, b, h = p["L_mm"], p["bmax"], p["hmax"]
+        if min(p["E_GPa"], p["F_N"], L, b, h, p["bmin"], p["hmin"]) <= 0:
+            out.append("Load, length, Young's modulus, width and height must be above zero.")
+        if out:
+            return out
+        for k, name in (("bmax", "Width max"), ("hmax", "Height max")):
+            if p[k] > 0.5 * L + 1e-9:           # (2026-12-25: a beam as high as long was calculated like any other)
+                out.append(f"{name}: {p[k]:g} mm is more than half the length of {L:g} mm. The formulas of this study "
+                           f"hold for slender beams. Enter {0.5 * L:g} mm or less, or use a Static study.")
         if not out:
-            if 6 * F * L / (b * h * h) > S or 4 * F * L ** 3 / (E * b * h ** 3) > p["dmax_mm"]:
-                out.append("Even the largest section breaks a constraint - there is no feasible design. Allow a "
-                           "larger section or relax a limit.")
+            v = D.cant_values(p, b, h)                    # the largest section keeps every limit best
+            over = []
+            if v["stress"] > p["S_MPa"]:
+                over.append(f"the bending stress is {v['stress']:.4g} MPa, allowed are {p['S_MPa']:g} MPa")
+            if v["defl"] > p["dmax_mm"]:
+                over.append(f"the tip moves {v['defl']:.4g} mm, allowed are {p['dmax_mm']:g} mm")
+            if v["side"] < p["SF_side"]:
+                over.append(f"it tips over sideways at {v['side']:.3g} x the load, asked is {p['SF_side']:g} x")
+            if over:
+                out.append(f"No section fits: even the largest, {b:g} x {h:g} mm, is not enough, because " +
+                           " and ".join(over) + ". Allow a larger section, or relax the limit.")
         return out
+
+    def notes(self, p, status, res):
+        return D.cant_notes(p, res)
 
     def geometry(self, p, b=None, h=None, stress=False, envelope=False):
         L = p["L_mm"]
@@ -834,31 +952,37 @@ class OptimiseSpec(SystemsSpec):
             if r.get("b") and r.get("h"):
                 b, h, nm = r["b"], r["h"], r["name"]
                 vs.append(View(f"Optimum section ({nm}): {b:.4g} x {h:.4g} mm, bending stress",
-                               lambda k, b=b, h=h: self.geometry(p, b, h, stress=True, envelope=True)))
+                               lambda k, b=b, h=h: self.geometry(p, b, h, stress=True, envelope=True),
+                               caption="Drawn from the beam formula, not from a finite-element solver. The higher "
+                                       "stress in the corner at the wall and under the load is not in the picture."))
         return vs or [View("Model", lambda k: self.geometry(p))]
 
     def graphs(self, p, out):
-        F, L, E, S, dm = p["F_N"], p["L_mm"], p["E_GPa"] * 1000, p["S_MPa"], p["dmax_mm"]
         b = np.linspace(p["bmin"], p["bmax"], 200)
-        hs = np.sqrt(6 * F * L / (b * S))
-        hd = (4 * F * L ** 3 / (E * b * dm)) ** (1 / 3)
+        # the least height that keeps each limit at each width: every margin grows with the height, so its zero is read
+        # off a fine column of heights (nan: no height in the design space does)
+        col = np.geomspace(p["hmin"], p["hmax"], 2000)
+        ms = D.cant_margins(p, b[:, None], col[None, :])
+        lines = [(name, colour, np.array([np.interp(0.0, m, col, left=p["hmin"], right=np.nan) for m in M]))
+                 for M, (name, colour) in zip(ms, (("stress limit", "#d23a3a"), ("deflection limit", "#1f6fd1"),
+                                                   ("sideways buckling limit", "#8a3fc4")))]
 
         def plot(ax, _k):
-            ax.fill_between(b, np.maximum(np.maximum(hs, hd), p["hmin"]), p["hmax"], color="#2e9d48", alpha=0.12,
-                            label="feasible")
-            ax.plot(b, hs, color="#d23a3a", label="stress limit")
-            ax.plot(b, hd, color="#1f6fd1", label="deflection limit")
-            for r in ok_results(out):
-                if r.get("b"):
-                    ax.plot(r["b"], r["h"], "o", ms=8, label=f"{r['name']}: area {r['area']:.4g} mm²")
+            need = np.max([y for _n, _c, y in lines], axis=0)              # nan where one limit cannot be kept
+            ax.fill_between(b, need, p["hmax"], where=np.isfinite(need), color="#2e9d48", alpha=0.12, label="feasible")
+            for name, colour, y in lines:
+                ax.plot(b, y, color=colour, label=name)
+            for i, r in enumerate(r for r in ok_results(out) if r.get("b")):
+                # (short names: the legend covered the axis in the panel; two sizes: both dots show when they agree)
+                ax.plot(r["b"], r["h"], "o", ms=11 - 5 * i, clip_on=False, zorder=5,
+                        label="lightest: " + self.names.get(r.get("_fn"), (r["name"],))[0])
             ax.set_xlim(p["bmin"], p["bmax"])
             ax.set_ylim(p["hmin"], p["hmax"])
             ax.set_xlabel("width b [mm]")
             ax.set_ylabel("height h [mm]")
             ax.set_title("Design space")
         return [Graph("Design space and optimum", plot,
-                      lambda: [("stress limit", (b, hs), ("b [mm]", "h [mm]")),
-                               ("deflection limit", (b, hd), ("b [mm]", "h [mm]"))]),
+                      lambda: [(name, (b, y), ("b [mm]", "h [mm]")) for name, _c, y in lines]),
                 self.bar_graph(out, "area", "Minimum section area [mm²]")]
 
 
@@ -1035,9 +1159,12 @@ class AntennaSpec(SystemsSpec):
         TT, PP = np.meshgrid(th, ph, indexing="ij")
         rr = R0 * (U / U.max())[:, None] * np.ones_like(PP)
         X, Y, Z = rr * np.sin(TT) * np.cos(PP), rr * np.sin(TT) * np.sin(PP), rr * np.cos(TT)
-        surf = pv.StructuredGrid(X, Y, Z).extract_surface()
+        grid = pv.StructuredGrid(X, Y, Z)
         dbi = 10 * np.log10(np.maximum(Dth, 1e-6))
-        surf.point_data["D"] = np.repeat(dbi[:, None], len(ph), axis=1).ravel(order="F")
+        # the values go on the grid (in its point order), before extract_surface - review 2026-12-24: extract_surface
+        # reorders the points, so values set on its output put 85 % of the colours on the wrong points
+        grid.point_data["D"] = np.repeat(dbi[:, None], len(ph), axis=1).ravel(order="F")
+        surf = grid.extract_surface()
         return surf, dbi
 
     def views(self, p, out):
@@ -1069,10 +1196,10 @@ class AntennaSpec(SystemsSpec):
         else:
             th = np.linspace(1e-3, math.pi - 1e-3, 181)
         F = (np.cos(hl * np.cos(th)) - math.cos(hl)) / np.sin(th)
+        # the monopole radiates into half the space: twice the dipole's directivity - _pattern_surface integrates over
+        # the theta given (the upper half only), which already doubles it (review 2026-12-24: 3 dB were added on top,
+        # 8.17 dBi for a quarter wave instead of 5.16)
         surf, dbi = self._pattern_surface(th, F ** 2, 1.6 * half * 1000)
-        if kind == "monopole":                                          # half the space: twice the dipole's directivity
-            surf.point_data["D"] = surf.point_data["D"] + 10 * math.log10(2.0)
-            dbi = dbi + 10 * math.log10(2.0)
         name = "at resonance" if at_res else "at mid-sweep (no resonance found)"
 
         def pattern(_k):
@@ -1390,7 +1517,12 @@ class RadiationSpec(SystemsSpec):
         if len(lay) == 1:
             un = [r["uncollided"] for r in ok_results(out or {}) if r.get("uncollided")]
             if un:
-                return [-math.log(max(float(np.mean(un)), 1e-300)) / lay[0][1]], "the solvers"
+                mu = -math.log(max(float(np.mean(un)), 1e-300)) / lay[0][1]
+                # every particle crossed without interacting (a thin slab, few histories): no attenuation can be read
+                # from that - unknown, not 0 (review 2026-12-24: mu = -0.0 divided the half-value layer by zero and
+                # the results never opened)
+                if mu > 0:
+                    return [mu], "the solvers"
         return None, ""
 
     def _mu(self, p, out=None):
@@ -1663,6 +1795,12 @@ class RadiationSpec(SystemsSpec):
             if agree:
                 chk = (f"{rs[1]['name'].split(' (')[0]} computed the same map: median difference {agree[0]:.2f} σ over "
                        f"{agree[1]} cells (random noise alone gives 0.67 σ).")
+            elif len(rs) > 1:
+                # two maps that could not be compared are not "a single solver" (review 2026-12-24)
+                same = np.shape(r["_map"]["mean"]) == np.shape(rs[1]["_map"]["mean"])
+                chk = (f"{rs[1]['name'].split(' (')[0]} computed a map too, but the two could not be compared cell by "
+                       "cell: " + (f"fewer than 10 cells are known to better than 10 % in both (run more {w}s)."
+                                   if same else "their grids differ.") + " This map is not cross-checked.")
             else:
                 chk = "Single solver: not cross-checked."
             if ticks and ticks[-1][0] > len(ticks):
@@ -2273,9 +2411,15 @@ class OpticsSpec(Spec):
         sd = float(np.nanmax(np.abs(y))) if y.size else None
         zs, z_img = self._layout(p, bfl)
         z0 = -0.25 * max(z_img, 10.0)
+        # the incoming rays at the field angle, as long as on the axis (review 2026-12-24: drawn parallel to the axis
+        # whatever the field). Optiland's sign: a field angle of +θ sends the rays towards +y (M / N = tan θ before
+        # the first surface).
+        th = math.radians(float(p.get("field_deg", 0.0) or 0.0))
         rays = []
         for j in range(z.shape[1]):
-            pts = np.c_[np.zeros(z.shape[0] + 1), np.r_[y[0, j], y[:, j]], np.r_[z0, z[:, j]]]
+            seg = z[0, j] - z0
+            pts = np.c_[np.zeros(z.shape[0] + 1), np.r_[y[0, j] - seg * math.sin(th), y[:, j]],
+                        np.r_[z[0, j] - seg * math.cos(th), z[:, j]]]
             ok = np.all(np.isfinite(pts), axis=1)
             if ok.sum() >= 2:
                 rays.append(line_shape(f"ray{j}", pts[ok], color=RED, width=1.6))
@@ -2305,6 +2449,13 @@ class OpticsSpec(Spec):
 class SphSpec(Spec):
     key, short, icon, study_name = "sph", "Free surface (SPH)", "velocity", "Tank 1"
     title = "Free surface: 2-D water column released in a tank (SPH)"
+    reference = "the area of the water column as drawn (none of it may be lost)"
+    fineness = "How fine is fine enough: run it again with half the particle spacing and compare."
+    # what the verdict covers (2026-12-25: VERIFIED stood over the whole animation, the splash at the wall included)
+    COVERS = ["Compared: how far the front of the water has come until it reaches a wall, and when it gets there. What "
+              "happens after that - the splash, the wave that runs back - is shown but not checked, and neither is the "
+              "height of the water.",
+              "This study gives no pressures and no forces on the walls. The liquid is water (1000 kg/m³)."]
 
     def __init__(self):
         from ..modules.sph import core
@@ -2322,17 +2473,24 @@ class SphSpec(Spec):
             Group("tank", "Tank", "body", ["tank_l", "tank_h"], lambda p: f"{p['tank_l']:g} x {p['tank_h']:g} m (2-D)",
                   note="A 2-D vertical slice: the tank's walls and floor are fixed; the top is open."),
             Group("water", "Water column", "velocity", ["block_x0", "block_w", "block_h"],
-                  lambda p: f"{p['block_w']:g} x {p['block_h']:g} m at x = {p['block_x0']:g} m, released from rest"),
+                  lambda p: f"{p['block_w']:g} x {p['block_h']:g} m at x = {p['block_x0']:g} m, released from rest",
+                  note="Water, 1000 kg/m³ - no other liquid. The study shows where it goes; it gives no pressures and "
+                       "no forces on the walls."),
             Group("particles", "Particles", "mesh", ["dx"],
                   lambda p: f"spacing {p['dx']:g} m (about {int(p['block_w'] / p['dx']) * int(p['block_h'] / p['dx']):,} "
                             "fluid particles)"),
-            Group("time", "Time", "graph", ["tf", "out_dt"], lambda p: f"{p['tf']:g} s, output every {p['out_dt']:g} s"),
+            Group("time", "Time", "graph", ["tf", "out_dt"], lambda p: f"{p['tf']:g} s, output every {p['out_dt']:g} s",
+                  note="The two solvers are compared until the water reaches a wall. What comes after that is shown but "
+                       "not checked."),
         ]
 
     def check(self, p):
         out = []
         if p["block_x0"] + p["block_w"] > p["tank_l"] + 1e-9 or p["block_h"] > p["tank_h"]:
             out.append("The water column must fit inside the tank.")
+        elif not self.core.sides(self.study(p)):
+            out.append("The water column fills the tank from wall to wall, so nothing would flow: make the column "
+                       "narrower or the tank longer.")
         if min(p["block_w"], p["block_h"]) < 4 * p["dx"]:
             out.append("The particle spacing must be at most 1/4 of the water column's width and height.")
         if p["out_dt"] > p["tf"]:
@@ -2381,9 +2539,10 @@ class SphSpec(Spec):
         names = [r["solver"] for r in res]
         for r in res:
             r["name"] = r["solver"]
-        rows2 = [(k, [a, b], sp, tol, None) for k, a, b, sp, tol in rows]
+        exact = {self.core.WATER: st.block_w * st.block_h, self.core.LOST: 0.0}
+        rows2 = [(k, [a, b], sp, tol, exact.get(k)) for k, a, b, sp, tol in rows]
         worst = [sp / tol for *_x, sp, tol in rows if sp is not None]      # (a one-sided wall arrival has none)
-        return {"status": status, "res": res, "rows": rows2, "names": names, "notes": errs, "hist": hist,
+        return {"status": status, "res": res, "rows": rows2, "names": names, "notes": errs + self.COVERS, "hist": hist,
                 "detail": ", ".join(names) + (f"; largest difference / tolerance {max(worst):.2g}" if worst else "")}
 
     def camera(self):
@@ -2606,8 +2765,14 @@ class MagnetSpec(Spec):
                 except subprocess.TimeoutExpired:
                     raise RuntimeError("the finite-element solve took longer than 4 hours and was stopped")
                 if pr.returncode != 0 or not os.path.exists(op):
-                    raise RuntimeError((pr.stderr or pr.stdout).strip().splitlines()[-1] if (pr.stderr or pr.stdout)
-                                       else "the solver stopped")
+                    # the solver's last few lines that say something, traceback lines left out (review 2026-12-24:
+                    # output of blank lines only raised IndexError, and a blank stderr hid a stdout with the reason)
+                    from . import crash
+                    text = f"{pr.stdout or ''}\n{pr.stderr or ''}"
+                    said = [ln.strip() for ln in crash.plain(text, limit=len(text) + 1).splitlines() if ln.strip()] \
+                        if text.strip() else []
+                    raise RuntimeError(" / ".join(said[-3:]) if said else
+                                       f"the solver stopped (exit code {pr.returncode}) without a message")
                 z = np.load(op)
                 za, ba = np.asarray(z["z_axis"]), np.asarray(z["Bz_axis"])
                 Gf = (np.asarray(z["grid_x"]), np.asarray(z["grid_z"]), np.asarray(z["grid_B"]))
@@ -2879,7 +3044,7 @@ class CorrosionSpec(Spec):
             "thickness_mm": Meta("Thickness", 5.0, "mm", lo=0.001, hi=1000.0, dec=3, step=0.5),
             "sides": Meta("Sides open to the air", 2, "", lo=1, hi=2, integer=True),
             "category": Meta("Atmosphere (ISO 9223 category)", "C3 medium", choices=list(C.CATEGORIES)),
-            "years": Meta("Years", 25.0, "years", lo=0.1, hi=200.0, dec=1, step=1.0),
+            "years": Meta("Years", 25.0, "years", lo=0.1, hi=C.MAX_YEARS, dec=1, step=1.0),
         }
         self.groups = [
             Group("metal", "Metal", "material", ["metal", "thickness_mm", "sides"],
@@ -2895,8 +3060,8 @@ class CorrosionSpec(Spec):
         return [("ISO 9224", "the standard's thinning law with ISO 9223 first-year rates (a formula, no solver)")]
 
     def geometry(self, p, k_years=None):
-        """A 40 x 40 mm piece at true thickness; with k_years, what is left after that many years (upper estimate)
-        and the as-new outline."""
+        """A 40 x 40 mm piece at true thickness; with k_years, what is left after that many years (the category's
+        highest rate, its lowest where the standard has no highest) and the as-new outline."""
         t = p["thickness_mm"]
         col = self.LOOK.get(p["metal"], STEEL)
         if k_years is None:
@@ -2925,18 +3090,16 @@ class CorrosionSpec(Spec):
         rows = [row("First-year corrosion rate (ISO 9223) [µm/year]", lambda r: r),
                 row(f"Depth after {t:g} years, average exponent B1 = {b1} [µm]", lambda r: C.depth(r, t, b1)),
                 row(f"Depth after {t:g} years, upper exponent B2 = {b2} [µm]", lambda r: C.depth(r, t, b2)),
+                row(f"Depth after {t:g} years if it never slows down [µm]", lambda r: C.steady_depth(r, t, b2)),
                 row("Thickness left, upper exponent [mm]",
                     lambda r: max(p["thickness_mm"] - p["sides"] * C.depth(r, t, b2) / 1000.0, 0.0)),
-                row("Years until it is eaten through, upper exponent", lambda r: C.years_to(r, per_side, b2))]
-        notes = []
-        if hi is None:
-            notes.append("This category has no upper rate for this metal: the right-hand column is empty.")
-        if p["metal"] == "Aluminium":
-            notes.append("Aluminium: ISO 9223 gives its rates in g/(m² a) only - turned into µm with 2.70 g/cm³; "
-                         "pitting can matter more than the uniform loss (ISO 9223 NOTE 4).")
-        if t > 20:
-            notes.append("Beyond 20 years the standard's maximum estimate is used (ISO 9224 Eq. 3).")
-        return {"status": "standard", "res": [], "rows": rows, "notes": notes,
+                row("Thickness left if it never slows down [mm]",
+                    lambda r: max(p["thickness_mm"] - p["sides"] * C.steady_depth(r, t, b2) / 1000.0, 0.0))]
+        if p["metal"] != "Aluminium":                # its pits go through long before (ISO 9224, 6.4)
+            rows += [row("Years until it is eaten through, upper exponent", lambda r: C.years_to(r, per_side, b2)),
+                     row("Years until it is eaten through if it never slows down",
+                         lambda r: C.steady_years(r, per_side, b2))]
+        return {"status": "standard", "res": [], "rows": rows, "notes": C.notes(p["metal"], p["category"], t),
                 "headline": "STANDARD'S MODEL: ISO 9223 first-year rates and the ISO 9224 thinning law - a formula "
                             "from the standards, not a simulation.",
                 "names": ["lower rate of the category", "upper rate of the category"],
@@ -2954,9 +3117,12 @@ class CorrosionSpec(Spec):
         cap = (f"ISO 9224's law with the category's {'highest' if hi is not None else 'lowest'} first-year rate "
                f"{r:.3g} µm/year and the upper exponent B2 = {b2}: after {p['years']:g} years {d_end:.0f} µm off each "
                f"open side, {left:.3g} mm of {p['thickness_mm']:g} mm left (true scale; the dark outline is the part "
-               "when new). Uniform loss only - pits, crevices, galvanic contact and coating breakdown are not in this "
-               "model.")
-        return [View(f"The part over the years - actual (ISO 9224, upper estimate)",
+               "when new). "
+               + ("" if hi is not None else "The standard gives no highest rate here: the real loss is larger. ")
+               + "Uniform loss only - pits, crevices, galvanic contact and coating breakdown are not in this model.")
+        # (until 2026-12-25 the title said "upper estimate", also over aluminium in CX, drawn with the lowest rate)
+        which = "highest rate of the category" if hi is not None else "lowest rate: the real loss is larger"
+        return [View(f"The part over the years - actual (ISO 9224, {which})",
                      lambda k: self.geometry(p, yrs[k]), frames=n,
                      frame_text=lambda k: (f"after {yrs[k]:.3g} years: "
                                            f"{C.depth(r, yrs[k], b2):.0f} µm off each open side"),
@@ -2976,13 +3142,17 @@ class CorrosionSpec(Spec):
                     continue
                 for b, bn in ((b1, "B1 average"), (b2, "B2 upper")):
                     out_.append((f"{rn} rate {r:.3g} µm/a, {bn}", ts, np.array([C.depth(r, t, b) for t in ts])))
+            r = hi if hi is not None else lo
+            out_.append((f"{'highest' if hi is not None else 'lowest'} rate, never slows down", ts,
+                         np.array([C.steady_depth(r, t, b2) for t in ts])))
             return out_
 
         def plot(ax, _k):
             for lab, x, y in curves():
                 ax.plot(x, y, lw=1.4, label=lab)
-            ax.axhline(p["thickness_mm"] * 1000.0 / p["sides"], color="black", lw=0.8, ls="--",
-                       label="eaten through (each open side)")
+            if p["metal"] != "Aluminium":
+                ax.axhline(p["thickness_mm"] * 1000.0 / p["sides"], color="black", lw=0.8, ls="--",
+                           label="eaten through (each open side)")
             ax.axvline(p["years"], color="#d23a3a", lw=1, label="the study's years")
             ax.set_xlabel("years")
             ax.set_ylabel("corrosion depth [µm]")

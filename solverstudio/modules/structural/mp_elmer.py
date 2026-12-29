@@ -153,18 +153,20 @@ def sif(st, mesh, c, roles, every):
             if ld.kind == "voltage":
                 L += [f'  Potential = {_num(ld.value)}']
             elif ld.kind == "current":
+                # per unit of the faces' own (curved, 6-node) area, which Elmer integrates on: the total comes out
+                # exact (review 2026-12-24: the flat corner-triangle area made it 1.1 % high at 12 elements per circle)
                 L += ['  Current Density BC = Logical True',
-                      f'  Current Density = {_num(ld.value / mesh.face_area(ld.faces))}']
+                      f'  Current Density = {_num(ld.value / mesh.face_area_curved(ld.faces))}']
             elif ld.kind == "temperature":
                 L += [f'  Temperature = {_num(ld.value)}']
             elif ld.kind == "heat_flux":
-                L += [f'  Heat Flux = {_num(ld.value / mesh.face_area(ld.faces))}']
+                L += [f'  Heat Flux = {_num(ld.value / mesh.face_area_curved(ld.faces))}']     # (as Current Density)
             elif ld.kind == "convection":
                 L += [f'  Heat Transfer Coefficient = {_num(ld.value * 1e-6)}',
                       f'  External Temperature = {_num(ld.value2)}']
             elif ld.kind == "force":
                 d = np.asarray(ld.direction, float)
-                tr = d / np.linalg.norm(d) * ld.value / mesh.face_area(ld.faces)
+                tr = d / np.linalg.norm(d) * ld.value / mesh.face_area_curved(ld.faces)        # (as Current Density)
                 L += [f'  Force {i + 1} = {_num(tr[i])}' for i in range(3)]
             elif ld.kind == "pressure":
                 L += [f'  Normal Force = {_num(-ld.value)}']
@@ -330,7 +332,8 @@ def main(job_path):
         for l_ in st.loads:
             if l_.kind == "force":
                 d = np.asarray(l_.direction, float)
-                nf += _face_nodal(mesh, l_.faces, d / np.linalg.norm(d) * l_.value / mesh.face_area(l_.faces))
+                nf += _face_nodal(mesh, l_.faces, d / np.linalg.norm(d) * l_.value /
+                                  mesh.face_area_curved(l_.faces))              # (the traction of the sif)
         import copy
         bnd = copy.copy(st)
         bnd.type = "static"

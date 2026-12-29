@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import importlib.util
+import math
+import os
 import re
 import shutil
 
@@ -64,32 +66,39 @@ def where(name):
     return "Windows" if comp is None or _native(comp) else "WSL"
 
 
+# Only a "yes" is kept here. A "no" is core/wsl.py's to remember: it knows whether WSL said no or did not answer at all (until
+# 2026-12-25 one `wsl -l -q` that failed left CalculiX and FEniCSx missing here until the program was started again, although
+# core/wsl.py had asked again and found them - on a PC without the Windows solver pack).
 _wsl_cache = {}
 
 
 def _wsl_py(mod):
     key = "py:" + mod
-    if key not in _wsl_cache:
+    if not _wsl_cache.get(key):
         try:
             from ...core import wsl
             d = wsl.distro_for("ccx")
             # remembered across sessions: the check starts WSL's Python and imports the package (seconds), and it is
             # asked when a study's tree is drawn in the window
-            _wsl_cache[key] = bool(d) and wsl.remembered(
-                f"{d}:{key}", lambda: wsl.run(d, f"python3 -c 'import {mod}'", timeout=120).returncode == 0)
+            if not d or not wsl.remembered(
+                    f"{d}:{key}", lambda: wsl.yes(wsl.run(d, f"python3 -c 'import {mod}'", timeout=120))):
+                return False
+            _wsl_cache[key] = True
         except Exception:  # noqa: BLE001
-            _wsl_cache[key] = False
-    return _wsl_cache[key]
+            return False
+    return True
 
 
 def _wsl_has(prog):
-    if prog not in _wsl_cache:
+    if not _wsl_cache.get(prog):
         try:
             from ...core import wsl
-            _wsl_cache[prog] = wsl.has(prog)
+            if not wsl.has(prog):
+                return False
+            _wsl_cache[prog] = True
         except Exception:  # noqa: BLE001
-            _wsl_cache[prog] = False
-    return _wsl_cache[prog]
+            return False
+    return True
 
 
 def available(study_type):
@@ -125,11 +134,15 @@ LIMITS = {
     and not st.temp_field
     and not (_body_mats(st) and st.type != "contact"),     # one material for the whole model (contact: own adapter)
     "CalculiX": lambda st: not (st.ortho and st.type in ("nonlinear", "buckling", "creep"))
+    # one creep law, one metal (2026-12-25: with a material per body CalculiX got no *CREEP card at all and gave the
+    # elastic answer for ever)
+    and not (st.type == "creep" and _body_mats(st))
     and not (st.type == "frequency" and st.prestress)
     # no latent heat in CalculiX (its binary has no such keyword - *LATENT HEAT is Abaqus'); a temperature-dependent
     # specific heat steps over a narrow melting range, so melting studies are solved by scikit-fem and FEniCSx
     and not (st.type == "thermal" and st.transient and getattr(st, "phase_change", False)),
-    "scikit-fem": lambda st: not (st.ortho and st.type in ("buckling", "nonlinear", "creep")),
+    "scikit-fem": lambda st: not (st.ortho and st.type in ("buckling", "nonlinear", "creep"))
+    and not (st.type == "creep" and _body_mats(st)),
     # a thermal contact resistance (split interface + conductance) is solved by scikit-fem (its own interface term)
     # and CalculiX (*GAP CONDUCTANCE on a tied contact pair) only
     "Elmer": lambda st: not st.tcr and not st.ortho and not st.prestress and not st.transient and not st.heat_source
@@ -176,6 +189,10 @@ def available_for(study):
         # full-wave electromagnetics: its own pair (modules/fullwave: FEniCSx N1curl + Elmer VectorHelmholtz)
         from ..fullwave import fullwave
         return fullwave.available()
+    if study.type == "shell":
+        # shells: their own solvers (modules/shells: CalculiX S8R, Kratos thin shells, Elmer ShellSolver)
+        from ..shells import study as _sh
+        return _sh.available(study) if not _sh.issues(study) else []
     if study.type == "mag3d":
         # 3-D magnetostatics: its own pair (modules/mag3d: FEniCSx N1curl + Elmer WhitneyAV)
         from ..mag3d import mag3d as _m3
@@ -194,6 +211,8 @@ def available_for(study):
         # two-way coupled electric + heat + structure: its own pair of solvers (structural/multiphysics.py); the
         # one-way chain solvers cannot take temperature-dependent properties
         return multiphysics.available() if not multiphysics.issues(study) else []
+    if getattr(study, "ortho", None) and not getattr(study, "quadratic", True) and getattr(study, "element", "tet") == "tet":
+        return []           # 4-node elements lock in bending, worst of all in a composite (laminate.issues says so; 2026-12-25)
     if (getattr(study, "ortho", None) or {}).get("layup"):
         # layered laminate (structural/laminate.py): static and frequency, tetrahedra, on the three solvers that
         # take a stiffness per element
@@ -210,7 +229,32 @@ def available_for(study):
 def run(name, study, mesh, workdir, log=None):
     from ...core import runctl
     with runctl.stage(name):                  # the hang watchdog's limit is this solver's
-        return _run(name, study, mesh, workdir, log)
+        flow = None
+        if any(l.kind == "pressure_field" for l in study.loads):
+            import copy
+            from . import pfield
+            if (study.fsi or {}).get("flow_project") and (study.pfield_src or {}).get("kind") != "given":
+                # (until 2026-12-25 a mesh check or a design study of a two-way study solved it as a one-way one)
+                raise RuntimeError("Two-way coupling with a flow is solved by Run only. For a mesh convergence check "
+                                   "or a design study switch the two-way coupling off (Flow Pressure).")
+            study = pfield.resolve(copy.deepcopy(study), mesh)        # evaluate the pressure source on this mesh
+            flow = study.__dict__.pop("_flow", None)
+        r = _run(name, study, mesh, workdir, log)
+        if study.type == "fatigue":           # the stress its life is worked out from (until 2026-12-25 only the window
+            from . import fatigue             # made it: a design study of a fatigue study showed no life at all)
+            fatigue.fill_stress(study, mesh, [r])
+        from . import composite_failure       # the first failure of a composite (until 2026-12-25 only the window worked it
+        composite_failure.add_index(study, mesh, [r])      # out: mesh check and design study knew the displacement alone)
+        if getattr(r, "load_scale", None) is None:       # (a thermal stress study had none, and a load lost in it was not
+            try:                                         # noticed: 2026-12-27)
+                r.load_scale = load_scale(study, mesh)
+            except Exception:  # noqa: BLE001 - as in _run
+                r.load_scale = None
+        from . import compare                 # its stress, its largest values, the load it should carry: for the verdict
+        compare.prepare(study, mesh, r)
+        if flow:
+            r.flow = flow                     # which flow the load came from, and whether it can be relied on
+        return r
 
 
 def _run(name, study, mesh, workdir, log=None):
@@ -223,6 +267,9 @@ def _run(name, study, mesh, workdir, log=None):
     if study.type == "mag3d":
         from ..mag3d import mag3d as _m3
         return _m3.run(name, study, mesh, workdir, log=log)
+    if study.type == "shell":
+        from ..shells import study as _sh
+        return _sh.run(name, study, mesh, workdir, log=log)
     if study.type == "composite_damage":
         from . import composite_damage
         return composite_damage.run(name, study, mesh, workdir, log)
@@ -230,17 +277,24 @@ def _run(name, study, mesh, workdir, log=None):
         from ..manufacturing import process as _mfg
         return _mfg.run(name, study, mesh, workdir, log=log)
     mod = ADAPTERS[name][0]
-    study = without_stale_ortho(study)
-    if study.type == "fatigue":
+    from .ortho import with_density
+    study = with_density(without_stale_ortho(study))      # a composite part weighs what its own density says
+    if study.type == "fatigue":              # (the window's checks, for scripts and design studies too: 2026-12-25)
         import copy
+        from . import fatigue
+        bad = fatigue.issues(study)
+        if bad:
+            raise ValueError("Fatigue: " + " ".join(bad))
         study = copy.deepcopy(study)
         study.type = "static"
     if study.type == "electric":
         study = thermal_analogue(study)
-    if study.pfield_src and any(l.kind == "pressure_field" for l in study.loads):
-        import copy as _c
-        from . import pfield
-        study = pfield.resolve(_c.deepcopy(study), mesh)        # evaluate the pressure source on this mesh
+    if study.type == "creep":                 # the same checks as in the window, for scripts, sweeps and optimisation
+        from . import creep
+        bad = creep.issues(study, mesh) + (creep.loose(study, mesh) if mesh is not None else [])
+        if bad:
+            raise ValueError("Creep: " + " ".join(bad))
+        study = creep.for_solvers(study)
     if study.type == "thermal_stress":
         from . import multiphysics
         if multiphysics.is_twoway(study):
@@ -398,14 +452,23 @@ KEY_TOL = {"harmonic": {"(Hz)": 0.01}, "shock": {"(Hz)": 0.01, "(%)": 0.01}, "vi
 # manufacturing (C5): temperatures, solidification times, fusion zone size of two independent enthalpy solvers (and the
 # residual stress of two independent elastic-plastic solvers) - 3 % as the other derived transient results
 TOL["manufacturing"] = 0.03
+# shells (P1): three different shell formulations on one mesh - 3 % on displacement and surface stress, 2 % on
+# frequencies (bench_shells: plates within 0.1-1.3 %; CalculiX's expanded shells off by 7.8 % on a thin doubly curved
+# shell, which then shows as 'disagree')
+TOL["shell"] = 0.03
+KEY_TOL["shell"] = {"(Hz)": 0.02}
 # residual stress and distortion: 5 % - the two thermo-plastic solvers agree to 0.001 % on the same temperature history
 # (bench_manufacturing W3); the band covers the thermal stage's own discretisation difference near the weld pool, which
 # the path-dependent plastic zone carries into the residual state
-KEY_TOL["manufacturing"] = {"(MPa)": 0.05, "(mm)": 0.05, "(°C)": 0.03, "(s)": 0.03,
+KEY_TOL["manufacturing"] = {"(MPa)": 0.05, "plastic strain (%)": 0.05, "(mm)": 0.05, "(°C)": 0.03, "(s)": 0.03,
                             # sheet-forming springback (FEniCSx vs CalculiX, the same strip mesh): the angles 2 % (the
                             # springback angle is a difference of two close angles), R_i / R_f 1 %; moment 3 % (TOL);
                             # residual stresses 5 % as above (bench S1 / S2 score them against the exact answer)
-                            "(°)": 0.02, "R_i / R_f": 0.01}
+                            "(°)": 0.02, "R_i / R_f": 0.01,
+                            # air bending (P4a, CalculiX implicit vs OpenRadioss explicit, each its own mesh and
+                            # contact): punch force 10 % - bench_forming: within 2 % on the exact limit load, 5-8 % apart
+                            # with hardening at a 2 mm stroke (angles 2.0-2.6 deg apart, inside the 2 % above)
+                            "(N)": 0.10}
 
 
 def key_tol(study_type, key):
@@ -430,28 +493,71 @@ def tol_text(study_type):
 
 
 from ...core.agree import clean, spread as _spread  # noqa: E402
+from .fatigue import lives_agree  # noqa: E402
 
 
-def verdict(study, results):
-    """Compare the key outputs of all solvers. Returns (status, table rows, worst spread).
+def look(study, results):
+    """The comparison of the whole fields, the slow part of a verdict on a large model."""
+    from . import compare
+    return compare.look(study, results, TOL.get(study.type, 0.02))
 
-    status: 'verified' (>= 2 solvers agree within the study tolerance), 'disagree', 'partial', 'single', or
-    'unconverged' (a two-way coupled solve did not converge - multiphysics.py)."""
+
+class Verdict(tuple):
+    """(status, solver names, table rows, worst spread) as before, with what the comparison of whole fields found in .look
+    (compare.Look), which verdict_text.py puts into words."""
+    look = None
+
+
+def _with_look(v, o, limit_of):
+    """A verdict with its look: every row's spread and limit, the rows over their limit."""
+    v = Verdict(v)
+    for k, _vals, sp in v[2]:
+        if sp is not None:
+            o.spreads[k], o.limits[k] = sp, limit_of(k)
+    o.bad = [k for k, sp in o.spreads.items() if not sp <= o.limits[k] and k not in o.soft]
+    v.look = o
+    return v
+
+
+def verdict(study, results, seen=None):
+    """Compare what the solvers gave: whole fields where they share a mesh (compare.py), else the key outputs. Returns a
+    Verdict (status, solver names, table rows, worst spread).
+
+    status: 'verified' (>= 2 solvers agree within every limit), 'disagree', 'partial', 'single', 'unconverged' (a two-way
+    coupled solve did not converge - multiphysics.py, fsi.py), or 'flow': they agree, but the pressure they were all given
+    comes from a Flow study that is not verified (StructResult.flow says what is wrong).
+    seen: look(study, results) worked out before (the window does it in the run's thread; used up here)."""
+    from . import compare
+    o = seen or look(study, results)
+    counted = [r for r in results if r.solver not in o.copies]
     if study.type == "fullwave":            # each output its own tolerance (|S| absolute, gain in dB)
         from ..fullwave import fullwave
-        return fullwave.verdict(study, results)
+        return _with_look(fullwave.verdict(study, counted), o, lambda k: fullwave.tol_of(k)[0])
     if study.type == "mag3d":               # energy 2 %, |B| 3 %, forces 5 % (of the body's force scale)
         from ..mag3d import mag3d as _m3
-        return _m3.verdict(study, results)
-    outs = {r.solver: key_outputs(study, r) for r in results}
+        return _with_look(_m3.verdict(study, counted), o, _m3.tol_of)
+    outs = {r.solver: {**key_outputs(study, r), **compare.outputs(study, r)} for r in results}
+    if study.type == "manufacturing":       # outputs that need both results (a casting's last point to freeze)
+        from ..manufacturing import process as _mp
+        for s_, more in _mp.cross_outputs(study, results).items():
+            outs[s_].update(more)
+
     def natural(k):     # "mode 10" after "mode 9", "600 Hz" before "1100 Hz"
         return [float(t) if re.fullmatch(r"[0-9.]+", t) else t for t in re.findall(r"[0-9.]+|[^0-9.]+", k)]
-    keys = sorted(set().union(*[o.keys() for o in outs.values()]), key=natural) if outs else []
-    rows, worst = [], 0.0
+
+    def limit_of(k):
+        return compare.ROW_TOL.get(k) or key_tol(study.type, k)
+    keys = sorted(set().union(*[q.keys() for q in outs.values()]), key=natural) if outs else []
+    rows, soft_at = [], (o.gaps.get(compare.VM) or o.gaps.get(compare.VM_DYN) or {})
     for k in keys:
-        vals = clean([outs[s].get(k) for s in outs])
-        v = [x for x in vals if x is not None]
-        if len(v) >= 2:
+        vals = [outs[s].get(k) for s in outs]
+        if compare.must_exist(k) and all(x is None or not math.isfinite(x) for x in vals):
+            o.lost.append(k)                # (every solver failed alike: until 2026-12-27 the row was left out)
+        vals = clean(vals)
+        v = [x for x, s in zip(vals, outs) if x is not None and s not in o.copies]
+        if k == compare.CARRIED:            # judged against the load itself, one solver is enough
+            spread = o.gaps[k]["gap"] if k in o.gaps else None
+        elif len(v) >= 2:
             ref = max(abs(x) for x in v) or 1.0
             if k.startswith("|K_II| at crack tip"):
                 # K_II next to zero (a crack nearly in mode I): judged on the scale of that tip's K_I
@@ -461,46 +567,75 @@ def verdict(study, results):
                 # a pressure near a null of the pattern is judged on the scale of the whole pattern (as K_II above)
                 ref = max([ref] + [abs(x) for kk in keys if kk.startswith("directivity: ")
                                    for x in (outs[s_].get(kk) for s_ in outs) if x is not None])
-            if study.type == "manufacturing" and k.startswith("displacement at P"):
-                # a point that hardly moves is judged on the scale of the part's largest distortion (as above)
-                ref = max([ref] + [abs(x) for x in (outs[s_].get("largest distortion (mm)") for s_ in outs)
-                                   if x is not None])
+            if k == compare.FOS:
+                # a part without stress (heated evenly, free to grow): the factor of safety is the strength over round-off, 1e4
+                # in one solver and 1e12 in the next. Judged on the same least stress as the row of the stress itself
+                top = max([abs(x) for x in (outs[s].get(compare.VM) for s in outs) if x is not None and math.isfinite(x)] + [0.0])
+                if 0.0 < top < compare.FLOOR * o.hot:
+                    ref *= compare.FLOOR * o.hot / top
             if study.type == "manufacturing":
-                from ..manufacturing import process as _mp
+                # a point that hardly moves, a point with little stress, ...: judged on the scale of the whole part
+                ref = max(ref, _mp.verdict_scale(study, k, list(outs.values())))
+                if _mp.is_airbend(study):
+                    from ..manufacturing import airbend as _ab
+                    ref = max(ref, _ab.verdict_scale(study, k, list(outs.values())))
                 if _mp.is_springback(study):
                     # a bend that hardly yields: the angle after release, R_i / R_f and the residual stresses near
                     # zero are judged on the scale of what they are part of (springback.verdict_scale)
                     from ..manufacturing import springback as _sb
                     ref = max(ref, _sb.verdict_scale(study, k, list(outs.values())))
-            spread = _spread(v, ref)
-            worst = max(worst, spread)
+            spread = _spread(v, compare.ref_of(study, k, ref, o.span, o.hot))
+            g = o.gaps.get(k)
+            if g:                           # the whole field: a movement to the wrong side has the same largest value
+                spread = max(spread, g["gap"])
+            if k in (compare.VM, compare.VM_DYN, compare.FOS, compare.FOS_DYN) and spread > limit_of(k) and \
+                    soft_at.get("soft") and spread <= soft_at.get("apart", 0.0):
+                o.soft.append(k)            # the elements that meet there differ even more: the mesh, not a solver
         else:
             spread = None
         rows.append((k, vals, spread))
-    tol = TOL.get(study.type, 0.02)
-    if study.type == "fatigue":
-        # life is ~ stress^(1/b) (|1/b| ~ 12): judge agreement on the stresses, report the life spread
-        worst = max([sp for k, v, sp in rows if sp is not None and "life" not in k] + [0.0])
-    if any("strength ratio" in k for k, v, sp in rows):
-        # the composite strength ratio comes from the peak of a stress field (often at a re-entrant edge or a
-        # fixture): reported with its spread, agreement is judged on the other outputs
-        worst = max([sp for k, v, sp in rows if sp is not None and "strength ratio" not in k] + [0.0])
-    within = worst <= tol
-    if study.type in KEY_TOL:                # every output against its own tolerance (key_tol)
-        within = all(sp <= key_tol(study.type, k) for k, v, sp in rows if sp is not None)
-    compared = [sp for _k, _v, sp in rows if sp is not None]
-    lone = [k for k, v, sp in rows if sp is None and any(x is not None for x in v)]
+    g = o.gaps.get(compare.SHAPES)
+    if g:                                   # a row of its own: how far each solver's shapes are from the closest other's
+        near = o.near.get(compare.SHAPES, {})
+        rows.append((compare.SHAPES, [100.0 * near[s] if s in near else None for s in outs], g["gap"]))
+    v = _with_look((None, list(outs), rows, 0.0), o, limit_of)
+    life = [k for k in o.spreads if study.type == "fatigue" and "life" in k]
+    # life is ~ stress^(1/b) (|1/b| ~ 12): judge agreement on the stresses, name the lives (fatigue.banner)
+    o.bad = [k for k in o.bad if k not in life]
+    # (rows with a limit of their own are not part of 'worst': the banner sets it beside the study's tolerance)
+    worst = max([sp for k, sp in o.spreads.items() if k not in life and k not in compare.ROW_TOL] + [0.0])
+    compared = [k for k in o.spreads if k != compare.CARRIED]
+    lone = [k for k, x, sp in rows if sp is None and any(y is not None for y in x)]
     if any(r.coupling is not None and not r.coupling.get("converged", False) for r in results):
         # a two-way coupled solve that did not converge: its fields are the last iterate, not a solution (C4)
         status = "unconverged"
-    elif len(results) < 2 or not compared:
+    elif o.lost or o.dead or compare.CARRIED in o.bad:
+        status = "disagree"                 # seen without a second solver: no number, no movement, a load that got lost
+    elif len(counted) < 2 or not compared:
         # nothing that two solvers both gave (found 2026-12-13: two solvers with no common output were "verified")
         status = "single"
-    elif not within:
+    elif o.bad:
         status = "disagree"
-    elif lone:
+    elif lone or o.soft:
         # some outputs came from one solver only (e.g. a mode one eigen solver did not find): not all cross-checked
+        status = "partial"
+    elif study.type == "fatigue" and not lives_agree(next((x for k, x, _sp in rows if "life" in k), [])):
+        # the stresses agree, the lives do not: a flat S-N line, or one solver under the endurance limit and the next
+        # above it (until 2026-12-25 VERIFIED stood over "unlimited" beside 1 million cycles)
         status = "partial"
     else:
         status = "verified"
-    return status, list(outs), rows, worst
+    flow = next((r.flow for r in results if getattr(r, "flow", None)), None)
+    if flow and flow["level"] == "unconverged":
+        status = "unconverged"
+    elif flow and flow["level"] != "ok" and status in ("verified", "partial"):
+        # (until 2026-12-25 a flow run on one solver, or one that ended UNVERIFIED, gave a green banner here)
+        status = "flow"
+    out = Verdict((status, list(outs), rows, worst))
+    out.look = o
+    if status in ("disagree", "partial") and os.environ.get("SOLVERSTUDIO_SAY_WHY"):      # (the logs of the tests on GitHub)
+        print("  why:", {k: (round(o.spreads[k], 4), o.limits[k], {a: b for a, b in (o.gaps.get(k) or {}).items()
+                                                                  if a in ("body", "node", "mode", "pair", "apart", "why", "at", "seen", "meet", "moved",
+                                                                           "axis")})
+                         for k in o.bad}, {k: x for k, x, _sp in rows if k in o.bad}, "lost", o.lost, "dead", o.dead, "copies", o.copies, flush=True)
+    return out

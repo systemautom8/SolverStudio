@@ -22,9 +22,11 @@ BC_TYPES = {
     "inlet_volume_flow": ("Inlet volume flow", "L/min", "Total flow rate into the face."),
     "inlet_mass_flow": ("Inlet mass flow", "kg/s", "Total mass flow into the face."),
     "outlet_pressure": ("Static pressure (outlet)", "Pa", "Gauge static pressure; 0 = ambient."),
-    "outlet_volume_flow": ("Outlet volume flow", "L/min", "Flow rate out of the face (needs a pressure "
-                           "opening elsewhere)."),
-    "slip_wall": ("Ideal (frictionless) wall", "", "Zero shear: symmetry or a free surface."),
+    # what the run's check asks for (case.write_case, the window's pre-flight): an inlet and a static-pressure opening
+    # besides - the tip said a pressure opening was enough, and the run was then refused (review 2026-12-24)
+    "outlet_volume_flow": ("Outlet volume flow", "L/min", "Flow rate out of the face. The study also needs an inlet "
+                           "and an opening with a static pressure."),
+    "slip_wall": ("Ideal (frictionless) wall", "", "No friction: for a plane of symmetry or a flat free surface."),
     "inlet_total": ("Total pressure inlet (gas)", "Pa abs", "Compressible gas only. Reservoir conditions: total "
                     "(stagnation) pressure, absolute; the total temperature is the gas temperature."),
     "outlet_supersonic": ("Supersonic outlet (gas)", "", "Compressible gas only. Nothing is imposed: correct "
@@ -111,6 +113,7 @@ class MeshSettings:
     level: int = 3                   # 1 (coarse) .. 7 (fine), like the global mesh level
     cell_size_mm: float = 0.0        # 0 = from level; else overrides the base size
     boundary_layers: int = 0         # prism layers on walls (0 = off)
+    check: bool = True               # after the run: once more with cells twice as large (meshcheck.py)
 
 
 @dataclass
@@ -156,6 +159,10 @@ class Study:
     mesh: MeshSettings = field(default_factory=MeshSettings)
     solve: SolveSettings = field(default_factory=SolveSettings)
     gas: GasSettings = field(default_factory=GasSettings)
+    # the faces the boundary conditions were picked on, as saved: {"n": faces, "faces": {id: [area mm2, x, y, z]}}.
+    # Compared when the geometry is loaded again (gui/main.py): a CAD file exported again renumbers its faces, and
+    # the conditions moved to other faces without a word (review 2026-12-24). Not part of the set-up of results.
+    geo_sig: dict = field(default_factory=dict)
 
     # ------------------------------------------------------------------ io
     def to_dict(self):
@@ -172,6 +179,7 @@ class Study:
         s.mesh = _known(MeshSettings, d.get("mesh", {}))
         s.solve = _known(SolveSettings, d.get("solve", {}))
         s.gas = _known(GasSettings, d.get("gas", {}))
+        s.geo_sig = d.get("geo_sig") or {}
         return s
 
     def save(self, path):

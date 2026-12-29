@@ -1,8 +1,9 @@
 """scikit-fem adapter: static, frequency, linear buckling, steady thermal (quadratic tetrahedra).
 
 Independent of the other adapters: scikit-fem builds its own P2 element on the corner nodes of the
-mesh (straight-edged), assembles with its own quadrature and applies loads with its own facet
-integration. Mid-node results are taken from scikit-fem's edge degrees of freedom.
+mesh, with curved edges through the mesh's mid-side nodes (curved, below), assembles with its own
+quadrature and applies loads with its own facet integration. Mid-node results are taken from
+scikit-fem's edge degrees of freedom.
 
     python -m solverstudio.modules.structural.run_skfem job.json
 """
@@ -13,7 +14,7 @@ import sys
 
 import numpy as np
 
-from .common import load_job
+from .common import load_job, throughput
 from .model import mm_units, element_materials
 
 # Above this many free unknowns the static solve uses conjugate gradients instead of SciPy's SuperLU: SuperLU's
@@ -22,6 +23,9 @@ from .model import mm_units, element_materials
 # preconditioner gave the same answer to 1e-10 on a 57,000-unknown test in 3 s with 0.06 GB (SuperLU: 74 s, 2 GB).
 CG_ABOVE = 60000
 CG_RTOL = 1e-10
+# Iterations before multigrid takes over: fine elements around a small feature in a large part need tens of thousands
+# (143,000 unknowns: 818 s; 325,000: not solved in 50,000 iterations, tests/bench_auto_mesh.py SMALL, 2026-12-28).
+CG_FIRST = 3000
 
 
 def _block_jacobi(A, groups):
@@ -44,9 +48,43 @@ def _block_jacobi(A, groups):
     return spla.LinearOperator(A.shape, matvec=lambda r: P.T @ (Binv @ (P @ r)))
 
 
+def _multigrid_cg(b, K, f, I, x0=None, maxiter=3000):
+    """(u, converged) of K u = f with only the dofs I free: conjugate gradients with pyamg's smoothed aggregation, which is
+    given the six movements of a rigid body (without the rotations a slender part needs 50 times the iterations). The
+    held dofs stay in the matrix as rows of their own, so that every node keeps its 3 x 3 block."""
+    import pyamg
+    import scipy.sparse as sp
+    import scipy.sparse.linalg as spla
+    dofs = [np.atleast_2d(a) for a in (getattr(b, "nodal_dofs", None), getattr(b, "edge_dofs", None))
+            if a is not None and np.size(a)]
+    if any(a.shape[0] != 3 for a in dofs) or sum(a.size for a in dofs) != b.N:
+        return None, False
+    order = np.concatenate([a.T.ravel() for a in dofs])                      # node by node: x, y, z
+    free = np.zeros(b.N)
+    free[I] = 1.0
+    S = sp.diags(free)
+    A = S @ K @ S + sp.diags((1.0 - free) * float(np.mean(np.abs(K.diagonal()))))
+    A = sp.csr_matrix(A)[order][:, order]
+    X = b.doflocs[:, order[0::3]]
+    X = (X - X.mean(axis=1, keepdims=True)) / max(float(np.ptp(X, axis=1).max()), 1e-300)
+    B = np.zeros((b.N, 6))
+    for c in range(3):
+        B[c::3, c] = 1.0
+    B[1::3, 3], B[2::3, 3] = -X[2], X[1]
+    B[0::3, 4], B[2::3, 4] = X[2], -X[0]
+    B[0::3, 5], B[1::3, 5] = -X[1], X[0]
+    B *= free[order][:, None]
+    rhs = (f * free)[order]
+    ml = pyamg.smoothed_aggregation_solver(A.tobsr((3, 3)), B=B, max_coarse=300)
+    x, info = spla.cg(A, rhs, x0=None if x0 is None else (x0 * free)[order], rtol=CG_RTOL, maxiter=maxiter, M=ml.aspreconditioner())
+    u = np.zeros(b.N)
+    u[order] = x * free[order]
+    return u, info == 0 and bool(np.linalg.norm(A @ x - rhs) <= 10 * CG_RTOL * np.linalg.norm(rhs))
+
+
 def solve_static(fe, b, K, f, D):
-    """K u = f with the dofs D held at zero. Direct solve for small models; preconditioned CG (falls back to the
-    direct solve if it does not converge) above CG_ABOVE free unknowns."""
+    """K u = f with the dofs D held at zero. Direct solve for small models; above CG_ABOVE free unknowns preconditioned CG,
+    then multigrid where that is slow, then (not too large a model) the direct solve."""
     import scipy.sparse.linalg as spla
     I = b.complement_dofs(D)
     if len(I) <= CG_ABOVE:
@@ -62,8 +100,17 @@ def solve_static(fe, b, K, f, D):
     u = np.zeros(b.N)
     if not np.any(rhs):
         return u
-    x, info = spla.cg(A, rhs, rtol=CG_RTOL, maxiter=50000, M=_block_jacobi(A, grp[I]))
+    x, info = spla.cg(A, rhs, rtol=CG_RTOL, maxiter=CG_FIRST, M=_block_jacobi(A, grp[I]))
     if info != 0 or np.linalg.norm(A @ x - rhs) > 10 * CG_RTOL * np.linalg.norm(rhs):
+        u[I] = x
+        try:
+            um, good = _multigrid_cg(b, K, f, I, u)
+        except (ImportError, MemoryError, ValueError, ArithmeticError) as e:
+            um, good = None, False
+            print(f"scikit-fem: no multigrid ({type(e).__name__}: {e})", flush=True)
+        if good:
+            print(f"scikit-fem: solved by multigrid ({len(I):,} unknowns)", flush=True)
+            return um
         if len(I) > 4 * CG_ABOVE:
             raise RuntimeError(f"scikit-fem: the iterative solve did not converge ({info}) and the model is too "
                                f"large for the direct solver ({len(I):,} unknowns)")
@@ -248,7 +295,7 @@ def thermal_phase_change(fe, st, mesh, mat_e):
     if len(D):
         r = Kt @ T - f
         flows = [float(r[g].sum()) for g in groups]
-        out["heat"] = float(sum(x for x in flows if x > 0))
+        out["heat"] = throughput(flows)         # (entering, or leaving when every held face is a sink)
     return out
 
 
@@ -260,33 +307,76 @@ def creep_steps(fe, st, b, K, f, D, lam_e, mu_e, to_nodes):
       * equilibrium by Newton's method with the update's consistent tangent
         K 1x1 + 2 G theta 1_dev - 2 G (theta - dq/dq_trial) N x N   (theta = q / q_trial, N the unit deviator);
       * time steps set for accuracy: the von Mises stress may change by at most 5 % of its largest value per step
-        (steps double while it stays steady), at most 1/20 of the time asked.
+        (steps double while it changes by less than 1.25 %), at most 1/20 of the time asked. Halved 2026-12-25: a
+        creeping beam's deflection was up to 1.0 % low on its way at n 11.8 with 10 %, 0.6 % with 5 %;
+      * the element matrices are products of the shape functions' gradients, set up once (2026-12-25; scikit-fem's
+        form assembler built all 900 entries of every element anew at each Newton pass), and the equations are solved
+        by conjugate gradients with an earlier tangent's factors, factored anew when that takes more than 30 rounds.
     Returns the frames (displacements at up to ~60 times), times (h), the final von Mises stress and equivalent creep
-    strain at the nodes."""
+    strain at the nodes, and the von Mises stress as the loads go on (vm0, elastic)."""
+    import scipy.sparse as sp
     import scipy.sparse.linalg as spla
-    from skfem.helpers import sym_grad, ddot, trace, eye
+    from .creep import step_factor
     A, n, m = float(st.creep_A), float(st.creep_n), float(getattr(st, "creep_m", 0.0))
     t_end = float(st.creep_hours)
+    most = 0.05 * step_factor()                                         # change of the stress per step
     nel, nq = b.nelems, len(b.W)
     G = np.repeat(mu_e[:, None], nq, axis=1)
     kb = np.repeat((lam_e + 2.0 * mu_e / 3.0)[:, None], nq, axis=1)
     I = b.complement_dofs(D)
     E3 = np.eye(3)[:, :, None, None]
+    # gradients of the shape functions (element, point, function, direction); a vector element's local unknown 3 a + i
+    # is component i of function a
+    nb = b.Nbfun // 3
+    grad_ = np.empty((nel, nq, nb, 3))
+    for a in range(nb):
+        grad_[:, :, a, :] = np.moveaxis(np.asarray(b.basis[3 * a][0].grad)[0], 0, -1)
+    wq, ed = np.asarray(b.dx), np.asarray(b.element_dofs).T                 # weights; (element, local unknown)
+    nI = len(I)
+    free = np.full(b.N, -1)
+    free[I] = np.arange(nI)
+    blocks = [slice(k, k + 2048) for k in range(0, nel, 2048)]              # elements at a time: keeps the memory small
 
-    @fe.BilinearForm
-    def tangent(u, v, w):
-        eu, ev = sym_grad(u), sym_grad(v)
-        tu, tv = trace(eu), trace(ev)
-        du_, dv_ = eu - eye(tu / 3.0, 3), ev - eye(tv / 3.0, 3)
-        return (w["kb"] * tu * tv + 2.0 * w["mu"] * w["t1"] * ddot(du_, dv_)
-                - 2.0 * w["mu"] * w["t2"] * ddot(w["N"], eu) * ddot(w["N"], ev))
+    def entries(e):
+        loc = free[ed[e]].astype(np.int64)
+        r_, c_ = np.broadcast_arrays(loc[:, :, None], loc[:, None, :])
+        return c_ * nI + r_, (r_ >= 0) & (c_ >= 0)
+    key = np.unique(np.concatenate([np.unique(k_[ok_]) for k_, ok_ in map(entries, blocks)]))
+    ptr = np.searchsorted(key, np.arange(nI + 1, dtype=np.int64) * nI).astype(np.int32)
+    row = (key % nI).astype(np.int32)
+    slots = []                                                        # where each element entry goes in the matrix
+    for e in blocks:
+        k_, ok_ = entries(e)
+        slots.append((np.searchsorted(key, k_[ok_]).astype(np.int32), ok_))
 
-    @fe.LinearForm
-    def fint(v, w):
-        return ddot(w["sig"], sym_grad(v))
+    def tangent(th1, th2, N):
+        """Tangent stiffness of the free unknowns: lam v_k,k u_l,l + mu (u_i,j + u_j,i) v_i,j - c (N:e(u)) (N:e(v))."""
+        data = np.zeros(len(key))
+        for e, (slot, ok_) in zip(blocks, slots):
+            ge, we = grad_[e], wq[e]
+            ne = len(ge)
+            X, mu = ge.reshape(ne, nq, 3 * nb), G[e] * th1[e] * we
+            Ke = np.matmul(X.transpose(0, 2, 1), X * ((kb[e] * we - 2.0 * mu / 3.0)[:, :, None]))
+            M = np.matmul(X.transpose(0, 2, 1), X * mu[:, :, None]).reshape(ne, nb, 3, nb, 3)
+            Ke += M.transpose(0, 1, 4, 3, 2).reshape(ne, 3 * nb, 3 * nb)
+            tr = np.einsum("eakbk->eab", M)
+            for i in range(3):
+                Ke[:, i::3, i::3] += tr
+            H = np.matmul(ge, np.moveaxis(N[:, :, e], (0, 1), (2, 3))).reshape(ne, nq, 3 * nb)
+            Ke -= np.matmul(H.transpose(0, 2, 1), H * ((2.0 * G[e] * th2[e] * we)[:, :, None]))
+            data += np.bincount(slot, weights=Ke[ok_], minlength=len(key))
+        return sp.csc_matrix((data, row, ptr), shape=(nI, nI))
+
+    def fint(sig):
+        re = np.matmul(grad_, np.moveaxis(sig * wq, (0, 1), (3, 2))).sum(axis=1).reshape(nel, 3 * nb)
+        return np.bincount(ed.ravel(), weights=re.ravel(), minlength=b.N)
+
+    def factor(M_):
+        return spla.splu(M_, permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.0, options=dict(SymmetricMode=True))
 
     def strain(u):
-        g = np.asarray(b.interpolate(u).grad)                          # (3, 3, nel, nq)
+        g = np.matmul(u[ed].reshape(nel, 1, nb, 3).transpose(0, 1, 3, 2), grad_)     # (element, point, 3, 3)
+        g = np.moveaxis(g, (2, 3), (0, 1))
         return 0.5 * (g + np.swapaxes(g, 0, 1))
 
     def local(eps, ec, dtp):
@@ -316,14 +406,16 @@ def creep_steps(fe, st, b, K, f, D, lam_e, mu_e, to_nodes):
     ec = np.zeros((3, 3, nel, nq))
     eeq = np.zeros((nel, nq))
     u = np.zeros(b.N)
-    u[I] = spla.splu(K[I][:, I].tocsc()).solve(f[I])                    # the load goes on: elastic
+    lu = factor(K[I][:, I].tocsc())
+    u[I] = lu.solve(f[I])                                               # the load goes on: elastic
     _sg, _e, _d, _t1, _t2, _N, q_old = local(strain(u), ec, 0.0)
-    t, steps, its_total, facts = 0.0, 0, 0, 0
+    q_start = q_old
+    t, steps, its_total, facts = 0.0, 0, 0, 1
     frames, times = [to_nodes(b, u, 3)], [0.0]
     out_t = list(np.linspace(t_end / 60.0, t_end, 60))
     q0 = float(np.max(q_old)) or 1.0
     beta = 3.0 * float(np.max(G)) * A * n * q0 ** (n - 1.0)
-    dt = min(t_end / 100.0, 0.05 / max(beta, 1e-300))
+    dt = min(t_end / 100.0, most / max(beta, 1e-300))
     if m != 0:                                                          # rate ~ t^m: start well inside the run
         dt = min(dt, t_end * 1e-4)
     while t < t_end * (1 - 1e-12):
@@ -331,19 +423,21 @@ def creep_steps(fe, st, b, K, f, D, lam_e, mu_e, to_nodes):
         t1 = t + dt
         dtp = (t1 ** (m + 1) - t ** (m + 1)) / (m + 1)
         u_it = u.copy()
-        ok, lu = False, None
+        ok = False
         for it in range(40):
             sig, ec_new, dg, th1, th2, N, q = local(strain(u_it), ec, dtp)
-            r = f - fint.assemble(b, sig=sig)
+            r = f - fint(sig)
             rn = float(np.linalg.norm(r[I]))
             if rn <= 1e-10 * fn:
                 ok = True
                 break
-            if lu is None or it % 5 == 4:                               # the consistent tangent, refreshed
-                Kt = tangent.assemble(b, kb=kb, mu=G, t1=th1, t2=th2, N=N)
-                lu = spla.splu(Kt[I][:, I].tocsc())
+            Kt = tangent(th1, th2, N)
+            du, short = spla.cg(Kt, r[I], rtol=1e-6, atol=0.0, maxiter=30,
+                                M=spla.LinearOperator(Kt.shape, matvec=lu.solve))
+            if short:
+                lu = factor(Kt)
                 facts += 1
-            du = lu.solve(r[I])
+                du = lu.solve(r[I])
             u_it[I] += du
             if float(np.linalg.norm(du)) <= 1e-12 * max(float(np.linalg.norm(u_it)), 1e-300):
                 sig, ec_new, dg, th1, th2, N, q = local(strain(u_it), ec, dtp)
@@ -351,7 +445,7 @@ def creep_steps(fe, st, b, K, f, D, lam_e, mu_e, to_nodes):
                 break
         its_total += it + 1
         change = float(np.max(np.abs(q - q_old))) / max(float(np.max(q_old)), 1e-300)
-        if not ok or change > 0.10:                                     # redo the step at half the size
+        if not ok or change > most:                                     # redo the step at half the size
             dt *= 0.5
             if dt < t_end * 1e-14:
                 raise SystemExit("creep: the time step became too small")
@@ -364,22 +458,42 @@ def creep_steps(fe, st, b, K, f, D, lam_e, mu_e, to_nodes):
             times.append(t)
             while out_t and out_t[0] <= t * (1 + 1e-9):
                 out_t.pop(0)
-        grow = 2.0 if change < 0.025 else (1.0 if change < 0.05 else 0.6)
+        grow = 2.0 if change < most / 4 else (1.0 if change < most / 2 else 0.6)
         dt = min(dt * grow, t_end / 20.0)
     print(f"creep: {steps} steps, {its_total} Newton passes, {facts} factorisations")
     bs = b.with_element(fe.ElementTetP2())
+    vm, ce, v0 = (np.ravel(to_nodes(bs, x, 1)) for x in p2_projection(fe, bs, q_old, eeq, q_start))
+    return dict(disp=frames[-1], frames=np.array(frames), times=np.array(times), vm=vm, ceeq=ce, vm0=v0)
+
+
+def p2_projection(fe, bs, *fields_q):
+    """Values at the quadrature points of the scalar P2 basis bs -> P2 dof vectors, one per field: L2 projection with
+    the consistent mass matrix (exact for quadratic fields). The row-sum quotient int g phi_i / int phi_i used before
+    is no average for P2 - the corner functions integrate to a negative number - and the values came out low at the
+    surface (review 2026-12-24: 0.83 - 0.96 instead of 1 for g = x on a unit cube). The mass matrix is well
+    conditioned: conjugate gradients with its diagonal, a factorisation if they do not converge."""
+    import scipy.sparse as sps
+    import scipy.sparse.linalg as spla
 
     @fe.LinearForm
     def proj(v, w):
         return w["g"] * v
 
-    @fe.LinearForm
-    def one(v, w):
-        return v
-    msum = one.assemble(bs)
-    vm = to_nodes(bs, proj.assemble(bs, g=q_old) / msum, 1)
-    ce = to_nodes(bs, proj.assemble(bs, g=eeq) / msum, 1)
-    return dict(disp=frames[-1], frames=np.array(frames), times=np.array(times), vm=np.ravel(vm), ceeq=np.ravel(ce))
+    @fe.BilinearForm
+    def pmass(u, v, w):
+        return u * v
+    Mp = pmass.assemble(bs).tocsr()
+    pre = sps.diags(1.0 / Mp.diagonal())
+    out, lu = [], None
+    for g in fields_q:
+        rhs = proj.assemble(bs, g=g)
+        x, info = spla.cg(Mp, rhs, rtol=1e-12, atol=0.0, maxiter=5000, M=pre)
+        if info != 0 or float(np.linalg.norm(Mp @ x - rhs)) > 1e-10 * max(float(np.linalg.norm(rhs)), 1e-300):
+            if lu is None:
+                lu = spla.splu(Mp.tocsc())
+            x = lu.solve(rhs)
+        out.append(x)
+    return out
 
 
 def harmonic_response(fe, st, mesh, b, K, f, D, rhof, to_nodes, cmap):
@@ -537,6 +651,28 @@ def assembly_threads() -> int:
     return max(1, min(8, (os.cpu_count() or 2) // 2))
 
 
+def curved(m1, P, corners, mids):
+    """The straight-edged mesh m1 (its vertices: the nodes `corners` of P) with every edge through its own mid-side node;
+    mids: rows (node, edge of m1). m1 itself where no edge is curved: the mapping of a straight element is constant and
+    quicker. Until 2026-12-28 this solver worked on the straight edges everywhere, but the stress is read from its
+    movement on the curved part: at a hole of 10 mm (tests/gui_smoke_cadmap.py, K1) that made 116 MPa where the four
+    other solvers have 54.6."""
+    import skfem as fe
+    if not len(mids):
+        return m1
+    at = np.full(m1.edges.shape[1], -1, np.int64)
+    at[mids[:, 1]] = mids[:, 0]
+    if (at < 0).any():
+        raise SystemExit("internal: an edge of the mesh has no mid-side node")
+    X, M = P[corners], P[at]
+    if np.abs(M - 0.5 * (X[m1.edges[0]] + X[m1.edges[1]])).max() <= 1e-9 * float(np.ptp(P, axis=0).max()):
+        return m1
+    m = fe.MeshTet2(np.ascontiguousarray(np.vstack([X, M]).T), np.ascontiguousarray(m1.t))
+    if not (np.array_equal(m.edges, m1.edges) and np.array_equal(m.facets, m1.facets)):
+        raise SystemExit("internal: the curved mesh numbers its edges or faces differently")
+    return m
+
+
 def main(job_path):
     import functools
     import skfem as fe
@@ -573,6 +709,7 @@ def main(job_path):
             for ca, cb, mn in zip(cmap[mesh.tets[:, a]], cmap[mesh.tets[:, b]], mesh.tets[:, 4 + k]):
                 mids.append((mn, ekey[tuple(sorted((ca, cb)))]))
     mids = np.unique(np.array(mids, np.int64).reshape(-1, 2), axis=0)
+    m1, m = m, m if st.type == "em_cavity" else curved(m, P, corners, mids)     # (edge elements: straight, as before)
 
     def to_nodes(basis, x, comps):
         """Field values at every node of our mesh from a P2 solution vector."""
@@ -658,7 +795,8 @@ def main(job_path):
         D = [b.get_dofs(facets=facets_of(fx.faces)).all() for fx in st.fixtures if fx.kind == "open"]
         D = np.unique(np.concatenate(D)) if D else np.array([], np.int64)
         free = np.setdiff1d(np.arange(b.N), D)
-        Pm = b.probes(np.asarray(st.probe, float).reshape(3, 1))
+        # (found on the straight edges: scikit-fem's search for a point does not converge in curved elements)
+        Pm = fe.Basis(m1, el).probes(np.asarray(st.probe, float).reshape(3, 1))
         freqs = np.linspace(st.f_start, st.f_end, int(st.n_freq)) if int(st.n_freq) > 1 else np.array([st.f_start])
         pp, fields = [], []
         for f in freqs:
@@ -748,8 +886,7 @@ def main(job_path):
                 groups.append(dofs)
                 Tval[dofs] = ld.value
             elif ld.kind == "heat_flux":
-                area = mesh.face_area(ld.faces)
-                q = ld.value / area                      # W/mm^2
+                q = ld.value / float(np.sum(fb.dx))                      # W/mm^2
 
                 @fe.LinearForm
                 def flux(v, w, q=q):
@@ -824,7 +961,7 @@ def main(job_path):
             if st.transient:                          # + the heat stored over the last step (consistent capacity)
                 r = r + Mc @ (T - T_prev) / dt
             flows = [float(r[g].sum()) for g in groups]
-            res["heat"] = float(sum(x for x in flows if x > 0))   # W passing through (entering at hot faces)
+            res["heat"] = throughput(flows)       # W passing through (entering at hot faces, or leaving at sinks)
         np.savez_compressed(out, **res)
         return
 
@@ -945,13 +1082,22 @@ def main(job_path):
         if ld.kind == "pressure_field":
             # nodal pressure field (MPa) -> P2 interpolation on the loaded facets, pushing into the face
             pn = np.asarray(st.pfield, float) * ld.value
+            if mesh.quadratic:
+                # over the part's own curved faces, as the other solvers do: on the flat faces of straight-edged
+                # elements (all of them, until 2026-12-28) the push of still water on half a ball (radius 10 mm, elements of 2.5 mm) came out 1.0 % and
+                # its lift 1.6 % too small (tests/bench_flow_pressure.py "ball", until 2026-12-25)
+                from .common import face_tri6
+                from ...core.mesher import tri6_integrals
+                t6, fn = face_tri6(mesh, ld.faces), np.zeros((len(P), 3))
+                np.add.at(fn, t6, -tri6_integrals(P, t6, values=pn, normal=True))
+                for c in range(3):
+                    f[b.nodal_dofs[c]] += fn[corners, c]
+                    f[b.edge_dofs[c][mids[:, 1]]] += fn[mids[:, 0], c]
+                continue
             fbs = fe.FacetBasis(m, fe.ElementTetP2(), facets=fac)
             pv_ = np.zeros(fbs.N)
             pv_[fbs.nodal_dofs[0]] = pn[corners]
-            if len(mids):
-                pv_[fbs.edge_dofs[0][mids[:, 1]]] = pn[mids[:, 0]]
-            else:
-                pv_[fbs.edge_dofs[0]] = 0.5 * (pn[corners][m.edges[0]] + pn[corners][m.edges[1]])
+            pv_[fbs.edge_dofs[0]] = 0.5 * (pn[corners][m.edges[0]] + pn[corners][m.edges[1]])
 
             @fe.LinearForm
             def presf(v, w):
@@ -960,7 +1106,7 @@ def main(job_path):
             continue
         if ld.kind == "force":
             d = np.asarray(ld.direction, float)
-            tr = d / np.linalg.norm(d) * ld.value / mesh.face_area(ld.faces)
+            tr = d / np.linalg.norm(d) * ld.value / float(np.sum(fb.dx))
 
             @fe.LinearForm
             def trac(v, w, tr=tr):

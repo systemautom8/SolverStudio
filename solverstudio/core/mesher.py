@@ -28,9 +28,13 @@ import numpy as np
 
 # ---------------------------------------------------------------- child side
 def _build(gmsh, geom: dict):
+    """The geometry in millimetres. Returns sentences for the user about what the import of a file changed: loose faces
+    joined into solids, hair-thin faces removed (the window shows them in the tree)."""
+    from . import cadfile
     occ = gmsh.model.occ
     kind = geom.get("kind", "box")
     d = geom.get("dims", {})
+    notes = []
     named = []                       # (volume tag, part name) of named parts
     if kind == "box":
         x, y, z = float(d.get("x", 50)), float(d.get("y", 50)), float(d.get("z", 50))
@@ -107,18 +111,9 @@ def _build(gmsh, geom: dict):
         path = geom["path"]
         ext = os.path.splitext(path)[1].lower()
         if ext in (".stl",):
-            gmsh.merge(path)
-            sc_ = float(geom.get("scale_to_mm", 1.0) or 1.0)
-            if abs(sc_ - 1.0) > 1e-12:          # an STL in m / inch: scaled too (found 2026-12-13: it was not)
-                gmsh.model.mesh.affineTransform([sc_, 0, 0, 0, 0, sc_, 0, 0, 0, 0, sc_, 0])
-            gmsh.model.mesh.classifySurfaces(40 * 3.14159 / 180, True, True, 180 * 3.14159 / 180)
-            gmsh.model.mesh.createGeometry()
-            s = gmsh.model.getEntities(2)
-            sl = gmsh.model.geo.addSurfaceLoop([e[1] for e in s])
-            gmsh.model.geo.addVolume([sl])
-            gmsh.model.geo.synchronize()
-            return
-        occ.importShapes(path)
+            cadfile.merge_stl(gmsh, path, float(geom.get("scale_to_mm", 1.0) or 1.0))
+            return cadfile.stl_solids(gmsh)
+        notes = cadfile.load(gmsh, path, float(geom.get("scale_to_mm", 1.0) or 1.0))
     else:
         raise ValueError(f"unknown geometry kind {kind}")
     occ.synchronize()
@@ -129,48 +124,8 @@ def _build(gmsh, geom: dict):
         occ.dilate(gmsh.model.getEntities(3), 0, 0, 0, sc, sc, sc)
         occ.synchronize()
     if kind == "file":
-        remove_sliver_faces(gmsh)
-
-
-SLIVER_WIDTH_MM = 0.01   # CAD faces narrower than this are export artefacts, never real features
-
-
-def remove_sliver_faces(gmsh, width=SLIVER_WIDTH_MM):
-    """Delete hair-thin CAD faces (e.g. 0.0009 mm strips left by a STEP export).
-
-    The mesher must put nodes on every CAD edge, so one 1-micron face makes a
-    handful of 1-micron elements, and the explicit time step (set by the smallest
-    element) drops ~1000x: a 2 ms event then takes days. OpenCascade defeaturing
-    removes the faces and closes the gap. The threshold is absolute (not tied to the
-    mesh size) so the picking tessellation and the analysis mesh keep the same faces.
-    """
-    occ = gmsh.model.occ
-    thin = []
-    for _, f in gmsh.model.getEntities(2):
-        _, cs = gmsh.model.getAdjacencies(2, f)
-        per = sum(occ.getMass(1, c) for c in cs)
-        if per > 0 and 2.0 * occ.getMass(2, f) / per < width:   # strip width ~ 2A / perimeter
-            thin.append(int(f))
-    if not thin:
-        return 0
-    vols = [t for _, t in gmsh.model.getEntities(3)]
-    v0 = sum(occ.getMass(3, v) for v in vols)
-    names = [gmsh.model.getEntityName(3, v) for v in vols]
-    try:
-        occ.defeature(vols, thin)
-        occ.synchronize()
-        after = [t for _, t in gmsh.model.getEntities(3)]
-        if len(after) == len(vols):            # keep the part names from the STEP file
-            for v, nm in zip(after, names):
-                if nm:
-                    gmsh.model.setEntityName(3, v, nm)
-    except Exception as e:  # keep the original geometry; the run-time check will warn
-        print(f"Warning: could not remove {len(thin)} sliver face(s): {e}", flush=True)
-        return 0
-    v1 = sum(occ.getMass(3, v) for _, v in gmsh.model.getEntities(3))
-    print(f"Removed {len(thin)} sliver face(s) narrower than {width} mm "
-          f"(volume change {v1 - v0:+.3g} mm^3)", flush=True)
-    return len(thin)
+        cadfile.remove_slivers(gmsh, notes)
+    return notes
 
 
 def _slice(gmsh, v0, sl):
@@ -692,7 +647,7 @@ def _child(job_path: str, out_path: str):
     gmsh.option.setNumber("General.Terminal", 1)
     gmsh.option.setString("Geometry.OCCTargetUnit", "MM")
     gmsh.model.add("m")
-    _build(gmsh, job["geometry"])
+    notes = _build(gmsh, job["geometry"])
 
     vols = [t for (_, t) in gmsh.model.getEntities(3)]
     if not vols:
@@ -705,6 +660,12 @@ def _child(job_path: str, out_path: str):
         # mesh is conformal across it (= bonded), and SPLIT_OFFSET-tagged copies are made later for the
         # interfaces the study marks as contact / free.
         gmsh.model.occ.fragment([(3, v) for v in vols], [])
+        gmsh.model.occ.synchronize()
+        vols = [t for (_, t) in gmsh.model.getEntities(3)]
+    if job["geometry"].get("fuse") and len(vols) > 1:
+        # granular study: the solids are the space the particles fill. Where they touch or overlap they are one space:
+        # until 2026-12-25 the faces between them stood as walls inside the container (tests/check_dem.py K12)
+        gmsh.model.occ.fuse([(3, vols[0])], [(3, v) for v in vols[1:]])
         gmsh.model.occ.synchronize()
         vols = [t for (_, t) in gmsh.model.getEntities(3)]
     names = []
@@ -751,10 +712,17 @@ def _child(job_path: str, out_path: str):
     mode = job.get("mode", "mesh")
     if mode in ("tess", "walls"):
         # tess: coarse surface triangulation for picking/display.  walls: as few triangles as possible on
-        # flat faces (DEM walls - every triangle edge is a potential double contact), curvature-refined.
+        # flat faces (DEM walls - every triangle edge is a potential double contact: a box has 16), the round ones
+        # by their curvature.
         bb = gmsh.model.getBoundingBox(-1, -1)
         diag = float(np.linalg.norm(np.array(bb[3:]) - np.array(bb[:3])))
-        size = max(diag / (40.0 if mode == "tess" else 2.0), 1e-3)
+        least = size
+        size = max(diag / 40.0 if mode == "tess" else 2.0 * diag, 1e-3)
+        if mode == "walls":
+            # here the job's size is the smallest side a round wall may get (mm). A CAD point without a size of its own
+            # means a tenth of the model to Gmsh (2026-12-25: a plain box had 162 triangles), so it is set
+            job["min_ratio"] = min(1.0, least / size)
+            gmsh.model.mesh.setSize(gmsh.model.getEntities(0), size)
     refine = job["geometry"].get("refine") or []
     if refine and mode in ("mesh", "mesh2"):
         # local refinement: element size grows from `size` inside the ball to the global size outside
@@ -783,7 +751,10 @@ def _child(job_path: str, out_path: str):
         # mesh; Gmsh interpolates it as a background field. `size` stays the upper limit.
         d = np.load(sfield)
         P, T, H = np.asarray(d["nodes"], float), np.asarray(d["tets"], np.int64)[:, :4], np.asarray(d["h"], float)
-        data = np.hstack([P[T].reshape(len(T), 12), H[T]]).ravel()
+        # Gmsh's list data wants each element's x of all 4 nodes, then the y, then the z (then the values): the
+        # interleaved x1 y1 z1 x2 ... put every node somewhere else and the refinement was lost (review 2026-12-24,
+        # shown with gmsh.view.probe)
+        data = np.hstack([P[T].transpose(0, 2, 1).reshape(len(T), 12), H[T]]).ravel()
         view = gmsh.view.add("size")
         gmsh.view.addListData(view, "SS", len(T), data.tolist())
         fpv = gmsh.model.mesh.field.add("PostView")
@@ -817,6 +788,8 @@ def _child(job_path: str, out_path: str):
     if quad:
         gmsh.option.setNumber("Mesh.ElementOrder", 2)
         gmsh.option.setNumber("Mesh.SecondOrderLinear", 0)      # mid-nodes on the curved CAD faces
+    if mode in ("mesh", "mesh2") and not sfield and int(job.get("curvature", 12)) > 0:
+        limit_growth(gmsh, size, background=fm)
     gmsh.model.mesh.generate(2 if mode in ("tess", "walls") else 3)
     if mode in ("mesh", "mesh2"):
         remove_flat_tets(gmsh, quad)
@@ -1029,8 +1002,8 @@ def _child(job_path: str, out_path: str):
         bt = {tuple(sorted(int(x) for x in t)) for t in tris}
         if free != bt:
             raise RuntimeError(f"Crack: the opened mesh has {len(free - bt)} element faces open inside the part and "
-                               f"{len(bt - free)} surface triangles on no element - the crack surface was not opened "
-                               "consistently (are all crack segments one connected surface?).")
+                               f"{len(bt - free)} surface triangles on no element - {_CRACK_GAP} "
+                               "(are all crack segments one connected surface?).")
 
     # Orient boundary triangles outward (volume mesh only): find the tet that
     # owns each triangle and flip when its normal points toward that tet.
@@ -1068,6 +1041,8 @@ def _child(job_path: str, out_path: str):
         extra_out["crack_front"] = crack_front
     if mprops:
         extra_out["mass_props"] = mass_props_array(mprops, vols, vparent if parent is not None else None)
+    if notes:
+        extra_out["notes"] = np.array(json.dumps(notes))
     np.savez_compressed(
         out_path,
         nodes=coords, node_ids=np.arange(1, len(coords) + 1),
@@ -1127,8 +1102,44 @@ SPLIT_OFFSET = 1000000      # face tag of the second side of a split (contact / 
 
 TET10_EDGES = ((0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3))   # canonical (Abaqus/CalculiX C3D10) order
 
+# 7-point Gauss rule on the triangle, exact to degree 5 (Dunavant 1985): barycentric points, weights summing to 1
+_TA, _TB = (6.0 - 15.0 ** 0.5) / 21.0, (6.0 + 15.0 ** 0.5) / 21.0
+_TRI7_L = np.array([[1 / 3, 1 / 3, 1 / 3], [_TA, _TA, 1 - 2 * _TA], [_TA, 1 - 2 * _TA, _TA], [1 - 2 * _TA, _TA, _TA],
+                    [_TB, _TB, 1 - 2 * _TB], [_TB, 1 - 2 * _TB, _TB], [1 - 2 * _TB, _TB, _TB]])
+_TRI7_W = np.array([9 / 40] + [(155 - 15 ** 0.5) / 1200] * 3 + [(155 + 15 ** 0.5) / 1200] * 3)
 
-FLAT_GAMMA = 1e-3      # a tet whose inscribed / circumscribed radius ratio (normalised) is below this is flat
+
+def tri6_integrals(P, tri, values=None, normal=False):
+    """Integrals over boundary triangles on their own second-order (curved) shape - the face area and loads as Elmer,
+    Kratos, CalculiX's *DLOAD and FEniCSx integrate them on a 10-node mesh. The flat corner triangle is short of a
+    curved face: 1.1 % at 12 elements per circle, 4.6 % at 6 (review 2026-12-24). 7-point rule (degree 5; exact on
+    flat triangles). tri (K, 6): corners a, b, c then the mid-side nodes ab, bc, ca; (K, 3): flat 3-node triangles.
+    Returns per node of each triangle (K, n): int N_i dA (a row sums to the triangle's area); with `values` (a nodal
+    field (N,), interpolated by the same functions) int N_i v dA; with normal=True (K, n, 3) int N_i n dA, or int N_i v n
+    dA with `values` (n the unit normal of the node order a, b, c - outward for the mesher's triangles)."""
+    P = np.asarray(P, float)
+    tri = np.asarray(tri, np.int64)
+    X = P[tri]                                                       # (K, n, 3)
+    six = tri.shape[1] == 6
+    out = np.zeros(tri.shape + ((3,) if normal else ()))
+    for (l0, l1, l2), w in zip(_TRI7_L, _TRI7_W):
+        if six:
+            N = np.array([l0 * (2 * l0 - 1), l1 * (2 * l1 - 1), l2 * (2 * l2 - 1), 4 * l0 * l1, 4 * l1 * l2, 4 * l2 * l0])
+            dx = np.array([1 - 4 * l0, 4 * l1 - 1, 0.0, 4 * (l0 - l1), 4 * l2, -4 * l2])       # d / d l1 (l0 = 1 - l1 - l2)
+            de = np.array([1 - 4 * l0, 0.0, 4 * l2 - 1, -4 * l1, 4 * l1, 4 * (l0 - l2)])       # d / d l2
+        else:
+            N, dx, de = np.array([l0, l1, l2]), np.array([-1.0, 1.0, 0.0]), np.array([-1.0, 0.0, 1.0])
+        jn = np.cross(np.einsum("kia,i->ka", X, dx), np.einsum("kia,i->ka", X, de)) * (0.5 * w)    # area vector x weight
+        if normal:
+            v = 1.0 if values is None else (np.asarray(values, float)[tri] @ N)[:, None, None]
+            out += N[None, :, None] * jn[:, None, :] * v
+            continue
+        ja = np.linalg.norm(jn, axis=1)
+        out += ja[:, None] * N[None, :] * (1.0 if values is None else (np.asarray(values, float)[tri] @ N)[:, None])
+    return out
+
+
+FLAT_GAMMA = 1e-3     # a tet whose inscribed / circumscribed radius ratio (normalised) is below this is flat
 
 
 def flat_tet_count(gmsh) -> int:
@@ -1143,28 +1154,26 @@ def flat_tet_count(gmsh) -> int:
 def remove_flat_tets(gmsh, quad):
     """HXT can leave a flat 'sliver' whose four nodes all lie on the boundary, which the standard optimiser does not
     move (found 2026-12-10 on NAFEMS LE10: a 20 mm band face, one tet of volume 1.7e-9 mm3 - CalculiX 'nonpositive
-    jacobian', Elmer 'degenerate element', Kratos element check; scikit-fem and FEniCSx ignore it). Netgen's optimiser
-    removes it; meshes without one are left exactly as they were. Raises if any remain."""
+    jacobian', Elmer 'degenerate element', Kratos element check; scikit-fem and FEniCSx ignore it). The volume is then
+    meshed again with the Delaunay algorithm; meshes without one are left exactly as they were. Netgen's optimiser, used
+    first until 2026-12-28, reads memory that is not its own when it meets such an element: the same LE10 mesh crashed in 7
+    of 10 tries. It is only the last resort now. Raises if any remain."""
     n0 = flat_tet_count(gmsh)
     if not n0:
         return 0
-    if quad:
-        gmsh.model.mesh.setOrder(1)
-    gmsh.model.mesh.optimize("Netgen")
+    gmsh.model.mesh.clear()
+    gmsh.option.setNumber("Mesh.Algorithm3D", 1)
+    gmsh.model.mesh.generate(3)
     n1 = flat_tet_count(gmsh)
-    if quad:
-        gmsh.model.mesh.setOrder(2)
+    print(f"Meshed again with the Delaunay algorithm: {n0} flat element(s) from the first mesh, {n1} now", flush=True)
     if n1:
-        # Netgen could not move it (the explicit mesher's unbonded slabs, 2026-12-10): mesh the volume again with the
-        # Delaunay algorithm, which did not make the sliver there
-        gmsh.model.mesh.clear()
-        gmsh.option.setNumber("Mesh.Algorithm3D", 1)
-        gmsh.model.mesh.generate(3)
-        n1 = flat_tet_count(gmsh)
-        print(f"Meshed again with the Delaunay algorithm: {n0} flat element(s) from the first mesh, {n1} now",
-              flush=True)
-    else:
-        print(f"Removed {n0} flat (zero-volume) element(s) with the Netgen optimiser", flush=True)
+        if quad:
+            gmsh.model.mesh.setOrder(1)
+        gmsh.model.mesh.optimize("Netgen")
+        if quad:
+            gmsh.model.mesh.setOrder(2)
+        n0, n1 = n1, flat_tet_count(gmsh)
+        print(f"Netgen optimiser: {n0} flat (zero-volume) element(s) before, {n1} now", flush=True)
     if n1:
         raise RuntimeError(f"The mesh still has {n1} flat (zero-volume) element(s) after optimisation. Try another "
                            "element size, or a curvature-based mesh.")
@@ -1258,6 +1267,7 @@ class MeshData:
         # faces are the face tags CRACK_A_TAG / CRACK_B_TAG
         self.crack_front = z["crack_front"] if "crack_front" in z else None
         self.mass_props = z["mass_props"] if "mass_props" in z else None     # (B, 14), see mass_props_array
+        self.notes = json.loads(str(z["notes"])) if "notes" in z else []     # what the import of the CAD file changed
         # hexahedral meshes (core.hexmesh): 27-node bricks + 9-node boundary quads; tets is then empty
         self.is_hex = "hexes" in z
         if self.is_hex:
@@ -1292,6 +1302,32 @@ class MeshData:
             return 0.0
         p = self.nodes
         return float(0.5 * np.linalg.norm(np.cross(p[t[:, 1]] - p[t[:, 0]], p[t[:, 2]] - p[t[:, 0]]), axis=1).sum())
+
+    def face_area_curved(self, faces) -> float:
+        """Area of the faces over their second-order (curved) triangles - what a solver integrating on the 6-node
+        faces (Elmer, Kratos) spreads a uniform load over, so a total force / heat / current comes out exact (review
+        2026-12-24: face_area, the flat corner triangles, made it 1.1 % high at 12 elements per circle). A 4-node or
+        hexahedral mesh: face_area."""
+        t = self.face_tris(faces)
+        if len(t) == 0 or getattr(self, "is_hex", False) or not self.quadratic:
+            return self.face_area(faces)
+        # mid-side node of each triangle edge from the tetrahedra's edges: key = smaller node * N + larger node
+        T, n = self.tets, len(self.nodes)
+        ea = np.concatenate([T[:, a] for a, _b in TET10_EDGES]).astype(np.int64)
+        eb = np.concatenate([T[:, b] for _a, b in TET10_EDGES]).astype(np.int64)
+        em = np.concatenate([T[:, 4 + k] for k in range(6)])
+        key = np.minimum(ea, eb) * n + np.maximum(ea, eb)
+        o = np.argsort(key, kind="stable")
+        key, em = key[o], em[o]
+        t = t.astype(np.int64)
+        mids = []
+        for i, j in ((0, 1), (1, 2), (2, 0)):
+            k = np.minimum(t[:, i], t[:, j]) * n + np.maximum(t[:, i], t[:, j])
+            pos = np.minimum(np.searchsorted(key, k), len(key) - 1)
+            if not np.array_equal(key[pos], k):
+                raise ValueError("face_area_curved: a face edge is on no element")
+            mids.append(em[pos])
+        return float(tri6_integrals(self.nodes, np.column_stack([t] + mids)).sum())
 
     def face_centroid(self, f) -> np.ndarray:
         t = self.face_tris([f])
@@ -1351,6 +1387,79 @@ def size_for(tess, n_tets: float = MAX_TETS) -> float:
     return (estimate_tets(tess, 1.0) / n_tets) ** (1.0 / 3.0)
 
 
+_CRACK_GAP = "the crack surface was not opened consistently"
+
+GROWTH = 1.5                # an element is at most this many times as large as its neighbour nearer to a small feature
+
+
+def limit_growth(gmsh, size, growth=GROWTH, background=None):
+    """Element sizes that grow from the small round edges and faces into the part by at most `growth` from one element to
+    the next (SOLIDWORKS: element size growth ratio). Gmsh makes the elements ALONG a small round edge small, but spaces
+    the straight edges that leave it by their own ends: beside a 10 mm hole with 0.17 mm along its edge the first step
+    into the plate was 0.44 mm, and the stress peak there came out 19 % low on every mesh (found 2026-12-28,
+    tests/bench_laminate_hole.py). A first mesh of the edges and faces gives their sizes; distance fields carry them into the
+    part. background: a size field already set (refinement balls); the smaller of the two counts. Returns whether anything
+    had to be limited.
+    Only what is round counts, and the first mesh is made without the refinement: straight thin edges (the plies of a laminate)
+    and the refined place itself, with its own growth, had started it too - 2.3 times the elements in a flat laminate, 2.9
+    times in a contact study, a crack study out of memory (2026-12-29)."""
+    mesh, least = gmsh.model.mesh, gmsh.option.getNumber("Mesh.MeshSizeMin")
+    if background is not None:
+        even = mesh.field.add("MathEval")
+        mesh.field.setString(even, "F", f"{size:.9g}")
+        mesh.field.setAsBackgroundMesh(even)
+    mesh.generate(2)
+    if background is not None:
+        mesh.field.setAsBackgroundMesh(background)
+    tags, X, _ = mesh.getNodes()
+    at = np.zeros(int(tags.max()) + 1, np.int64)
+    at[tags.astype(np.int64)] = np.arange(len(tags))
+    X = X.reshape(-1, 3)
+    small = {}                                              # {dimension: [(tag, element size, edges along it)]}
+    for dim in (1, 2):
+        for _d, tag in gmsh.model.getEntities(dim):
+            if gmsh.model.getType(dim, tag) in ("Line", "Plane"):
+                continue
+            L = []
+            for et, _t, en in zip(*mesh.getElements(dim, tag)):
+                per = gmsh.model.mesh.getElementProperties(et)[3]
+                c = X[at[np.asarray(en, np.int64)].reshape(-1, per)[:, :dim + 1]]
+                L += [np.linalg.norm(c[:, a] - c[:, b], axis=1) for a, b in ((0, 1), (1, 2), (2, 0))[:1 if dim == 1 else 3]]
+            if not L:
+                continue
+            L = np.concatenate(L)
+            h = max(float(L.mean()), least)
+            if h * growth >= size:
+                continue
+            if dim == 2:
+                edges = [abs(int(q)) for _k, q in gmsh.model.getBoundary([(2, tag)], oriented=False)]
+                if edges and set(edges) <= {t for t, _h, _n in small.get(1, [])}:
+                    continue                                # (its edges carry the size already)
+            small.setdefault(dim, []).append((tag, h, max(len(L), 2)))
+    mesh.clear()
+    if not small:
+        return False
+    fields = [] if background is None else [background]
+    for dim, found in small.items():
+        level = np.floor(np.log(np.array([h for _t, h, _n in found]) / least) / np.log(1.25)).astype(int)
+        for lv in np.unique(level):                         # features of about one size share a field
+            some = [q for q, k in zip(found, level) if k == lv]
+            h = min(q[1] for q in some)
+            d = mesh.field.add("Distance")
+            mesh.field.setNumbers(d, "CurvesList" if dim == 1 else "SurfacesList", [q[0] for q in some])
+            n = max(q[2] for q in some)
+            mesh.field.setNumber(d, "Sampling", int(np.clip(2 * n if dim == 1 else np.sqrt(n), 20, 1000)))
+            t = mesh.field.add("Threshold")
+            for k, v in (("InField", d), ("SizeMin", h), ("SizeMax", size), ("DistMin", 0.0),
+                         ("DistMax", (size - h) / (growth - 1.0)), ("StopAtDistMax", 1)):
+                mesh.field.setNumber(t, k, v)
+            fields.append(t)
+    fm = mesh.field.add("Min")
+    mesh.field.setNumbers(fm, "FieldsList", fields)
+    mesh.field.setAsBackgroundMesh(fm)
+    return True
+
+
 def run_mesher(geometry: dict, mode: str, size: float, min_ratio: float, out_dir: str,
                log=None, size_field: str | None = None, curvature: int = 12) -> MeshData:
     """size_field: path of an .npz with nodes (N, 3), tets (M, >= 4) and h (N,) = wanted element size at those
@@ -1374,23 +1483,31 @@ def run_mesher(geometry: dict, mode: str, size: float, min_ratio: float, out_dir
                 return m
         except Exception:  # noqa: BLE001 - an unreadable cached mesh: mesh again
             pass
-    with open(job, "w", encoding="utf-8") as fh:
-        json.dump(spec, fh)
-    for f_ in (out, keyp):
-        if os.path.exists(f_):
-            os.remove(f_)
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     from . import runctl                    # inside a run: Stop ends the mesher too
-    with runctl.stage("meshing"):
-        p = runctl.run([sys.executable, "-m", "solverstudio.core.mesher", job, out],
-                       capture_output=True, text=True, creationflags=flags,
-                       cwd=os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    # Whether Gmsh opens a crack cleanly depends on where the nodes happen to lie: the same growing crack was meshed in
+    # one run and refused by the check of the opened mesh (_CRACK_GAP) in the next, its path a hair different (2026-12-28).
+    # Such a mesh is made again with elements a little smaller; the check stays as strict.
+    for finer in (1.0, 0.96, 0.92):
+        with open(job, "w", encoding="utf-8") as fh:
+            json.dump(dict(spec, size=spec["size"] * finer), fh)
+        for f_ in (out, keyp):
+            if os.path.exists(f_):
+                os.remove(f_)
+        with runctl.stage("meshing"):
+            p = runctl.run([sys.executable, "-m", "solverstudio.core.mesher", job, out],
+                           capture_output=True, text=True, creationflags=flags,
+                           cwd=os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+        if p.returncode == 0 or _CRACK_GAP not in (p.stderr or "") + (p.stdout or ""):
+            break
+        if log:
+            log("The crack did not open cleanly in this mesh - meshing again with slightly smaller elements")
     if log:
         notes = [l for l in p.stdout.splitlines() if "sliver" in l]
         log("\n".join(notes + [p.stdout[-4000:]]))
     if p.returncode != 0 or not os.path.exists(out):
         from impactstudio.mesher import child_error
-        raise RuntimeError("Meshing failed: " + child_error(p.stderr or p.stdout))
+        raise RuntimeError(("" if mode == "tess" else "Meshing failed: ") + child_error(p.stderr or p.stdout))
     if key:
         with open(keyp, "w", encoding="utf-8") as fh:
             fh.write(key)
@@ -1426,7 +1543,8 @@ def mesh_key(spec):
         for p_ in sorted(set(paths)):
             _file_digest(p_, h)
         here = os.path.dirname(os.path.abspath(__file__))
-        for code in (os.path.join(here, "mesher.py"), os.path.join(os.path.dirname(here), "..", "impactstudio",
+        for code in (os.path.join(here, "mesher.py"), os.path.join(here, "cadfile.py"),
+                     os.path.join(os.path.dirname(here), "..", "impactstudio",
                                                                   "mesher.py"),
                      os.path.join(os.path.dirname(here), "modules", "structural", "stress.py")):
             if os.path.exists(code):

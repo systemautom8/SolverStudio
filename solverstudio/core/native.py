@@ -24,8 +24,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
+import time
 
 PACK_DIR = "SolverStudio-WindowsPack"
 MANIFEST = "manifest.json"
@@ -151,7 +153,10 @@ def env(extra=None) -> dict:
     (PYTHONPATH / PYTHONHOME) leaking in, Intel MPI in single-process mode, the FEniCSx form cache, the Geant4 data
     sets and the openEMS DLLs."""
     e = dict(os.environ)
-    for k in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONSTARTUP"):
+    # none of this program's PYTHON* settings reach the pack's Python (run_python used -E for that, which also threw
+    # away the PYTHONIOENCODING set below and runctl's PYTHONUNBUFFERED: its output came in the ANSI code page and was
+    # read as UTF-8, and a character outside that code page stopped the script - review 2026-12-24)
+    for k in [k for k in e if k.upper().startswith("PYTHON")] + ["VIRTUAL_ENV", "CONDA_PREFIX"]:
         e.pop(k, None)
     r = root()
     if r:
@@ -168,8 +173,8 @@ def env(extra=None) -> dict:
         e["I_MPI_FABRICS"] = "shm"                # Intel MPI (DOLFINx's MPI): one process, no process manager
         # FEniCSx keeps its compiled forms in <XDG_CACHE_HOME>\fenics; SOLVERSTUDIO_JIT_CACHE gives another folder
         # (the relocation test compiles every form afresh)
-        e["XDG_CACHE_HOME"] = os.environ.get("SOLVERSTUDIO_JIT_CACHE") or os.path.join(
-            os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "SolverStudio", "cache")
+        e["XDG_CACHE_HOME"] = os.path.dirname(_jit_cache())
+        e["XDG_CONFIG_HOME"] = _jit_config()
         g4 = component("geant4")
         if g4 and g4.get("data"):
             e["GEANT4_DATA_DIR"] = g4["data"]
@@ -181,6 +186,63 @@ def env(extra=None) -> dict:
     if extra:
         e.update({k: str(v) for k, v in extra.items()})
     return e
+
+
+def _jit_cache() -> str:
+    """The folder of FEniCSx's compiled forms (env() sends it there)."""
+    return os.path.join(os.environ.get("SOLVERSTUDIO_JIT_CACHE") or os.path.join(
+        os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "SolverStudio", "cache"), "fenics")
+
+
+def clear_stale_jit() -> list:
+    """Remove what an interrupted FEniCSx compile left behind; returns the files removed.
+
+    FFCx creates <form>.c when it starts on a form and <form>.c.cached when the form is ready; whoever finds the first
+    without the second waits for it and gives up. A run ended in between (Stop, a crash, a shutdown) therefore blocked
+    that study in every later run (2026-12-24). A .c without its .cached is a leftover only when nobody can still be
+    working on it: no Python of the pack is running that was started before the file was last written."""
+    d = _jit_cache()
+    try:
+        names = set(os.listdir(d))
+    except OSError:
+        return []
+    open_ = [n for n in names if n.endswith(".c") and n + ".cached" not in names]
+    if not open_ or not python():
+        return []
+    import psutil
+    me = os.path.normcase(os.path.realpath(python()))
+    born = []
+    for p in psutil.process_iter(["exe", "create_time"]):
+        if p.info["exe"] and os.path.normcase(os.path.realpath(p.info["exe"])) == me:
+            born.append(p.info["create_time"])
+    gone = []
+    for n in open_:
+        f = os.path.join(d, n)
+        try:
+            if any(t <= os.path.getmtime(f) + 1.0 for t in born) or os.path.exists(f + ".cached"):
+                continue                                  # being compiled now, or finished since the folder was read
+            os.remove(f)
+            gone.append(f)
+        except OSError:                                   # another run has just removed it
+            pass
+    return gone
+
+
+def _jit_config() -> str:
+    """Folder with DOLFINx's own option file: a run that needs a form another run is compiling waits for it up to five
+    minutes (DOLFINx's default is 10 s: of two studies run side by side the second failed)."""
+    d = os.path.join(os.path.dirname(_jit_cache()), "config")
+    f = os.path.join(d, "dolfinx", "dolfinx_jit_options.json")
+    try:
+        if not os.path.isfile(f):
+            os.makedirs(os.path.dirname(f), exist_ok=True)
+            tmp = f"{f}.{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"timeout": 300}, fh)
+            os.replace(tmp, f)
+    except OSError:                                       # a read-only profile: DOLFINx's default then
+        pass
+    return d
 
 
 def run(args, cwd=None, timeout=None, extra_env=None, **kw):
@@ -196,11 +258,34 @@ def run(args, cwd=None, timeout=None, extra_env=None, **kw):
 
 
 def run_python(script, args=(), cwd=None, timeout=None, extra_env=None):
-    """Run a script with the pack's Python (-E -s: nothing of this program's Python settings or user packages)."""
+    """Run a script with the pack's Python (-s, and env() leaves out every PYTHON* variable of this program: nothing of
+    its Python settings or user packages - while the pack's own PYTHONIOENCODING / PYTHONUNBUFFERED do apply)."""
     py = python()
     if not py:
         raise RuntimeError("The Windows solver pack is not installed (no Python environment).")
-    return run([py, "-E", "-s", script, *[str(a) for a in args]], cwd=cwd, timeout=timeout, extra_env=extra_env)
+    clear_stale_jit()
+    cmd = [py, "-s", script, *[str(a) for a in args]]
+    t0 = time.time()
+    r = run(cmd, cwd=cwd, timeout=timeout, extra_env=extra_env)
+    if r.returncode != 0 and "JIT compilation timed out" in (r.stdout or "") + (r.stderr or ""):
+        # the run compiling the form it waited for was ended meanwhile: compile it here, unless that form still blocks (of
+        # two runs that waited for it the second one gave up until 2026-12-25: the first had already taken it away)
+        gone = clear_stale_jit()
+        if gone or not _form_blocks((r.stdout or "") + (r.stderr or ""), t0):
+            r = run(cmd, cwd=cwd, timeout=timeout, extra_env=extra_env)
+    return r
+
+
+def _form_blocks(text, t0) -> bool:
+    """Is the unfinished form that FFCx names in its message (it waited for it in vain) still the one that lay there before
+    t0? A file that is gone, finished or newer means that another run has it in hand."""
+    m = re.search(r"remove (.+?\.c)\)", text)
+    if not m:
+        return True
+    try:
+        return os.path.getmtime(m.group(1)) < t0 and not os.path.exists(m.group(1) + ".cached")
+    except OSError:
+        return False
 
 
 RUN_ROOT = os.path.join(os.path.expanduser("~"), ".solverstudio_runs")

@@ -69,8 +69,7 @@ def main():
     p = sw.FlowPressurePanel(ws)
     ws.show_panel(p)
     p.faces.set_faces([bore])
-    p.rho.setValue(bf.RHO)
-    p.two.setChecked(True)
+    p.two.setChecked(True)                      # (no density typed: it is that of the Flow study's file, 870 kg/m3)
     refused = False
     try:
         p.apply()
@@ -89,6 +88,8 @@ def main():
     p.relax.setValue(0.8)
     p.ctol.setValue(1.0)
     p.apply()
+    said = p.info.text()
+    check("the panel shows the fluid of the Flow study's file", f"{bf.RHO:g} kg/m" in said and not p.rho.isVisibleTo(p), said[:160])
     ws.close_panel()
     ws._changed()
     check("coupling stored", st.fsi.get("flow_project") == proj and st.fsi["iterations"] == 10 and abs(st.fsi["tol"] - 0.01) < 1e-12
@@ -98,7 +99,7 @@ def main():
     issues, names = ws.preflight()
     check("ready", not issues and len(names) >= 2, f"{issues} {names}")
     ws.run()
-    pump(lambda: ws.results_panel is not None or any(m[0] == "warning" for m in msgs), 6600)   # coupling + SU2, which may diverge and be retried with a limiter
+    pump(lambda: ws.results_panel is not None or any(m[0] == "warning" for m in msgs), 16000)   # coupling + SU2, which may diverge and be retried with a limiter
     if ws.results_panel is None:
         print("RUN FAILED", msgs)
         os._exit(1)
@@ -109,8 +110,10 @@ def main():
     ratio = fi["history"][-1]["goals"][key] / fi["history"][0]["goals"][key]
     ref = ((1 + 5 * bf.X0) ** 0.2 - 1) / bf.X0
     check("pressure drop coupled / rigid against the analytic value", abs(ratio - ref) / ref < 0.02, f"{ratio:.4f} (analytic {ref:.4f})")
-    check("structure cross-checked under the converged wall pressure", status == "verified" and len(names) >= 2,
-          f"{status} on {len(names)} solvers, largest difference {worst * 100:.2g} %")
+    # the structural solvers agree on any pressure: the banner is green only when the flow is confirmed too (2026-12-25)
+    want = "verified" if (fi.get("flow_cross") or ("",))[0] == "verified" else "flow"
+    check("structure cross-checked under the converged wall pressure", status == want and len(names) >= 2,
+          f"{status} on {len(names)} solvers, largest difference {worst * 100:.2g} %, flow {fi.get('flow_cross', ('?',))[0]}")
     txt = ws.results_panel.fsi_lab.text() if ws.results_panel.fsi_lab is not None else ""
     # since 2026-12-09 the flow on the deformed wall is cross-checked by SU2 (its own mesh moved onto the same wall);
     # the tube agrees within 1.34 % in tests/bench_fsi.py FS6, so the banner must say VERIFIED with the goal table

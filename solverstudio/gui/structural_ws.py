@@ -22,9 +22,10 @@ from impactstudio.gui.icons import icon
 from impactstudio.gui.panels import Panel, DirectionPicker, dspin, MaterialDialog, MeshControls
 from impactstudio.gui.viewer import Viewer
 from ..core import mesher, materials
-from ..modules.structural import model as sm, solvers, stress, multiphysics
+from ..modules.structural import model as sm, solvers, stress, multiphysics, verdict_text
 from ..modules.structural.model import has_body_materials
 from . import crash
+from .cad_unit import UnitBox, ask as ask_unit, chosen_file, show_remarks
 from .runguard import RunGuard, stop_button
 
 TYPE_ICON = {"static": "load", "frequency": "graph", "buckling": "pressure", "thermal": "settings",
@@ -35,6 +36,7 @@ TYPE_ICON = {"static": "load", "frequency": "graph", "buckling": "pressure", "th
 
 TYPE_ICON["manufacturing"] = "graph"           # manufacturing (C5)
 TYPE_ICON["mag3d"] = "magnet"                   # 3-D magnetostatics (B10)
+TYPE_ICON["shell"] = "material"                  # shells on CAD faces (P1)
 
 
 def _load_types(st):
@@ -50,6 +52,9 @@ def _load_types(st):
     if st.type == "vibroacoustic":                  # structure loads and sound sources, all as amplitudes
         from .vibro_gui import LOADS as _VA_LOADS
         return dict(_VA_LOADS)
+    if st.type == "shell":                          # shells: force on an edge / face, pressure, self weight
+        return {"force": sm.LOADS["force"], "pressure": "Pressure (MPa, into the picked face)",
+                "gravity": sm.LOADS["gravity"]}
     if st.type == "composite_damage":               # scaled by the load factor (no gravity)
         return {"force": sm.LOADS["force"], "pressure": sm.LOADS["pressure"]}
     return {"thermal": sm.THERMAL, "electric": sm.ELECTRIC, "acoustic_harm": sm.ACOUSTIC_LOADS}.get(st.type, sm.LOADS)
@@ -77,6 +82,92 @@ def solver_notes(ws):
     lab.setWordWrap(True)
     lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
     lab.setStyleSheet("color:#455a64;background:#eceff1;padding:6px;border-radius:4px;")
+    return lab
+
+
+def creep_notes(ws, level):
+    """What a creep result does not say (structural/creep.remarks) as a label: level "stop" in red, "note" quietly."""
+    import html as _html
+    from ..modules.structural import creep
+    say = [t for lv, t in creep.remarks(getattr(ws, "_st_run", None) or ws.study, ws.results) if lv == level]
+    if not say:
+        return None
+    head, style = {"stop": (creep.STOP, "color:white;background:#c62828;"),
+                   "note": (creep.NOTE, "color:#1d2733;background:#eef3f8;")}[level]
+    lab = QLabel(f"<b>{head}</b><br>" + "<br>".join("&bull; " + _html.escape(t) for t in say))
+    lab.setWordWrap(True)
+    lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
+    lab.setStyleSheet(style + "padding:6px;border-radius:4px;")
+    return lab
+
+
+def verdict_notes(ws):
+    """What stands behind the verdict, as a label under it: what is over its limit and where, which solver stands alone, what
+    was compared and what was not (structural/verdict_text)."""
+    import html as _html
+    st = getattr(ws, "_st_run", None) or ws.study
+    say = [f"<b>{_html.escape(t)}</b>" if warn else _html.escape(t) for warn, t in verdict_text.notes(st, ws.verdict, ws.results)]
+    rest = verdict_text.behind(st, ws.verdict, ws.results)
+    if not say and not rest:
+        return None
+    lab = QLabel("<br>".join(["&bull; " + t for t in say] + ([_html.escape(rest)] if rest else [])))
+    lab.setWordWrap(True)
+    lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
+    lab.setStyleSheet("color:#1d2733;background:#eef3f8;padding:6px;border-radius:4px;")
+    return lab
+
+
+def result_remarks(ws, level):
+    """What the numbers do not say by themselves (structural/precheck.remarks, with what was unusual in the set-up) as a
+    label under the verdict: "stop" in red, "warn" in amber, "note" quietly."""
+    import html as _html
+    from ..modules.structural import precheck
+    say = [t for lv, t in (getattr(ws, "remarks", None) or []) if lv == level]
+    if not say:
+        return None
+    head, style = {"stop": (precheck.STOP, "color:white;background:#c62828;"),
+                   "warn": (precheck.WARN, "color:#5d3a00;background:#fff4e0;"),
+                   "note": (precheck.NOTE, "color:#1d2733;background:#eef3f8;")}[level]
+    lab = QLabel(f"<b>{head}</b><br>" + "<br>".join("&bull; " + _html.escape(t) for t in say))
+    lab.setWordWrap(True)
+    lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
+    lab.setStyleSheet(style + "padding:6px;border-radius:4px;")
+    return lab
+
+
+def fatigue_notes(ws):
+    """What a fatigue result means for the part (structural/fatigue.notes) as a label: the warnings in bold."""
+    import html as _html
+    from ..modules.structural import fatigue
+    try:
+        say = fatigue.notes(getattr(ws, "_st_run", None) or ws.study, ws.mesh, ws.results)
+    except ValueError:                                   # (results of a study that was changed since)
+        say = []
+    if not say:
+        return None
+    lab = QLabel("<br>".join("&bull; " + (f"<b>{_html.escape(t)}</b>" if warn else _html.escape(t)) for warn, t in say))
+    lab.setWordWrap(True)
+    lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
+    lab.setStyleSheet(("color:#5d3a00;background:#fff4e0;" if any(w for w, _t in say) else "color:#1d2733;background:#eef3f8;")
+                      + "padding:6px;border-radius:4px;")
+    return lab
+
+
+def composite_note(ws):
+    """What a composite result means for the part, as a label under the banner (composite_failure.under_results)."""
+    import html as _html
+    from ..modules.structural import composite_failure as cf, ortho
+    st = getattr(ws, "_st_run", None) or ws.study
+    if not st.ortho or st.type not in ("static", "frequency"):
+        return None
+    level, say = cf.under_results(st, ws.results) if st.type == "static" else ("open", [])
+    if st.type == "frequency" or any(l.kind == "gravity" for l in st.loads):
+        say = say + [ortho.density_text(st)]
+    lab = QLabel("<b>Composite</b><br>" + "<br>".join("&bull; " + _html.escape(t) for t in say))
+    lab.setWordWrap(True)
+    lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
+    lab.setStyleSheet({"bad": "color:white;background:#c62828;"}.get(level, "color:#1d2733;background:#eef3f8;")
+                      + "padding:6px;border-radius:4px;")
     return lab
 
 
@@ -126,10 +217,49 @@ def _load_title(st):
         st.type, "External Loads")
 
 
+def _load_panel_title(st):
+    """The title of the panel of one load (review 2026-12-24: cutting the folder's last letter gave "Loads
+    (mechanical, thermal, electrical")."""
+    t = _load_title(st)
+    return {"Loads (mechanical, thermal, electrical)": "Load (mechanical, thermal or electrical)",
+            "Loads and Electrodes": "Load or Electrode", "Loads and Sound Sources": "Load or Sound Source"}.get(
+        t, t[:-1] if t.endswith("s") else t)
+
+
 class _Bridge(QObject):
     tess = Signal(object, str)
+    tess_gen = Signal(object, str, int)          # a geometry load's result with its number (_load_geo)
     line = Signal(str)
     done = Signal(object, str)
+
+
+_GEO_LOCK = threading.Lock()                     # numbers the geometry loads (StructuralWorkspace._load_geo)
+_CACHE_MAGIC = b"SolverStudio results cache 2\n"   # a signed results cache: magic, pickle, HMAC-SHA256 of the pickle
+
+
+def _cache_key() -> bytes:
+    """This user's secret that signs the results caches (review 2026-12-24: a study file names its work folder, and
+    a pickle planted there ran code when the study was opened). Made once, kept in %LOCALAPPDATA%\\SolverStudio."""
+    import secrets
+    d = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "SolverStudio")
+    p = os.path.join(d, "results_cache.key")
+    for _ in range(2):
+        try:
+            with open(p, "rb") as fh:
+                k = fh.read()
+            if len(k) >= 32:
+                return k
+        except OSError:
+            pass
+        os.makedirs(d, exist_ok=True)
+        tmp = f"{p}.{os.getpid()}.tmp"
+        with open(tmp, "wb") as fh:
+            fh.write(secrets.token_bytes(32))
+        try:
+            os.replace(tmp, p)                   # (two programs at once: the last one's key is everyone's)
+        except OSError:
+            os.remove(tmp)
+    raise OSError("the results cache key could not be made")
 
 
 class _Body:        # adapter so ImpactStudio's MaterialDialog can edit the study's or one body's material
@@ -181,9 +311,12 @@ def fixture_kinds(study_type):
     """The fixture kinds a study type offers: acoustic studies the fluid's boundaries, vibro-acoustics both the
     structure's supports and the fluid's boundaries, the others the structure's supports."""
     if study_type == "vibroacoustic":
-        return tuple(sm.FIXTURES)
+        return tuple(k for k in sm.FIXTURES if k != "hinge")
+    if study_type == "shell":                       # shells: the edge supports of modules/shells/cad.py
+        from ..modules.shells.study import KINDS_FIX
+        return KINDS_FIX
     return {"acoustic": ("open",), "acoustic_harm": ("open", "absorbing")}.get(
-        study_type, tuple(k for k in sm.FIXTURES if k not in ("open", "absorbing", "radiation")))
+        study_type, tuple(k for k in sm.FIXTURES if k not in ("open", "absorbing", "radiation", "hinge")))
 
 
 # ---------------------------------------------------------------------------- panels
@@ -220,8 +353,11 @@ class LoadPanel(Panel):
 
     def __init__(self, ws, index=None, kind="force"):
         st = ws.study
-        ld = st.loads[index] if index is not None else sm.Load(kind, [], 100.0 if kind == "force" else 1.0)
-        super().__init__(_load_title(st)[:-1], "load", ws)
+        # a new gravity load starts at the earth's 9.81 m/s^2 (its value is in m/s^2: 1.0 was a tenth of g - review
+        # 2026-12-24)
+        ld = st.loads[index] if index is not None else sm.Load(kind, [], {"force": 100.0, "gravity": 9.81}.get(kind,
+                                                                                                               1.0))
+        super().__init__(_load_panel_title(st), "load", ws)
         self.index = index
         f = self.group("Type")
         self.kind = QComboBox()
@@ -275,6 +411,11 @@ class MeshPanel(Panel):
         self.quad = QCheckBox("High quality: 10-node tetrahedra (recommended); off = draft, 4-node")
         self.quad.setChecked(st.quadratic)
         f.addRow(self.quad)
+        if st.type == "fatigue":                     # (measured: tests/bench_fatigue_ref.py H5)
+            self.quad.setChecked(True)
+            self.quad.setEnabled(False)
+            f.addRow(QLabel("<span style='color:#555'>Always on in a fatigue study: draft elements show the peak stress"
+                            "<br>too low, and the life would come out much too long.</span>"))
         g = self.group("Element type")
         self.etype = QComboBox()
         self.etype.addItem("Tetrahedra (any shape, all solvers) - default", "tet")
@@ -313,7 +454,7 @@ class MeshPanel(Panel):
             tet = self.etype.currentData() == "tet"
             for w_ in (self.mc.kind, self.mc.min, self.mc.circle):        # bricks: one size, no curvature rule
                 w_.setEnabled(tet)
-            self.quad.setEnabled(tet and st.type != "contact")
+            self.quad.setEnabled(tet and st.type not in ("contact", "fatigue"))
             self.adapt.setEnabled(tet and self.ad_ok)
             on = self.adapt.isEnabled() and self.adapt.isChecked()
             self.ad_target.setEnabled(on)
@@ -353,6 +494,12 @@ class SolverPanel(Panel):
         self.checks = {}
         avail = solvers.available(st.type)
         listed = [(n, t) for n, (_, t, _) in solvers.ADAPTERS.items()]
+        # these are solved as another type (solvers.available): until 2026-12-25 the panel listed no solver for them
+        as_ = {"fatigue": "static", "electric": "thermal"}.get(st.type)
+        if as_:
+            listed = [(n, (st.type,)) for n, t in listed if as_ in t]
+        if st.type == "thermal_stress":                # (the solvers that do both stages)
+            listed = [(n, (st.type,)) for n in avail]
         if st.type == "vibroacoustic":                 # its own pair (structural/vibroacoustic.py)
             from ..modules.structural import vibroacoustic as _va
             avail = _va.available()
@@ -365,10 +512,18 @@ class SolverPanel(Panel):
             from ..modules.manufacturing import process as _mp
             avail = _mp.available(st)                  # (springback: FEniCSx + CalculiX)
             listed = [(n, ("manufacturing",)) for n in _mp.solvers_for(st)]
+        why = {}
+        if st.type == "shell":                         # its own three (modules/shells/run.py; review 2026-12-24: none
+            from ..modules.shells import run as _shr, study as _shs      # were listed)
+            inst = _shr.available()
+            avail = _shs.available(st)                 # installed and able to run this analysis
+            listed = [(n, ("shell",)) for n in _shr.ADAPTERS]
+            why = {n: ("  (not installed)" if n not in inst else "  (no buckling / self weight in its shell solver)")
+                   for n in _shr.ADAPTERS if n not in avail}
         for name, types in listed:
             if st.type not in types:
                 continue
-            c = QCheckBox(name + ("" if name in avail else "  (not installed)"))
+            c = QCheckBox(name + ("" if name in avail else why.get(name, "  (not installed)")))
             c.setEnabled(name in avail)
             c.setChecked(name in avail and name not in ws.disabled)
             f.addRow(c)
@@ -490,54 +645,143 @@ class FatiguePanel(Panel):
     def __init__(self, ws):
         super().__init__("Fatigue (S-N)", "graph", ws)
         from ..modules.structural import fatigue
+        self._fat = fatigue
         st = ws.study
+
+        def grey(text=""):
+            lab = QLabel(f"<span style='color:#555'>{text}</span>" if text else "")
+            lab.setWordWrap(True)
+            return lab
+
+        def choice(items, value):
+            box = QComboBox()
+            for k, v in items:
+                box.addItem(v, k)
+            box.setCurrentIndex(max(box.findData(value), 0))
+            return box
         f = self.group("Loading")
         self.R = dspin(st.load_ratio, -1e3, 1.0, 3, "", 0.5)
-        f.addRow("Load ratio R = min/max", self.R)
+        f.addRow("Load ratio R = smallest / largest", self.R)
+        f.addRow(grey("-1: the load pulls and pushes equally hard. 0: it goes on and off. -3: it turns round and gets "
+                      "three times as large. All loads of the study rise and fall together."))
         self.n = dspin(st.cycles, 1, 1e12, 0, "", 1e5)
         f.addRow("Design life (cycles or blocks)", self.n)
-        self.method = QComboBox()
-        for k, v in fatigue.METHODS.items():
-            self.method.addItem(v, k)
-        self.method.setCurrentIndex(max(self.method.findData(st.fat_method), 0))
+        self.method = choice(fatigue.METHODS.items(), st.fat_method)
         f.addRow("Mean-stress correction", self.method)
-        h = self.group("Variable amplitude (optional)")
+        self.minfo = grey()
+        f.addRow(self.minfo)
+        self.method.currentIndexChanged.connect(self._method)
+        self._method()
+        h = self.group("Load history (optional)")
         self.hist = QPlainTextEdit()
         self.hist.setPlaceholderText("Load history of one repeating block, as multiples of the applied load, "
                                      "e.g.  1  -0.5  0.8  0.2  0.6  -1\nEmpty = constant amplitude with R.")
-        self.hist.setPlainText(" ".join(f"{v:g}" for v in st.fat_history))
+        self.hist.setPlainText(" ".join(f"{v:.10g}" for v in st.fat_history))
         self.hist.setFixedHeight(80)
         h.addRow(self.hist)
         bl = QPushButton("Load from a text / CSV file...")
         bl.clicked.connect(self._load_history)
         h.addRow(bl)
-        self.hinfo = QLabel("")
-        self.hinfo.setWordWrap(True)
+        self.hinfo = grey()
         h.addRow(self.hinfo)
-        self.hist.textChanged.connect(self._hist_info)
-        self._hist_info()
-        try:
-            c = dict(fatigue.default_curve(st.material), **(st.sn_custom or {}))
-        except ValueError:
-            c = {"N1": 1e3, "S1": 0.0, "N2": 1e6, "S2": 0.0, "endurance": True}
-        g = self.group("S-N curve (Basquin)")
-        self.N1, self.S1 = dspin(c["N1"], 1, 1e12, 0, "cycles", 1e3), dspin(c["S1"], 0, 1e5, 1, "MPa", 10)
-        self.N2, self.S2 = dspin(c["N2"], 1, 1e12, 0, "cycles", 1e5), dspin(c["S2"], 0, 1e5, 1, "MPa", 10)
-        self.endu = QCheckBox("Endurance limit below S2 (infinite life)")
-        self.endu.setChecked(bool(c["endurance"]))
+        self.dsum = dspin(st.fat_dsum, 0.05, 1.0, 2, "", 0.1)
+        self.dsum.setToolTip("Miner's rule says 1. Under mixed loads parts broke at 0.3 (steel) to 0.5 (aluminium) on "
+                             "average.")
+        h.addRow("Damage at failure (Miner's rule: 1)", self.dsum)
+        # the S-N line: an estimate, or the user's own points. Points are kept with the material they were entered for
+        # (until 2026-12-25 a change of material kept the line of the old one, and the estimate was stored as points)
+        mat, own, fam = st.material or {}, fatigue.own_points(st), fatigue.family(st.material)
+        self.metal = fatigue.is_metal(mat)
+        here = bool(own) and own.get("material") == mat.get("name") and \
+            abs(float(own.get("uts") or 0) - float(mat.get("uts_mpa") or 0)) < 0.5
+        g = self.group("S-N line (stress amplitude against cycles)")
+        self.src = choice([("est", "Estimate from the tensile strength"), ("own", "My own measured points")],
+                          "own" if here or not self.metal else "est")
+        self.src.model().item(0).setEnabled(self.metal)
+        g.addRow("Where from", self.src)
+        known = fam if fam in fatigue.ESTIMATES else ""
+        self.known = known
+        self.fam = choice(([] if known else [("", "Choose the kind of metal...")]) +
+                          [(k, v[0].capitalize()) for k, v in fatigue.ESTIMATES.items()],
+                          (st.sn_custom or {}).get("family") if (st.sn_custom or {}).get("material") == mat.get("name")
+                          else known)
+        if self.fam.currentIndex() == 0 and known:
+            self.fam.setCurrentIndex(self.fam.findData((st.sn_custom or {}).get("family") or known))
+        g.addRow("Kind of metal", self.fam)
+        self.surf = choice([(k, v[0]) for k, v in fatigue.SURFACES.items()], st.fat_surface)
+        g.addRow("Surface (steel)", self.surf)
+        c = own or {"N1": 1e3, "S1": 0.0, "N2": 1e6, "S2": 0.0, "endurance": False}
+        self._own = [float(c.get(k, d)) for k, d in (("N1", 1e3), ("S1", 0.0), ("N2", 1e6), ("S2", 0.0))]
+        self.N1, self.S1 = dspin(1e3, 1, 1e12, 0, "cycles", 1e3), dspin(0.0, 0, 1e5, 1, "MPa", 10)
+        self.N2, self.S2 = dspin(1e6, 1, 1e12, 0, "cycles", 1e5), dspin(0.0, 0, 1e5, 1, "MPa", 10)
+        self.endu = QCheckBox("Endurance limit: no damage below point 2")
+        self.endu.setChecked(bool(c.get("endurance")))
+        self.small = choice(fatigue.SMALL.items(), st.fat_small)
         g.addRow("Point 1: cycles", self.N1)
         g.addRow("Point 1: stress amplitude", self.S1)
         g.addRow("Point 2: cycles", self.N2)
         g.addRow("Point 2: stress amplitude", self.S2)
         g.addRow(self.endu)
-        lab = QLabel("<span style='color:#555'>Default curve estimated from the tensile strength (0.9 S<sub>ut</sub> "
-                     "at 10<sup>3</sup>, 0.5 S<sub>ut</sub> for steel/Ti or 0.35 S<sub>ut</sub> otherwise at "
-                     "10<sup>6</sup>). Stress = von Mises of the static solution times the load multiplier. A load "
-                     "history is rainflow-counted (ASTM E1049, repeating block) and summed with Miner's rule; the "
-                     "life is then in blocks and R is not used. With an endurance limit, cycles below it do no "
-                     "damage. Enter your material's measured curve for design decisions.</span>")
-        lab.setWordWrap(True)
-        self.body.addWidget(lab)
+        g.addRow("Smaller cycles beside larger ones", self.small)
+        self.sinfo = grey()
+        g.addRow(self.sinfo)
+        self.old = "" if here or not own else (
+            f"Your last points were entered for {own['material']}. " if own.get("material") else
+            "The points of this study come from an older version. ")
+        self.body.addWidget(grey("Stress = von Mises stress under the loads as entered, times the load at each moment. "
+                                 "A spot that is squeezed is pulled when the load turns round: both are worked out and "
+                                 "the shorter life counts. A load history is rainflow-counted (ASTM E1049) and its "
+                                 "damage added up (Miner's rule); the life is then in blocks."))
+        for sig in (self.src.currentIndexChanged, self.fam.currentIndexChanged, self.surf.currentIndexChanged,
+                    self.endu.toggled):
+            sig.connect(self._line)
+        self.hist.textChanged.connect(self._hist_info)
+        self._was_own = False
+        self._hist_info()
+
+    def _method(self, *_):
+        text = self._fat.METHOD_NOTES.get(self.method.currentData(), "")
+        self.minfo.setText(f"<span style='color:#b00'>{text}</span>" if text else "")
+
+    def _sn(self):
+        """What the panel's S-N group stands for, as the study stores it."""
+        m = self.main.study.material or {}
+        tag = {"material": m.get("name", ""), "uts": float(m.get("uts_mpa") or 0.0)}
+        if self.src.currentData() == "own":
+            return dict(N1=self.N1.value(), S1=self.S1.value(), N2=self.N2.value(), S2=self.S2.value(),
+                        endurance=self.endu.isChecked(), **tag)
+        fam = self.fam.currentData()
+        return {} if fam == self.known else dict(family=fam, **tag)
+
+    def _line(self, *_):
+        own, st = self.src.currentData() == "own", self.main.study
+        if own != self._was_own and not own:
+            self._own = [w.value() for w in (self.N1, self.S1, self.N2, self.S2)]       # (back when it is chosen again)
+        vals, text, bad = self._own, "", ""
+        if own:
+            text = (self.old + "Enter the line that nearly all test bars outlived, not their average: half of all "
+                    "parts break before the average.")
+            if not self.metal:
+                text = f"{(st.material or {}).get('name', 'This material')} is not a metal: no estimate. " + text
+        else:
+            try:
+                c = self._fat.default_curve(st.material or {}, self.surf.currentData(), self.fam.currentData() or None)
+                vals = [c["N1"], c["S1"], c["N2"], c["S2"]]
+                text = (self.old + "Nearly all measured laboratory bars lasted longer than this line. It keeps "
+                        "falling beyond point 2: an estimate promises no unlimited life. Welds, rust, heat and "
+                        "casting flaws are not in it.")
+            except ValueError as e:
+                vals, bad = [1e3, 0.0, 1e6, 0.0], str(e)
+        if not own or not self._was_own:
+            for w, v in zip((self.N1, self.S1, self.N2, self.S2), vals):
+                w.setValue(v)
+        self._was_own = own
+        for w in (self.N1, self.S1, self.N2, self.S2, self.endu):
+            w.setEnabled(own)
+        self.fam.setEnabled(not own)
+        self.surf.setEnabled(not own and (self.fam.currentData() or "") in self._fat.STEELS)
+        self.small.setEnabled(own and self.endu.isChecked() and bool(self.hist.toPlainText().strip()))
+        self.sinfo.setText(f"<span style='color:{'#b00' if bad else '#555'}'>{bad or text}</span>")
 
     def _load_history(self):
         p, _ = QFileDialog.getOpenFileName(self, "Load history", os.path.expanduser("~"),
@@ -545,46 +789,47 @@ class FatiguePanel(Panel):
         if not p:
             return
         try:
-            with open(p, "r", encoding="utf-8", errors="replace") as fh:
-                vals = self._fat.parse_history(fh.read())
+            with open(p, "r", encoding="utf-8-sig", errors="replace") as fh:
+                vals, note = self._fat.read_history(fh.read())
         except (OSError, ValueError) as e:
             QMessageBox.warning(self, "SolverStudio", f"Could not read the load history:\n{e}")
             return
-        self.hist.setPlainText(" ".join(f"{v:g}" for v in vals))
+        self.hist.setPlainText(" ".join(f"{v:.10g}" for v in vals))
+        if note:
+            self.hinfo.setText(self.hinfo.text() + f"<span style='color:#555'> From the file: {note}.</span>")
 
     def _hist_info(self):
-        from ..modules.structural import fatigue
-        self._fat = fatigue
         txt = self.hist.toPlainText().strip()
         self.R.setEnabled(not txt)
+        self.dsum.setEnabled(bool(txt))
+        self._line()
         if not txt:
             self.hinfo.setText("")
             return
         try:
-            vals = fatigue.parse_history(txt)
-            cyc = fatigue.block_cycles(history=vals)
+            vals = self._fat.parse_history(txt)
+            cyc = self._fat.block_cycles(history=vals)
         except ValueError as e:
             self.hinfo.setText(f"<span style='color:#b00'>{e}</span>")
             return
-        n = sum(c[2] for c in cyc)
+        n, top = sum(c[2] for c in cyc), max(abs(v) for v in vals)
         self.hinfo.setText(f"<span style='color:#555'>{len(vals)} points, {n:g} cycles per block, largest range "
-                           f"{max(c[0] for c in cyc):g} x the applied load.</span>")
+                           f"{max(c[0] for c in cyc):g} x the applied load.</span>" +
+                           (f"<span style='color:#b00'> The numbers multiply the applied load: here by up to {top:g}. "
+                            "If they are newtons, divide them by the load of the study.</span>" if top > 10 else ""))
 
     def apply(self):
+        import copy
         st = self.main.study
-        from ..modules.structural import fatigue
-        hist = fatigue.parse_history(self.hist.toPlainText())
-        if hist:
-            fatigue.block_cycles(history=hist)          # raises when there is no cycle
-        method = self.method.currentData()
-        if method == "soderberg" and not float(st.material.get("yield_mpa") or 0.0):
-            raise ValueError("Soderberg needs the yield strength of the material.")
-        if self.S1.value() <= self.S2.value() or self.N1.value() >= self.N2.value():     # checked before storing
-            raise ValueError("Point 1 must have fewer cycles and a higher stress than point 2.")
-        st.fat_history, st.fat_method = hist, method
-        st.load_ratio, st.cycles = self.R.value(), self.n.value()
-        st.sn_custom = {"N1": self.N1.value(), "S1": self.S1.value(), "N2": self.N2.value(), "S2": self.S2.value(),
-                        "endurance": self.endu.isChecked()}
+        new = dict(fat_history=self._fat.parse_history(self.hist.toPlainText()), fat_method=self.method.currentData(),
+                   load_ratio=self.R.value(), cycles=self.n.value(), sn_custom=self._sn(), fat_dsum=self.dsum.value(),
+                   fat_surface=self.surf.currentData(), fat_small=self.small.currentData())
+        trial = copy.copy(st)
+        trial.__dict__.update(new)
+        bad = self._fat.line_issue(trial)                # checked before storing
+        if bad:
+            raise ValueError(bad)
+        st.__dict__.update(new)
 
 
 class AcousticPanel(Panel):
@@ -669,13 +914,19 @@ class CompositePanel(Panel):
         for k in ortho.PRESETS:
             self.preset.addItem(k)
         f.addRow(self.preset)
-        g = self.group("Engineering constants (material axes 1 = fibre)")
+        self.src = QLabel("")
+        self.src.setWordWrap(True)
+        f.addRow(self.src)
+        g = self.group("Engineering constants (1 = along the fibres, 2 = across them in the plane, 3 = through the thickness)")
         self.w = {}
-        for k, lab, unit, dec in (("E1", "E1", "GPa", 3), ("E2", "E2", "GPa", 3), ("E3", "E3", "GPa", 3),
+        for k, lab, unit, dec in (("E1", "E1", "GPa", 4), ("E2", "E2", "GPa", 4), ("E3", "E3", "GPa", 4),
                                   ("nu12", "ν12", "", 4), ("nu13", "ν13", "", 4), ("nu23", "ν23", "", 4),
-                                  ("G12", "G12", "GPa", 3), ("G13", "G13", "GPa", 3), ("G23", "G23", "GPa", 3)):
-            self.w[k] = dspin(o[k], 0, 1e5, dec, unit, 0.1)
+                                  ("G12", "G12", "GPa", 4), ("G13", "G13", "GPa", 4), ("G23", "G23", "GPa", 4),
+                                  ("density", "Density (0 = the study material's)", "kg/m³", 1)):
+            self.w[k] = dspin(float(o.get(k, 0) or 0), 0, 1e5, dec, unit, 10 if k == "density" else 0.1)
+            self.w[k].valueChanged.connect(self._source)
             g.addRow(lab, self.w[k])
+        self._source()
         d = self.group("Orientation (global axes)")
         self.d1 = [dspin(x, -1e3, 1e3, 4) for x in o["dir1"]]
         self.d2 = [dspin(x, -1e3, 1e3, 4) for x in o["dir2"]]
@@ -686,6 +937,12 @@ class CompositePanel(Panel):
             w = QWidget()
             w.setLayout(row)
             d.addRow(lab, w)
+        n_ = len(ws.tess.bodies) if ws.tess is not None else 1
+        if n_ > 1:
+            lab = QLabel(f"All {n_} parts get this material and this fibre direction. Parts with fibres in other directions "
+                         "need a study of their own.")
+            lab.setWordWrap(True)
+            d.addRow(lab)
         ly = self.group("Layup (optional): plies stacked along axis 3 = 1 × 2")
         self.layup = QPlainTextEdit()
         self.layup.setPlaceholderText("one ply per line, first ply at the low side of axis 3:\n"
@@ -738,23 +995,63 @@ class CompositePanel(Panel):
         self.crit.setCurrentIndex(max(self.crit.findData(o.get("criterion", "tsai_wu")), 0))
         s.addRow("Criterion", self.crit)
         self.sw = {}
+        damage = st.type == "composite_damage"        # (it has a plane stress state per ply: no strengths through it)
         for k, lab in (("Xt", "Fibre direction, tension Xt"), ("Xc", "Fibre direction, compression Xc"),
                        ("Yt", "Across the fibre, tension Yt"), ("Yc", "Across the fibre, compression Yc"),
-                       ("S12", "Shear along the fibre S12"), ("S23", "Transverse shear S23 (0 = S12)")):
+                       ("S12", "Shear along the fibre S12"), ("Zt", "Through the thickness, tension Zt (0 = Yt)"),
+                       ("Zc", "Through the thickness, compression Zc (0 = Yc)"), ("S13", "Shear between plies S13 (0 = S12)"),
+                       ("S23", f"Shear across the fibres S23 (0 = {'Yc / 2' if damage else 'automatic'})")):
             self.sw[k] = dspin(float(o.get(k, 0) or 0), 0, 1e6, 2, "MPa", 10)
-            s.addRow(lab, self.sw[k])
-        lab = QLabel("<span style='color:#555'>Orthotropic solid. Without a layup the whole part has one fibre "
-                     "direction; with a layup the part is cut into plies along axis 3 and each ply's fibre is turned "
-                     "by its angle about axis 3 (from direction 1 towards 2). The plies must add up to the part's "
-                     "thickness along axis 3; they are perfectly bonded (no delamination); Static and Frequency "
-                     "studies, tetrahedra. Solvers: CalculiX, FEniCSx, scikit-fem. With all five "
-                     "strengths entered, a static study also reports the strength ratio (the factor by which the "
-                     "loads can grow before first failure) and plots the failure index = 1 / strength ratio. No "
-                     "strength values are built in: enter the supplier's or measured values (leave 0 to skip). "
-                     "First failure only - no progressive damage or delamination.</span>")
+            self.sw[k].valueChanged.connect(self._used)
+            if not (damage and k in ("Zt", "Zc", "S13")):
+                s.addRow(lab, self.sw[k])
+        self.crit.currentIndexChanged.connect(self._used)
+        for k in ("E2", "E3"):
+            self.w[k].valueChanged.connect(self._used)
+        self.used = QLabel("")
+        self.used.setWordWrap(True)
+        s.addRow(self.used)
+        self._used()
+        lab = QLabel("<span style='color:#555'>Without a layup the whole part has one fibre direction. With a layup every "
+                     "ply has its own: its angle turns the fibres about axis 3, from direction 1 towards direction 2. The "
+                     "plies must fill the part's thickness and are taken as perfectly glued: plies that come apart "
+                     "(delamination) are not checked.<br>With the strengths entered, a static study tells at how many times "
+                     "its loads the part first fails. No strengths are built in: enter your supplier's or measured values, "
+                     "or leave them at 0 to skip the check.</span>")
         lab.setWordWrap(True)
         self.body.addWidget(lab)
         self.preset.currentTextChanged.connect(self._preset)
+
+    def _source(self, *_):
+        """Where the constants come from: shown as long as they are a preset's."""
+        import html as _html
+        from ..modules.structural import ortho
+        v = {k: x.value() for k, x in self.w.items()}
+        if len(v) < 10:
+            return                                               # (the fields are still being made)
+        hit = next((n for n, p in ortho.PRESETS.items() if all(abs(v[k] - x) < 1e-6 for k, x in p.items())), None)
+        txt = (f"Typical values for a first estimate, not your supplier's. {ortho.PRESET_SOURCE[hit]}" if hit else
+               "Your own values: take them from your supplier's data sheet or from tests.")
+        self.src.setText(f"<span style='color:#555'>{_html.escape(txt)}</span>")
+
+    def _used(self, *_):
+        """What the strength check makes of the fields left at 0, or what it still needs."""
+        import html as _html
+        from ..modules.structural import composite_failure as cf
+        o = {k: x.value() for k, x in list(self.sw.items()) + [(k, self.w[k]) for k in ("E2", "E3")]}
+        o["criterion"] = self.crit.currentData()
+        missing = [k for k in cf.STRENGTH_KEYS if not o[k] > 0]
+        if missing and any(x.value() > 0 for x in self.sw.values()):
+            self.used.setText(f"<span style='color:#c62828'>Still needed for the check: {', '.join(missing)}.</span>")
+        elif self.main.study.type == "composite_damage" or missing:
+            self.used.setText("")
+        elif cf.issues(o):
+            self.used.setText(f"<span style='color:#c62828'>{_html.escape(cf.issues(o)[0])}</span>")
+        else:
+            f = cf.strengths(o)
+            auto = [f"{k} {f[k]:.4g}" for k in cf.MORE_KEYS if not o[k] > 0]
+            self.used.setText("<span style='color:#1e7d32'>" + (f"Left at 0, so the check uses {', '.join(auto)} MPa (a "
+                              "unidirectional ply's values)." if auto else "All strengths are entered.") + "</span>")
 
     def _preset(self, name):
         from ..modules.structural import ortho
@@ -818,6 +1115,8 @@ class CompositePanel(Panel):
                 txt = (f"{laminate.describe(o)}; {'pole' if laminate.is_sphere(o) or laminate.is_dome(o) else 'axis'} "
                        "direction "
                        f"({n[0]:.3g}, {n[1]:.3g}, {n[2]:.3g})")
+                if any(a % 90 for _t, a in rows):
+                    txt += "; a positive angle winds like a normal (right-hand) screw"
                 if tess is not None:
                     _n, b = laminate.stack(o, tess.nodes)
                     txt += (f"; the wall is {b[-1] - b[0]:.4g} mm thick" if laminate.is_dome(o) else
@@ -860,8 +1159,8 @@ class CompositePanel(Panel):
             if self.main.tess is not None:
                 laminate.stack(o, self.main.tess.nodes)       # the plies must fill the part
         sv = {k: w.value() for k, w in self.sw.items()}
-        given = [k for k in ("Xt", "Xc", "Yt", "Yc", "S12") if sv[k] > 0]
-        if given and len(given) < 5:
+        given = [k for k in sv if sv[k] > 0]     # (2026-12-25: S23 or Zt alone was dropped without a word)
+        if given and not all(sv[k] > 0 for k in ("Xt", "Xc", "Yt", "Yc", "S12")):
             raise ValueError("Strengths: enter all of Xt, Xc, Yt, Yc and S12 (or leave all at 0 to skip the "
                              "first-failure check).")
         if given:
@@ -1670,7 +1969,10 @@ class ConnectionsPanel(Panel):
     def __init__(self, ws):
         super().__init__("Connections", "contact", ws)
         st, t = ws.study, ws.tess
-        sm.sync_connections(st, t.interfaces if t is not None else [])
+        if t is not None:
+            # (not while the geometry loads: the panel is built before show_panel refuses it, and an empty interface
+            # list wiped every connection - review 2026-12-24)
+            sm.sync_connections(st, t.interfaces)
         names = dict(zip([int(b) for b in t.bodies], t.body_names)) if t is not None else {}
         types = sm.connection_types(st.type)            # only what this study type solves (SOLIDWORKS lists)
         has_r = "resistance" in types                   # thermal: a contact resistance per interface
@@ -1701,7 +2003,7 @@ class ConnectionsPanel(Panel):
         self.tbl.itemSelectionChanged.connect(self._show)
         self.body.addWidget(self.tbl, 1)
         row = QHBoxLayout()
-        free = types["free"].split(" (")[0]
+        free = types.get("free", "free").split(" (")[0]
         for text, k in (("All bonded", "bonded"), ("All contact", "contact"), (f"All {free.lower()}", "free")):
             if k not in types or (k == "free" and "contact" in types):
                 continue
@@ -1728,6 +2030,10 @@ class ConnectionsPanel(Panel):
                    "<b>Contact</b>: they may separate and slide but not pass through each other - a static study is "
                    "then solved by the two contact solvers with 4-node elements. <b>Free</b>: no interaction. Select a "
                    "row to see the face. Parts that do not touch are not connected.")
+        elif st.type == "manufacturing":
+            txt = ("Each row is a face where two parts touch. This study joins them there: heat and stress pass across. "
+                   "Heat that crosses badly from a casting to its mould is the <b>interface coefficient</b> (Process). "
+                   "Select a row to see the face.")
         else:
             txt = ("Each row is a face where two parts touch. <b>Bonded</b> (default): the parts move together there. "
                    "<b>Free</b>: no interaction. Contact is solved in Static studies only (as in SOLIDWORKS, a "
@@ -2550,6 +2856,10 @@ class PrestressPanel(Panel):
         self.main.study.prestress = self.on.isChecked()
 
 
+# can the pressure of a Flow study be relied on (pfield.verdict_of)?
+FLOW_COLOUR = {"ok": "#1e7d32", "open": "#b26a00", "bad": "#c62828", "unconverged": "#c62828"}
+
+
 class FlowPressurePanel(Panel):
     """Fluid pressure from a finished Flow study, applied to chosen faces of the part (one-way flow -> structure)."""
     wants_faces = True
@@ -2559,7 +2869,7 @@ class FlowPressurePanel(Panel):
         st = ws.study
         old = next((l for l in st.loads if l.kind == "pressure_field"), None)
         src = st.pfield_src if st.pfield_src.get("kind") == "flow" else {}
-        f = self.group("Flow result")
+        f = self._form = self.group("Flow result")
         self.dir = QLineEdit(src.get("dir", ""))
         b = QPushButton("Browse...")
         b.clicked.connect(self._browse)
@@ -2569,11 +2879,32 @@ class FlowPressurePanel(Panel):
         wd = QWidget()
         wd.setLayout(row)
         f.addRow("Flow study folder", wd)
-        self.rho = dspin(src.get("rho", 998.0), 1e-6, 1e6, 3, "kg/m³", 1.0)
+        # What the Flow study says about itself: its fluid, its verdict, what the load does not contain. The density is
+        # read there; the field is shown only when the folder does not say (until 2026-12-25 it stood at 998 kg/m³
+        # whatever had been solved, and the load of an air flow came out 829 times too large)
+        self.info = QLabel()
+        self.info.setWordWrap(True)
+        f.addRow(self.info)
+        self.rho = dspin(float(src.get("rho") or 0.0), 0.0, 1e6, 3, "kg/m³", 1.0)
+        self.rho.setToolTip("The density the Flow study was solved with. Its pressure is stored divided by that "
+                            "number.")
         f.addRow("Fluid density", self.rho)
+        self.p_out = dspin(101325.0 if src.get("p_ref") is None else float(src["p_ref"]), 0.0, 1e10, 0, "Pa", 1000.0)
+        self.p_out.setToolTip("Absolute pressure on the side of the wall that the gas does not touch: 101325 Pa for "
+                              "the open air, 0 for vacuum. Only the difference bends and stretches the wall.")
+        self._p_typed = src.get("p_ref") is not None
+        self.p_out.valueChanged.connect(lambda _v: setattr(self, "_p_typed", True))
+        f.addRow("Pressure outside", self.p_out)
         self.scale = dspin(old.value if old else 1.0, -1e6, 1e6, 4, "x", 0.1)
+        self.scale.setToolTip("1 = the pressure as the Flow study gives it. With 2 every stress and deflection "
+                              "doubles.")
         f.addRow("Scale factor", self.scale)
         self.add_faces(old.faces if old else [], "Wetted faces (where the fluid presses on the part)")
+        lab = QLabel("<span style='color:#555'>The pressure that the Flow study found on its walls is put on the "
+                     "selected faces, pushing into the part. The part must stand in the same place, in the same units, "
+                     "as in the Flow study; that is checked. Solvers: scikit-fem, CalculiX, FEniCSx.</span>")
+        lab.setWordWrap(True)
+        self.body.addWidget(lab)
         fs = st.fsi or {}
         tw = self.group("Two-way coupling (optional): the deflection changes the flow")
         self.two = QCheckBox("Re-run the flow on the deformed wall until it stops changing")
@@ -2589,7 +2920,10 @@ class FlowPressurePanel(Panel):
         wp.setLayout(rowp)
         tw.addRow("Flow study file (.flow)", wp)
         self.it = dspin(float(fs.get("iterations", 8)), 1, 40, 0, "", 1)
+        self.it.setToolTip("If the wall has not come to rest by then, the result is marked NOT CONVERGED.")
         self.relax = dspin(float(fs.get("relax", 0.7)), 0.05, 1.0, 2, "", 0.05)
+        self.relax.setToolTip("How much of each new deflection is taken over: 1 = all of it. Smaller is steadier, and "
+                              "slower.")
         self.ctol = dspin(float(fs.get("tol", 0.01)) * 100, 0.001, 50, 3, "%", 0.5)
         tw.addRow("Most iterations", self.it)
         tw.addRow("Relaxation factor", self.relax)
@@ -2600,25 +2934,74 @@ class FlowPressurePanel(Panel):
         self.hist.setFixedHeight(80)
         self.hist.setPlainText(chr(10).join(f"{t:g}  {x:g}" for t, x in (fs.get("history") or [])))
         tw.addRow("Inlet history over time", self.hist)
-        tl = QLabel("<span style='color:#555'>Each iteration is a complete flow run on the moved wall plus a "
-                    "structural run. Lower the relaxation factor if the iterations swing back and forth. The flow "
-                    "on the final deformed wall is solved again by SU2 on its own mesh moved onto the same wall, "
-                    "and the two flow solvers are compared; the structure is cross-checked as usual. With a history "
-                    "over time every inlet value is multiplied by the factor and the coupled state is solved at "
-                    "each instant, starting from the previous one (quasi-steady). That is checked before the run: "
-                    "the time steps must be 10 x longer than the flow's diffusion and transit times and the wall's "
-                    "own vibration period, else the run is refused - pulsating flows with inertia effects, pressure "
-                    "waves, vibration or flutter need a time-accurate solution, which is not built in. With two-way "
-                    "coupling the folder above is not needed (the flow is run from the file).</span>")
+        tl = QLabel("<span style='color:#555'>For parts that bend or widen so much that the flow changes (a soft hose, "
+                    "a thin plate). The flow is run again on the deformed wall, then the part again under the new "
+                    "pressure, until the wall comes to rest. Every round is a complete flow run, so this takes long; the "
+                    "folder above is not needed. If the rounds swing to and fro, lower the relaxation factor. At the end "
+                    "SU2 solves the flow on the deformed wall once more as a check.<br>It gives the state of rest: no "
+                    "vibration, no flutter, no pressure waves. For liquids and slow air, not for gas studies. An inlet "
+                    "history is solved as a row of such states; one that changes too fast for that is refused.</span>")
         tl.setWordWrap(True)
         self.body.addWidget(tl)
-        lab = QLabel("<span style='color:#555'>Choose the work folder of a Flow study that has been run (it contains a "
-                     "VTK folder). The pressure of its last saved time is read at the nodes of the selected faces "
-                     "and applied as a load, positive pressure pushing into the face. The part must be in the same "
-                     "position and units as in the Flow study. Solvers: scikit-fem, CalculiX, FEniCSx. Remember that "
-                     "the Flow result itself must be VERIFIED (see the Flow tab).</span>")
-        lab.setWordWrap(True)
-        self.body.addWidget(lab)
+        # what was typed belongs to the folder it was typed for: another one starts afresh
+        self.dir.textChanged.connect(lambda t, old_dir=str(src.get("dir") or ""): self._other_folder(
+            src if t.strip() == old_dir else {}))
+        for sig in (self.dir.textChanged, self.proj.textChanged, self.two.toggled, self.rho.valueChanged,
+                    self.p_out.valueChanged):
+            sig.connect(self._show_flow)
+        self._show_flow()
+
+    def _other_folder(self, src):
+        """Density and outside pressure of the folder now chosen: as stored with it, else not typed yet."""
+        for w, v in ((self.rho, float(src.get("rho") or 0.0)),
+                     (self.p_out, 101325.0 if src.get("p_ref") is None else float(src["p_ref"]))):
+            w.blockSignals(True)
+            w.setValue(v)
+            w.blockSignals(False)
+        self._p_typed = src.get("p_ref") is not None
+
+    def _record(self):
+        """(what is known about the chosen flow or None, what is missing): from the file (two-way) or the folder."""
+        from ..modules.structural import pfield
+        if self.two.isChecked():
+            st = pfield._dict(pfield._text(self.proj.text().strip())).get("study")
+            return (pfield.flow_record("", setup=st), "") if st else (None, "Choose the Flow study file (.flow) below.")
+        d = self.dir.text().strip()
+        if not d:
+            return None, "Choose the results folder of a Flow study that has been run."
+        try:
+            pfield.flow_volume_file(d)
+        except RuntimeError:
+            return None, "There is no flow result in this folder. Run the Flow study, then choose its results folder."
+        return pfield.flow_record(d), ""
+
+    def _show_flow(self, *_a):
+        from ..modules.structural import pfield
+        rec, missing = self._record()
+        gas = bool(rec and rec["gas"])
+        if gas and not self._p_typed:
+            self.p_out.blockSignals(True)
+            self.p_out.setValue(pfield.other_side(rec, {}))
+            self.p_out.blockSignals(False)
+        self._form.setRowVisible(self.rho, bool(rec) and not gas and not rec["density"])
+        self._form.setRowVisible(self.p_out, gas and not self.two.isChecked())
+        if rec is None:
+            self.info.setText(f"<span style='color:#7a4b00'>{missing}</span>")
+            return
+        import html as _html
+        if gas and self.two.isChecked():
+            from ..modules.structural import fsi
+            self.info.setText(f"<span style='color:#c62828'>{_html.escape(fsi.NO_GAS)}</span>")
+            return
+        head = ""
+        if not self.two.isChecked():
+            level, why = pfield.verdict_of(rec)
+            head = f"<b style='color:{FLOW_COLOUR[level]}'>{_html.escape(why)}</b><br>"
+        said = pfield.facts(rec, {"rho": self.rho.value(), "p_ref": self.p_out.value()})
+        if not gas and not (rec["density"] or self.rho.value() > 0):
+            said.insert(0, "The folder does not say which fluid was solved: type the density of that Flow study below.")
+        self.info.setText("<span style='color:#333'>" + head + "<br>".join("&bull; " + _html.escape(t) for t in said) +
+                          "</span>")
 
     def _browse(self):
         from PySide6.QtWidgets import QFileDialog
@@ -2642,8 +3025,10 @@ class FlowPressurePanel(Panel):
         if self.two.isChecked():
             if st.type != "static":
                 raise ValueError("Two-way coupling is available in Static studies.")
+            if abs(self.scale.value() - 1.0) > 1e-9:
+                raise ValueError(fsi.SCALE_ONE)
             new = {"flow_project": self.proj.text().strip(), "iterations": int(self.it.value()),
-                   "relax": self.relax.value(), "tol": self.ctol.value() / 100.0, "rho": self.rho.value()}
+                   "relax": self.relax.value(), "tol": self.ctol.value() / 100.0}
             hist = []
             for n_, line in enumerate(self.hist.toPlainText().splitlines(), 1):
                 parts = line.replace(",", " ").replace(";", " ").split()
@@ -2666,18 +3051,30 @@ class FlowPressurePanel(Panel):
             probe.fsi = new
             fsi.settings(probe)                                # raises with the reason when something is wrong
             st.fsi = new
-            st.pfield_src = {"kind": "flow", "dir": self.dir.text(), "rho": self.rho.value()}
+            st.pfield_src = {"kind": "flow", "dir": self.dir.text().strip()}
             st.loads = [l for l in st.loads if l.kind != "pressure_field"]
             st.loads.append(sm.Load("pressure_field", faces, self.scale.value(), [0, 0, -1], "Pressure from Flow study"))
             return
+        if self.scale.value() == 0:
+            raise ValueError("With the scale factor 0 there is no load. Use 1 for the pressure as the Flow study gives "
+                             "it.")
+        rec, missing = self._record()
+        if rec is None:
+            raise ValueError(missing)
+        src = {"kind": "flow", "dir": self.dir.text().strip()}
+        if rec["gas"]:
+            src["p_ref"] = self.p_out.value()
+        elif rec["density"] or self.rho.value() > 0:
+            src["rho"] = float(rec["density"] or self.rho.value())
+        load = sm.Load("pressure_field", faces, self.scale.value(), [0, 0, -1], "Pressure from Flow study")
+        t = self.main.tess
+        bad = pfield.issues(sm.StructStudy(loads=[load], pfield_src=src),
+                            t.nodes[t.face_nodes(faces)] if t is not None else None)
+        if bad:
+            raise ValueError(bad[0])
         st.fsi = {}
-        try:
-            pfield.flow_volume_file(self.dir.text())
-        except RuntimeError as e:
-            raise ValueError(str(e))
-        st.pfield_src = {"kind": "flow", "dir": self.dir.text(), "rho": self.rho.value()}
-        st.loads = [l for l in st.loads if l.kind != "pressure_field"]
-        st.loads.append(sm.Load("pressure_field", faces, self.scale.value(), [0, 0, -1], "Pressure from Flow study"))
+        st.pfield_src = src
+        st.loads = [l for l in st.loads if l.kind != "pressure_field"] + [load]
 
 
 class CreepPanel(Panel):
@@ -2689,12 +3086,17 @@ class CreepPanel(Panel):
         g = self.group("Time and temperature")
         self.hours = dspin(st.creep_hours, 1e-6, 1e7, 4, "h", 10)
         self.temp = dspin(st.creep_T, -273.15, 3000, 1, "°C", 10)
+        self.E = dspin(st.creep_E, 0.0, 1000.0, 2, "GPa", 5)
+        self.E.setSpecialValueText("as at room temperature")
+        self.E.setToolTip("Hot metal is softer. The library's creep laws bring their own value; 0 takes the "
+                          "material's.")
         g.addRow("Hold the loads for", self.hours)
         g.addRow("Temperature (whole part)", self.temp)
+        g.addRow("Stiffness E at this temperature", self.E)
         m = self.group("Creep law: rate = A q^n t^m per hour (q = von Mises stress in MPa, t in hours)")
         self.A = QLineEdit(f"{st.creep_A:.6g}")
-        self.n = dspin(st.creep_n, 0.5, 30, 3, "", 0.1)
-        self.m = dspin(st.creep_m, -0.99, 5, 3, "", 0.05)
+        self.n = dspin(st.creep_n, 1, 30, 4, "", 0.1)
+        self.m = dspin(st.creep_m, -0.99, 5, 4, "", 0.05)
         m.addRow("A", self.A)
         m.addRow("n (stress exponent)", self.n)
         m.addRow("m (time exponent, 0 = steady creep)", self.m)
@@ -2704,32 +3106,58 @@ class CreepPanel(Panel):
         self.src = QLabel("")
         self.src.setWordWrap(True)
         m.addRow(self.src)
-        lab = QLabel("<span style='color:#555'>Solvers: scikit-fem (implicit Norton update at every integration point) "
-                     "and CalculiX (*CREEP + *VISCO), both small-strain. Published laws exist in the library for 316 "
-                     "stainless (550 °C), 6061-T6 (200-400 °C) and, as a proxy, 1018/1020 steel (A36 in fire, "
-                     "350-650 °C, up to 4 h); for other materials enter A, n, m from a test or a data sheet.</span>")
+        lab = QLabel("<span style='color:#555'>The library has creep laws for 316 stainless (550 °C, up to 8,000 h), "
+                     "6061-T6 aluminium (200 to 350 °C, up to 3 h) and 1018 / 1020 steel (350 to 650 °C, up to 4 h, "
+                     "measured on a similar structural steel). For another metal enter A, n and m from a test or a "
+                     "data sheet. Parts that touch are solved as one piece.<br>Not in this study: yielding, a part "
+                     "that gets thinner, the quick last stage before it breaks, buckling, and the growth of the part "
+                     "when it gets hot. For 316 and 6061 the result says after how long plain test bars broke. "
+                     "Solvers: scikit-fem and CalculiX.</span>")
         lab.setWordWrap(True)
         self.body.addWidget(lab)
+        self._src = self._lib = None
+        if st.creep_src in materials.CREEP_SRC.values():
+            self._src, self._lib = st.creep_src, self._law()
         self._show_src(st.creep_src)
+        # the library's law follows the temperature (2026-12-25: the constants of the old temperature stayed, with the
+        # library's name on them)
+        self.temp.valueChanged.connect(lambda *_a: self._library() if self._src and self._law() == self._lib else None)
+
+    def _law(self):
+        try:
+            return float(self.A.text()), self.n.value(), self.m.value()
+        except ValueError:
+            return None
 
     def _show_src(self, src, warn=""):
         self.src.setText(("<span style='color:#333'>Source: " + src + "</span>" if src else "") +
                          (f"<br><span style='color:#b26a00'>{warn}</span>" if warn else ""))
 
     def _library(self):
-        from ..core import materials as cm
-        st = self.main.study
-        c = cm.creep_constants(st.material.get("name", ""), self.temp.value())
+        """The library's law for the temperature in the panel; nothing is filled in where it was not measured."""
+        name = self.main.study.material.get("name", "?")
+        c = materials.creep_law(name, self.temp.value())
         if c is None:
-            self._show_src("", f"No published creep law for {st.material.get('name', '?')} in the library - "
-                               "enter A, n and m.")
+            self._show_src("", f"The library has no creep law for {name}. Enter A, n and m from a test or a data "
+                               "sheet.")
             return
-        A, n, m, src, inside, rng = c
-        self.A.setText(f"{A:.6g}")
-        self.n.setValue(n)
-        self.m.setValue(m)
-        self._src = src
-        self._show_src(src, "" if inside else f"Outside the range the law was fitted for ({rng}).")
+        if not c["inside"]:
+            lo, hi = c["temps"]
+            self._show_src("", f"The library's creep law for {name} was measured at " +
+                           (f"{lo:g} °C only" if lo == hi else f"{lo:g} to {hi:g} °C") +
+                           f", not at {self.temp.value():g} °C. Change the temperature, or enter A, n and m from "
+                           f"tests at yours. {c['elsewhere']}")
+            return
+        self.A.setText(f"{c['A']:.6g}")
+        self.n.setValue(c["n"])
+        self.m.setValue(c["m"])
+        self.E.setValue(c["E"])
+        self._src = c["src"]
+        # the law as the fields hold it: edited afterwards, it is the user's (review 2026-12-24: the library's
+        # source stayed on values typed over it)
+        self._lib = self._law()
+        lo, hi = c["stress"]
+        self._show_src(c["src"] + f"<br>Measured at {lo:.0f} to {hi:.0f} MPa, in tests of up to {c['hours']:,.0f} h.")
 
     def apply(self):
         st = self.main.study
@@ -2737,15 +3165,15 @@ class CreepPanel(Panel):
             A = float(self.A.text())
         except ValueError:
             raise ValueError("A must be a number (for example 3.125e-14).")
-        if A <= 0:
-            raise ValueError("A must be positive.")
-        if (A, self.n.value(), self.m.value()) != (st.creep_A, st.creep_n, st.creep_m) and \
-                not getattr(self, "_src", None):
-            st.creep_src = "entered by the user"
-        elif getattr(self, "_src", None):
+        if not (math.isfinite(A) and A > 0):
+            raise ValueError("A must be a positive number (for example 3.125e-14).")
+        vals = (A, self.n.value(), self.m.value())
+        if self._src and vals == self._lib:
             st.creep_src = self._src
+        elif vals != (st.creep_A, st.creep_n, st.creep_m):
+            st.creep_src = "entered by the user"
         st.creep_A, st.creep_n, st.creep_m = A, self.n.value(), self.m.value()
-        st.creep_hours, st.creep_T = self.hours.value(), self.temp.value()
+        st.creep_hours, st.creep_T, st.creep_E = self.hours.value(), self.temp.value(), self.E.value()
 
 
 class TransientPanel(Panel):
@@ -2907,7 +3335,8 @@ class NewStructDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("New Structural Study")
         lay = QFormLayout(self)
-        self.name = QLineEdit(sm.STUDY_TYPES[stype].split(" ")[0] + " 1")
+        # (rstrip: "Shells: thin parts ..." gave the name "Shells: 1" - review 2026-12-24)
+        self.name = QLineEdit(sm.STUDY_TYPES[stype].split(" ")[0].rstrip(":") + " 1")
         lay.addRow("Name", self.name)
         self.type = QComboBox()
         for k, v in sm.STUDY_TYPES.items():
@@ -2930,6 +3359,10 @@ class NewStructDialog(QDialog):
         w = QWidget()
         w.setLayout(row)
         lay.addRow("File", w)
+        self.unit = UnitBox()                       # asked for only when the file does not state its unit
+        self.unit.add_to(lay)
+        self.unit.follow(self.path)
+        self.src.currentIndexChanged.connect(lambda *_a: self.unit.use(self.src.currentData() == "file"))
         self.dims = QLineEdit("100, 20, 10")
         lay.addRow("Dimensions (mm)", self.dims)
         lay.addRow(QLabel("<span style='color:#555'>Box: X, Y, Z. Cylinder: radius, height. "
@@ -2954,14 +3387,10 @@ class NewStructDialog(QDialog):
         except ValueError:
             vals = []
         if k == "file":
-            if not os.path.isfile(self.path.text()):
-                QMessageBox.warning(self, "New study", "Choose a geometry file.")
+            cad = chosen_file(self, self.path, self.unit)
+            if cad is None:
                 return
-            cad = self.path.text()
-            if cad.lower().endswith((".sldprt", ".sldasm")):
-                QMessageBox.warning(self, "SOLIDWORKS file", "SOLIDWORKS part and assembly files cannot be opened directly. In SOLIDWORKS use File > Save As and choose STEP AP214 (*.step), then open that STEP file here.")
-                return
-            geo = {"kind": "file", "path": cad, "dims": {}, "scale_to_mm": 1.0, "source": self.path.text(),
+            geo = {"kind": "file", "path": cad, "dims": {}, "scale_to_mm": self.unit.scale(), "source": self.path.text(),
                    "fragment": True}
         else:
             need = {"box": ("x", "y", "z"), "cylinder": ("r", "h"), "tube": ("ro", "ri", "h")}[k]
@@ -2997,6 +3426,7 @@ class StructuralWorkspace(QMainWindow):
         self.verdict = None
         self.convergence = None                  # result of the last mesh convergence check
         self.adapt_info = None                   # history of the last adaptive-refinement run
+        self.remarks = []                        # what the results do not say by themselves: [(level, sentence)]
         self.mesh = None
         self.disabled = set()
         self.panel = None
@@ -3006,6 +3436,7 @@ class StructuralWorkspace(QMainWindow):
         self.run_status = None                   # None (not run) | running | done | failed | stopped
         self.bridge = _Bridge()
         self.bridge.tess.connect(self._tess_done)
+        self.bridge.tess_gen.connect(self._tess_gen_done)
         self.bridge.done.connect(self._run_done)
         self.viewer = Viewer(self)
         self.viewer.sig.face_clicked.connect(self._face)
@@ -3056,6 +3487,12 @@ class StructuralWorkspace(QMainWindow):
             from .mfg_gui import ProcessPanel
             act("Apply Material", "material", self.edit_material)
             act("Process", "graph", lambda: self.show_panel(ProcessPanel(self)))
+        elif self.study.type == "shell":
+            # the Shell Faces panel has a button too (preflight names it; it was reachable only from the tree -
+            # review 2026-12-24)
+            from .shell_gui import ShellPanel
+            act("Apply Material", "material", self.edit_material)
+            act("Shell Faces", "material", lambda: self.show_panel(ShellPanel(self)))
         else:
             act("Apply Material", "material", self.edit_material)
         if self.study.type not in ("thermal", "acoustic", "acoustic_harm", "em_cavity", "electric"):
@@ -3093,7 +3530,8 @@ class StructuralWorkspace(QMainWindow):
         lb.setMenu(m)
         if self.study.type not in ("acoustic", "em_cavity", "shock"):     # shock: the base motion is the load
             tb.addWidget(lb)
-        if self.study.type in ("static", "frequency", "fatigue", "composite_damage"):
+        if self.study.type in ("static", "frequency", "composite_damage") or (self.study.type == "fatigue" and
+                                                                              self.study.ortho):       # (to switch it off)
             act("Composite", "material", lambda: self.show_panel(CompositePanel(self)))
         if self.study.type == "composite_damage":
             from .damage_gui import DamagePanel
@@ -3127,6 +3565,7 @@ class StructuralWorkspace(QMainWindow):
         f = QFont()
         f.setBold(True)
         root.setFont(0, f)
+        comp = bool(st.ortho) and st.type in solvers.ORTHO_TYPES
         if self.tess is not None and len(self.tess.bodies) > 1:
             # an assembly: every body with its material (its own, or the study's)
             parts = QTreeWidgetItem(root, ["Parts"])
@@ -3134,16 +3573,25 @@ class StructuralWorkspace(QMainWindow):
             parts.setData(0, Qt.UserRole, ("material", None))
             for t_, n_ in zip(self.tess.bodies, self.tess.body_names):
                 mb = sm.body_material(st, t_)
-                own = str(int(t_)) in st.body_materials and mb != st.material
-                bi = QTreeWidgetItem(parts, [f"{n_} ({mb.get('name', '?')})" + ("" if own else "")])
+                bi = QTreeWidgetItem(parts, [f"{n_} ({'composite' if comp else mb.get('name', '?')})"])
                 bi.setIcon(0, icon("body"))
                 bi.setData(0, Qt.UserRole, ("body", int(t_)))
                 bi.setToolTip(0, "Double-click (or right-click > Apply / Edit Material) to give this body its own "
                                  "material")
+            show_remarks(parts, self.tess)
         else:
-            it = QTreeWidgetItem(root, [f"Part ({st.material.get('name', '?')})"])
+            it = QTreeWidgetItem(root, [f"Part ({'composite' if comp else st.material.get('name', '?')})"])
             it.setIcon(0, icon("material"))
             it.setData(0, Qt.UserRole, ("material", None))
+            show_remarks(it, self.tess)
+        if comp:
+            # (until 2026-12-25 the tree showed only the material the composite replaces, e.g. steel)
+            from ..modules.structural import laminate as _lam, ortho as _or
+            it = QTreeWidgetItem(root, [_lam.summary(st)])
+            it.setIcon(0, icon("material"))
+            it.setData(0, Qt.UserRole, ("composite", None))
+            it.setToolTip(0, f"This composite replaces the stiffness of the study material. {_or.density_text(st)} "
+                             "Double-click to edit it.")
         if st.type == "dynamic":
             zt = math.sqrt(st.damp_alpha * st.damp_beta) * 100
             it = QTreeWidgetItem(root, [f"Dynamics: {st.dyn_func} load, {st.t_end * 1e3:g} ms in {st.n_steps} steps, "
@@ -3158,6 +3606,11 @@ class StructuralWorkspace(QMainWindow):
             it = QTreeWidgetItem(root, [shock_summary(st)])
             it.setIcon(0, icon("graph"))
             it.setData(0, Qt.UserRole, ("shock", None))
+        if st.type == "shell":
+            from . import shell_gui
+            it = QTreeWidgetItem(root, [shell_gui.summary(st)])
+            it.setIcon(0, icon("material"))
+            it.setData(0, Qt.UserRole, ("shell", None))
         if st.type == "manufacturing":
             from . import mfg_gui
             it = QTreeWidgetItem(root, [mfg_gui.summary(st)])
@@ -3187,6 +3640,11 @@ class StructuralWorkspace(QMainWindow):
             it = QTreeWidgetItem(root, [_cd.summary(st)])
             it.setIcon(0, icon("graph"))
             it.setData(0, Qt.UserRole, ("damage", None))
+        if st.type == "fatigue":
+            from ..modules.structural import fatigue as _ft
+            it = QTreeWidgetItem(root, [_ft.summary(st)])
+            it.setIcon(0, icon("graph"))
+            it.setData(0, Qt.UserRole, ("fatigue", None))
         if st.type == "creep":
             it = QTreeWidgetItem(root, [f"Creep: {st.creep_hours:g} h at {st.creep_T:g} °C, rate {st.creep_A:.3g} "
                                         f"q^{st.creep_n:g}" + (f" t^{st.creep_m:g}" if st.creep_m else "")])
@@ -3224,7 +3682,7 @@ class StructuralWorkspace(QMainWindow):
                 it.setData(0, Qt.UserRole, ("expansion", None))
         # sheet-forming springback sets the strip's supports, its bend and its mesh itself (Process): Fixtures and
         # loads are listed only if some were added, marked as not used
-        sb_ = st.type == "manufacturing" and (st.mfg or {}).get("process") == "springback"
+        sb_ = st.type == "manufacturing" and (st.mfg or {}).get("process") in ("springback", "airbend")
         if st.type in ("thermal", "electric"):
             txt = (f"Thermal conductivity: {st.conductivity:g} W/m·K" if st.type == "thermal" else
                    f"Electrical conductivity: {st.sigma:g} S/m" if st.elec_mode == "dc" else
@@ -3234,7 +3692,8 @@ class StructuralWorkspace(QMainWindow):
             it.setIcon(0, icon("settings"))
             it.setData(0, Qt.UserRole, ("conduction", None))
         elif not sb_ or st.fixtures:
-            fx = QTreeWidgetItem(root, ["Fixtures" + (" (not used: springback holds the strip itself)" if sb_ else "")])
+            fx = QTreeWidgetItem(root, ["Fixtures" + (" (not used: the forming process holds the sheet itself)" if sb_
+                                                      else "")])
             fx.setIcon(0, icon("fixture"))
             fx.setData(0, Qt.UserRole, ("fixtures", None))
             for i, x in enumerate(st.fixtures):
@@ -3243,7 +3702,7 @@ class StructuralWorkspace(QMainWindow):
                 c.setData(0, Qt.UserRole, ("fixture", i))
         ld = None
         if not sb_ or st.loads:
-            ld = QTreeWidgetItem(root, [_load_title(st) + (" (not used: springback bends the strip itself)" if sb_
+            ld = QTreeWidgetItem(root, [_load_title(st) + (" (not used: the forming process bends the sheet)" if sb_
                                                            else "")])
             ld.setIcon(0, icon("load"))
             ld.setData(0, Qt.UserRole, ("loads", None))
@@ -3293,7 +3752,21 @@ class StructuralWorkspace(QMainWindow):
             ck.setData(0, Qt.UserRole, ("crack", None))
         mesher_name = {"blended": "Blended curvature-based", "curvature": "Curvature-based", "standard": "Standard"}.get(
             getattr(st, "mesher", "blended"), "Blended curvature-based")
-        if sb_:
+        if sb_ and (st.mfg or {}).get("process") == "airbend":
+            # air bending: the sheet's own structured mesh, half of it in each solver (review 2026-12-24: the tree
+            # showed the springback strip's numbers)
+            try:
+                from ..modules.manufacturing import airbend as _abm
+                from ..modules.forming.vbend import sheet_mesh as _shm
+                p_ = _abm.params(st)
+                txt_ = (f"{len(_shm(p_)[1]):,} bricks in a plane-strain slice of half of it, {int(p_.n_t)} through "
+                        "the thickness")
+            except Exception:  # noqa: BLE001 - a set-up the Process panel has not checked yet
+                txt_ = "set by the process"
+            it = QTreeWidgetItem(root, [f"Mesh (the sheet's own: {txt_} - Process)"])
+            it.setIcon(0, icon("mesh"))
+            it.setData(0, Qt.UserRole, ("mfg", None))             # (set in the Process panel)
+        elif sb_:
             from ..modules.manufacturing import springback as _sbm
             p_ = _sbm.params(st)
             n_ = _sbm.element_count(p_["L"], p_["t"], p_["nt"]) if min(p_["L"], p_["t"]) > 0 else 0
@@ -3308,14 +3781,24 @@ class StructuralWorkspace(QMainWindow):
             it.setIcon(0, icon("mesh"))
             it.setData(0, Qt.UserRole, ("mesh", None))
         avail =[n for n in solvers.available_for(st) if n not in self.disabled]
-        it = QTreeWidgetItem(root, [f"Solvers: {', '.join(avail) or 'none installed'}"])
+        txt = ", ".join(avail)
+        if not avail:
+            # a study type with its own solvers lists none until it is set up (available_for is [] while it has
+            # issues): the installed ones, not "none installed" (review 2026-12-24)
+            inst = self._own_solvers()
+            txt = f"{', '.join(inst)} (once the study is set up)" if inst else "none installed"
+        it = QTreeWidgetItem(root, [f"Solvers: {txt}"])
         it.setIcon(0, icon("settings"))
         it.setData(0, Qt.UserRole, ("solvers", None))
-        r = QTreeWidgetItem(root, ["Results" + ({"verified": " - VERIFIED", "disagree": " - UNVERIFIED (solvers disagree)",
-                                                 "single": " - single solver (not cross-checked)",
-                                                 "partial": " - partly cross-checked",
-                                                 "unconverged": " - NOT CONVERGED (no solution)"}.get(
-                                                     self.verdict[0], "") if self.verdict else
+        stop = False
+        if self.verdict and self.study.type == "creep":
+            from ..modules.structural import creep
+            stop = bool(creep.banner(getattr(self, "_st_run", None) or self.study, self.verdict[0], self.results, 0.0, ""))
+        r = QTreeWidgetItem(root, ["Results" + (" - do not use yet (read why)" if stop else
+                                                " - " + verdict_text.TREE.get(self.verdict[0], "") + (
+                                                         {"stop": ", BUT IT CANNOT BE TRUE", "warn": ", with a warning"}.get(
+                                                             next((lv for lv, _t in self.remarks if lv != "note"), ""), ""))
+                                                if self.verdict else
                                                 {"running": " (running...)", "stopped": " - stopped",
                                                  "failed": " - run failed"}.get(self.run_status, " (not run)"))])
         r.setIcon(0, icon("results"))
@@ -3333,6 +3816,8 @@ class StructuralWorkspace(QMainWindow):
             self.edit_material(i)
         elif k == "conduction":
             self.show_panel(ConductionPanel(self))
+        elif k == "composite":
+            self.show_panel(CompositePanel(self))
         elif k == "expansion":
             self.show_panel(ExpansionPanel(self))
         elif k == "connections":
@@ -3345,6 +3830,8 @@ class StructuralWorkspace(QMainWindow):
             self.show_panel(TransientPanel(self))
         elif k == "creep":
             self.show_panel(CreepPanel(self))
+        elif k == "fatigue":
+            self.show_panel(FatiguePanel(self))
         elif k == "dynamics":
             self.show_panel(DynamicsPanel(self))
         elif k == "harmonic":
@@ -3360,6 +3847,9 @@ class StructuralWorkspace(QMainWindow):
         elif k == "mfg":
             from .mfg_gui import ProcessPanel
             self.show_panel(ProcessPanel(self))
+        elif k == "shell":
+            from .shell_gui import ShellPanel
+            self.show_panel(ShellPanel(self))
         elif k in ("plate", "plates"):
             from .vibro_gui import PlatePanel
             self.show_panel(PlatePanel(self, i))
@@ -3390,7 +3880,8 @@ class StructuralWorkspace(QMainWindow):
             return
         d = item.data(0, Qt.UserRole) or (None, None)
         k, i = d
-        faces = (self.study.fixtures[i].faces if k == "fixture" else
+        faces = ((self.study.shell or {}).get("faces", []) if k == "shell" else
+                 self.study.fixtures[i].faces if k == "fixture" else
                  self.study.loads[i].faces if k == "load" else
                  ((self.study.vibro or {}).get("plates") or [{}] * (i + 1))[i].get("faces", [])
                  if k == "plate" else [])
@@ -3415,6 +3906,11 @@ class StructuralWorkspace(QMainWindow):
         if k == "study":
             m.addAction(icon("run"), "Run", self.run)
             m.addAction("Rename...", self.rename)
+            from ..modules import sweep as _swp
+            if st.type in _swp.SWEEP_TYPES:
+                m.addAction(icon("graph"), "Design Study...", self.design_study)
+            if self.geometry.get("kind") == "file":
+                m.addAction(icon("open"), "Replace CAD File (keep loads and fixtures)...", self.replace_cad)
             if self.results:
                 m.addAction(icon("results"), "Show Results", self.show_results)
         elif k == "material":
@@ -3440,6 +3936,9 @@ class StructuralWorkspace(QMainWindow):
         elif k == "contact":
             m.addAction(icon("contact"), "Edit Definition...", edit)
             m.addAction(icon("cancel"), "Delete", lambda: self._delete("contact", i))
+        elif k == "composite":
+            m.addAction(icon("material"), "Edit Definition...", edit)
+            m.addAction(icon("cancel"), "Remove (use the study material)", lambda: self._delete("composite", None))
         elif k == "plates":
             m.addAction(icon("material"), "Add Plate...", edit)
         elif k == "plate":
@@ -3475,12 +3974,34 @@ class StructuralWorkspace(QMainWindow):
             st.contact_pairs.pop(i)
         elif kind == "crack":
             st.crack = None
+        elif kind == "composite":
+            st.ortho = {}
         elif kind == "plate":
             v_ = dict(st.vibro or {})
             v_["plates"] = [p_ for j_, p_ in enumerate(v_.get("plates") or []) if j_ != i]
             st.vibro = v_
         self.close_panel()
         self._changed()
+
+    def design_study(self):
+        """Sweep a parameter of this study or find the value for a target (sweep_gui.DesignStudyDialog)."""
+        if self._no_geometry() or not self.apply_open_panel():
+            return
+        from shiboken6 import isValid
+        d = getattr(self, "_design", None)
+        if d is not None and isValid(d):
+            # one design study per study (review 2026-12-24: two dialogs ran at once in the same folders)
+            d.refresh()
+            d.show()
+            d.raise_()
+            d.activateWindow()
+            return d
+        from .sweep_gui import DesignStudyDialog
+        d = DesignStudyDialog(self)
+        d.setAttribute(Qt.WA_DeleteOnClose)
+        self._design = d
+        d.show()
+        return d
 
     def rename(self, name=None):
         if name is None:
@@ -3518,15 +4039,10 @@ class StructuralWorkspace(QMainWindow):
                 _complete_material(v)
         _complete_material(st.material)
         if st.material != old_study_mat:                  # the study's own material changed: its thermal values
-            k = float(st.material.get("k_wmk", 0) or 0)
-            if k > 0:
-                st.conductivity = k
-            al = float(st.material.get("alpha", 0) or 0)
-            if al > 0:
-                st.alpha = al
-            c = float(st.material.get("cp", 0) or 0)
-            if c > 0:
-                st.cp = c
+            # one the new material's data lack becomes 0 = not known, and the study then asks for it (until 2026-12-25 the
+            # value of the material before stayed: a plastic with steel's expansion, an eighth of its own)
+            st.conductivity, st.alpha, st.cp = (float(st.material.get(k_, 0) or 0) for k_ in ("k_wmk", "alpha", "cp"))
+            st.yield_mpa = st.tangent_mpa = 0.0           # (Nonlinear: 0 = the material's own)
         self._changed()
 
     def use_study_material(self, tag):
@@ -3561,6 +4077,7 @@ class StructuralWorkspace(QMainWindow):
         closed the panel and solved the previous values). False = a value was refused (said why): do not run."""
         if self.panel is None:
             return True
+        before = self._setup_key()
         try:
             if self.panel.apply() is False:
                 return False
@@ -3571,8 +4088,22 @@ class StructuralWorkspace(QMainWindow):
             self.close_panel()                      # Run All: the stored values run, the panel's are dropped
             return True
         self.close_panel()
-        self._changed()
+        if before is None or self._setup_key() != before:
+            self._changed()
+        else:
+            # nothing changed (a panel opened only to look): the results stay (review 2026-12-24: Save and Design
+            # Study threw them away)
+            self.redraw()
         return True
+
+    def _setup_key(self):
+        """Everything a result depends on that a panel can change, as text (None = cannot tell: counts as changed)."""
+        import json as _json
+        try:
+            return _json.dumps({"study": asdict(self.study), "geometry": self.geometry,
+                                "disabled": sorted(self.disabled)}, sort_keys=True, default=str)
+        except Exception:  # noqa: BLE001
+            return None
 
     def show_panel(self, p):
         if self._no_geometry():
@@ -3606,7 +4137,11 @@ class StructuralWorkspace(QMainWindow):
             self.redraw()
 
     def _changed(self):
-        self.results, self.verdict = [], None
+        if self.results_panel is not None:
+            # the results go: so does their panel (review 2026-12-24: Apply Material with Results open left a panel
+            # over an empty result list - the next combo, slider or export raised IndexError)
+            self.close_results()
+        self.results, self.verdict, self.remarks = [], None, []
         if self.run_status != "running":
             self.run_status = None
         self._tree()
@@ -3626,8 +4161,10 @@ class StructuralWorkspace(QMainWindow):
         if self.tess is None:
             return []
         out = []
+        from ..modules.structural.ortho import with_density
+        st = with_density(solvers.without_stale_ortho(self.study))        # a composite with its own density
         for tag, name, V, c, I, A in body_props(self.tess):
-            m = self.body_material(tag)
+            m = self.body_material(tag) if st.material == self.study.material else dict(st.material, name="Composite")
             out.append((name, m.get("name", "?"), float(m.get("density", 0.0) or 0.0), V, c, I, A))
         return out
 
@@ -3644,33 +4181,113 @@ class StructuralWorkspace(QMainWindow):
         bb = self.tess.nodes.max(0) - self.tess.nodes.min(0)
         h = max(float(np.sort(bb)[0]) / 4, float(np.linalg.norm(bb)) / 60)
         st = self.study
+        if st.type == "shell":
+            # shells and frames: their own automatic size, the one Run uses (review 2026-12-24: the Mesh panel showed
+            # the solid's)
+            from ..modules.shells import study as _shs
+            s_ = _shs.settings(st)
+            if s_["kind"] == "frame":
+                return _shs.frame_auto_size(self.tess)
+            return _shs.auto_size(self.tess, s_["faces"], s_["t"]) or h
         if st.type == "acoustic_harm" and st.f_end > 0 and st.sound_speed > 0:
             h = min(h, st.sound_speed / st.f_end * 1000.0 / 6.0)
         if st.type == "vibroacoustic" and st.sound_speed > 0:
             from ..modules.structural import vibroacoustic as _va
             if len(_va.sweep(st)) and st.f_end > 0:
                 h = min(h, st.sound_speed / st.f_end * 1000.0 / 6.0)
+        if (st.ortho or {}).get("layup") and st.type in solvers.LAYUP_TYPES:
+            from ..modules.structural import laminate       # (applied in the run only until 2026-12-25: the Mesh panel
+            h = laminate.auto_size(st.ortho, h)             # showed another size than the one used)
         return h
+
+    def _own_solvers(self):
+        """The installed solvers of a study type that has its own set (shells, vibro-acoustics, composite damage,
+        manufacturing, two-way coupling), before the study is set up; [] for the others."""
+        st = self.study
+        try:
+            if st.type == "shell":
+                from ..modules.shells import study as _shs
+                names = _shs.available(st)
+            elif st.type == "vibroacoustic":
+                from ..modules.structural import vibroacoustic as _va
+                names = _va.available()
+            elif st.type == "composite_damage":
+                from ..modules.structural import composite_damage as _cd
+                names = _cd.available()
+            elif st.type == "manufacturing":
+                from ..modules.manufacturing import process as _mp
+                names = _mp.available(st)
+            elif multiphysics.is_twoway(st):
+                names = multiphysics.available()
+            else:
+                names = []
+        except Exception:  # noqa: BLE001 - a set-up that cannot be read yet: nothing listed
+            names = []
+        return [n for n in names if n not in self.disabled]
+
+    def _shell_mesh_issue(self, st):
+        """The element-count limit for a shell / frame mesh (review 2026-12-24: the solid's tetrahedron estimate
+        refused fine shell sizes on thin sheets). Shells: quadrilaterals over the picked faces; frames: beam elements
+        along the bodies. The display mesh has 6 tetrahedra per quadrilateral, so the solid limit / 6 applies.
+        '' = within it."""
+        from ..modules.shells import study as _shs
+        s_ = _shs.settings(st)
+        t = self.tess
+        size = float(st.mesh_size)
+        limit = mesher.MAX_TETS // 6
+        try:
+            if s_["kind"] == "frame":
+                fb = np.asarray(t.face_body)
+                L = 0.0
+                for b in t.bodies:
+                    nodes = t.face_nodes([int(f) for f in fb[fb[:, 1] == int(b), 0]])
+                    if len(nodes):
+                        L += float(np.max(np.ptp(t.nodes[nodes], axis=0)))
+                n, what, ok = L / size, "beam elements", L / limit
+            else:
+                A = float(t.face_area(s_["faces"])) if s_["faces"] else 0.0
+                n, what, ok = A / size ** 2, "shell elements", (A / limit) ** 0.5
+        except Exception:  # noqa: BLE001 - nothing to estimate from: the mesher's own checks apply
+            return ""
+        if n <= limit:
+            return ""
+        return (f"Mesh: an element size of {size:g} mm means about {n:,.0f} {what} - more than this program will mesh "
+                f"and solve ({limit:,}). Use {ok * 1.05:.3g} mm or larger (Mesh), or 0 for automatic.")
 
     # ------------------------------------------------------------------ geometry
     def _load_geo(self):
+        # every load is numbered: only the latest one's result is taken (review 2026-12-24: a second Replace CAD while
+        # the first file loaded raced it, and the stale result could win)
+        with _GEO_LOCK:
+            self._geo_gen = gen = getattr(self, "_geo_gen", 0) + 1
+            geo = self.geometry
         self.geo_error = None                 # (a new load: the last one's error no longer applies)
         try:
-            t = mesher.run_mesher(self.geometry, "tess", 1.0, 0.3, os.path.join(self.workdir, "geometry"))
-            self.bridge.tess.emit(t, "")
+            t, err = mesher.run_mesher(geo, "tess", 1.0, 0.3, os.path.join(self.workdir, "geometry")), ""
         except Exception as e:  # noqa: BLE001
-            self.bridge.tess.emit(None, str(e))
+            t, err = None, str(e)
+        try:
+            self.bridge.tess_gen.emit(t, err, gen)
+        except RuntimeError:                  # the study was closed while its file loaded: nobody is waiting for it
+            pass
+
+    def _tess_gen_done(self, t, err, gen):
+        if gen != getattr(self, "_geo_gen", gen):
+            return                                 # an older load, overtaken by a newer one
+        self._tess_done(t, err)
 
     def _tess_done(self, t, err):
         self.geo_error = None if t is not None else crash.plain(err or "unknown error")   # (Run All reports it)
         back, self._geo_back = getattr(self, "_geo_back", None), None
         if t is None and back is not None:
-            # a change of the geometry that cannot be built (a fluid sphere smaller than the model): the study as it was
-            # before it (found 2026-12-21: the study stayed without geometry, and every panel was refused)
-            self.geometry, self.study, self.tess = back
+            # a change of the geometry that cannot be built (a fluid sphere smaller than the model, a replacement CAD
+            # file that does not load): the study as it was before it (found 2026-12-21: the study stayed without
+            # geometry, and every panel was refused)
+            self.geometry, self.study, self.tess = back[:3]
             why, self.geo_error = self.geo_error, None
             if not getattr(self, "_quiet", False):
-                QMessageBox.warning(self, "SolverStudio", f"{why}\n\nThe change was not made.")
+                QMessageBox.warning(self, "SolverStudio", f"{why}\n\n" + (back[3] if len(back) > 3 else
+                                                                          "The change was not made."))
             self._tree()
             self.redraw(reset=True)
             return
@@ -3680,14 +4297,201 @@ class StructuralWorkspace(QMainWindow):
             else:
                 QMessageBox.warning(self, "SolverStudio", f"Could not load the geometry:\n{crash.plain(err)}")
             return
+        # the study as the window opened it (main._add / projects.attach took it before the geometry was in): if the
+        # user changed nothing yet, it is taken again once the geometry's own updates are made - the fingerprint, the
+        # connections - so an untouched study is not 'changed' (review 2026-12-24: every CAD study asked to be saved)
+        first = not getattr(self, "_geo_seen", False)
+        self._geo_seen = True
+        snap_keys = [k for k in ("_as_opened", "_as_saved") if getattr(self, k, None) is not None]
+        untouched = False
+        if first and snap_keys:
+            from .main import MainWindow
+            now_ = MainWindow._set_up(self)
+            untouched = bool(now_) and all(getattr(self, k) == now_ for k in snap_keys)
         self.tess = t
-        if t is not None and len(getattr(t, "interfaces", [])):
-            sm.sync_connections(self.study, t.interfaces)
+        self.cad_report = None
+        self._cad_check(t)
+        # always in step with this geometry's interfaces, none included (review 2026-12-24: a geometry without
+        # interfaces kept the old connections)
+        ifc = getattr(t, "interfaces", None)
+        sm.sync_connections(self.study, ifc if ifc is not None else [])
+        if untouched and self.cad_report is None:
+            from .main import MainWindow
+            now_ = MainWindow._set_up(self)
+            for k in snap_keys:
+                setattr(self, k, now_)
         restored = self._load_results_cache()            # opened again, nothing changed: the last results (C2)
         self._tree()                                     # the bodies (Parts) are known now
+        if t.notes:                                      # what the import changed (also in the tree and the report)
+            self.statusBar().showMessage(" ".join(t.notes), 30000)
         self.redraw(reset=True)
         if restored and not getattr(self, "_quiet", False):
             self.show_results()
+
+    def _cad_check(self, t):
+        """P3: the CAD file differs from the one the study was set up on -> its face picks are matched to the new
+        faces (modules/cadmap.py) and the user is told what moved and what was lost. Then the fingerprint is renewed."""
+        if t is None or self.geometry.get("kind") != "file" or not self.geometry.get("path"):
+            return
+        from ..modules import cadmap
+        try:
+            fid = file_id(self.geometry["path"])
+            new_sig = cadmap.signatures(t)
+        except Exception:  # noqa: BLE001 - a fingerprint that cannot be made: nothing to compare
+            return
+        old = getattr(self.study, "geo_sig", None) or {}
+        self.cad_report = None
+        ck_ = self.study.crack if isinstance(getattr(self.study, "crack", None), dict) else {}
+        if old.get("faces") and old.get("file_id") != fid and (cadmap.used_faces(self.study) or self.study.connections
+                                                                or ck_.get("plane")):
+            # the connections' interface faces and an embedded crack's plane faces are matched by the same
+            # fingerprints (cadmap.remap does not carry them), before remap rewrites the other faces
+            rep2, lost2 = self._remap_links(old, new_sig, t)
+            rep, lost = cadmap.remap(self.study, old, new_sig)
+            rep, lost = rep + rep2, lost + lost2
+            self.cad_report = (rep, lost)
+            self.dirty = True
+            nl = "\n"
+            txt = ("The CAD file has changed since this study was set up. Its faces were matched to the new "
+                   "geometry:" + nl + nl + "- " + ((nl + "- ").join(rep) if rep else
+                                                  "every face unchanged (renumbering only)") + nl + nl +
+                   ("Features that lost faces are kept without them: pick their faces again before running."
+                    if lost else "Check the moved or resized ones before running."))
+            if getattr(self, "_quiet", False):
+                self.statusBar().showMessage("CAD file changed: faces matched" + (f", {lost} lost" if lost else ""),
+                                             15000)
+            else:
+                QMessageBox.information(self, "SolverStudio", txt)
+        self.study.geo_sig = dict(new_sig, file_id=fid)
+
+    def _remap_links(self, old, new_sig, t):
+        """The faces modules/cadmap.remap does not carry, matched by the same fingerprints (review 2026-12-24: after a
+        CAD change a Contact connection moved to another interface - connections are kept by face number - or went
+        back to Bonded, and an embedded crack kept its old plane faces): each connection goes to the interface between
+        the same two (matched) bodies - by its face's fingerprint when the bodies are not matched - and the crack
+        plane's faces are matched as the other picks are. A connection that is not found is removed, so the interface
+        that now has its number starts Bonded. Returns (report lines, lost count)."""
+        from ..modules import cadmap
+        st = self.study
+        ck = st.crack if isinstance(getattr(st, "crack", None), dict) else None
+        plane = [int(f) for f in ((ck or {}).get("plane") or [])]
+        conns = list(st.connections or [])
+        if not plane and not conns:
+            return [], 0
+        rep, lost = [], 0
+        if conns:
+            fm = cadmap.match_faces(old, new_sig, sorted({int(c["face"]) for c in conns}))
+            names = dict(zip([int(b) for b in t.bodies], t.body_names))
+            onames = {int(k): f"Part {k}" for k in (old.get("bodies") or {})}
+            ifc = getattr(t, "interfaces", None)
+            new_if = {int(r_[0]): (int(r_[1]), int(r_[2])) for r_ in (ifc if ifc is not None else [])}
+            bm = cadmap.match_bodies(old, new_sig)
+            ofaces = old.get("faces") or {}
+            nfaces = new_sig.get("faces") or {}
+
+            def cen(sig_faces, f):
+                s_ = sig_faces.get(f) or sig_faces.get(str(f)) or sig_faces.get(int(f)) or {}
+                return np.asarray(s_.get("c", [np.nan] * 3), float)
+            kept = []
+            for c in conns:
+                f, kind = int(c["face"]), str(c.get("type", "bonded"))
+                a2, b2 = bm.get(int(c.get("a", -1))), bm.get(int(c.get("b", -1)))
+                what = (f"Connection {names.get(a2, onames.get(int(c.get('a', -1)), '?'))} - "
+                        f"{names.get(b2, onames.get(int(c.get('b', -1)), '?'))} ({kind})")
+                # an interface is known by its two parts: the interface between the same two (matched) bodies - the
+                # nearest one if they touch in several places. (Not by the face's own fingerprint first: it names one
+                # of the two bodies at random, and a renumbered assembly then matched the neighbouring interface.)
+                same = [g for g, ab in new_if.items() if None not in (a2, b2) and set(ab) == {a2, b2}]
+                if same:
+                    c0 = cen(ofaces, f)
+                    fn = min(same, key=lambda g: float(np.nan_to_num(np.linalg.norm(cen(nfaces, g) - c0), nan=1e300)))
+                else:
+                    fn = fm.get(f, (None, 0, "lost"))[0]       # the parts not matched: the face's own fingerprint
+                    fn = fn if fn in new_if else None
+                if fn is None:
+                    if kind != "bonded":
+                        lost += 1
+                        rep.append(f"{what}: interface face {f} NOT FOUND in the new geometry - set it again "
+                                   "(Connections)")
+                    continue
+                if fn != f:
+                    rep.append(f"{what}: interface face {f} -> {fn}")
+                kept.append(dict(c, face=int(fn)))
+            st.connections = kept
+        if plane:
+            # matched together with the faces remap() matches, one to one as it does (a plane face is usually the
+            # Roller's face too: the same new face then)
+            fm = cadmap.match_faces(old, new_sig, sorted(set(cadmap.used_faces(st)) | set(plane)))
+            newp = []
+            for f in plane:
+                fn, _sc, status = fm.get(f, (None, 0, "lost"))
+                if fn is None:
+                    lost += 1
+                    rep.append(f"Crack plane: face {f} NOT FOUND in the new geometry - pick it again (Crack)")
+                    continue
+                newp.append(int(fn))
+                if status == "changed":
+                    rep.append(f"Crack plane: face {f} -> {fn} (moved or resized; check it)")
+                elif fn != f:
+                    rep.append(f"Crack plane: face {f} -> {fn} (renumbered, unchanged)")
+            ck["plane"] = newp
+            if newp:
+                from ..modules.structural import fracture
+                try:
+                    # what the mesher needs from the plane (its normal, the front's angles) comes from the new faces
+                    st.crack = fracture.prepare(t, ck)
+                except Exception as e:  # noqa: BLE001 - the Crack panel and the run's checks say it again
+                    rep.append(f"Crack: {crash.plain(str(e))} - check it in the Crack panel")
+        return rep, lost
+
+    def replace_cad(self, path=None):
+        """Use another CAD file (a new version of the part): the study's picks are carried over by face matching."""
+        if path is None:
+            from PySide6.QtWidgets import QFileDialog
+            path, _ = QFileDialog.getOpenFileName(self, "Replace the CAD file", os.path.dirname(
+                self.geometry.get("path") or ""), "CAD (*.step *.stp *.iges *.igs *.brep *.stl)")
+        if not path:
+            return
+        if self.is_running():
+            QMessageBox.information(self, "SolverStudio", "Wait for the run to end (or stop it) first.")
+            return
+        from ..core import cadfile
+        if cadfile.problem(path):
+            QMessageBox.warning(self, "SolverStudio", cadfile.problem(path))
+            return
+        # the new file's own unit: that of the old one would enlarge a STEP file that replaces an STL in inches 25.4 times
+        failed = self.tess is None and bool(getattr(self, "geo_error", None))
+        scale = ask_unit(self, path, self.geometry.get("scale_to_mm") or 1.0) if self.tess is not None or failed else 1.0
+        if scale is None:
+            return
+        if self.tess is None and not failed:
+            # (review 2026-12-24: a second replace while the first file loaded raced it. After a load that FAILED nothing
+            # is running, and another file is the way to repair the study: found 2026-12-25, it was refused too)
+            QMessageBox.information(self, "SolverStudio", "The geometry is still loading - replace the CAD file when "
+                                                          "it is shown.")
+            return
+        import copy
+        # the study as it is now, put back if the new file cannot be loaded (review 2026-12-24: a bad file left the
+        # study on it, without geometry - "create the study again")
+        back = (copy.deepcopy(self.geometry), copy.deepcopy(self.study), self.tess,
+                f"The CAD file was not replaced: the study keeps {os.path.basename(self.geometry.get('path') or '')}"
+                f" and its set-up.") if not failed else None      # (no geometry to go back to)
+        if not failed and not (self.study.geo_sig or {}).get("faces"):
+            from ..modules import cadmap
+            self.study.geo_sig = dict(cadmap.signatures(self.tess), file_id="(before replace)")
+        self.close_panel()
+        self.close_results()
+        self.results, self.verdict = [], None
+        self.mesh = None                            # (the tree showed the old file's mesh)
+        self.convergence = self.adapt_info = None
+        self.run_status = None
+        self._geo_back = back
+        self.geometry = dict(self.geometry, kind="file", path=path, scale_to_mm=scale)
+        self.tess = None
+        self.dirty = True
+        self._tree()
+        import threading
+        threading.Thread(target=self._load_geo, daemon=True).start()
 
     def redraw(self, reset=False):
         if self.tess is None or self.results_panel is not None:
@@ -3702,31 +4506,33 @@ class StructuralWorkspace(QMainWindow):
             if hide:
                 keep = ~np.isin(tf_, hide)
                 tris_, tf_ = tris_[keep], tf_[keep]
-        self.viewer.show_surface(t.nodes, tris_, tf_, reset=reset, face_body=getattr(t, "face_body", None))
-        self.viewer.clear_glyphs()
-        for fx in self.study.fixtures:
-            self.viewer.add_fixture_glyph(t.nodes[t.face_nodes(fx.faces)])
-        for ld in self.study.loads:
-            if ld.kind == "gravity" or not ld.faces:
-                continue
-            pts = t.nodes[t.face_nodes(ld.faces)]
-            if ld.kind == "force":
-                self.viewer.add_arrow_glyph(pts, ld.direction)
-            else:
-                tri = t.face_tris(ld.faces)
-                c = t.nodes[tri].mean(1)
-                n = np.cross(t.nodes[tri[:, 1]] - t.nodes[tri[:, 0]], t.nodes[tri[:, 2]] - t.nodes[tri[:, 0]])
-                n /= np.linalg.norm(n, axis=1)[:, None]
-                self.viewer.add_pressure_glyph(c, n)
-        ck = self.study.crack or {}
-        if self.study.type == "static" and ck.get("model") == "embedded" and "normal" in ck:
-            # a crack given by its size exists only in the mesh: its front is drawn on the crack plane
-            from ..modules.structural import fracture
-            try:
-                fr = fracture.embedded_front(t, ck, area=False)
-                self.viewer.add_line_glyph(fr["pts"], closed=fr["closed"])
-            except ValueError:
-                pass
+        with self.viewer._one_render():
+            self.viewer.show_surface(t.nodes, tris_, tf_, reset=reset, face_body=getattr(t, "face_body", None))
+            self.viewer.clear_glyphs()
+            for fx in self.study.fixtures:
+                self.viewer.add_fixture_glyph(t, fx.faces)
+            for ld in self.study.loads:
+                if ld.kind == "gravity" or not ld.faces:
+                    continue
+                pts = t.nodes[t.face_nodes(ld.faces)]
+                if ld.kind == "force":
+                    self.viewer.add_arrow_glyph(pts, ld.direction)
+                else:
+                    # the preview tessellation is not oriented: the outside is found, not taken from the triangles
+                    from impactstudio.gui.symbols import face_arrows
+                    kept, key = t.__dict__.setdefault("_arrows", {}), tuple(ld.faces)     # (the shape does not change)
+                    if key not in kept:
+                        kept[key] = face_arrows(t.nodes, t.tris, t.tri_face, ld.faces, t.face_body)
+                    self.viewer.add_pressure_glyph(*kept[key])
+            ck = self.study.crack or {}
+            if self.study.type == "static" and ck.get("model") == "embedded" and "normal" in ck:
+                # a crack given by its size exists only in the mesh: its front is drawn on the crack plane
+                from ..modules.structural import fracture
+                try:
+                    fr = fracture.embedded_front(t, ck, area=False)
+                    self.viewer.add_line_glyph(fr["pts"], closed=fr["closed"])
+                except ValueError:
+                    pass
         self.viewer.render()
 
     # ------------------------------------------------------------------ run
@@ -3735,14 +4541,14 @@ class StructuralWorkspace(QMainWindow):
         issues = []
         if has_body_materials(st):
             if st.type not in sm.BODY_MATERIAL_TYPES:
-                issues.append(f"Different materials per body are solved in Static, Fatigue, Frequency, Buckling, Thermal, "
+                issues.append(f"Different materials per body are solved in Static, Frequency, Buckling, Thermal, "
                               f"Dynamics, Thermal stress and Contact studies - not in a {sm.STUDY_TYPES[st.type]} study. "
                               "Apply one material to all bodies (right-click Parts > Apply Material to All Bodies).")
             if st.element == "hex":
-                issues.append("Different materials per body need tetrahedral elements (Mesh > Element type).")
+                issues.append("Different materials per body need tetrahedral elements: choose Tetrahedra (Mesh > Element type).")
             if st.ortho:
                 issues.append("Different materials per body cannot be combined with a composite (orthotropic) "
-                              "material.")
+                              "material: switch the composite off, or use one material for all bodies.")
             for b, name, what in sm.unknown_thermal(st):
                 issues.append(f"The {'thermal conductivity' if what == 'conductivity' else 'thermal expansion'} of "
                               f"{name} (body {b}) is not known. Give that body a library material that has it "
@@ -3756,12 +4562,15 @@ class StructuralWorkspace(QMainWindow):
             # solved isotropic and shown with composite values (found 2026-12-13)
             issues.append("A composite (orthotropic) material cannot be combined with Contact connections: set the "
                           "connections to Bonded or Free, or switch the composite off.")
-        if has_body_materials(st) and (st.type == "fatigue" or st.adaptive or (st.crack and st.type == "static")):
-            # the S-N curve, the adaptive error estimate and the crack's J / K use one material (found 2026-12-13)
-            issues.append("Fatigue, adaptive refinement and crack studies use one material for the whole part: "
+        if st.type == "fatigue":
+            from ..modules.structural import fatigue as _ft
+            issues += _ft.issues(st)
+        if has_body_materials(st) and (st.adaptive or (st.crack and st.type == "static")):
+            # the adaptive error estimate and the crack's J / K use one material (found 2026-12-13)
+            issues.append("Adaptive refinement and crack studies use one material for the whole part: "
                           "apply one material to all bodies (right-click Parts > Apply Material to All Bodies).")
         if st.type == "thermal" and getattr(st, "phase_change", False) and st.element == "hex":
-            issues.append("Melting (latent heat) is solved on tetrahedra only (Mesh > Element type).")
+            issues.append("Melting (latent heat) is solved on tetrahedra only: choose Tetrahedra (Mesh > Element type).")
         if self.tess is not None:
             from ..modules.structural.common import roller_axis
             for fx in st.fixtures:
@@ -3784,10 +4593,10 @@ class StructuralWorkspace(QMainWindow):
                               ", ".join(sorted({n for _b, n in bad})) + ": give the body a material that melts, or "
                               "switch the latent heat off (Transient).")
         if st.type == "creep":
-            if st.creep_A <= 0:
-                issues.append("Enter the creep law (Creep > A, n, m - or use the material's published law).")
-            if not st.loads:
-                issues.append("Apply the load that is held during the creep.")
+            from ..modules.structural import creep as _cr
+            issues += _cr.issues(st)
+            if st.fixtures and self.tess is not None:
+                issues += _cr.loose(st, self.tess)
         if st.type == "electric" and sum(1 for l in st.loads if l.kind == "voltage") < 1:
             issues.append("Apply a voltage to at least one face (and a second voltage or a current elsewhere).")
         if st.type == "electric" and len(st.loads) < 2:
@@ -3799,7 +4608,7 @@ class StructuralWorkspace(QMainWindow):
             if any(not (lo[i] <= st.probe[i] <= hi[i]) for i in range(3)):
                 issues.append("The probe point is outside the part's bounding box (set it in Fluid).")
             if st.f_end < st.f_start:
-                issues.append("The end frequency is below the start frequency.")
+                issues.append("The end frequency is below the start frequency: enter a higher end frequency (Fluid).")
         if st.type == "vibroacoustic":
             from ..modules.structural import vibroacoustic as _va
             issues += _va.issues(st, self.tess)
@@ -3809,20 +4618,16 @@ class StructuralWorkspace(QMainWindow):
         if st.type == "manufacturing":
             from ..modules.manufacturing import process as _mfg
             issues += _mfg.issues(st, self.tess)
+        # (shells: their own rule - a free-free frequency study needs none; modules/shells/study.issues. Review
+        # 2026-12-24: it was refused here)
         if st.type not in ("thermal", "acoustic", "acoustic_harm", "em_cavity", "electric", "vibroacoustic",
-                           "composite_damage", "manufacturing") and not st.fixtures:
+                           "composite_damage", "manufacturing", "shell") and not st.fixtures:
             issues.append("Add at least one fixture.")
         if st.type == "contact":
             if not st.contact_pairs:
                 issues.append("Add a contact pair (Contact Pair in the toolbar).")
             if st.quadratic:
                 st.quadratic = False
-            bodies = sorted({int(b) for b in self.tess.face_body[:, 1]})
-            held = {self.tess.body_of_face(f) for fx in st.fixtures for f in fx.faces}
-            free = [b for b in bodies if b not in held]
-            if free:
-                issues.append(f"{len(free)} part(s) have no fixture at all: every part needs fixtures that stop "
-                              "rigid-body motion (e.g. Fixed X / Fixed Y on a side face of the pressed part).")
         if st.type == "dynamic" and (st.t_end <= 0 or st.n_steps < 2):
             issues.append("Dynamics: set a duration and at least 2 time steps (Dynamics in the toolbar).")
         if st.type == "harmonic":
@@ -3848,21 +4653,33 @@ class StructuralWorkspace(QMainWindow):
                               "pressure / gravity / temperature / heat-power loads (or choose Tetrahedra in Mesh).")
         if st.fsi and st.fsi.get("flow_project"):
             from ..modules.structural import fsi as _fsi
+            # (each by itself: a Flow file that is not found hid all the others, 2026-12-27)
             try:
                 _fsi.settings(st)
-                if st.type != "static" or not any(l.kind == "pressure_field" for l in st.loads):
-                    raise ValueError("Two-way coupling needs a Static study with the wetted faces set (Flow Pressure).")
-                if st.adaptive or st.element == "hex" or st.crack or (st.ortho or {}).get("layup"):
-                    raise ValueError("Two-way coupling runs on a plain tetrahedral mesh: switch off adaptive "
-                                     "refinement, hexahedra, crack and layup for this study.")
-                from flowstudio import foam as _foam
-                if not _foam.find_install():
-                    raise ValueError("Two-way coupling needs OpenFOAM to re-run the flow (the Windows solver pack, "
-                                     "or OpenFOAM in WSL).")
             except ValueError as e:
                 issues.append(str(e))
-        springback = st.type == "manufacturing" and (st.mfg or {}).get("process") == "springback"
-        if st.mesh_size and st.mesh_size > 0 and self.tess is not None and not springback:
+            if st.type != "static" or not any(l.kind == "pressure_field" for l in st.loads):
+                issues.append("Two-way coupling needs a Static study with the wetted faces set (Flow Pressure).")
+            if any(l.kind == "pressure_field" and abs(l.value - 1.0) > 1e-9 for l in st.loads):
+                issues.append(_fsi.SCALE_ONE)
+            if st.adaptive or st.element == "hex" or st.crack or (st.ortho or {}).get("layup"):
+                issues.append("Two-way coupling runs on a plain tetrahedral mesh: switch off adaptive "
+                              "refinement, hexahedra, crack and layup for this study.")
+            from flowstudio import foam as _foam
+            if not _foam.find_install():
+                issues.append("Two-way coupling needs OpenFOAM to re-run the flow (the Windows solver pack, "
+                              "or OpenFOAM in WSL).")
+        elif any(l.kind == "pressure_field" for l in st.loads):
+            # the Flow study's folder, its fluid and the part's place in it, before anything is meshed (2026-12-25)
+            from ..modules.structural import pfield as _pf
+            wet_ = [f for l in st.loads if l.kind == "pressure_field" for f in l.faces]
+            issues += _pf.issues(st, self.tess.nodes[self.tess.face_nodes(wet_)] if self.tess is not None else None)
+        springback = st.type == "manufacturing" and (st.mfg or {}).get("process") in ("springback", "airbend")
+        if st.mesh_size and st.mesh_size > 0 and self.tess is not None and st.type == "shell":
+            bad_ = self._shell_mesh_issue(st)          # shells / frames: their own elements (review 2026-12-24)
+            if bad_:
+                issues.append(bad_)
+        elif st.mesh_size and st.mesh_size > 0 and self.tess is not None and not springback:
             # (springback meshes its strip itself; the geometry may be reloading after the Process panel made it)
             n_est = mesher.estimate_tets(self.tess, st.mesh_size)
             if n_est > mesher.MAX_TETS:
@@ -3874,15 +4691,18 @@ class StructuralWorkspace(QMainWindow):
             try:
                 if st.crack.get("model") == "full":
                     if st.contact_pairs or st.connections or len(getattr(self.tess, "bodies", [1])) > 1:
-                        raise ValueError("Full-model crack: one solid part without contact or connections.")
+                        raise ValueError("Full-model crack: use one solid part without contact or connections.")
                 else:
                     fracture.check(st, self.tess)
                 if st.ortho or st.element == "hex" or st.adaptive or st.temp_field:
-                    raise ValueError("Crack: isotropic material and plain tetrahedra are needed (no composite, no "
-                                     "hexahedra, no adaptive refinement - the mesh is refined along the front "
-                                     "automatically).")
+                    raise ValueError("Crack: isotropic material and plain tetrahedra are needed. Switch the composite, "
+                                     "hexahedra, adaptive refinement and an imported temperature off (the mesh is refined "
+                                     "along the front automatically).")
             except ValueError as e:
                 issues.append(str(e))
+        if st.ortho and st.type in ("static", "frequency"):
+            from ..modules.structural import laminate as _lam
+            issues += _lam.issues(st, self.tess, st.mesh_size or self.auto_mesh_size())
         if (st.ortho or {}).get("layup"):
             from ..modules.structural import laminate
             if st.type not in solvers.LAYUP_TYPES + ("composite_damage",) or st.prestress:
@@ -3897,7 +4717,7 @@ class StructuralWorkspace(QMainWindow):
                 try:
                     laminate.stack(st.ortho, self.tess.nodes)
                 except ValueError as e:
-                    issues.append(str(e))
+                    issues += [str(e)] if str(e) not in issues else []       # (laminate.issues may have said it)
         if st.type == "frequency" and st.prestress and not any(l.kind in sm.MECH_LOADS for l in st.loads):
             issues.append("Pre-stress is on but the study has no loads: add External Loads or switch Pre-stress off.")
         if st.type == "piezo" and not any(l.kind == "voltage" for l in st.loads):
@@ -3905,7 +4725,7 @@ class StructuralWorkspace(QMainWindow):
         if st.type == "thermal_stress":
             th = [l for l in st.loads if l.kind in sm.THERMAL_LOADS]
             if th and not any(l.kind in ("temperature", "convection") for l in th):
-                issues.append("The thermal loads need at least one temperature or convection condition.")
+                issues.append("The thermal loads need at least one temperature or convection condition: add one.")
             el = [l for l in st.loads if l.kind in sm.ELECTRIC_LOADS]
             if el and not any(l.kind == "voltage" for l in el):
                 issues.append("Joule heating: give a voltage to at least one face (the electrical reference).")
@@ -3928,30 +4748,67 @@ class StructuralWorkspace(QMainWindow):
             st_eff, _geo = sm.effective_study(st, self.geometry)
         except ValueError:                  # contact in another study type: the issue above says what to do
             st_eff = st
+        if st.type == "shell":
+            from ..modules.shells import study as _shs
+            issues += _shs.issues(st)
+        from ..modules import cadmap as _cm
+        issues += [i for i in _cm.lost_issues(st) if i not in issues]
+        if self.tess is not None:
+            # held, loaded, and numbers that can be meant (2026-12-25: until then any one fixture was enough)
+            from ..modules.structural import precheck
+            issues += [i for i in precheck.problems(st, self.tess, self.auto_mesh_size()) if i not in issues]
         names = [n for n in solvers.available_for(st_eff) if n not in self.disabled]
-        if not names:
-            issues.append("No solver installed for this study type.")
+        if not names and not (st.type == "shell" and issues):
+            issues.append("No solver installed for this study type can be used: switch one on (Solvers in the tree), or "
+                          "install the solver pack and check it (Tools).")
         return issues, names
 
+    def cautions(self):
+        """What the user should look at once more although the study can run, in plain words (structural/precheck.py). It
+        stands in the run's log and beside the results."""
+        from ..modules.structural import precheck
+        return precheck.cautions(self.study, self.tess, self.auto_mesh_size()) if self.tess is not None else []
+
     def run(self):
+        """Start the run. True when it started; False when it did not, with the reason in self.not_run (review
+        2026-12-24: Run All waited for good for a run that returned without starting, and it popped up in quiet
+        mode)."""
+        quiet = getattr(self, "_quiet", False)
+        self.not_run = None
         if self.is_running():
-            if not getattr(self, "_quiet", False):
+            self.not_run = "it is already running"
+            if not quiet:
                 QMessageBox.information(self, "SolverStudio", "The study is already running.")
-            return
-        if self._no_geometry() or not self.apply_open_panel():
-            return
+            return False
+        if self._no_geometry():
+            err = getattr(self, "geo_error", None)
+            self.not_run = f"the geometry could not be loaded: {err}" if err else "the geometry is still loading"
+            return False
+        if not self.apply_open_panel():
+            self.not_run = "a value in the open panel was refused"
+            return False
         if self.tess is None:                       # (the panel's change loads the geometry again)
+            self.not_run = "the geometry is loading again (a change in the panel reloads it)"
             self.statusBar().showMessage("The geometry is loading again - press Run when it is shown.", 15000)
-            return
+            return False
         issues, names = self.preflight()
         if issues:
-            QMessageBox.warning(self, "SolverStudio", "Fix these before running:\n\n- " + "\n- ".join(issues))
-            return
-        st, geo_run = sm.effective_study(self.study, self.geometry)      # connections applied
+            self.not_run = "; ".join(issues)
+            if quiet:                               # Run All lists the reason in its summary
+                self.statusBar().showMessage(f"{self.study.name}: not run - {self.not_run}"[:300], 15000)
+            else:
+                QMessageBox.warning(self, "SolverStudio", "Fix these before running:\n\n- " + "\n- ".join(issues))
+            return False
+        import copy as _copy
+        # connections applied, on copies: effective_study returns the study itself when there are none, and the worker
+        # reads `st` - after a Stop an old worker must not read the study as it is edited (review 2026-12-24)
+        st, geo_run = sm.effective_study(_copy.deepcopy(self.study), _copy.deepcopy(self.geometry))
         self._st_run = st
+        look = self.cautions()
+        auto_size = self.auto_mesh_size()           # (read here, in the window's thread: the worker reads no window state)
         self.close_panel()
         self.close_results()
-        self.results, self.verdict = [], None    # belong to the previous run
+        self.results, self.verdict, self.remarks = [], None, []      # belong to the previous run
         self.convergence = None
         self.adapt_info = None
         self.fsi_info = None
@@ -3967,6 +4824,8 @@ class StructuralWorkspace(QMainWindow):
         log_view = QPlainTextEdit()
         log_view.setReadOnly(True)
         v.addWidget(log_view, 1)
+        for t_ in look:
+            log_view.appendPlainText("Please check: " + t_)
         row = QHBoxLayout()
         row.addStretch(1)
         stop_button(row, lambda: self._guard)
@@ -3984,17 +4843,58 @@ class StructuralWorkspace(QMainWindow):
 
         # what the worker reads is a snapshot, what it finds goes back in the payload: after a Stop the old worker
         # can still run for a while and must not change this window's study or run state (2026-12-13)
-        import copy as _copy
-        snap, geo_snap, tess_snap, side = _copy.deepcopy(self.study), _copy.deepcopy(self.geometry), self.tess, {}
+        snap, geo_snap, tess_snap = _copy.deepcopy(self.study), _copy.deepcopy(self.geometry), self.tess
+        side = {"look": look}
 
         def work(log):
-            size = st.mesh_size or self.auto_mesh_size()
+            size = st.mesh_size or auto_size
             mr, curv = MeshControls.gmsh_args(getattr(st, "mesher", "blended"), size,
                                               getattr(st, "mesh_min", 0.0), getattr(st, "mesh_circle", 12), 0.4)
             full_crack = bool(st.type == "static" and st.crack and st.crack.get("model") == "full")
             cf = None
             springback = st.type == "manufacturing" and (st.mfg or {}).get("process") == "springback"
-            if springback:
+            if st.type == "shell":
+                # shells: the picked faces meshed as a surface, moved to the mid-surface; the display mesh is that
+                # surface thickened back to the sheet (modules/shells/study.py)
+                from ..modules.shells import study as _shs
+                s_ = _shs.settings(st)
+                if s_["kind"] == "frame":
+                    if not st.mesh_size:
+                        size = _shs.frame_auto_size(tess_snap)
+                    log(f"Frame: beams from the bodies (element length {size:.3g} mm)...")
+                elif not st.mesh_size:
+                    size = _shs.auto_size(tess_snap, s_["faces"], s_["t"]) or size
+                if s_["kind"] != "frame":
+                    log(f"Shell mesh (element size {size:.3g} mm, quadrilaterals on the picked faces)...")
+                m = _shs.view_mesh(st, geo_run, size, os.path.join(self.workdir, "mesh"), log=log, curvature=curv,
+                                   min_ratio=mr)
+                # a frame member section CalculiX cannot take (or not right in torsion): it is left out, with why
+                if getattr(m, "frame", False):
+                    import json
+                    from ..modules.shells import members as _mem, run as _shr
+                    with np.load(m.shell_data, allow_pickle=False) as z_:      # (closed: review 2026-12-24)
+                        d_ = {k_: z_[k_] for k_ in z_.files}
+                    for k_ in ("members", "conns", "bcs", "forces"):
+                        d_[k_] = json.loads(str(d_[k_]))
+                    d_["conns"] = [np.asarray(c_, int) for c_ in d_["conns"]]
+                    mdl_ = _mem.to_model(d_, st.material, analysis=s_["analysis"])
+                    why_all = []
+                    for n_ in list(names):
+                        why_ = _shr.supports(n_, mdl_)
+                        if why_:
+                            names.remove(n_)
+                            why_all.append(f"{n_}: {why_}")
+                            log(f"{n_} is not used for this frame: {why_}")
+                    if not names:
+                        # every solver left out: say why (review 2026-12-24: it ended as "single solver" with no
+                        # result, and Results said "Run the study first")
+                        raise RuntimeError("No installed solver can run this frame: " + "; ".join(why_all))
+            elif st.type == "manufacturing" and (st.mfg or {}).get("process") == "airbend":
+                # air bending: each solver meshes its own half sheet; the results are shown on the whole sheet
+                from ..modules.manufacturing import airbend as _ab
+                m = _ab.view_mesh(st, os.path.join(self.workdir, "mesh"))
+                log("Air bending: the sheet and the tools are set by the process (each solver its own half sheet)")
+            elif springback:
                 # sheet-forming springback: its own structured strip mesh (modules/manufacturing/springback.py); the
                 # solvers solve half of it, the results are shown on the whole strip
                 from ..modules.manufacturing import springback as _sb
@@ -4023,9 +4923,6 @@ class StructuralWorkspace(QMainWindow):
                 if (st.ortho or {}).get("layup"):
                     from ..modules.structural import laminate
                     geo_m = laminate.geometry_with_layup(geo_run, st.ortho, tess_snap.nodes)
-                    thin = min(t for t, _a in laminate.plies(st.ortho))
-                    if not st.mesh_size:
-                        size = min(size, 2.0 * thin)      # automatic size: at most two ply thicknesses
                     log(f"Layup {laminate.describe(st.ortho)}: the part is cut at the ply "
                                           "interfaces.")
                 if full_crack:
@@ -4073,7 +4970,9 @@ class StructuralWorkspace(QMainWindow):
                 log(f"Flow on the deformed wall, OpenFOAM vs SU2: {fcs[0]} "
                                       f"(largest difference {fcs[2] * 100:.2f} %) - {fcs[3]}")
                 st_s = copy.deepcopy(st)
-                st_s.pfield_src, st_s.fsi, st_s.pfield = {}, {}, [float(v) for v in c["pfield"]]
+                # whether the coupling came to rest and the flow was confirmed goes with the results, into their verdict
+                st_s.pfield_src = {"kind": "given", "flow": fsi.state(side["fsi"])}
+                st_s.fsi, st_s.pfield = {}, [float(v) for v in c["pfield"]]
                 side["st_run"] = st_s
             else:
                 st_s = st
@@ -4086,14 +4985,17 @@ class StructuralWorkspace(QMainWindow):
                 r_ = solvers.run(n_, st_s, m, os.path.join(self.workdir, n_.replace(" ", "_")))
                 log(f"  {n_}: done in {r_.seconds:.1f} s")
                 return r_
-            res = sidebyside.run_all(names, solve_one, sidebyside.estimate_bytes(len(m.nodes)), log=log)
+            # (name, result) of the solvers that finished: a failed one is left out, so the growth below must not
+            # pair `names` with the results by position (review 2026-12-24: it ran / attached to the wrong solver)
+            done_ = sidebyside.run_all(names, solve_one, sidebyside.estimate_bytes(len(m.nodes)), log=log, named=True)
+            res = [r_ for _n, r_ in done_]
             if full_crack and cf is not None:
                 # full-model crack: K_I, K_II, K_III at every tip; with growth steps every solver turns and
                 # advances the crack itself (new mesh and solve per step)
                 from ..modules.structural import fracture, crack_path
                 gcfg = fracture.growth_settings(st.crack)
                 E_, nu_ = st.material["E"] * 1000.0, st.material["nu"]
-                for n, r in zip(names, res):
+                for n, r in done_:
                     if gcfg:
                         log(f"Crack growth with {n}: turning and advancing the crack...")
                         paris = gcfg if gcfg["C"] > 0 else None
@@ -4115,7 +5017,7 @@ class StructuralWorkspace(QMainWindow):
                 if fracture.growth_settings(st.crack):
                     # crack growth: every solver advances the crack itself (new mesh and solve per step)
                     log("Crack growth: re-meshing and solving at every crack length...")
-                    for n, r in zip(names, res):
+                    for n, r in done_:
                         wd_g = os.path.join(self.workdir, "growth", n.replace(" ", "_"))
                         if fracture.is_embedded(st.crack):
                             # the front of the mesh above is the start front (a curved one: step 0 is solved
@@ -4127,21 +5029,43 @@ class StructuralWorkspace(QMainWindow):
                         first["nodes"] = len(m.nodes)
                         r.growth = fracture.grow(st, geo_run, tess_snap, wd_g, n, size, first=first,
                                                  log=log)
+            side["seen"] = solvers.look(st_s, res)
+            side["remarks"] = self._look_at(st_s, m, res)          # (here: the stresses of a large model take a while)
             return (m, res, side)
         g.start(work)
         dlg.show()
+        return True
 
     # ------------------------------------------------------------------ run state (Stop, Run All, closing the tab)
     def is_running(self):
         conv = getattr(self, "_conv_guard", None)       # a mesh convergence check is a run of its own
-        return (self._guard is not None and self._guard.running) or (conv is not None and conv.running)
+        return (self._guard is not None and self._guard.running) or (conv is not None and conv.running) or \
+            self._sweep_guard() is not None
 
     def stop_run(self, reason="Stopped by the user"):
         conv = getattr(self, "_conv_guard", None)
         if conv is not None and conv.running:
             conv.stop(reason)
+        sw_ = self._sweep_guard()
+        if sw_ is not None:
+            sw_.stop(reason)
         if self._guard is not None:
             self._guard.stop(reason)
+
+    def _sweep_guard(self):
+        """The running design study of this study (sweep_gui), or None: a run of its own too - Stop All, closing the
+        tab and Exit see it (review 2026-12-24: its solvers ran on, unseen, after its dialog was closed)."""
+        d = getattr(self, "_design", None)
+        if d is None:
+            return None
+        try:
+            from shiboken6 import isValid
+            if not isValid(d):
+                return None
+            g = d.guard
+            return g if g is not None and g.running else None
+        except RuntimeError:                            # (the dialog was deleted meanwhile)
+            return None
 
     def _guard_ended(self, payload, status, msg):
         """The run's one end (result, failure, Stop or a hung solver), passed on as before through bridge.done (Run
@@ -4149,6 +5073,15 @@ class StructuralWorkspace(QMainWindow):
         self._guard = None
         self.run_status = status
         self.bridge.done.emit(payload if status == "done" else None, msg or "unknown error")
+
+    @staticmethod
+    def _look_at(st, mesh, results):
+        """Can these numbers be true? [(level, sentence)] (structural/precheck.remarks)."""
+        from ..modules.structural import precheck
+        try:
+            return precheck.remarks(st, mesh, results)
+        except Exception as e:  # noqa: BLE001 - the results stand without it, and the window says that it is missing
+            return [("warn", f"Whether these numbers can be true was not checked ({e}).")]
 
     def _run_done(self, payload, err):
         if payload is None:
@@ -4168,22 +5101,10 @@ class StructuralWorkspace(QMainWindow):
         self.fsi_info = side.get("fsi")
         if "st_run" in side:
             self._st_run = side["st_run"]
-        if self.study.type == "fatigue":
-            for r in self.results:
-                Ct = None
-                if self.study.ortho:
-                    from ..modules.structural.ortho import C_tensor
-                    Ct = C_tensor(self.study.ortho)
-                r.vm, _sy = stress.study_stress(self.study, self.mesh, r.disp, C=Ct)     # each body its own material
-        if self.study.type == "static" and not getattr(self.mesh, "is_hex", False):
-            from ..modules.structural import composite_failure as cf
-            if cf.has_strengths(self.study.ortho):
-                for r in self.results:
-                    if r.disp is not None and self.study.ortho.get("layup"):
-                        from ..modules.structural import laminate      # each ply in its own fibre axes
-                        r.fidx = laminate.failure_index(self.mesh, r.disp, self.study.ortho)
-                    elif r.disp is not None:
-                        r.fidx = cf.failure_index(self.mesh.nodes, self.mesh.tets, r.disp, self.study.ortho)
+        # the first-failure index with the composite as it was solved (until 2026-12-25 with the study as it is now: a ply
+        # angle or a strength edited while the run was on gave the new layup the old solution's index)
+        from ..modules.structural import composite_failure
+        composite_failure.add_index(getattr(self, "_st_run", None) or self.study, self.mesh, self.results)
         if self.study.type == "static" and (self.study.crack or {}).get("model") == "full":
             for r in self.results:
                 r.fracture = {"full": getattr(r, "crackfull", None)} if getattr(r, "crackfull", None) else None
@@ -4198,7 +5119,10 @@ class StructuralWorkspace(QMainWindow):
                     except Exception as e:  # noqa: BLE001 - shown in Results, the run itself is valid
                         r.fracture = None
                         self.log_note = f"Crack evaluation failed: {e}"
-        self.verdict = solvers.verdict(getattr(self, "_st_run", None) or self.study, self.results)
+        self.verdict = solvers.verdict(getattr(self, "_st_run", None) or self.study, self.results, side.pop("seen", None))
+        self.remarks = side["remarks"] if "remarks" in side else \
+            self._look_at(getattr(self, "_st_run", None) or self.study, self.mesh, self.results)
+        self.remarks = self.remarks + [("warn", t_) for t_ in side.get("look") or []]
         if self._dlg is not None:
             self._dlg.accept()
             self._dlg = None
@@ -4228,12 +5152,17 @@ class StructuralWorkspace(QMainWindow):
                         h.update(f"{f_}:{st_.st_size}:{int(st_.st_mtime)}".encode())
             from ..core import native
             h.update(_json.dumps(native.manifest(), sort_keys=True, default=str).encode())
+            from ..modules.structural import pfield
+            h.update(_json.dumps(pfield.fingerprint(self.study)).encode())       # the Flow study's files, for its pressure
             return h.hexdigest()
         except Exception:  # noqa: BLE001
             return ""
 
     def _save_results_cache(self):
-        """After a run: its results kept beside the run, so the restored study shows them at once."""
+        """After a run: its results kept beside the run, so the restored study shows them at once. The file is signed
+        with this user's key (_cache_key): only a cache this program wrote is ever read back."""
+        import hashlib
+        import hmac
         import pickle
         key = self._results_key()
         if not key or not self.results or self.mesh is None:
@@ -4242,29 +5171,60 @@ class StructuralWorkspace(QMainWindow):
             mp = getattr(self.mesh, "path", None)
             rec = {"key": key, "mesh_path": mp, "mesh_id": file_id(mp) if mp else None, "results": self.results,
                    "adapt": getattr(self, "adapt_info", None), "fsi": getattr(self, "fsi_info", None),
-                   "st_run": getattr(self, "_st_run", None)}
+                   "st_run": getattr(self, "_st_run", None), "remarks": self.remarks}
             tmp = os.path.join(self.workdir, self._RESULTS_CACHE + ".part")
+            mac = hmac.new(_cache_key(), digestmod=hashlib.sha256)
+
+            class _Signed:                          # pickle writes through it: the signature of every byte
+                def __init__(self, fh):
+                    self.fh = fh
+
+                def write(self, b):
+                    mac.update(b)
+                    return self.fh.write(b)
             with open(tmp, "wb") as fh:
-                pickle.dump(rec, fh, protocol=pickle.HIGHEST_PROTOCOL)
+                fh.write(_CACHE_MAGIC)
+                pickle.dump(rec, _Signed(fh), protocol=pickle.HIGHEST_PROTOCOL)
+                fh.write(mac.digest())
             os.replace(tmp, os.path.join(self.workdir, self._RESULTS_CACHE))
         except Exception:  # noqa: BLE001 - a cache only
             pass
 
     def _load_results_cache(self):
         """A study opened again (restored after a restart) whose set-up, geometry, solvers and code are unchanged:
-        its last results are shown at once instead of solving again. True when they were restored."""
+        its last results are shown at once instead of solving again. True when they were restored.
+        The work folder may come from a study file (anyone's), and unpickling a planted file runs code: the cache is
+        read only when its signature is this user's (review 2026-12-24)."""
+        import hashlib
+        import hmac
         import pickle
         p = os.path.join(self.workdir, self._RESULTS_CACHE)
         if self.results or not os.path.exists(p):
             return False
         try:
             with open(p, "rb") as fh:
+                if fh.read(len(_CACHE_MAGIC)) != _CACHE_MAGIC:
+                    return False                    # not a signed cache (or one of an older version): solve again
+                n = os.fstat(fh.fileno()).st_size - len(_CACHE_MAGIC) - 32
+                if n <= 0:
+                    return False
+                mac, left = hmac.new(_cache_key(), digestmod=hashlib.sha256), n
+                while left > 0:
+                    b = fh.read(min(1 << 20, left))
+                    if not b:
+                        return False
+                    mac.update(b)
+                    left -= len(b)
+                if not hmac.compare_digest(fh.read(32), mac.digest()):
+                    return False                    # not written by this user's program: never unpickled
+                fh.seek(len(_CACHE_MAGIC))
                 rec = pickle.load(fh)
             if rec.get("key") != self._results_key() or not rec.get("mesh_path") or not os.path.exists(rec["mesh_path"]):
                 return False
             if rec.get("mesh_id") != file_id(rec["mesh_path"]):
                 return False                        # the mesh file was written again since (a later, stopped run)
             from ..core.mesher import MeshData
+            self.remarks = rec["remarks"]           # (first: a cache without them leaves nothing half loaded)
             self.mesh = MeshData(rec["mesh_path"])
             self.results = rec["results"]
             self.adapt_info, self.fsi_info = rec.get("adapt"), rec.get("fsi")
@@ -4349,11 +5309,41 @@ class ConvergenceDialog(QDialog):
         lay.addWidget(b)
 
 
+def _view_study(st):
+    """The study as the results views see it: a shell study is shown as its analysis (static / frequency /
+    buckling) - its results are those of that analysis on the shell's display mesh."""
+    if getattr(st, "type", "") != "shell":
+        return st
+    import copy as _c
+    v = _c.copy(st)
+    v.type = (st.shell or {}).get("analysis", "static")
+    if v.type == "frequency":
+        v.n_modes = int((st.shell or {}).get("n_modes", 6))
+    if v.type == "buckling":
+        v.n_buckling = int((st.shell or {}).get("n_modes", 6))
+    return v
+
+
 class StructResultsPanel(QWidget):
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        self._flow_says()                    # (the Flow study may have run again in its own tab meanwhile)
+
+    def _flow_says(self):
+        """The sentences about the Flow study behind the pressure, amber when it has changed since this result."""
+        flow, status = getattr(self, "_flow", (None, ""))
+        if flow and self.flow_lab is not None:
+            import html as _html
+            from ..modules.structural import pfield
+            self.flow_lab.setText("<b>Pressure from the Flow study</b><br>" + "<br>".join(
+                "&bull; " + _html.escape(t) for t in pfield.under_results(flow, status)))
+            self.flow_lab.setStyleSheet(f"color:#1d2733;background:{'#fde3c0' if pfield.outdated(flow) else '#eef3f8'};"
+                                        "padding:6px;border-radius:4px;")
+
     def __init__(self, ws: StructuralWorkspace):
         super().__init__()
         self.ws = ws
-        st = ws.study
+        st = _view_study(ws.study)
         # the content scrolls (as the property panels do): with a crack's text, its K_I graph or a response curve it is
         # taller than a laptop window, and squeezed widgets were cut off (seen 2026-12-11 on the crack results)
         from PySide6.QtWidgets import QScrollArea, QFrame, QSizePolicy
@@ -4373,26 +5363,50 @@ class StructResultsPanel(QWidget):
         status, names, rows, worst = ws.verdict
         # the tolerance of the study as it was solved (a Static study with contact connections runs as Contact)
         tol = solvers.tol_text((getattr(ws, "_st_run", None) or st).type)
-        txt = {"verified": f"VERIFIED by {len(names)} independent solvers (largest difference {worst * 100:.2g} %, "
-                           f"tolerance {tol})",
-               "disagree": f"UNVERIFIED: the solvers disagree by {worst * 100:.3g} % (tolerance {tol}). "
-                           f"Do not use these numbers until the cause is found.",
-               "single": ("NOT CROSS-CHECKED: only one solver gave a result." if len(names) < 2 else
-                          "NOT CROSS-CHECKED: the solvers gave no result in common to compare."),
-               "partial": f"PARTLY CROSS-CHECKED: the solvers agree where both gave a value (largest difference "
-                          f"{worst * 100:.2g} %, tolerance {tol}); some results came from one solver only (see the "
-                          "table).",
-               "unconverged": ("NOT CONVERGED: the damage solution was not found at every load increment - "
-                               if st.type == "composite_damage" else
-                               "NOT CONVERGED: the two-way coupled iteration found no solution - ") + "; ".join(
-                   f"{s.split(' ')[0]}: {msg}" for s, msg in multiphysics.not_converged(ws.results)) +
-                          ". The fields below are the last iterate, NOT a solution: do not use them."}[status]
-        col = {"verified": "#1e7d32", "disagree": "#c62828", "single": "#b26a00", "partial": "#b26a00",
-               "unconverged": "#c62828"}[status]
+        flow = next((r.flow for r in ws.results if getattr(r, "flow", None)), None)
+        # one wording for the window, the report and the tree (structural/verdict_text.py)
+        ran = getattr(ws, "_st_run", None) or st
+        txt, col = verdict_text.headline(ran, ws.verdict, ws.results)
+        self.fat_lab = None
+        if st.type == "fatigue":
+            from ..modules.structural import fatigue as ft
+            self.fat_lab = fatigue_notes(ws)
+        self.look_labs = [result_remarks(ws, k) for k in ("stop", "warn", "note")]
+        if self.look_labs[0] and status not in ("disagree", "unconverged"):
+            # solvers that agree on a number that cannot be true (2026-12-25: green, "VERIFIED")
+            txt, col = ("DO NOT USE: " + (f"the {len(names)} solvers agree, but " if len(names) > 1 else "") +
+                        "this result cannot be true. The reason stands below."), "#c62828"
         ban = QLabel(f"<b>{txt}</b>")
         ban.setWordWrap(True)
         ban.setStyleSheet(f"color:white;background:{col};padding:8px;border-radius:4px;")
         lay.addWidget(ban)
+        self.why_lab = verdict_notes(ws)
+        if self.why_lab:
+            lay.addWidget(self.why_lab)
+        for lab in self.look_labs[:2]:
+            if lab:
+                lay.addWidget(lab)
+        if self.fat_lab:
+            lay.addWidget(self.fat_lab)
+        self.creep_labs = [creep_notes(ws, k) for k in ("stop", "note")] if st.type == "creep" else [None, None]
+        if self.creep_labs[0]:
+            lay.addWidget(self.creep_labs[0])
+        from . import evidence
+        self.evidence = evidence.add(lay, (getattr(ws, "_st_run", None) or st).type, st, ws.mesh)
+        if self.creep_labs[1]:
+            lay.addWidget(self.creep_labs[1])
+        if self.look_labs[2]:
+            lay.addWidget(self.look_labs[2])
+        self.comp_lab = composite_note(ws)
+        if self.comp_lab:
+            lay.addWidget(self.comp_lab)
+        self.flow_lab, self._flow = None, (flow, status)
+        if flow:                             # what the flow's pressure is made of, and what it leaves out
+            self.flow_lab = QLabel()
+            self.flow_lab.setWordWrap(True)
+            self.flow_lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            self._flow_says()
+            lay.addWidget(self.flow_lab)
         self.cpl_lab = self.cpl_plot = None
         nt = solver_notes(ws)
         if nt is not None:
@@ -4437,7 +5451,7 @@ class StructResultsPanel(QWidget):
                             for k, a, b, sp in fc[1])
             word = {"verified": "VERIFIED - OpenFOAM and SU2 agree", "disagree": "UNVERIFIED - OpenFOAM and SU2 disagree",
                     "unsupported": "not cross-checked", "failed": "not cross-checked (SU2 failed)",
-                    "unconverged": "not cross-checked (SU2 did not converge)"}.get(fc[0], fc[0])
+                    "unconverged": "not confirmed"}.get(fc[0], fc[0])
             ser = fi.get("series")
             srows = ""
             if ser:
@@ -4457,7 +5471,7 @@ class StructResultsPanel(QWidget):
             self.fsi_lab.setStyleSheet(f"color:white;background:{col};padding:6px;border-radius:4px;")
             lay.addWidget(self.fsi_lab)
         self.crack_lab = None
-        if ws.study.type == "static" and ws.study.crack:
+        if _view_study(ws.study).type == "static" and ws.study.crack:
             self.crack_lab = QLabel(crack_text(ws))
             self.crack_lab.setWordWrap(True)
             self.crack_lab.setStyleSheet("color:#1d2733;background:#eef3f8;padding:6px;border-radius:4px;")
@@ -4468,7 +5482,8 @@ class StructResultsPanel(QWidget):
         for i, (k, vals, spread) in enumerate(rows):
             tbl.setItem(i, 0, QTableWidgetItem(k))
             for j, v in enumerate(vals):
-                tbl.setItem(i, j + 1, QTableWidgetItem("-" if v is None else f"{v:.6g}"))
+                word = ft.cell(st, k, v) if st.type == "fatigue" else None
+                tbl.setItem(i, j + 1, QTableWidgetItem(word or ("-" if v is None else f"{v:.6g}")))
             tbl.setItem(i, len(names) + 1, QTableWidgetItem("" if spread is None else f"{spread * 100:.3g} %"))
         for i in range(tbl.rowCount()):
             tbl.item(i, 0).setToolTip(tbl.item(i, 0).text())
@@ -4501,11 +5516,15 @@ class StructResultsPanel(QWidget):
         f.addRow("Solver", self.solver)
         self.field = QComboBox()
         if st.type in ("static", "contact", "thermal_stress"):
-            self.field.addItem("von Mises stress [MPa]", "vm")
+            # a shell / frame study whose solvers gave no stress: displacement only (review 2026-12-24)
+            if not (ws.study.type == "shell" and not any(
+                    r.vm is not None and np.shape(r.vm) == (len(ws.mesh.nodes),) for r in ws.results)):
+                self.field.addItem("von Mises stress [MPa]", "vm")
             self.field.addItem("Displacement [mm]", "disp")
             if ws.results and ws.results[0].fidx is not None:
                 from ..modules.structural import composite_failure as cf
-                self.field.addItem(f"Composite failure index ({cf.CRITERIA.get(st.ortho.get('criterion', 'tsai_wu'))})",
+                ran = (getattr(ws, "_st_run", None) or st).ortho
+                self.field.addItem(f"Composite failure index ({cf.CRITERIA.get(ran.get('criterion', 'tsai_wu'))})",
                                    "cf_idx")
             if st.type == "thermal_stress":
                 self.field.addItem("Temperature [°C]", "temp")
@@ -4515,7 +5534,7 @@ class StructResultsPanel(QWidget):
             self.field.addItem("Life [log10 blocks]" if st.fat_history else "Life [log10 cycles]", "f_life")
             self.field.addItem("Damage at the design life", "f_dmg")
             self.field.addItem("Load factor of safety (for the design life)", "f_fos")
-            self.field.addItem("von Mises stress at peak load [MPa]", "vm")
+            self.field.addItem("von Mises stress at full load [MPa]", "vm")
         elif st.type == "nonlinear":
             self.field.addItem("von Mises stress (solver) [MPa]", "nl_vm")
             if st.plastic:
@@ -4553,7 +5572,7 @@ class StructResultsPanel(QWidget):
                 self.field.addItem(f"|p| at {fq:g} Hz [Pa]  (probe {spl:.1f} dB re {pref * 1e6:g} µPa)", ("hp", i))
         elif st.type == "composite_damage":
             from .damage_gui import FIELDS as _CDF
-            self.field.addItem("Displacement at the ultimate load [mm]", "disp")
+            self.field.addItem("Displacement at the largest load [mm]", "disp")    # (it may not be the ultimate one)
             for k_, lab_, _a in _CDF:
                 self.field.addItem(lab_, k_)
         elif st.type == "vibroacoustic":
@@ -4564,6 +5583,8 @@ class StructResultsPanel(QWidget):
             for i, fq in enumerate(v0.get("va_f", [])):
                 self.field.addItem(f"|p| at {fq:g} Hz [Pa]", ("va_p", i))
                 self.field.addItem(f"Displacement at {fq:g} Hz (in phase with the load) [mm]", ("va_u", i))
+        elif st.type == "manufacturing" and ws.results and (ws.results[0].mfg or {}).get("process") == "airbend":
+            self.field.addItem("Displacement after release [mm] (released shape, true scale)", "ab_u")
         elif st.type == "manufacturing" and ws.results and (ws.results[0].mfg or {}).get("process") == "springback":
             # sheet-forming springback: the strip at its true shape (no exaggeration)
             self.field.addItem("Residual stress along the strip after release [MPa] (released shape)", "sb_res")
@@ -4703,8 +5724,9 @@ class StructResultsPanel(QWidget):
                 f.addRow(lab_k)
                 f.addRow(self.kplot)
         if st.type in ("thermal", "electric", "acoustic", "acoustic_harm", "em_cavity") or (
-                st.type == "manufacturing" and (st.mfg or {}).get("process") == "springback"):
-            self.scale.setVisible(False)                  # (springback: drawn at its true shape)
+                st.type == "manufacturing" and (st.mfg or {}).get("process") in ("springback", "airbend")):
+            # (springback, air bending: drawn at the true shape - the slider only snapped back; review 2026-12-24)
+            self.scale.setVisible(False)
             f.labelForField(self.scale).setVisible(False)
         lay.addWidget(g)
         self.actual_lab = QLabel("")
@@ -4798,9 +5820,11 @@ class StructResultsPanel(QWidget):
         bc.setMinimumHeight(32)
         bc.clicked.connect(lambda: self.convergence_check())
         lay.addWidget(bc)
-        # springback meshes its strip itself (Process > elements through the thickness): a check on finer meshes of
-        # the part would solve the same strip three times
-        bc.setVisible(not (st.type == "manufacturing" and (st.mfg or {}).get("process") == "springback"))
+        # springback and air bending mesh their sheet themselves (Process): a check on finer meshes of the part would
+        # solve the same sheet three times - "Mesh-converged 0 %" (review 2026-12-24); a shell study's mesh is its
+        # shell faces', which the check (solid meshes) does not make
+        bc.setVisible(not (st.type == "manufacturing" and (st.mfg or {}).get("process") in ("springback", "airbend"))
+                      and ws.study.type != "shell")
         close = QPushButton(icon("ok"), "Close results")
         close.clicked.connect(ws.close_results)
         lay.addWidget(close)
@@ -4830,7 +5854,7 @@ class StructResultsPanel(QWidget):
         import pyvista as pv
         from impactstudio.gui.viewer import material_look
         from .param_domains import solid
-        ws, st = self.ws, self.ws.study
+        ws, st = self.ws, _view_study(self.ws.study)
         r = ws.results[self.solver.currentIndex()]
         m = ws.mesh
         P = np.asarray(m.nodes, float)
@@ -4858,7 +5882,8 @@ class StructResultsPanel(QWidget):
             f"true scale (the dark outline is its shape before loading). Largest movement {umax:.4g} mm ({first}: "
             f"{el:.4g} mm). Creep rate {st.creep_A:.3g} q<sup>{st.creep_n:g}</sup>"
             + (f" t<sup>{st.creep_m:g}</sup>" if st.creep_m else "") + f" per hour, q in MPa ({st.creep_src or 'entered'}). "
-            "Not modelled: the last (tertiary) creep stage and rupture, oxidation, large-rotation geometry.")
+            "Not modelled: yielding, the part getting thinner, the quick last stage before it breaks, buckling, "
+            "oxidation.")
         ws.viewer.show_shapes(shapes, reset=reset)
 
     def _redraw_actual(self, reset=False):
@@ -4869,7 +5894,7 @@ class StructResultsPanel(QWidget):
         import pyvista as pv
         from impactstudio.gui.viewer import material_look, glow_colors, is_plastic, DRAPER_C
         from ..core import materials as cm
-        ws, st = self.ws, self.ws.study
+        ws, st = self.ws, _view_study(self.ws.study)
         r = ws.results[self.solver.currentIndex()]
         m = ws.mesh
         P = np.asarray(m.nodes, float)
@@ -5048,8 +6073,10 @@ class StructResultsPanel(QWidget):
 
     def redraw(self, *_, reset=False):
         import pyvista as pv
+        if not self.ws.results or not 0 <= self.solver.currentIndex() < len(self.ws.results):
+            return                                  # (the results were cleared under this panel: nothing to draw)
         if getattr(self, "view", None) is not None and self.view.currentData() == "actual":
-            if self.ws.study.type == "creep":
+            if _view_study(self.ws.study).type == "creep":
                 return self._redraw_actual_creep(reset=reset)
             return self._redraw_actual(reset=reset)
         ws = self.ws
@@ -5067,6 +6094,7 @@ class StructResultsPanel(QWidget):
             grid = pv.UnstructuredGrid(cells, np.full(len(m.tets), ctype, np.uint8), P.copy())
         key = self.field.currentData()
         bb = float(np.linalg.norm(P.max(0) - P.min(0)))
+        novals = False                              # True: this solver gives no value of the field (nothing to read)
         if key in ("f_life", "f_dmg", "f_fos"):
             from ..modules.structural import fatigue as ft
             stt = ws.study
@@ -5109,7 +6137,7 @@ class StructResultsPanel(QWidget):
             else:
                 vals, label, unit = np.asarray(r.vm, float), "von Mises of combined components", "MPa"
             grid.point_data["Displacement"] = u * (self.scale.value() / 100 * 0.08 * bb / (np.abs(u).max() or 1.0))
-        elif ws.study.type == "harmonic" and key in ("h_amp", "vm", "disp") and r.harm:
+        elif _view_study(ws.study).type == "harmonic" and key in ("h_amp", "vm", "disp") and r.harm:
             # the complex field at the peak: amplitude (largest |u| over a cycle) or the real field Re(U e^{i theta}) at
             # the worst instant (a video plays the whole cycle, theta + 2 pi x the animation factor)
             from ..modules.structural import harmonic as hm
@@ -5137,7 +6165,16 @@ class StructResultsPanel(QWidget):
             ck = (self.solver.currentIndex(), id(r), repr(ws.study.material),
                   repr(getattr(ws.study, "body_materials", None)), repr(getattr(ws.study, "ortho", None)))
             cache = self.__dict__.setdefault("_vm_cache", {})
-            if key == "vm" and ck in cache:
+            shell_ = ws.study.type == "shell" or getattr(r, "shell", None) is not None
+            if key == "vm" and shell_ and (r.vm is None or np.shape(r.vm) != (len(P),)):
+                # a shell / frame solver that gives no stress (Elmer's shells: displacements and frequencies only,
+                # CalculiX's frames: translations only): the display mesh's tetrahedra are only a picture of the sheet
+                # or the members - their stress is not the part's, so nothing is shown for this solver (review
+                # 2026-12-24: a wrong 'von Mises' field, probes, min / max and CSV)
+                vals = np.zeros(len(P))
+                label, unit = "von Mises: no stress from this solver", ""
+                novals = True
+            elif key == "vm" and ck in cache:
                 # the stress of this solver's displacement does not change with the slider or the animation: once
                 # per solver (it was recomputed on every redraw - 0.2 s of a 0.24 s slider step, 2026-12-13)
                 vals = cache[ck]
@@ -5150,7 +6187,9 @@ class StructResultsPanel(QWidget):
                 if o_:
                     from ..modules.structural.ortho import C_tensor
                     Ct = C_tensor(o_)
-                if r.coupling and r.vm is not None and np.shape(r.vm) == (len(P),):
+                if (r.coupling or getattr(r, "shell", None)) and r.vm is not None and np.shape(r.vm) == (len(P),):
+                    # two-way coupled, or shells: the solver's own stress (shells: on each face, from the shell
+                    # solver; the display mesh's tetrahedra are only a picture of the sheet)
                     # two-way coupled: the solver's own stress with E(T) and the thermal strain eps_th(T)
                     vals = np.asarray(r.vm, float)
                 elif (o_ or {}).get("layup"):
@@ -5158,9 +6197,9 @@ class StructResultsPanel(QWidget):
                     vals = laminate.nodal_von_mises(m, u, o_)
                 elif has_body_materials(ws.study) and not getattr(m, "is_hex", False):
                     # each body with its own material (a joint node takes the larger of its bodies' values)
-                    vals, _sy = stress.study_stress(ws.study, m, u, temp=r.temp if ws.study.type == "thermal_stress"
+                    vals, _sy = stress.study_stress(ws.study, m, u, temp=r.temp if _view_study(ws.study).type == "thermal_stress"
                                                     and r.temp is not None else None)
-                elif ws.study.type == "thermal_stress" and r.temp is not None:
+                elif _view_study(ws.study).type == "thermal_stress" and r.temp is not None:
                     _, vals = stress.nodal_stress(P, m.tets, u, mat["E"] * 1000.0, mat["nu"],
                                                   dT=np.asarray(r.temp) - ws.study.t_ref, alpha=ws.study.alpha)
                 elif getattr(m, "is_hex", False):
@@ -5173,7 +6212,7 @@ class StructResultsPanel(QWidget):
                 vals = np.linalg.norm(u, axis=1)
                 label, unit = "Displacement", "mm"
             umax = np.abs(u).max() or 1.0
-            sc = 1.0 if (ws.study.type == "nonlinear" and ws.study.nlgeom) else self.scale.value() / 100 * 0.08 * bb / umax
+            sc = 1.0 if (_view_study(ws.study).type == "nonlinear" and ws.study.nlgeom) else self.scale.value() / 100 * 0.08 * bb / umax
             grid.point_data["Displacement"] = u * sc
         elif isinstance(key, tuple) and key[0] in ("va_mu", "va_mp", "va_u", "va_p"):
             # vibro-acoustics: coupled mode shapes (structure / pressure) and the sweep's fields (SI in the solvers)
@@ -5211,7 +6250,7 @@ class StructResultsPanel(QWidget):
             # the list of modes comes from the first solver: this one found fewer (found 2026-12-13: IndexError)
             vals = np.zeros(len(P))
             label, unit = f"Mode {key[1] + 1}: not found by this solver", ""
-        elif isinstance(key, tuple) and ws.study.type == "em_cavity":
+        elif isinstance(key, tuple) and _view_study(ws.study).type == "em_cavity":
             if r.modes is None or len(r.modes) <= key[1]:
                 vals = np.zeros(len(P))
                 label, unit = f"Mode {key[1] + 1}: {r.freqs[key[1]] / 1e9:.5g} GHz (no field from this solver)", ""
@@ -5222,7 +6261,7 @@ class StructResultsPanel(QWidget):
             md = r.modes[key[1]] if r.modes is not None else np.zeros_like(P)
             vals = md[:, 2]
             label, unit = f"Pressure amplitude at {r.freqs[key[1]]:g} Hz", "Pa"
-        elif isinstance(key, tuple) and ws.study.type == "acoustic":
+        elif isinstance(key, tuple) and _view_study(ws.study).type == "acoustic":
             md = r.modes[key[1]] if r.modes is not None else np.zeros_like(P)
             vals = md[:, 0]
             label, unit = f"Mode {key[1] + 1}: {r.freqs[key[1]]:.5g} Hz - pressure", "relative"
@@ -5300,6 +6339,10 @@ class StructResultsPanel(QWidget):
             else:
                 vals, label, unit = np.linalg.norm(ud, axis=1), ("Displacement under load" if loaded else
                                                                  "Displacement after release"), "mm"
+        elif key == "ab_u":
+            ud = np.asarray(r.disp if r.disp is not None else np.zeros((len(P), 3)), float)
+            grid.point_data["Displacement"] = ud                 # the bent sheet at its true shape
+            vals, label, unit = np.linalg.norm(ud, axis=1), "Displacement after release", "mm"
         elif key in ("mfg_vm", "mfg_u", "mfg_pe"):
             ud = np.asarray(r.disp if r.disp is not None else np.zeros((len(P), 3)), float)
             umax = float(np.abs(ud).max()) or 1.0
@@ -5328,9 +6371,9 @@ class StructResultsPanel(QWidget):
             self._clim = (float(np.min(r.frames)), float(np.max(r.frames)))       # same colours at every time
         else:
             vals = r.temp
-            label, unit = ("Electric potential", "V") if ws.study.type in ("electric", "piezo") else ("Temperature", "°C")
+            label, unit = ("Electric potential", "V") if _view_study(ws.study).type in ("electric", "piezo") else ("Temperature", "°C")
         lo, hi = float(np.min(vals)), float(np.max(vals))
-        harm = ws.study.type == "harmonic" and key in ("h_amp", "vm", "disp") and r.harm is not None
+        harm = _view_study(ws.study).type == "harmonic" and key in ("h_amp", "vm", "disp") and r.harm is not None
         if (key == "temp" and getattr(self, "has_time", False) or key in ("dyn_u", "dyn_vm", "liquid", "creep_u")
                 or harm) and getattr(self, "_clim", None):
             lo, hi = self._clim
@@ -5341,7 +6384,7 @@ class StructResultsPanel(QWidget):
             if "Displacement" in grid.point_data:
                 grid.point_data["Displacement"] = np.asarray(grid.point_data["Displacement"]) * fa
             lin = isinstance(key, tuple) or key in ("vm", "disp", "temp", "nl_vm", "nl_peeq")
-            if lin and not (key == "temp" and ws.study.type in ("thermal", "thermal_stress", "electric") and lo != 0):
+            if lin and not (key == "temp" and _view_study(ws.study).type in ("thermal", "thermal_stress", "electric") and lo != 0):
                 vals = np.asarray(vals) * abs(fa)
             elif key == "temp":                      # temperatures / potentials ramp from their minimum
                 vals = lo + (np.asarray(vals) - lo) * abs(fa)
@@ -5369,7 +6412,7 @@ class StructResultsPanel(QWidget):
         # the drawn displacement rides along as point data (interpolated onto subdivided faces): the slider then
         # moves the drawn surface in place (_move_in_place)
         grid.point_data["_d"] = np.asarray(Pd - P, float)
-        self._plot = dict(P=P, Pd=Pd, vals=vals, label=label, unit=unit, solver=r.solver,
+        self._plot = dict(P=P, Pd=Pd, vals=vals, label=label, unit=unit, solver=r.solver, novals=novals,
                           disp=d_shown if (d_shown is not None and np.shape(d_shown) == np.shape(P)) else None,
                           # the drawn displacement is linear in the slider (not for large deflection: true scale)
                           scale=self.scale.value() if (self._anim is None and not getattr(ws.study, "nlgeom", False))
@@ -5422,7 +6465,7 @@ class StructResultsPanel(QWidget):
     def _play_start(self):
         from . import export
         timed = self._timed()
-        fac = (list(range(self.time.maximum() + 1)) if timed else export._frames_factors(self.ws.study.type, 48))
+        fac = (list(range(self.time.maximum() + 1)) if timed else export._frames_factors(_view_study(self.ws.study).type, 48))
         v = self.ws.viewer
         frames = None
         actual = getattr(self, "view", None) is not None and self.view.currentData() == "actual"
@@ -5546,8 +6589,9 @@ class StructResultsPanel(QWidget):
         if pl is None:
             return
         v = self.ws.viewer
-        fmt = lambda x: f"{x:.5g}"                                      # noqa: E731
-        if self.minmax.isChecked() and len(pl["vals"]):
+        none_ = bool(pl.get("novals"))              # this solver gives no value of the field: nothing to mark or read
+        fmt = (lambda x: "-") if none_ else (lambda x: f"{x:.5g}")      # noqa: E731
+        if self.minmax.isChecked() and len(pl["vals"]) and not none_:
             i0, i1 = int(np.nanargmin(pl["vals"])), int(np.nanargmax(pl["vals"]))
             v.add_point_labels(pl["Pd"][[i0, i1]], [f"min {fmt(pl['vals'][i0])}", f"max {fmt(pl['vals'][i1])}"],
                                name="minmax", font_size=13, point_color="black", point_size=9, shape_opacity=0.85,
@@ -5562,6 +6606,8 @@ class StructResultsPanel(QWidget):
     def min_max(self):
         """((value, xyz), (value, xyz)) of the plotted result: minimum and maximum, at undeformed coordinates."""
         pl = self._plot
+        if pl.get("novals"):                        # no value from this solver (shells / frames without stress)
+            return (float("nan"), pl["P"][0]), (float("nan"), pl["P"][0])
         i0, i1 = int(np.nanargmin(pl["vals"])), int(np.nanargmax(pl["vals"]))
         return (float(pl["vals"][i0]), pl["P"][i0]), (float(pl["vals"][i1]), pl["P"][i1])
 
@@ -5592,8 +6638,10 @@ class StructResultsPanel(QWidget):
 
     def _probe_list(self):
         pl = self._plot
-        lines = [f"{k + 1}: ({pl['P'][n][0]:.4g}, {pl['P'][n][1]:.4g}, {pl['P'][n][2]:.4g}) mm   "
-                 f"{pl['label']} = {pl['vals'][n]:.6g} {pl['unit']}" for k, n in enumerate(self.probes)]
+        none_ = bool(pl.get("novals"))
+        lines = [f"{k + 1}: ({pl['P'][n][0]:.4g}, {pl['P'][n][1]:.4g}, {pl['P'][n][2]:.4g}) mm   " +
+                 (f"{pl['label']}" if none_ else f"{pl['label']} = {pl['vals'][n]:.6g} {pl['unit']}")
+                 for k, n in enumerate(self.probes)]
         self.probe_text.setPlainText("\n".join(lines))
 
     def export_csv(self, path=None):
@@ -5606,14 +6654,22 @@ class StructResultsPanel(QWidget):
             if not path:
                 return None
         u = pl["disp"]
-        with open(path, "w", encoding="utf-8", newline="") as fh:
-            fh.write(f"# {self.ws.study.name}; solver: {pl['solver']}; result: {pl['label']} [{pl['unit']}]\n")
-            fh.write("node,x_mm,y_mm,z_mm" + (",ux_mm,uy_mm,uz_mm" if u is not None else "") + ",value\n")
-            for i in range(len(pl["P"])):
-                row = [str(i + 1)] + [f"{c:.9g}" for c in pl["P"][i]]
-                if u is not None:
-                    row += [f"{c:.9g}" for c in u[i]]
-                fh.write(",".join(row + [f"{pl['vals'][i]:.9g}"]) + "\n")
+        none_ = bool(pl.get("novals"))              # no value from this solver: the value column stays empty
+        try:
+            with open(path, "w", encoding="utf-8", newline="") as fh:
+                fh.write(f"# {self.ws.study.name}; solver: {pl['solver']}; result: {pl['label']} [{pl['unit']}]\n")
+                fh.write("node,x_mm,y_mm,z_mm" + (",ux_mm,uy_mm,uz_mm" if u is not None else "") + ",value\n")
+                for i in range(len(pl["P"])):
+                    row = [str(i + 1)] + [f"{c:.9g}" for c in pl["P"][i]]
+                    if u is not None:
+                        row += [f"{c:.9g}" for c in u[i]]
+                    fh.write(",".join(row + ["" if none_ else f"{pl['vals'][i]:.9g}"]) + "\n")
+        except OSError as e:
+            # e.g. the file is open in Excel (review 2026-12-24: the error reached the crash dialog)
+            if not getattr(self.ws, "_quiet", False):
+                QMessageBox.warning(self, "Export values", f"The file could not be written (is it open in another "
+                                                           f"program, such as Excel?):\n{e}")
+            return None
         return path
 
     # ------------------------------------------------------------------ mesh convergence
@@ -5622,9 +6678,6 @@ class StructResultsPanel(QWidget):
         acoustic wavelength limit, and the layup's two-ply cap - found 2026-12-13 they were left out here)."""
         st = self.ws.study
         size = st.mesh_size or self.ws.auto_mesh_size()
-        if (st.ortho or {}).get("layup") and not st.mesh_size:
-            from ..modules.structural import laminate
-            size = min(size, 2.0 * min(t for t, _a in laminate.plies(st.ortho)))
         return size
 
     def convergence_check(self, blocking=False):

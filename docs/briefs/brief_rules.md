@@ -13,15 +13,13 @@
   workspaces have a `_quiet` flag).
 * Work in your git worktree/branch; commit with
   `git -c user.name="SolverStudio (pending author)" -c user.email="pending@localhost" commit` and end every message with
-  the two lines:
-  Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-  Claude-Session: https://claude.ai/code/session_01BciBz4v63rHt9fUFeUMiXR
+  the co-author line of the assistant that wrote it
 * Never kill or touch processes you did not start (the owner may have SOLIDWORKS, Altium etc. open); never touch
   `Documents\SolverStudio_release` or its test processes. Stop only PIDs you started.
 * No admin rights; no system-wide installs; never `pip install` the PyPI package "pychrono"; do not build Elmer from
   source (the owner refused). New Python packages only when needed, into the project's .venv (say which).
-* The C: SSD is failing (SMART warning): no large scratch files, delete what you no longer need. The PC has 31 GB RAM
-  and other heavy jobs run at the same time: check free RAM / commit before a heavy run (PowerShell:
+* No large scratch files, delete what you no longer need. Other heavy jobs run at the same time: check free RAM /
+  commit before a heavy run (PowerShell:
   Get-CimInstance Win32_OperatingSystem) and run at most one heavy solver job at a time yourself.
 * After GUI edits: py_compile, import every GUI module, run the GUI smoke tests you touched, and launch the real app
   (`SolverStudio.bat`) and open every changed dialog.

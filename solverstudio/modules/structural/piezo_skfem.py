@@ -32,6 +32,8 @@ def run(st, mesh, out):
             for ca, cb, mn in zip(cmap[mesh.tets[:, a]], cmap[mesh.tets[:, b]], mesh.tets[:, 4 + k]):
                 mids.append((mn, ekey[tuple(sorted((ca, cb)))]))
     mids = np.unique(np.array(mids, np.int64).reshape(-1, 2), axis=0)
+    from .run_skfem import curved
+    m = curved(m, P, corners, mids)
     T = st.piezo_t
     C, E3, KP = np.array(T["C"]), np.array(T["e"]), np.array(T["kappa"])
     S0, D0 = np.array(T["s0"]), np.array(T["d0"])
@@ -76,7 +78,7 @@ def run(st, mesh, out):
         fb = fe.FacetBasis(m, eu, facets=facets_of(ld.faces))
         if ld.kind == "force":
             d = np.asarray(ld.direction, float)
-            tr = d / np.linalg.norm(d) * ld.value / mesh.face_area(ld.faces)
+            tr = d / np.linalg.norm(d) * ld.value / float(np.sum(fb.dx))
 
             @fe.LinearForm
             def trac(v, w, tr=tr):
@@ -117,7 +119,9 @@ def run(st, mesh, out):
     free = np.setdiff1d(np.arange(nu_ + np_), D)
     x[free] = spla.spsolve(A[free][:, free].tocsc(), rhs[free] - A[free][:, D] @ x[D])
     r = A @ x - rhs
-    charges = [float(r[nu_ + d].sum()) * 1e-3 for d in groups]           # mC -> C, per voltage electrode
+    # the electric row's residual summed over an electrode is the integral of D . n_out there; the free charge on the
+    # electrode is minus that (review 2026-12-24: a capacitor's electrode at +V reported -C V)
+    charges = [-float(r[nu_ + d].sum()) * 1e-3 for d in groups]          # mC -> C, per voltage electrode
 
     def to_nodes(basis, vec, comps):
         res = np.zeros((len(P), comps))

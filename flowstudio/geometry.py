@@ -15,6 +15,7 @@ out.npz holds:
     face_body  (F,2) int     surface tag -> volume tag
     bodies     (B,)  int     volume tags
     body_names (B,)  str
+    notes      JSON list of sentences for the user: what the import changed (thin faces removed, bodies joined)
 """
 from __future__ import annotations
 
@@ -27,7 +28,12 @@ import numpy as np
 
 
 # ---------------------------------------------------------------- child side
-def _build(gmsh, geom: dict, ghost: bool = False):
+def _build(gmsh, geom: dict, ghost: bool = False, notes: list | None = None):
+    """Build or import the geometry. notes: collects one plain sentence for everything the import changed (shown in the
+    study tree, the messages and the report). geom["flow"] ("internal" | "external", set by pipeline.geometry_job): with
+    it several touching bodies are joined, and an internal flow in bodies that do not touch is refused."""
+    from solverstudio.core import cadfile
+    notes = [] if notes is None else notes
     occ = gmsh.model.occ
     kind = geom.get("kind", "box")
     d = geom.get("dims", {})
@@ -53,18 +59,16 @@ def _build(gmsh, geom: dict, ghost: bool = False):
                                "openings can be closed with lids. Export the part as STEP, or model the fluid "
                                "space as a solid.")
         if ext in (".stl",):
-            gmsh.merge(path)
-            sc_ = float(geom.get("scale_to_mm", 1.0) or 1.0)
-            if abs(sc_ - 1.0) > 1e-12:          # an STL in m / inch: scaled too (found 2026-12-13: it was not)
-                gmsh.model.mesh.affineTransform([sc_, 0, 0, 0, 0, sc_, 0, 0, 0, 0, sc_, 0])
-            gmsh.model.mesh.classifySurfaces(40 * 3.14159 / 180, True, True, 180 * 3.14159 / 180)
-            gmsh.model.mesh.createGeometry()
-            s = gmsh.model.getEntities(2)
-            sl = gmsh.model.geo.addSurfaceLoop([e[1] for e in s])
-            gmsh.model.geo.addVolume([sl])
-            gmsh.model.geo.synchronize()
+            cadfile.merge_stl(gmsh, path, float(geom.get("scale_to_mm", 1.0) or 1.0))
+            # (a hole in the surface let the fluid leak into the box around the part, and of two closed surfaces side by
+            # side only one was meshed, both without a word until 2026-12-25)
+            notes += cadfile.stl_solids(gmsh)
+            n = len(gmsh.model.getEntities(3))
+            if geom.get("flow") == "internal" and n > 1:
+                raise RuntimeError(f"The STL file holds {n} closed surfaces side by side, and the flow is solved in one "
+                                   "connected space. Save each fluid volume as a file of its own and make one study for each.")
             return
-        occ.importShapes(path)
+        notes += cadfile.load(gmsh, path, float(geom.get("scale_to_mm", 1.0) or 1.0))
     else:
         raise ValueError(f"unknown geometry kind {kind}")
     occ.synchronize()
@@ -73,10 +77,41 @@ def _build(gmsh, geom: dict, ghost: bool = False):
         occ.dilate(gmsh.model.getEntities(3), 0, 0, 0, sc, sc, sc)
         occ.synchronize()
     if kind == "file":
-        remove_sliver_faces(gmsh)
+        cadfile.remove_slivers(gmsh, notes)
     if geom.get("fluid_inside"):
-        return extract_fluid(gmsh, ghost=ghost)
+        return extract_fluid(gmsh, ghost=ghost, notes=notes)
+    if kind == "file" and geom.get("flow"):
+        join_bodies(gmsh, geom["flow"], notes)
     return None
+
+
+def join_bodies(gmsh, flow, notes):
+    """Several bodies in the file (found 2026-12-25). Touching bodies of a fluid volume kept the face between them, and
+    the case writer made it a wall: the flow was meshed on one side of it only. They are joined into one body, as
+    obstacles around which a flow is solved are, too (their common face counted in the frontal area). An internal flow
+    needs one connected space: bodies that do not touch are refused by name."""
+    occ = gmsh.model.occ
+    vols = gmsh.model.getEntities(3)
+    if len(vols) < 2:
+        return
+    try:
+        occ.fuse(vols[:1], vols[1:])
+        occ.synchronize()
+    except Exception as e:  # noqa: BLE001 - OpenCASCADE's boolean failed on this part
+        if flow != "internal":
+            return
+        raise RuntimeError(f"The file holds {len(vols)} bodies and they could not be joined into one fluid volume "
+                           f"({e}). Join them in the CAD system and export one solid.") from None
+    left = gmsh.model.getEntities(3)
+    if flow == "internal" and len(left) > 1:
+        sizes = ", ".join(f"{occ.getMass(3, v) / 1000:.3g}" for _d, v in left[:6])
+        raise RuntimeError(f"The file holds {len(left)} separate bodies that do not touch each other (volumes {sizes} "
+                           "cm³), and the flow is solved in one connected space. If they are the parts of a housing, "
+                           "choose 'Inside the part'. If each is a fluid volume of its own, save them as separate "
+                           "files and make one study for each.")
+    if len(left) < len(vols):
+        notes.append(f"{len(vols)} touching bodies were joined into {'one' if len(left) == 1 else len(left)}"
+                     f"{' fluid volume' if flow == 'internal' else ''}: the faces between them are no walls.")
 
 
 def _box_around(gmsh):
@@ -120,7 +155,7 @@ def part_surface(gmsh):
     return xyz, (np.concatenate(tris) if tris else np.zeros((0, 3), np.int64))
 
 
-def extract_fluid(gmsh, ghost: bool = False) -> dict:
+def extract_fluid(gmsh, ghost: bool = False, notes: list | None = None) -> dict:
     """Replace the part by its negative: the space it encloses, its openings closed by lids - what SOLIDWORKS Flow
     Simulation does for an internal analysis after Create Lids.
 
@@ -136,6 +171,18 @@ def extract_fluid(gmsh, ghost: bool = False) -> dict:
     part = [t for _d, t in gmsh.model.getEntities(3)]
     if not part:
         raise RuntimeError("The geometry has no solid bodies")
+    if len(part) > 1:
+        # a housing of two halves: an opening on the parting line is cut into two half rings, no face has a hole there, and the
+        # answer was "the part encloses no space" (found 2026-12-25). Joined, the half rings are one face again
+        n = len(part)
+        try:
+            occ.fuse([(3, part[0])], [(3, v) for v in part[1:]])
+            occ.synchronize()
+        except Exception:  # noqa: BLE001 - OpenCASCADE's boolean failed on this part: its bodies as they are
+            pass
+        part = [t for _d, t in gmsh.model.getEntities(3)]
+        if notes is not None and len(part) < n:
+            notes.append(f"{n} touching bodies were joined into {'one' if len(part) == 1 else len(part)} to find the space inside.")
     ghost_surface = part_surface(gmsh) if ghost else None
     faces = sorted({abs(f) for _d, f in gmsh.model.getBoundary([(3, v) for v in part], oriented=False,
                                                                combined=False)})
@@ -206,8 +253,10 @@ def extract_fluid(gmsh, ghost: bool = False) -> dict:
     enclosed = [v for v, k in kind.items() if k == "enclosed"]
     if not enclosed:
         raise RuntimeError("The part encloses no space, even with its openings closed: it has no internal passage, "
-                           "or an opening is not a hole in a face (an open trough, a cut-away end). If the part is "
-                           "already the fluid volume, choose 'The part is the fluid volume'.")
+                           "or an opening is not a hole in a face (an open trough, a cut-away end). " + (
+                               f"The file holds {len(part)} bodies that do not touch each other: a gap between the parts of a "
+                               "housing is an opening too. " if len(part) > 1 else "") +
+                           "If the part is already the fluid volume, choose 'The part is the fluid volume'.")
     vol = {v: occ.getMass(3, v) for v in enclosed}
     keep = max(enclosed, key=vol.get)
     ignored = sorted((vol[v] for v in enclosed if v != keep), reverse=True)
@@ -230,47 +279,6 @@ def extract_fluid(gmsh, ghost: bool = False) -> dict:
     return info
 
 
-SLIVER_WIDTH_MM = 0.01   # CAD faces narrower than this are export artefacts, never real features
-
-
-def remove_sliver_faces(gmsh, width=SLIVER_WIDTH_MM):
-    """Delete hair-thin CAD faces (e.g. 0.0009 mm strips left by a STEP export).
-
-    The mesher must put nodes on every CAD edge, so one 1-micron face makes a
-    handful of 1-micron elements, and the explicit time step (set by the smallest
-    element) drops ~1000x: a 2 ms event then takes days. OpenCascade defeaturing
-    removes the faces and closes the gap. The threshold is absolute (not tied to the
-    mesh size) so the picking tessellation and the analysis mesh keep the same faces.
-    """
-    occ = gmsh.model.occ
-    thin = []
-    for _, f in gmsh.model.getEntities(2):
-        _, cs = gmsh.model.getAdjacencies(2, f)
-        per = sum(occ.getMass(1, c) for c in cs)
-        if per > 0 and 2.0 * occ.getMass(2, f) / per < width:   # strip width ~ 2A / perimeter
-            thin.append(int(f))
-    if not thin:
-        return 0
-    vols = [t for _, t in gmsh.model.getEntities(3)]
-    v0 = sum(occ.getMass(3, v) for v in vols)
-    names = [gmsh.model.getEntityName(3, v) for v in vols]
-    try:
-        occ.defeature(vols, thin)
-        occ.synchronize()
-        after = [t for _, t in gmsh.model.getEntities(3)]
-        if len(after) == len(vols):            # keep the part names from the STEP file
-            for v, nm in zip(after, names):
-                if nm:
-                    gmsh.model.setEntityName(3, v, nm)
-    except Exception as e:  # keep the original geometry; the run-time check will warn
-        print(f"Warning: could not remove {len(thin)} sliver face(s): {e}", flush=True)
-        return 0
-    v1 = sum(occ.getMass(3, v) for _, v in gmsh.model.getEntities(3))
-    print(f"Removed {len(thin)} sliver face(s) narrower than {width} mm "
-          f"(volume change {v1 - v0:+.3g} mm^3)", flush=True)
-    return len(thin)
-
-
 def _child(job_path: str, out_path: str):
     import gmsh
     with open(job_path, encoding="utf-8") as fh:
@@ -279,7 +287,8 @@ def _child(job_path: str, out_path: str):
     gmsh.option.setNumber("General.Terminal", 1)
     gmsh.option.setString("Geometry.OCCTargetUnit", "MM")
     gmsh.model.add("m")
-    fluid_info = _build(gmsh, job["geometry"], ghost=job.get("mode") == "tess")
+    notes = []
+    fluid_info = _build(gmsh, job["geometry"], ghost=job.get("mode") == "tess", notes=notes)
     ghost_nodes, ghost_tris = (fluid_info or {}).pop("_ghost", (np.zeros((0, 3)), np.zeros((0, 3), np.int64)))
 
     vols = [t for (_, t) in gmsh.model.getEntities(3)]
@@ -399,7 +408,7 @@ def _child(job_path: str, out_path: str):
         tets=tets, tet_body=tet_body, tris=tris, tri_face=tri_face,
         face_body=np.array(face_body, dtype=np.int64).reshape(-1, 2),
         bodies=np.array(vols, dtype=np.int64), body_names=np.array(names),
-        fluid_info=np.array(json.dumps(fluid_info or {})),
+        fluid_info=np.array(json.dumps(fluid_info or {})), notes=np.array(json.dumps(notes)),
         ghost_nodes=np.asarray(ghost_nodes, float), ghost_tris=np.asarray(ghost_tris, np.int64),
     )
 
@@ -420,6 +429,8 @@ class MeshData:
         # 'fluid inside the part': {"volume_mm3", "lids": [[area, x, y, z]], "ignored_mm3", "dropped_lids"}, and the
         # part's own surface (picking tessellation only) to draw it see-through around the fluid
         self.fluid_info = json.loads(str(z["fluid_info"])) if "fluid_info" in z else {}
+        # what the import changed (thin faces removed, bodies joined): sentences for the window and the report
+        self.notes = [str(s) for s in json.loads(str(z["notes"]))] if "notes" in z else []
         self.ghost_nodes = z.get("ghost_nodes", np.zeros((0, 3)))
         self.ghost_tris = z.get("ghost_tris", np.zeros((0, 3), np.int64))
         self.path = path

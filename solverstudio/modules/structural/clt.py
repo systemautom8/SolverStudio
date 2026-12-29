@@ -41,9 +41,18 @@ MODES = ("ft", "fc", "mt", "mc")
 MODE_TEXT = {"ft": "fibre tension", "fc": "fibre compression", "mt": "matrix tension", "mc": "matrix compression",
              "ff": "fibre fracture", "A": "inter-fibre fracture mode A", "B": "inter-fibre fracture mode B",
              "C": "inter-fibre fracture mode C"}
-# Puck's inclination parameters when none are given (Puck, Kopp & Knops 2002, as recommended for CFRP; research 3)
+# Puck's inclination parameters when none are given (Puck, Kopp & Knops 2002; the table of the Altair HyperWorks help
+# "Puck Criteria (2D)", research 3: CFRP, GFRP, otherwise)
 PUCK_CFRP = {"p_pl_t": 0.35, "p_pl_c": 0.30}
 PUCK_GFRP = {"p_pl_t": 0.30, "p_pl_c": 0.25}
+PUCK_OTHER = {"p_pl_t": 0.30, "p_pl_c": 0.20}
+
+
+def puck_slopes(E1) -> dict:
+    """Puck's inclination parameters for a ply of fibre-direction modulus E1 (MPa): carbon plies lie above 100 GPa,
+    glass plies below 60 GPa, others (aramid) between. (2026-12-25: a glass ply without given slopes took the carbon
+    values.)"""
+    return PUCK_CFRP if E1 >= 100e3 else PUCK_GFRP if E1 <= 60e3 else PUCK_OTHER
 
 
 # ------------------------------------------------------------------------------------------ ply properties
@@ -63,8 +72,8 @@ def ply_props(o, dmg=None) -> dict:
     p["alpha"] = float(d.get("alpha", 0.0) or 0.0)
     for k in ("Gft", "Gfc", "Gmt", "Gmc"):
         p[k] = float(d.get(k, 0) or 0)
-    p["p_pl_t"] = float(d.get("p_pl_t", 0) or 0) or PUCK_CFRP["p_pl_t"]
-    p["p_pl_c"] = float(d.get("p_pl_c", 0) or 0) or PUCK_CFRP["p_pl_c"]
+    p["p_pl_t"] = float(d.get("p_pl_t", 0) or 0) or puck_slopes(p["E1"])["p_pl_t"]
+    p["p_pl_c"] = float(d.get("p_pl_c", 0) or 0) or puck_slopes(p["E1"])["p_pl_c"]
     # thermal expansion of the ply (settings in 1e-6 / degC; here 1 / degC), a3 = a2 (transversely isotropic)
     p["a1"] = float(d.get("cte1", 0) or 0) * 1e-6
     p["a2"] = float(d.get("cte2", 0) or 0) * 1e-6
@@ -135,6 +144,38 @@ def abd(plies, Qs):
 
 
 # ------------------------------------------------------------------------------------------ criteria
+def clean(s) -> np.ndarray:
+    """Ply stresses (..., 3) with a component that is only round-off (below 1e-7 of the ply's largest) set to zero.
+    The sign of s11 and s22 picks the mode: in pure shear the last bit of s22 = 0 chose matrix tension or compression,
+    element by element (2026-12-25: with IM7-8552 the two have fracture energies of 0.277 and 0.788 N/mm). For the
+    stresses that go into a criterion, not inside it: there a small true stress on a path must keep its sign."""
+    s = np.asarray(s, float)
+    return np.where(np.abs(s) < 1e-7 * np.abs(s).max(axis=-1, keepdims=True), 0.0, s)
+
+
+def effective(e, p, d4=None) -> np.ndarray:
+    """Effective stresses (..., 3) that the criteria judge, from the mechanical ply strains e (..., 3): the true stress of
+    the damaged ply over what its damage d4 (..., 4) has left, s11 / (1 - df), s22 / (1 - dm), t12 / (1 - ds) (research 1,
+    Abaqus: sigma_hat = M sigma). Without damage that is Q0 e.
+    2026-12-25: it was Q0 e with damage as well. The fibres of a ply whose matrix had cracked were judged on a stress
+    they do not carry, E1 nu21 (nu12 e11 + e22) / (1 - nu12 nu21) too much: glass / epoxy (nu21 0.075) under equal strain
+    both ways broke 9 % early, with e22 = -0.7 e11 (0 deg plies beside +-45 ones) 3 % late; carbon / epoxy a quarter of
+    that."""
+    e = np.asarray(e, float)
+    s = clean(e @ Q0(p).T)
+    if d4 is None or not np.any(d4):
+        return s
+    n12 = p["nu12"]
+    n21 = n12 * p["E2"] / p["E1"]
+    for _ in range(2):                                     # (twice: the damage that counts goes by the stress signs)
+        a = 1.0 - np.where(s[..., 0] >= 0, d4[..., 0], d4[..., 1])
+        b = 1.0 - np.where(s[..., 1] >= 0, d4[..., 2], d4[..., 3])
+        D = 1.0 - a * b * n12 * n21
+        s = clean(np.stack([p["E1"] * (e[..., 0] + b * n21 * e[..., 1]) / D,
+                            p["E2"] * (e[..., 1] + a * n12 * e[..., 0]) / D, p["G12"] * e[..., 2]], axis=-1))
+    return s
+
+
 def hashin_F(s, p) -> np.ndarray:
     """Hashin indices (F_ft, F_fc, F_mt, F_mc) of effective stresses s (..., 3) = (s11, s22, t12); a mode not active
     for the stress signs is 0 (research 1)."""
@@ -229,7 +270,7 @@ def affine_events(sa, sb, p, criterion, x0=0.0, x_cap=1e12, iters=200):
     linear in x); on it the mode's exposure 1 / lambda (lambda = factors()) is of degree 1 in the stress and convex
     (a norm plus a linear term for Hashin's modes, Puck's A / B / C), so along the path the stress leaves the mode's
     envelope at most once: bracketed by doubling, then bisection to the last bit. sa = 0 gives 1 / exposure(sb)."""
-    sa, sb = np.asarray(sa, float), np.asarray(sb, float)
+    sa, sb = clean(sa), clean(sb)
     n = len(sa)
     A_, B_ = sa[:, _COMP], sb[:, _COMP]
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -298,6 +339,47 @@ def affine_events(sa, sb, p, criterion, x0=0.0, x_cap=1e12, iters=200):
     return np.where(found, b, res)
 
 
+def first_events(sa, sb, p, criterion, x0=0.0, batch=0.0, live=None):
+    """affine_events() for many points, only for those that fail first (at the lowest x, and up to `batch` above it);
+    inf for the rest. live (n, 4): the modes that can still fail. The largest exposure of all points is convex in x like
+    each one's, so its crossing of 1 is found by bisection on all points together; the few that are there then get
+    their exact values. (2026-12-25: with the criterion at the four corners of 10-node elements the point-by-point
+    search of affine_events took minutes per failure.)"""
+    sa, sb = clean(sa), clean(sb)
+    live = np.ones((len(sa), 4), bool) if live is None else live
+    if len(sa) <= 4000:
+        return np.where(live, affine_events(sa, sb, p, criterion, x0=x0), np.inf)
+
+    def worst(x):
+        f = np.where(live, factors(sa + x * sb, p, criterion), np.inf)
+        return f.min(axis=1)                                   # load factor of each point's stress: <= 1 has failed
+    out = np.full((len(sa), 4), np.inf)
+    a = float(x0)
+    if worst(a).min() > 1.0:
+        step = float(np.where(live, factors(sb, p, criterion), np.inf).min())     # the scale of the load alone
+        if not np.isfinite(step):
+            return out
+        b = a + step
+        for _ in range(200):
+            if worst(b).min() <= 1.0:
+                break
+            a, b = b, b + 2.0 * (b - a)
+        else:
+            return out
+        for _ in range(60):
+            mid = 0.5 * (a + b)
+            if worst(mid).min() <= 1.0:
+                b = mid
+            else:
+                a = mid
+            if b - a <= 1e-9 * abs(b):
+                break
+        a = b
+    near = np.flatnonzero(worst(a * (1.0 + batch) + 1e-9 * abs(a)) <= 1.0 + 1e-9)
+    out[near] = np.where(live[near], affine_events(sa[near], sb[near], p, criterion, x0=x0), np.inf)
+    return out
+
+
 def discount(d4, mode):
     """Ply discount (research 9, NASA TP-1999-209107): fibre failure degrades E11 (and with it nu12, and G12 through
     d_s), matrix failure E22 (and nu12, G12) - each to D_MAX at once and for good, in tension and compression alike.
@@ -323,37 +405,37 @@ def discount_open(d4) -> np.ndarray:
 # ------------------------------------------------------------------------------------------ continuum damage
 def equivalent(e, s, Lc, alpha=0.0):
     """Equivalent displacements and equivalent stresses (..., 4) of the four modes (research 2) from the ply strains
-    e (..., 3) = (e11, e22, g12) and stresses s (..., 3) = (s11, s22, t12); Lc scalar or (...,)."""
+    e (..., 3) = (e11, e22, g12) and stresses s (..., 3) = (s11, s22, t12); Lc: one length, one per point (...,) or one
+    per point and mode (..., 4)."""
     e11, e22, g = e[..., 0], e[..., 1], e[..., 2]
     s11, s22, t = s[..., 0], s[..., 1], s[..., 2]
     pos = lambda x: np.maximum(x, 0.0)  # noqa: E731
-    Lc = np.broadcast_to(np.asarray(Lc, float), e11.shape)
-    dl = np.stack([Lc * np.sqrt(pos(e11) ** 2 + alpha * g ** 2), Lc * pos(-e11),
-                   Lc * np.sqrt(pos(e22) ** 2 + g ** 2), Lc * np.sqrt(pos(-e22) ** 2 + g ** 2)], axis=-1)
+    Lc = np.asarray(Lc, float)
+    Lc = Lc if Lc.shape == e11.shape + (4,) else np.broadcast_to(Lc, e11.shape)[..., None]
+    dl = Lc * np.stack([np.sqrt(pos(e11) ** 2 + alpha * g ** 2), pos(-e11),
+                        np.sqrt(pos(e22) ** 2 + g ** 2), np.sqrt(pos(-e22) ** 2 + g ** 2)], axis=-1)
     num = np.stack([pos(s11) * pos(e11) + alpha * t * g, pos(-s11) * pos(-e11),
                     pos(s22) * pos(e22) + t * g, pos(-s22) * pos(-e22) + t * g], axis=-1)
     with np.errstate(divide="ignore", invalid="ignore"):
-        sg = np.where(dl > 0, Lc[..., None] * num / np.maximum(dl, 1e-300), 0.0)
+        sg = np.where(dl > 0, Lc * num / np.maximum(dl, 1e-300), 0.0)
     return dl, sg
 
 
 class CDMState:
     """History of the continuum damage at n points: damage d (n, 4), equivalent displacement at initiation d0 and at
     full damage df (n, 4; d0 = 0: not initiated), snap (n, 4): the mode dropped at once (snap-back element), dv (n, 4):
-    the viscous damage (viscous regularisation; = d without it)."""
+    the viscous damage (viscous regularisation; = d without it). lower: the crack band choice, for all points or (n,)
+    one by one - True: an element too large for its fracture energy starts at the strength that energy allows
+    (cdm_update; lowered (n, 4) marks where that happened), False: it keeps its strength."""
 
-    def __init__(self, n, r=None):
+    def __init__(self, n, lower=True):
         self.d = np.zeros((n, 4))
         self.d0 = np.zeros((n, 4))
         self.df = np.zeros((n, 4))
         self.snap = np.zeros((n, 4), bool)
         self.dv = np.zeros((n, 4))
-        self.r = np.ones((n, 4)) if r is None else np.asarray(r, float)
-
-    def copy(self):
-        c = CDMState(len(self.d), self.r.copy())
-        c.d, c.d0, c.df, c.snap, c.dv = self.d.copy(), self.d0.copy(), self.df.copy(), self.snap.copy(), self.dv.copy()
-        return c
+        self.lower = np.broadcast_to(np.asarray(lower, bool), (n,)).copy()
+        self.lowered = np.zeros((n, 4), bool)
 
 
 def snap_limit(p) -> np.ndarray:
@@ -366,22 +448,29 @@ def snap_limit(p) -> np.ndarray:
         return np.nan_to_num(2 * E * G / X ** 2, nan=np.inf)
 
 
-def crack_band_r(p, Lc, keep=False) -> np.ndarray:
-    """(n, 4) strength factors of the crack band model: a mode whose element is larger than 2 E G / X^2 (it would snap
-    back) starts at the lowered strength sqrt(2 E G / Lc) (research 10, NASA TM-2006-214282 eqs. 40-41); 1 otherwise.
-    keep: the strength is kept everywhere (1) - such an element then drops at once when its full strength is reached
-    (cdm_update's snap-back rule: it dissipates more than G per unit crack area)."""
-    Lc = np.atleast_1d(np.asarray(Lc, float))
-    if keep:
-        return np.ones((len(Lc), 4))
-    with np.errstate(divide="ignore", invalid="ignore"):
-        r = np.sqrt(snap_limit(p)[None, :] / Lc[:, None])
-    return np.minimum(np.nan_to_num(r, nan=1.0, posinf=1.0), 1.0)
+def energy_factor(e, p, Lc, s=None) -> np.ndarray:
+    """(n, 4) load factor at which the elastic energy of each mode under the ply strains e reaches the fracture energy
+    of the crack band, sigma_eq delta_eq / 2 = G: the largest stress an element of length Lc can start softening from
+    without giving off more than G. For one stress component this is the crack band's lowered strength
+    sqrt(2 E G / Lc) (research 10, NASA TM-2006-214282 eq. 41). 2026-12-25: the strength was lowered by the factor of
+    pure transverse tension also in shear, where IM7-8552 allows 0.34 mm and not 1.30 mm: elements in between
+    dissipated up to 3.8 G. s: the effective stresses, when the ply is damaged already. inf for a mode the stress does not
+    load, as in hashin_factor. 2026-12-28: shear counts in both matrix modes, and the one the stress does not load got a factor
+    too: a ply in pure shear also began to crush across its fibres and broke at 0.91 of the strain its fracture energy
+    allows; under pressure and shear the tension mode, with its smaller energy, could start."""
+    e = np.asarray(e, float)
+    s = clean(e @ Q0(p).T) if s is None else s
+    dl, sg = equivalent(e, s, Lc, p["alpha"])
+    G = np.array([p["Gft"], p["Gfc"], p["Gmt"], p["Gmc"]])
+    loaded = np.stack([s[..., 0] >= 0, s[..., 0] < 0, s[..., 1] >= 0, s[..., 1] < 0], axis=-1)
+    return np.where(loaded, np.sqrt(2.0 * G / np.maximum(dl * sg, 1e-300)), np.inf)
 
 
-def cdm_update(state, e, p, Lc, commit=False, law="linear", visc=0.0, dt=0.0):
+def cdm_update(state, e, p, Lc, commit=False, law="linear", visc=0.0, dt=0.0, lam0=None, d4=None):
     """Mode damages (n, 4) for the ply strains e (n, 3) after the history in `state` (changed only with commit);
-    e = the MECHANICAL strains (total minus the free thermal strain).
+    e = the MECHANICAL strains (total minus the free thermal strain). lam0 (n, 4): the load factor at which each mode
+    of the element starts, when that is decided elsewhere than at e (the worst corner of a 10-node element); default:
+    Hashin's factor at e. d4 (n, 4): the damage of the running iteration, for the effective stresses (default: state's).
     visc > 0: viscous regularisation (Abaqus, research 2: d_v' = (d - d_v) / visc, the stiffness uses d_v), integrated
     over the step dt (pseudo-time) by backward Euler: d_v = (d_v,old + dt / visc d) / (1 + dt / visc) - the returned
     damage is d_v; the inviscid d is kept in state.d.
@@ -392,13 +481,17 @@ def cdm_update(state, e, p, Lc, commit=False, law="linear", visc=0.0, dt=0.0):
       law "exponential" (Maimi et al., NASA/TM-2006-214282 eq. 33):  d = 1 - exp(A (1 - r)) / r,  r = delta / delta0,
         A = 2 delta0 / (delta_f - delta0) - the same energy G_c per unit crack area as the linear law (TM eq. 38:
         A = 2 l* X^2 / (2 E G - l* X^2) for one stress component, with delta0 = l* X / E, delta_f = 2 G / X).
+    Crack band (state.lower): the mode starts at the smaller of that factor and energy_factor().
     A mode whose delta_f would not exceed delta0 (element too large for the fracture energy: snap-back) is set to
     D_MAX at once and flagged in state.snap (with either law: A -> infinity, TM eq. 41)."""
     e = np.asarray(e, float)
-    s = e @ Q0(p).T
-    lam = hashin_factor(s, p) * state.r               # crack band: initiation at the lowered strength
+    s = effective(e, p, state.dv if d4 is None else d4)
+    lam = hashin_factor(s, p) if lam0 is None else np.asarray(lam0, float)
     dl, sg = equivalent(e, s, Lc, p["alpha"])
     G = np.array([p["Gft"], p["Gfc"], p["Gmt"], p["Gmc"]])
+    lamG = energy_factor(e, p, Lc, s)
+    low = state.lower[:, None] & (lamG < lam)
+    lam = np.where(low, lamG, lam)
     new0 = (state.d0 == 0) & (lam <= 1.0) & (dl > 0)
     lam = np.where(np.isfinite(lam), lam, 1.0)
     d0 = np.where(new0, dl * lam, state.d0)
@@ -430,12 +523,14 @@ def cdm_update(state, e, p, Lc, commit=False, law="linear", visc=0.0, dt=0.0):
         dv = d
     if commit:
         state.d, state.d0, state.df, state.snap, state.dv = d, d0, dfn, snap, dv
+        state.lowered = state.lowered | (new0 & low)
     return dv
 
 
 def active_v(d4, s_hat):
     """active() for arrays: (df, dm, ds) each (n,) from d4 (n, 4) and s_hat (n, 3)."""
     d4 = np.asarray(d4, float)
+    s_hat = clean(s_hat)
     df = np.where(s_hat[:, 0] >= 0, d4[:, 0], d4[:, 1])
     dm = np.where(s_hat[:, 1] >= 0, d4[:, 2], d4[:, 3])
     ds = np.minimum(1.0 - np.prod(1.0 - d4, axis=1), D_MAX)
@@ -532,11 +627,11 @@ class Laminate:
                 break
             if self.thermal:
                 eT = np.linalg.solve(A, self.Nth(d4))         # the free laminate at dT with this damage
-                f = affine_events(self.ply_strains(eT) @ self.Q.T, self.ply_strains(e1, False) @ self.Q.T, self.p,
-                                  criterion, x0=lam)
+                f = affine_events(effective(self.ply_strains(eT), self.p, d4),
+                                  effective(self.ply_strains(e1, False), self.p, d4), self.p, criterion, x0=lam)
             else:
                 eT = np.zeros(3)
-                f = factors(self.ply_strains(e1) @ self.Q.T, self.p, criterion)
+                f = factors(effective(self.ply_strains(e1), self.p, d4), self.p, criterion)
             f = np.where(discount_open(d4), f, np.inf)
             if not np.isfinite(f).any():
                 break
@@ -563,18 +658,19 @@ class Laminate:
     def _cdm_path(self, N, Lc, ctrl, x_max, steps, tol, maxit, law="linear", keep=False, visc=0.0):
         N = np.asarray(N, float)
         n = len(self.t)
-        st = CDMState(n, crack_band_r(self.p, np.full(n, Lc), keep))
+        st = CDMState(n, not keep)
         rows = []
         eT = np.zeros(3)
+        d4 = st.dv
         if self.thermal:                                     # the free laminate at dT (secant iterations)
             for _ in range(maxit):
-                d4 = cdm_update(st, self.ply_strains(eT), self.p, Lc, law=law)
+                d4 = cdm_update(st, self.ply_strains(eT), self.p, Lc, law=law, d4=d4)
                 e1 = np.linalg.solve(self.A(d4, eT), self.Nth(d4, eT))
                 done = np.linalg.norm(e1 - eT) <= tol * max(np.linalg.norm(e1), 1e-30)
                 eT = e1
                 if done:
                     break
-            cdm_update(st, self.ply_strains(eT), self.p, Lc, commit=True, law=law)
+            d4 = cdm_update(st, self.ply_strains(eT), self.p, Lc, commit=True, law=law, d4=d4)
         if ctrl is None:
             e1 = np.linalg.solve(self.A(), N)
             if self.thermal:
@@ -593,7 +689,7 @@ class Laminate:
             dt = abs(x - x_prev) / span
             e_try = eT + (e0 - eT) * (x / max(rows[-1][0], 1e-300)) if rows else e0
             for _ in range(maxit):
-                d4 = cdm_update(st, self.ply_strains(e_try), self.p, Lc, law=law, visc=visc, dt=dt)
+                d4 = cdm_update(st, self.ply_strains(e_try), self.p, Lc, law=law, visc=visc, dt=dt, d4=d4)
                 A = self.A(d4, e_try)
                 Nt = self.Nth(d4, e_try)
                 if ctrl is None:
@@ -613,7 +709,7 @@ class Laminate:
             if not ok and ctrl is None:
                 break
             e0 = e_try
-            d4 = cdm_update(st, self.ply_strains(e0), self.p, Lc, commit=True, law=law, visc=visc, dt=dt)
+            d4 = cdm_update(st, self.ply_strains(e0), self.p, Lc, commit=True, law=law, visc=visc, dt=dt, d4=d4)
             rows.append((float(x), self.resultant(e0, d4), e0 - eT, d4.copy(), ok))
             x_prev = x
         return rows, st

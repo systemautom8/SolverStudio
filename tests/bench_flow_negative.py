@@ -180,7 +180,8 @@ def main(args):
             rr = results.Results(work, st)
             D, mu = 0.010, 0.01
             g_theory = 32 * mu * U / D ** 2
-            g = (rr.section_average("p", [0, 0, 80], [0, 0, 1]) - rr.section_average("p", [0, 0, 180], [0, 0, 1])) / 0.1
+            from bench_flow_mesh import foam_slope      # (a line through all cells; two cuts were up to half a cell off)
+            g = foam_slope(rr, 2, 80.0, 180.0)
             ucl = float(rr.probe("U", [0, 0, 150])[2])
             q_in, q_out = rr.flow_rate("bc0"), rr.flow_rate("bc1")
             e_g, e_u = (g / g_theory - 1) * 100, (ucl / (2 * U) - 1) * 100

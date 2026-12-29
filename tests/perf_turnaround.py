@@ -30,14 +30,17 @@ def main(types):
 
     def _same(a, b, rtol=1e-9):
         """Same verdict, solvers and outputs, and every value equal to round-off: a solver's threads add in another
-        order when several solvers share the cores (Kratos: 6e-12 relative, 2026-12-14), so not to the last digit."""
+        order when several solvers share the cores (Kratos: 6e-12 relative, 2026-12-14), so not to the last digit. Rows
+        that are a difference between solvers already (in %) are that round-off: equal to a millionth of the result."""
         if a[0] != b[0] or a[1] != b[1] or len(a[2]) != len(b[2]):
             return False
         for (na, va), (nb, vb) in zip(a[2], b[2]):
             if na != nb or len(va) != len(vb):
                 return False
+            floor = 1e-4 if "difference" in na and na.endswith("(%)") else 0.0
             for x, y in zip(va, vb):
-                if (x is None) != (y is None) or (x is not None and abs(x - y) > rtol * max(abs(x), abs(y), 1e-300)):
+                if (x is None) != (y is None) or (x is not None and abs(x - y) > max(rtol * max(abs(x), abs(y), 1e-300), floor)):
+                    print(f"  not the same: {na}: {va} / {vb}", flush=True)
                     return False
         return True
 

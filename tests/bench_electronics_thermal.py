@@ -14,10 +14,10 @@ the same grid, each its own assembly and solve). Sources: docs/research_electron
   E5 the film-coefficient loop: a uniformly heated copper block in still air (vertical and horizontal), natural
      convection + radiation from the correlations, and in forced flow - the block's mean temperature vs the scalar
      heat balance P = sum_faces (h_conv(T) + h_rad(T)) A (T - Ta) solved directly (the block is isothermal to 1e-4)
-  E6 the study itself (Electronics cooling, default board: two components, one two-resistor package under a finned
-     heat sink, natural convection + radiation) on the three solvers: verdict VERIFIED, energy balance, the
-     two-resistor network identity at every solver's answer; and a variant (layers meshed, vertical board, forced
-     air, edges held)
+  E6 the study itself (Electronics cooling, default board with every layer meshed: two components, one two-resistor
+     package under a finned heat sink, natural convection + radiation) on the three solvers: verdict VERIFIED, energy
+     balance (the heat into held edges from the solved field, since 2026-12-25), the two-resistor network identity at
+     every solver's answer; and a variant (the board as one body, standing, forced air, edges held)
   E7 conjugate natural convection: de Vahl Davis' differentially heated square cavity, Ra 1e3 - 1e6, Pr 0.71, mean
      Nusselt number 1.118 / 2.243 / 4.519 / 8.800 (research section 10) on OpenFOAM chtMultiRegionSimpleFoam
      (Boussinesq equation of state) and Elmer (FlowSolve + HeatSolver, Boussinesq; the steady state by pseudo time
@@ -287,8 +287,9 @@ def e6():
     from solverstudio.modules.systems import domains as D
     domain.register()
     variants = [("default board (natural convection + radiation, 2R package under a finned sink)", {}),
-                ("layers meshed, vertical board, forced air 1.5 m/s, edges held at 40 degC",
-                 {"board_model": "layers", "orientation": "vertical", "cooling": "forced", "U": 1.5, "edge_hold": 1})]
+                ("one-body board, standing, forced air 1.5 m/s, edges held at 40 degC",
+                 {"board_model": "orthotropic", "orientation": "vertical", "cooling": "forced", "U": 1.5,
+                  "edge_hold": 1})]
     for tag, ch in variants:
         p = M.defaults()
         p.update(ch)
@@ -352,7 +353,8 @@ def e8():
     print("E8 a board in a closed box of air (natural convection solved): OpenFOAM vs Elmer", flush=True)
     from solverstudio.modules.electronics import cht
     p = M.defaults()
-    p.update(board_L=40.0, board_W=30.0, cooling="conjugate", mesh_h=2.0, mesh_hz=1.0, sink_on="none")
+    p.update(board_L=40.0, board_W=30.0, cooling="conjugate", mesh_h=2.0, mesh_hz=1.0, sink_on="none",
+             board_model="orthotropic")             # (the only board the air solve takes; not the default any more)
     p["comps"] = [dict(M.DEFAULT_COMPS[1], name="U1", x=20.0, y=15.0, L=10.0, W=10.0, H=1.5, P=1.0)]
     print(f"  {cht.study_grid(p).summary()}")
     res = {}

@@ -40,10 +40,12 @@ NOWIN = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 # OpenMP); they wait for each other by spinning: a Yagi antenna took 53-59 s and stopped the whole PC for 2.6-3.1 s;
 # on 4 threads 35 s, no stop, the same results to 6e-14; scikit-fem is as fast on 4 (2026-12-23)
 MATH_THREADS = str(max(1, min(4, (os.cpu_count() or 2) // 2)))
-# a run's solver processes start below normal priority (their own children inherit it): with the processor full the
-# window still gets its turn - the abuse test caught the 3-D view's drawing taking 2-7 s at 86 % host load while
-# solvers ran, and none with the machine idle (2026-12-14). A solver loses nothing when nothing else wants the CPU.
-SOLVER_PRIORITY = subprocess.BELOW_NORMAL_PRIORITY_CLASS if sys.platform == "win32" else 0
+# a run's solvers have normal priority, and the thread that draws the window goes before them (window_first). From
+# 2026-12-14 to 12-25 they were started below normal priority instead, so that the window got its turn. On a processor
+# with fast and slow cores Windows then left them on a few cores and parked the others: with other programs busy, 200
+# steps of LAMMPS took 75-125 s instead of 1.4-2.4 s, and Kratos over 10 minutes instead of 20 s (Core Ultra 9 185H).
+# Turning a model with every processor busy: 95 % of the pictures within 18 ms, the longest 0.1 s; before 84 ms and 0.5 s
+SOLVER_PRIORITY = 0
 
 # seconds without output AND without processor time before the solver counts as hung (per solver; the key is the
 # run's current stage, matched as a prefix, case-insensitive; "" = default). Generous on purpose.
@@ -562,6 +564,46 @@ def _join_job(p):
         pass
 
 
+def _start(args, kw):
+    """subprocess.Popen, but the process is in the program's job object before its first instruction: it is created
+    suspended, put into the job and then set going, as Microsoft describes it. Until 2026-12-25 it was put into the job when
+    it ran already, and what it had started by then stayed outside the job: such a process outlived a program that was killed
+    (tests/check_runctl.py R10)."""
+    if not _job():
+        return subprocess.Popen(args, **kw)
+    p = subprocess.Popen(args, **dict(kw, creationflags=kw.get("creationflags", 0) | 0x4))      # CREATE_SUSPENDED
+    try:
+        _join_job(p)
+    finally:
+        _set_going(p)
+    return p
+
+
+def _set_going(p):
+    """Resume a process created suspended (Popen has closed the handle of its thread, so the process as a whole)."""
+    import ctypes
+    try:
+        resume = ctypes.WinDLL("ntdll").NtResumeProcess
+        resume.argtypes = (ctypes.c_void_p,)
+        if resume(int(p._handle)) == 0:
+            return
+        _psutil().Process(p.pid).resume()
+    except Exception as e:  # noqa: BLE001 - it would stand still for ever
+        p.kill()
+        raise OSError(f"Windows did not let the program start: {e}") from e
+
+
+def window_first():
+    """The calling thread, the one that draws the window, goes one step before the solvers: the window answers while they
+    use every processor. Each window program calls it once, at its start."""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    k = ctypes.WinDLL("kernel32")
+    k.GetCurrentThread.restype = ctypes.c_void_p
+    return bool(k.SetThreadPriority(ctypes.c_void_p(k.GetCurrentThread()), 1))       # THREAD_PRIORITY_ABOVE_NORMAL
+
+
 # ---------------------------------------------------------------------------------- starting processes
 def popen(args, run=None, **kw):
     """subprocess.Popen for a run's process: recorded with the run, tagged for WSL, refused once stopped."""
@@ -579,8 +621,7 @@ def popen(args, run=None, **kw):
     kw.setdefault("creationflags", NOWIN)
     if run is not None:
         kw["creationflags"] |= SOLVER_PRIORITY
-    p = subprocess.Popen(args, **kw)
-    _join_job(p)
+    p = _start(args, kw)
     if run is not None:
         run.add_process(p)
     return p
@@ -589,10 +630,22 @@ def popen(args, run=None, **kw):
 def _decode(b, text, encoding, errors):
     if b is None or not text:
         return b
-    # (errors="replace" by default: a program printing UTF-8 - Gmsh with a CAD path like "Łożysko.step" - must not
-    # turn a finished run into a UnicodeDecodeError; found 2026-12-13)
-    s = b.decode(encoding or locale.getpreferredencoding(False), errors or "replace")
+    # Without a named encoding: UTF-8 if it is UTF-8, else the code page of this Windows. (errors="replace" by default: a
+    # program printing UTF-8 - Gmsh with a CAD path like "Łożysko.step" - must not turn a finished run into a
+    # UnicodeDecodeError; found 2026-12-13)
+    s = None
+    if encoding is None:
+        with contextlib.suppress(UnicodeDecodeError):
+            s = b.decode("utf-8")
+    if s is None:
+        s = b.decode(encoding or locale.getencoding(), errors or "replace")
     return s.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _own_python(args):
+    """Is it a Python program of this installation?"""
+    a = args[0] if isinstance(args, (list, tuple)) and args else args
+    return os.path.normcase(str(a)) == os.path.normcase(sys.executable)
 
 
 def run(args, input=None, capture_output=False, timeout=None, check=False, text=None, universal_newlines=None,
@@ -606,6 +659,11 @@ def run(args, input=None, capture_output=False, timeout=None, check=False, text=
         kw["stdout"] = kw["stderr"] = subprocess.PIPE
     if input is not None:
         kw["stdin"] = subprocess.PIPE
+    if text and encoding is None and _own_python(args):
+        # its messages come as UTF-8: the code page of Windows has no "³" in Poland or China and no "Ł" in the west, and
+        # such a sign was lost in the message box ("volumes 1, 0.125 cm\ufffd", 2026-12-25)
+        kw["env"] = dict(kw.get("env") or os.environ)
+        kw["env"].setdefault("PYTHONIOENCODING", "utf-8")
     p = popen(args, run=the_run, **kw)
     chunks = {"out": [], "err": []}
 
@@ -621,12 +679,12 @@ def run(args, input=None, capture_output=False, timeout=None, check=False, text=
                     the_run.touch()
         except (OSError, ValueError):
             pass
-    readers = []
+    readers = []                            # (pipe, its reader thread)
     if p.stdout is not None:
-        readers.append(threading.Thread(target=reader, args=(p.stdout, "out"), daemon=True))
+        readers.append((p.stdout, threading.Thread(target=reader, args=(p.stdout, "out"), daemon=True)))
     if p.stderr is not None:
-        readers.append(threading.Thread(target=reader, args=(p.stderr, "err"), daemon=True))
-    for r in readers:
+        readers.append((p.stderr, threading.Thread(target=reader, args=(p.stderr, "err"), daemon=True)))
+    for _s, r in readers:
         r.start()
     if input is not None:
         data = input.encode(encoding or locale.getpreferredencoding(False)) if isinstance(input, str) else input
@@ -655,12 +713,18 @@ def run(args, input=None, capture_output=False, timeout=None, check=False, text=
         if p.poll() is None:
             _kill_tree(p, the_run)
         raise
-    for r in readers:
-        r.join(10)
-    for s in (p.stdout, p.stderr):
+    # the pipes end with the process - unless a descendant that inherited them still holds them open: then wait 10 s in
+    # all and leave its reader be (a daemon thread, it ends with the pipe). Closing a pipe that another thread is still
+    # reading blocks on Windows until that read returns: run() waited as long as the descendant lived, the 10 s limit
+    # notwithstanding (review 2026-12-24: 40 s for a grandchild that slept 40 s)
+    t_end = time.time() + 10
+    for _s, r in readers:
+        r.join(max(0.0, t_end - time.time()))
+    for s, r in readers:
+        if r.is_alive():
+            continue
         try:
-            if s is not None:
-                s.close()
+            s.close()
         except OSError:
             pass
     out = b"".join(chunks["out"]) if p.stdout is not None else None

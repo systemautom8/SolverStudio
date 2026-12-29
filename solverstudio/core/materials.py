@@ -1,15 +1,16 @@
 """Material library.
 
 Values are nominal handbook values for the named grade/temper, entered in
-user units (density kg/m^3, E GPa, yield/UTS MPa). Johnson-Cook hardening
-sigma_y = A + B * eps_p^n is fitted so that sigma(0)=yield and the curve
-reaches UTS at the uniform elongation (eps_u). They are generic starting
-values: for a real design check, replace them with data for your supplier's
-lot (the dialog lets you edit every field).
+user units (density kg/m^3, E GPa, yield/UTS MPa). eps_u is the uniform true
+strain at UTS (the impact solvers draw their hardening curve through these
+three numbers: impactstudio/hardening.py). They are generic starting values:
+for a real design check, replace them with data for your supplier's lot (the
+dialog lets you edit every field).
 """
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, asdict, field
 
 
@@ -40,24 +41,6 @@ class Material:
         m = Material(**{k: v for k, v in d.items() if k in known})
         m.category = clean_category(m.category)        # studies saved before 2026-12-13 carry a prefix
         return m
-
-    # --- Johnson-Cook fit -------------------------------------------------
-    def jc_params(self):
-        """Return (A, B, n) in MPa.
-
-        Power-law hardening with Considere's criterion: necking starts where
-        d(sigma)/d(eps) = sigma.  Using true stress at UTS
-        sigma_u = UTS * exp(eps_u) and taking n ~ eps_u (Hollomon), solve B
-        so that A + B*eps_u^n = sigma_u.
-        """
-        A = self.yield_mpa
-        if A <= 0:
-            return 0.0, 0.0, 1.0
-        eps_u = max(self.eps_u, 0.01)
-        sig_true_u = self.uts_mpa * math.exp(eps_u)
-        n = min(max(eps_u, 0.05), 0.9)
-        B = max(sig_true_u - A, 0.0) / (eps_u ** n)
-        return A, B, n
 
 
 def clean_category(cat):
@@ -102,22 +85,23 @@ LIBRARY: dict[str, Material] = {m.name: m for m in [
     _m("PLA (3D print, 100 % infill)", 1240, 3.5, 0.36, 50, 55, 0.02, 0.05, "Plastic"),
     # Elastic only
     _m("Glass (soda-lime), elastic", 2500, 72, 0.22, 0, 0, 0, 0, "Ceramic/Glass",
-       "elastic only - brittle fracture is not modelled"),
+       "Elastic only here; in an impact study it breaks at 45 MPa (characteristic bending strength of annealed float "
+       "glass for a slow load, AGC citing EN 572-1)."),
     _m("Rigid-ish steel (elastic)", 7850, 210, 0.30, 0, 0, 0, 0, "Elastic"),
 ]}
 
 
 def _published(name, f):
     """A library entry from a published Johnson-Cook set (impactstudio/jc.py) - as impactstudio.materials."""
-    n = f["n"]
-    su = (f["A"] + f["B"] * n ** n) * math.exp(-n)
-    m = Material(name, f["rho"], f["E"], f["nu"], f["A"], round(su, 1), n, 0.0, "Johnson-Cook (published)",
+    su, eu = _hardening.tensile_numbers(f["A"], f["B"], f["n"], f["E"], f["nu"])
+    m = Material(name, f["rho"], f["E"], f["nu"], f["A"], round(su, 1), round(eu, 3), 0.0, "Johnson-Cook (published)",
                  "Published Johnson-Cook set - " + f["src"] + ".")
     m.cp = float(f["cp"])
     return m
 
 
-from impactstudio import jc as _jc  # noqa: E402
+from impactstudio import hardening as _hardening, jc as _jc  # noqa: E402
+from impactstudio.library_notes import NOTES as _NOTES  # noqa: E402
 LIBRARY.update({k: _published(k, v) for k, v in _jc.FULL.items()})
 
 DEFAULT = "AISI 1020 Steel, hot rolled"
@@ -127,7 +111,7 @@ _FOLDER = {"Aluminum": "Aluminium Alloys", "Copper": "Copper Alloys", "Titanium"
            "Plastic": "Plastics", "Magnesium": "Other Alloys"}
 for _mat in LIBRARY.values():
     _mat.category = _FOLDER.get(_mat.category, _mat.category)
-    _mat.note = _mat.note or "Curated nominal handbook values."
+    _mat.note = _mat.note or _NOTES.get(_mat.name) or "A made-up material: stiff like steel."
 
 # Thermal conductivity (W/m K, near 20 degC) and mean expansion (1/K, 20-100 degC unless noted) of the curated
 # materials - each read from the source named here on 2026-12-10 (quotes and URLs: docs/research_thermal_props.md)
@@ -268,18 +252,70 @@ for _name, (_c, _src) in CP.items():
     LIBRARY[_name].note += f" Specific heat {_c:g} J/kg K ({_src})."
 
 
+# The creep laws' sources, as a study keeps them (creep_src): a study is known by this text to use the library's law.
+CREEP_SRC = {"316": "316H (ex-service, as received), minimum creep rate, Mehmanparast et al. 2016",
+             "6061": "6061-T651, A 0.11 /s MPa^-3.7 with Q 122 kJ/mol, Allen 2012 (Virginia Tech)",
+             "A36": "proxy: ASTM A36 steel in fire, Fields & Fields NISTIR 88-3899 (time hardening)"}
+
+
 def creep_constants(name: str, t_c: float):
     """Published creep law of a library material at t_c (degC) as a Norton rate A q^n t^m per hour (q von Mises
-    stress in MPa, t hours): (A, n, m, source, inside the range the law was fitted for, range text) or None.
+    stress in MPa, t hours): (A, n, m, source, inside the range the law was measured for, range text) or None.
     Read 2026-12-10, quotes and URLs in docs/research_failure_creep_corrosion.md rows 2.3, 2.6, 2.7."""
+    c = creep_law(name, t_c)
+    return None if c is None else (c["A"], c["n"], c["m"], c["src"], c["inside"], c["range"])
+
+
+def creep_law(name: str, t_c: float):
+    """The library's creep law of a material at t_c (degC), and what the SAME source measured around it, or None. Keys:
+      A, n, m     Norton rate A q^n t^m per hour (q von Mises stress in MPa, t hours)
+      src, inside, range   the source, whether t_c is inside the measured temperatures, the range as one text
+      temps       (lowest, highest degC); hours: the longest test the law stands on
+      stress      (lowest, highest MPa tested) at t_c, straight lines between the tested temperatures
+      spread      (slowest, fastest) of the source's own tests over the law; tests: their number; what: rate or strain
+      E, sy       Young's modulus (GPa) and 0.2 % yield strength (MPa) of the same metal at t_c, same source
+      elsewhere   where rates outside temps are printed, one sentence for the user ("" when none is known)
+      life        None, or when the same source's bars broke: under a constant pull of s MPa after B s^-v hours
+                  (B, v), the shortest and longest test over that (spread), their number (tests), the stresses they were
+                  done at (stress), one more sentence for the user (more)
+    Added 2026-12-25: until then nothing of this was known to the program. The 6061 law was offered up to 400 degC and
+    220 MPa, where its own source's metal crept 7 to 13 times as fast (nine tests at 400 degC) and up to 12.6 times
+    (200 degC, 210-220 MPa) - its author says the law "clearly under predicts" there (p. 54); it is now offered where
+    all 48 measured rates stay below 2.4 times. Sources opened 2026-12-25 (measured values: tests/bench_creep_ref.py):
+      316   Mehmanparast et al. 2016, Table 1 (E, 0.2 % proof stress), Table 3 (laws of rate and life), Fig. 4 and 5b;
+            the spread of the lives also from three bars of other 316 heats, Sikka et al. 1977, ORNL-5285, Table A.6
+      6061  Allen 2012, Tables A-2 (E, yield), B-3 and B-4 (rates), Fig. 4-10 to 4-13 (test times; the power laws
+            through the 30 lives are this program's own fit)
+      A36   Fields & Fields 1988, Eq. 4 (E), Eq. 10 (plastic strain), Tables 6a-6g: 42 tests with readings up to 4 h of
+            AS A149, a steel close to A36; their creep time starts 2 min after loading (p. 18)"""
     T = float(t_c)
+
+    def at(tab, k):                                    # a table's column k at T: linear, held beyond its ends
+        for (a, *va), (b, *vb) in zip(tab, tab[1:]):
+            if T <= b:
+                f = min(max((T - a) / (b - a), 0.0), 1.0)
+                return va[k] + f * (vb[k] - va[k])
+        return tab[-1][k + 1]
     if name == "AISI 316 Stainless, annealed":
-        return (1.60e-34, 11.8, 0.0, "316H (ex-service, as received), minimum creep rate, Mehmanparast et al. 2016",
-                abs(T - 550.0) < 1e-6, "550 °C only")
+        return dict(A=1.60e-34, n=11.8, m=0.0, src=CREEP_SRC["316"], inside=abs(T - 550.0) < 1e-6,
+                    range="550 °C, 256 to 336 MPa, up to 8,000 h", temps=(550.0, 550.0), hours=8000.0,
+                    stress=(256.0, 336.0), spread=(0.28, 2.1), tests=14, what="rate", E=140.0, sy=177.0,
+                    elsewhere="Rates of 316 from 538 to 816 °C are in the free report ORNL-5285 (Oak Ridge, 1977), "
+                              "equation 15 (osti.gov).",
+                    life=dict(B=1.28e26, v=9.2, spread=(0.30, 4.2), tests=16, stress=(256.0, 336.0),
+                              more="Welded bars broke at the short end of that, or sooner."))
     if name == "Aluminum 6061-T6":
         A = 0.11 * 3600.0 * math.exp(-122e3 / (8.314 * (T + 273.15)))          # 1/s -> 1/h, Arrhenius at T
-        return (A, 3.70, 0.0, "6061-T651, A 0.11 /s MPa^-3.7 with Q 122 kJ/mol, Allen 2012 (Virginia Tech)",
-                200.0 <= T <= 400.0, "200-400 °C, 13-220 MPa")
+        s = ((200.0, 130.0, 200.0), (250.0, 70.0, 150.0), (300.0, 60.0, 80.0), (350.0, 40.0, 50.0))
+        h = ((200.0, 59.75, 241.75), (250.0, 54.25, 177.0), (300.0, 45.75, 101.0), (350.0, 41.0, 63.5))   # mean of 4
+        b = ((200.0, 204.0, 17.89, 200.0, 220.0), (250.0, 132.4, 10.69, 130.0, 150.0),
+             (300.0, 70.0, 6.77, 60.0, 80.0), (350.0, 40.0, 5.84, 40.0, 50.0))   # stress for a life of 1 h, v, tested
+        return dict(A=A, n=3.70, m=0.0, src=CREEP_SRC["6061"], inside=200.0 <= T <= 350.0,
+                    range=f"200 to 350 °C, at this temperature {at(s, 0):.0f} to {at(s, 1):.0f} MPa, up to 3 h",
+                    temps=(200.0, 350.0), hours=3.0, stress=(at(s, 0), at(s, 1)), spread=(0.21, 2.4), tests=48,
+                    what="rate", E=at(h, 0), sy=at(h, 1), elsewhere="",
+                    life=dict(B=at(b, 0) ** at(b, 1), v=at(b, 1), spread=(0.78, 1.32), tests=30,
+                              stress=(at(b, 2), at(b, 3)), more=""))
     if name in ("AISI 1020 Steel, hot rolled", "AISI 1018 Steel, cold drawn"):
         # proxy: ASTM A36 structural steel in fire (NIST 1988): creep strain (%) = A t^B s^C, t in minutes, s in ksi.
         # As a fraction with t in hours and s in MPa: K s^C t^B, K = 0.01 A 60^B / 6.894757^C; its rate is
@@ -287,8 +323,43 @@ def creep_constants(name: str, t_c: float):
         B, C = -1.1 + 0.0035 * T, 2.1 + 0.0064 * T
         A = 10.0 ** -(6.10 + 0.00573 * T) if T < 500.0 else 10.0 ** -(13.25 - 0.00851 * T)
         K = 0.01 * A * 60.0 ** B / 6.894757 ** C
-        return (K * B, C, B - 1.0, "proxy: ASTM A36 steel in fire, Fields & Fields NISTIR 88-3899 (time hardening)",
-                350.0 <= T <= 650.0 and B > 0, "350-650 °C, 2 min - 4 h")
+        s = ((350.0, 221.0, 421.0), (400.0, 268.0, 386.0), (450.0, 145.0, 332.0), (500.0, 145.0, 255.0),
+             (550.0, 111.0, 184.0), (600.0, 67.0, 121.0), (650.0, 33.0, 77.0))
+        # the stress of 0.2 % plastic strain by the source's Eq. 10 (strain in %, ksi)
+        Tq = min(max(T, 350.0), 650.0)
+        sy = 6.894757 * (0.2 * 10.0 ** (0.00041 * Tq ** 1.647)) ** ((147.0 - 0.161 * Tq) / Tq)
+        return dict(A=K * B, n=C, m=B - 1.0, src=CREEP_SRC["A36"], inside=350.0 <= T <= 650.0 and B > 0,
+                    range=f"350 to 650 °C, at this temperature {at(s, 0):.0f} to {at(s, 1):.0f} MPa, 2 min to 4 h",
+                    temps=(350.0, 650.0), hours=4.0, stress=(at(s, 0), at(s, 1)), spread=(0.41, 1.4), tests=42,
+                    what="strain", E=(29.3e3 - 12.6 * T) * 6.894757e-3, sy=sy, elsewhere="", life=None)
+    return None
+
+
+# Steels of the installed libraries by their grade (a pattern of the name). Until 2026-12-27 only the curated names had
+# melting data: a weld on "ASTM A36 Steel" or "1.0038 (S235JRG2)" was refused although data can be had.
+#   S235: DSC, heated at 20 K/min, Kargul, Wielgosz & Falkus, Arch. Metall. Mater. 60 (2015) no. 1, Table 2, DOI
+#         10.1515/amm-2015-0035: 1517.4 / 1535.5 degC (0.08 % C). (Their 113.5 J/g of melting is less than half of pure
+#         iron's: not used.) Scheil and lever-rule calculations in the same paper start melting at 1417 and 1487 degC.
+#   S355: 1750 / 1800 K, used for S355J2 by Siwek, Kac & Pikula, Comput. Methods Mater. Sci. 23 (2023) no. 4, Table 1.
+_S235 = dict(solidus=1517.4, liquidus=1535.5, src="S235JR with 0.08 % C measured by DSC, Kargul et al. 2015; a melt that "
+                                                 "cools fast can stay partly liquid 30 to 100 K longer")
+_S355 = dict(solidus=1476.9, liquidus=1526.9, src="S355J2 as used in the laser welding model of Siwek et al. 2023")
+GRADES = (                                 # (pattern of the name, melting data or the curated grade, "" or what is not exact)
+    (r"\bS235(?!\d)", _S235, ""), (r"\bS355(?!\d)", _S355, ""),
+    (r"\bS275(?!\d)|\bA36\b", "AISI 1020 Steel, hot rolled", "proxy: a carbon steel with about as much carbon; "),
+    (r"^AISI 1020\b", "AISI 1020 Steel, hot rolled", ""),
+    (r"^AISI 304$|1\.4301\b", "AISI 304 Stainless, annealed", ""),
+    (r"^AISI 316 |1\.4404\b", "AISI 316 Stainless, annealed", ""),
+)
+
+
+def _grade(name):
+    """(melting data, latent heat with its source) of a library steel by its grade, or None."""
+    for pat, data, note in GRADES:
+        if re.search(pat, name or ""):
+            m = MELTING[data] if isinstance(data, str) else data
+            q = LATENT[data] if isinstance(data, str) else _FE
+            return dict(m, src=note + m["src"]), (q[0], note + q[1])
     return None
 
 
@@ -301,7 +372,10 @@ def latent_heat(mat: dict):
     if v:
         return float(v[0]), v[1]
     own = float(mat.get("latent_heat") or 0)
-    return (own, "the material's own data") if own > 0 else None
+    if own > 0:
+        return own, "the material's own data"
+    g = _grade(mat.get("name"))
+    return g[1] if g else None
 
 
 def melting(mat: dict) -> dict | None:
@@ -318,7 +392,8 @@ def melting(mat: dict) -> dict | None:
         own.setdefault("solidus", own.get("liquidus"))
         own["src"] = "the material's own data"
         return {k: v for k, v in own.items() if v is not None}
-    return None
+    g = _grade(mat.get("name"))
+    return g[0] if g else None
 
 
 LOAD_LOG: list[str] = []

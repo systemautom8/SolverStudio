@@ -29,15 +29,13 @@ Robust GUI".
 ## Rules (the owner's, binding)
 * Work in your git worktree/branch; commit with
   `git -c user.name="SolverStudio (pending author)" -c user.email="pending@localhost" commit` and end every message with
-  the two lines:
-  Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-  Claude-Session: https://claude.ai/code/session_01BciBz4v63rHt9fUFeUMiXR
+  the co-author line of the assistant that wrote it
 * Never kill or touch processes you did not start (the owner may have SOLIDWORKS, Altium etc. open); never touch
   `Documents\SolverStudio_release` or its test processes. Stop buttons must only ever stop this app's own children.
 * Do not change solver numerics; only robustness. Keep the GUI simple and consistent with the existing workspaces
   (SOLIDWORKS-Simulation style); no new pop-ups during Run All (the workspaces have a `_quiet` flag).
 * Check free RAM / commit before heavy runs (31 GB RAM PC, other jobs run at the same time); at most one heavy solver
-  job at a time from you. The C: SSD is failing: no large scratch files.
+  job at a time from you. No large scratch files.
 * After GUI edits: py_compile, import every GUI module, run the GUI smoke tests of the workspaces you touched
   (`tests/gui_smoke_*.py`), and launch the real app (`SolverStudio.bat`) and open every changed dialog.
 * Report back: the crashes found (where, why, the fix), the abuse test result, and anything the owner must decide.

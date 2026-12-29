@@ -1,6 +1,7 @@
 """ImpactStudio main window."""
 from __future__ import annotations
 
+import contextlib
 import html
 import os
 import sys
@@ -17,7 +18,7 @@ from PySide6.QtWidgets import (
     QPushButton, QSplitter, QDockWidget, QTabWidget, QStyle,
 )
 
-from .. import __version__, model, mesher, deck, solver, results, materials
+from .. import __version__, model, mesher, deck, solver, results, materials, walls
 from .icons import icon
 from .viewer import Viewer
 from . import panels
@@ -34,6 +35,15 @@ def _runctl():
         return runctl
     except ImportError:
         return None
+
+
+def _mesh_and_walls(*args, **kw):
+    """mesher.run_mesher; the thin walls of the new mesh are measured here too, in the worker thread (they are kept with
+    the mesh, and a large one takes a second or two)."""
+    md = mesher.run_mesher(*args, **kw)
+    with contextlib.suppress(Exception):                  # (never in the way of a good mesh)
+        walls.thinnest(md)
+    return md
 
 
 def _plain(text):
@@ -297,7 +307,10 @@ class MainWindow(QMainWindow):
         t.addAction(icon("measure"), "Measure...", self.measure)
         t.addAction(icon("mass"), "Mass Properties...", self.mass_properties)
         t.addSeparator()
-        t.addAction(icon("settings"), "Solver location...", self.choose_solver)
+        if solver.bundled_install() is None:
+            # (the packaged program always runs its own solver, the tested one: there the choice did nothing, and said
+            # "Solver set to" - found 2026-12-25)
+            t.addAction(icon("settings"), "Solver location...", self.choose_solver)
         h = mb.addMenu("&Help")
         h.addAction("Getting started", self._welcome_dialog)
         h.addAction("About", self._about)
@@ -466,6 +479,8 @@ class MainWindow(QMainWindow):
             it.setData(0, Qt.UserRole, ("body", b.tag))
             if not b.include:
                 it.setForeground(0, Qt.gray)
+        from solverstudio.gui.cad_unit import show_remarks
+        show_remarks(parts, self.tess)
 
         con = QTreeWidgetItem(root, ["Connections"])
         con.setIcon(0, icon("contact"))
@@ -522,7 +537,7 @@ class MainWindow(QMainWindow):
             r.setIcon(0, icon("results"))
             r.setData(0, Qt.UserRole, ("results",))
             for k, lab in (("vm", "Stress (von Mises)"), ("peeq", "Plastic strain"), ("disp", "Displacement"),
-                           ("vel", "Velocity"), ("acc", "Acceleration")):
+                           ("vel", "Velocity"), ("acc", "Acceleration at points (unfiltered)")):
                 it = QTreeWidgetItem(r, [lab])
                 it.setIcon(0, icon("results"))
                 it.setData(0, Qt.UserRole, ("plot", k))
@@ -752,9 +767,18 @@ class MainWindow(QMainWindow):
         if self._need_study() and self._need_geometry():
             self.open_panel(panels.MeshPanel(self))
 
+    def _geometry_wait_text(self):
+        """Why there is no geometry yet: still loading, or the load failed and why (review 2026-12-24: a failed load
+        was answered with "still loading" for good)."""
+        err = getattr(self, "geo_error", None)
+        if err:
+            return (f"The geometry could not be loaded:\n\n{err}\n\nCheck the CAD file, then open the study again "
+                    "(or start a new one).")
+        return "The geometry is still loading."
+
     def _need_geometry(self):
         if self.mesh_for_picking() is None:
-            QMessageBox.information(self, APP, "The geometry is still loading.")
+            QMessageBox.information(self, APP, self._geometry_wait_text())
             return False
         return True
 
@@ -762,7 +786,7 @@ class MainWindow(QMainWindow):
         if not self._need_study():
             return
         if not self.study.bodies:
-            QMessageBox.information(self, APP, "The geometry is still loading.")
+            QMessageBox.information(self, APP, self._geometry_wait_text())
             return
         dlg = panels.MaterialDialog(self, self.study, tags if isinstance(tags, list) else None)
         if dlg.exec() and dlg.applied:
@@ -851,7 +875,19 @@ class MainWindow(QMainWindow):
             self._update_title()
             self._rebuild_tree()
             self.redraw(reset=True)
-            self.statusBar().showMessage(f"{st.name} loaded - press Run (F5)")
+            # what the result can be checked against, from the example's own numbers (2026-12-25: none said it)
+            know = ""
+            if kind == "drop":
+                fall = st.drop.height_mm / 1000.0
+                know = f"every point starts at {(2.0 * 9.80665 * fall) ** 0.5:.2f} m/s (a fall of {fall:g} m)"
+            elif kind == "ball":
+                ball = next(b for b in st.bodies if b.name == "Ball")
+                kg, v = ball.material["density"] * 4.0 / 3.0 * np.pi * 0.010 ** 3, abs(ball.initial_velocity[2])
+                know = f"the kinetic energy starts at {0.5 * kg * v * v:.1f} J (a {kg * 1000:.0f} g ball at {v:g} m/s)"
+            else:
+                v, end = st.loads[0].value, st.run.end_time_ms
+                know = f"the top is {v * end:g} mm lower at the end ({v:g} m/s for {end:g} ms)"
+            self.statusBar().showMessage(f"{st.name} loaded - press Run (F5). To check the result: {know}.")
         self.load_geometry(new=True, then=setup)
 
     def load_geometry(self, new=False, then=None):
@@ -883,7 +919,7 @@ class MainWindow(QMainWindow):
                 self._load_saved_results()
             self._rebuild_tree()
             self.redraw(reset=True)
-            self.statusBar().showMessage(f"Geometry: {md.summary()}")
+            self.statusBar().showMessage(" ".join([f"Geometry: {md.summary()}."] + md.notes))
             if then:
                 then()
 
@@ -907,6 +943,15 @@ class MainWindow(QMainWindow):
         _LIVE_WORKERS.add(w)
         w.start()
 
+    def _run_dialog(self, title):
+        """The progress dialog of a new meshing or run; the last one is deleted (review 2026-12-24: every dialog
+        stayed in memory). A new one is only made when nothing runs (_busy), so the old one is done with."""
+        old = getattr(self, "_run_dlg", None)
+        if old is not None and _alive(old):
+            old.deleteLater()
+        self._run_dlg = RunDialog(self, title)
+        return self._run_dlg
+
     def create_mesh(self, then=None):
         st = self.study
         if st is None:
@@ -919,7 +964,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, APP, bad[0])
             return
         wd = self.workdir()
-        dlg = RunDialog(self, "Meshing")
+        dlg = self._run_dialog("Meshing")
         dlg.set_progress(0.0, "Meshing with Gmsh...")
         dlg.bar.setRange(0, 0)
         mr, curv = panels.MeshControls.gmsh_args(getattr(st.mesh, "mesher", "blended"), st.mesh.size_mm,
@@ -933,7 +978,7 @@ class MainWindow(QMainWindow):
             dlg.stop.clicked.connect(lambda: run.stop("Stopped by the user"))
         else:
             dlg.stop.setEnabled(False)
-        w = Worker(mesher.run_mesher, model.asdict(st.geometry), "mesh", st.mesh.size_mm, mr, wd, None, curv, run=run)
+        w = Worker(_mesh_and_walls, model.asdict(st.geometry), "mesh", st.mesh.size_mm, mr, wd, None, curv, run=run)
 
         def ok(md):
             if not _alive(self, dlg):                 # the tab was closed meanwhile
@@ -948,7 +993,14 @@ class MainWindow(QMainWindow):
             self.log(f"Mesh created: {md.summary()} (element size {st.mesh.size_mm:g} mm)")
             self._rebuild_tree()
             self.redraw(edges=True)
-            self.statusBar().showMessage(f"Mesh: {md.summary()}")
+            thin = None
+            with contextlib.suppress(Exception):          # (never in the way of a good mesh)
+                thin = walls.sentence(md, st.mesh.quadratic, bodies=[b.tag for b in st.bodies if b.include],
+                                      volume=self.model_volume())
+            if thin is not None:
+                self.log(thin[1])
+            self.statusBar().showMessage(f"Mesh: {md.summary()}" + (
+                " - too few elements through the thin walls: see Mesh" if thin is not None and not thin[0] else ""))
             if then:
                 then()
 
@@ -993,7 +1045,7 @@ class MainWindow(QMainWindow):
         if st is None:
             return
         for fx in st.fixtures:
-            self.viewer.add_fixture_glyph(md.nodes[md.face_nodes(fx.faces)])
+            self.viewer.add_fixture_glyph(md, fx.faces)
         for ld in st.loads:
             if not ld.faces:
                 continue
@@ -1003,11 +1055,23 @@ class MainWindow(QMainWindow):
                 c = p[t].mean(axis=1)
                 n = np.cross(p[t[:, 1]] - p[t[:, 0]], p[t[:, 2]] - p[t[:, 0]])
                 n /= np.linalg.norm(n, axis=1, keepdims=True) + 1e-30
-                # tessellation triangles may be unoriented: orient away from the body centre
-                ctr = md.nodes[md.face_nodes(ld.faces)].mean(axis=0)
-                body_c = md.nodes.mean(axis=0)
-                sgn = np.sign(((c - body_c) * n).sum(axis=1, keepdims=True))
-                sgn[sgn == 0] = 1
+                if len(getattr(md, "tets", [])):
+                    # the volume mesh's boundary triangles are outward (from their tetrahedra): as they are, as
+                    # LoadPanel.apply does (review 2026-12-24: a guess from the model's centre turned the arrows on a
+                    # tube's bore the wrong way)
+                    sgn = np.ones((len(t), 1))
+                else:
+                    # the preview tessellation is not oriented: away from the centre of each face's own body
+                    tf = md.tri_face[np.isin(md.tri_face, list(ld.faces))]
+                    sgn = np.ones((len(t), 1))
+                    for fc in set(int(x) for x in tf):
+                        body = md.body_of_face(fc)
+                        bfaces = [f for f, b in md.face_body if b == body]
+                        bc = p[np.unique(md.face_tris(bfaces).ravel())].mean(axis=0)
+                        r = tf == fc
+                        s_ = np.sign(((c[r] - bc) * n[r]).sum(axis=1, keepdims=True))
+                        s_[s_ == 0] = 1
+                        sgn[r] = s_
                 self.viewer.add_pressure_glyph(c, n * sgn)
             else:
                 col = "#8a3fc4" if ld.kind == "force" else "#138a8a"
@@ -1066,7 +1130,9 @@ class MainWindow(QMainWindow):
                 cfg = solver.load_config()
                 cfg["solver_path"] = p
                 solver.save_config(cfg)
-                QMessageBox.information(self, APP, f"Solver set to:\n{p}")
+                QMessageBox.information(self, APP, f"Solver set to:\n{p}" + (
+                    "" if solver.is_tested_build(p) else "\n\nThis is not the build this program was tested with: "
+                    "compare its results with a known case before you rely on them."))
             else:
                 QMessageBox.warning(self, APP, "That folder does not contain exec\\starter_win64.exe and "
                                     "exec\\engine_win64.exe.")
@@ -1076,11 +1142,12 @@ class MainWindow(QMainWindow):
         issues = []
         if not any(b.include for b in st.bodies):
             issues.append("No bodies are included.")
-        if st.type == "dynamic" and not st.loads and not any(np.linalg.norm(b.initial_velocity) > 0
-                                                              for b in st.bodies):
+        # only the bodies in the study move (review 2026-12-24: an excluded body's initial velocity passed the check
+        # and the run had nothing moving); a load on an excluded body is refused by the deck with its name
+        moving = any(b.include and np.linalg.norm(b.initial_velocity) > 0 for b in st.bodies)
+        if st.type == "dynamic" and not st.loads and not moving:
             issues.append("A dynamic study needs at least one external load.")
-        if st.type == "impact" and not any(np.linalg.norm(b.initial_velocity) > 0 for b in st.bodies) \
-                and not st.loads:
+        if st.type == "impact" and not moving and not st.loads:
             issues.append("An impact study needs an initial velocity on at least one body "
                           "(Setup > Initial Velocity / Floor).")
         if st.type == "drop" and st.drop.time_after_impact_ms <= 0:
@@ -1106,10 +1173,19 @@ class MainWindow(QMainWindow):
                               f"{(8.5 * vol / 1.5e6) ** (1 / 3) * 1.05:.3g} mm or larger (Mesh).")
         return issues
 
-    def _setup_warnings(self):
-        """Set-ups that run but rarely give what the user meant."""
+    def _setup_warnings(self, plan=None):
+        """Set-ups that run but rarely give what the user meant. plan: deck.timestep_plan of this run."""
         st = self.study
         w = []
+        add = float((plan or {}).get("added_mass_frac", 0.0))
+        if (plan or {}).get("mode") == "manual" and add > results.MASS_GOOD:
+            # (2026-12-25: a manual time step could double the mass without a question; the limits are results.MASS_*)
+            fine = deck.step_for_mass(st, self.mesh, results.MASS_GOOD) * 1e3
+            # ("up to": the solver scales nodes, the plan counts elements: 6.0 % added where 10 % was planned)
+            w.append(f"The manual minimum time step adds up to {add * 100:.3g} % mass to the parts" +
+                     (": the results will probably be wrong" if add > results.MASS_MAX else "") +
+                     " (momentum, impulse and forces come out too high). "
+                     f"{fine:.3g} µs or less adds no more than 1 % (Solution Settings).")
         held = bool(st.fixtures) or (st.floor.enabled if st.type != "drop" else True)
         if st.loads and not held and st.type != "drop":
             w.append("Nothing holds the part: there are loads but no fixtures and no floor, so the "
@@ -1127,8 +1203,12 @@ class MainWindow(QMainWindow):
         lines = [f"Solver cycles: {plan['cycles']:,}  (time step {plan['dt_run'] * 1e6:.3g} ns)",
                  f"Rough run time: {hm(est)} on {threads} threads"]
         if plan["scaled"]:
+            # what the deck applies: automatic scaling or the manual minimum time step (review 2026-12-24: the
+            # automatic one was claimed whatever the settings)
             p = plan["worst_point"]
-            lines.append(f"Automatic mass scaling: {plan['n_scaled']:,} small elements get "
+            how = ("Automatic mass scaling" if plan.get("mode") == "auto" else
+                   f"Manual minimum time step {plan.get('dt_manual', 0.0) * 1e3:.4g} µs")
+            lines.append(f"{how}: {plan['n_scaled']:,} small elements get up to "
                          f"{plan['added_mass_frac'] * 100:.2f} % extra mass in total "
                          f"(without it: {plan['cycles_natural']:,} cycles, about {hm(nat)}). "
                          f"Smallest element near ({p[0]:.2f}, {p[1]:.2f}, {p[2]:.2f}) mm.")
@@ -1194,12 +1274,16 @@ class MainWindow(QMainWindow):
                 return queue_cb("error", str(e).splitlines()[0])
             QMessageBox.warning(self, APP, str(e))
             return
+        plan = None
         try:
             plan = deck.timestep_plan(self.study, self.mesh)
             plan_txt, est = self._run_plan_text(plan)
         except Exception as e:  # noqa: BLE001 - the estimate must never block a run
             plan_txt, est = f"(time-step estimate unavailable: {e})", 0
-        warns = self._setup_warnings()
+        try:
+            warns = self._setup_warnings(plan)
+        except Exception:  # noqa: BLE001 - no plan (see above): the other warnings
+            warns = self._setup_warnings()
         if est > 1800:
             warns.append("This run will take a long time:\n" + plan_txt + "\n\nTo shorten it: coarser mesh, "
                          "shorter end time, or a larger manual minimum time step (Solution Settings).")
@@ -1211,7 +1295,16 @@ class MainWindow(QMainWindow):
             return
         if self.project_path:
             self.save_project()
-        dlg = RunDialog(self, f"Running {self.study.name}")
+        # the solver deletes the last run's frames as it starts: they leave the window now, with their record (review
+        # 2026-12-24: the Results items stayed and read deleted or half-written files; the partial frames of a stopped
+        # run must never be shown later with the last run's verdict)
+        self.frames = self.th = None
+        self.cross = None
+        try:
+            os.remove(os.path.join(wd, self._SETUP_FILE))
+        except OSError:
+            pass
+        dlg = self._run_dialog(f"Running {self.study.name}")
         dlg.log.appendPlainText(plan_txt)
         self.log(plan_txt)
         bridge = JobBridge()
@@ -1230,7 +1323,9 @@ class MainWindow(QMainWindow):
             once["done"] = True
             if run is not None and run.state == "hung":
                 ok, msg = False, run.reason
-            stopped = (not ok) and run is not None and run.state == "stopped"
+            # (ImpactStudio on its own has no run control: the job knows it was stopped - review 2026-12-24, a user's
+            # Stop was reported as a failed run)
+            stopped = (not ok) and (run.state == "stopped" if run is not None else bool(getattr(job, "_cancel", False)))
             msg = _plain(msg)
             dlg.stop.setEnabled(False)
             dlg.close_btn.setEnabled(True)
@@ -1402,11 +1497,18 @@ class MainWindow(QMainWindow):
             if len(fr) == 0:
                 raise FileNotFoundError("no frames")
             self.frames = fr
-            self.th = results.TimeHistory.find(wd)
         except Exception as e:  # noqa: BLE001
             self.frames = None
             if not quiet:
                 QMessageBox.warning(self, APP, f"Could not read results: {e}")
+        self.th = None
+        if self.frames is not None:
+            try:
+                self.th = results.TimeHistory.find(wd)
+            except Exception as e:  # noqa: BLE001
+                # the frames stand on their own (review 2026-12-24: an empty or garbled time history threw them away)
+                self.log(f"The time history could not be read ({e}): the graphs of energy, floor force and "
+                         "body acceleration are not available for this run.")
         self._rebuild_tree()
 
     # ================================================================== results
@@ -1441,9 +1543,13 @@ class MainWindow(QMainWindow):
         self._start(w, ok, fail)
         return False
 
+    def _no_results_text(self):
+        return ("The study is running: its results appear when the solver has finished." if self._job is not None
+                else "No results yet - run the study first.")
+
     def show_results(self, plot=None):
         if self.frames is None or not len(self.frames):
-            QMessageBox.information(self, APP, "No results yet - run the study first.")
+            QMessageBox.information(self, APP, self._no_results_text())
             return
         if not self._scanned(lambda: self.show_results(plot)):
             return
@@ -1488,6 +1594,8 @@ class MainWindow(QMainWindow):
         lab, unit, src, *_ = results.PLOTS[k]
         i = rp.slider.value()
         g = self.frames.mesh(i)
+        if g.n_cells == 0:                             # every element eroded by this frame (review 2026-12-24)
+            return
         s = float(getattr(self.viewer, "deform_scale", 1.0))
         if s != 1.0 and "Displacement" in g.point_data:
             # the click lies on the shape as drawn (deformation scaled): search that shape, not the true-scale one
@@ -1521,9 +1629,10 @@ class MainWindow(QMainWindow):
 
     def show_graphs(self):
         if self.frames is None and self.th is None:
-            QMessageBox.information(self, APP, "No results yet - run the study first.")
+            QMessageBox.information(self, APP, self._no_results_text())
             return
         dlg = GraphDialog(self, self.th, self.frames, self._probe)
+        dlg.setAttribute(Qt.WA_DeleteOnClose)     # (review 2026-12-24: every one opened stayed in memory, figures too)
         self._probe = None
         dlg.show()
 
@@ -1535,7 +1644,7 @@ class MainWindow(QMainWindow):
 
     def make_report(self):
         if self.frames is None:
-            QMessageBox.information(self, APP, "No results yet - run the study first.")
+            QMessageBox.information(self, APP, self._no_results_text())
             return
         if not self._scanned(self.make_report):
             return
@@ -1544,6 +1653,8 @@ class MainWindow(QMainWindow):
         self._reporting = True
         try:
             self._make_report()
+        except OSError as e:                           # a full disk, a read-only folder (review 2026-12-24, as I22)
+            QMessageBox.warning(self, APP, f"The report could not be written:\n\n{e}")
         finally:
             self._reporting = False
 
@@ -1569,7 +1680,10 @@ class MainWindow(QMainWindow):
             rp.update_view()
             p = os.path.join(rep, f"{k}.png")
             self.viewer.screenshot(p)
-            imgs.append((results.PLOTS[k][0], results.PLOTS[k][1], v, self.frames.times[fi], os.path.basename(p)))
+            sc = rp._deform_scale(fi)                  # (2026-12-25: an enlarged shape was printed without a word)
+            shape = f", shape drawn {sc:.3g} times enlarged" if sc not in (0.0, 1.0) else ""
+            imgs.append((results.PLOTS[k][0], results.PLOTS[k][1], v, self.frames.times[fi], os.path.basename(p),
+                         shape))
             QApplication.processEvents()               # one picture at a time: the window keeps answering
         if not _alive(rp) or self.results_panel is not rp:
             return
@@ -1593,8 +1707,10 @@ class MainWindow(QMainWindow):
             ff = self.th.floor_force()
             ax2 = fig.add_subplot(122)
             if ff is not None:
-                ax2.plot(ff[0], ff[1], color="#d23a3a")
-                ax2.set_title("Floor force [N]", fontsize=9)
+                tw, fw, wn = results.window_force(ff[0], ff[2])
+                ax2.plot(ff[0], ff[1], color="#b8c2cc", lw=0.8)
+                ax2.plot(tw, fw, color="#d23a3a")
+                ax2.set_title(f"Floor force [N], mean over {wn * 1000:.3g} µs (grey: raw)", fontsize=9)
             ax2.set_xlabel("Time [ms]")
             ax2.grid(alpha=0.3)
             graph_png = os.path.join(rep, "graphs.png")
@@ -1605,7 +1721,9 @@ class MainWindow(QMainWindow):
             rows.append(f"<tr><td>{html.escape(b.name)}</td><td>{html.escape(m.name)}</td>"
                         f"<td>{m.density:g}</td><td>{m.E:g}</td><td>{m.yield_mpa:g}</td><td>{m.uts_mpa:g}</td>"
                         f"<td>{m.fail_strain:g}</td></tr>")
-        setup = []
+        setup = [f"CAD file: {html.escape(os.path.basename(st.geometry.path))}"] if st.geometry.kind == "file" else []
+        if getattr(self.tess, "notes", None):
+            setup.append("Import: " + html.escape(" ".join(self.tess.notes)))
         if st.type == "drop":
             d = st.drop
             try:
@@ -1622,46 +1740,59 @@ class MainWindow(QMainWindow):
         for fx in st.fixtures:
             setup.append(f"Fixture '{html.escape(fx.name)}': {model.FIXTURE_TYPES[fx.kind]} on {len(fx.faces)} face(s)")
         for ld in st.loads:
-            setup.append(f"Load '{html.escape(ld.name)}': {model.LOAD_TYPES[ld.kind]} = {ld.value:g}, "
-                         f"direction {np.round(ld.direction, 3).tolist()}, {model.TIME_CURVES[ld.curve]}")
+            way = "" if ld.kind == "pressure" else f"direction {np.round(ld.direction, 3).tolist()}, "
+            tail = f" ({ld.rise_ms:g} ms)" if ld.curve in ("ramp_hold", "half_sine") else ""
+            setup.append(f"Load '{html.escape(ld.name)}': {model.LOAD_TYPES[ld.kind]} = {ld.value:g}, {way}"
+                         f"{model.curve_label(ld.kind, ld.curve)}{tail}")
         for b in st.bodies:
             if st.type == "impact" and any(b.initial_velocity):
                 setup.append(f"Initial velocity of {html.escape(b.name)}: {b.initial_velocity} m/s")
         peaks = "".join(f"<tr><td>{html.escape(l)}</td><td>{v:.4g} {u if u != '-' else ''}</td><td>{t:.4g}</td></tr>"
-                        for l, u, v, t, _ in imgs)
-        if self.th is not None:
-            for n, (t, a, _v) in self.th.body_acceleration(1000).items():
-                k = int(np.argmax(a))
-                from ..results import cfc_tag as _cfc_tag
-                peaks += (f"<tr><td>Whole-body acceleration, {html.escape(n)} ({_cfc_tag(t, 1000)})</td>"
-                          f"<td>{a[k]:.4g} g</td><td>{t[k]:.4g}</td></tr>")
-            ff = self.th.floor_force()
-            if ff is not None and ff[1].max() > 0:
-                k = int(np.argmax(ff[1]))
-                peaks += (f"<tr><td>Rigid floor force</td><td>{ff[1][k]:.4g} N</td><td>{ff[0][k]:.4g}</td></tr>"
-                          f"<tr><td>Rigid floor impulse</td><td>{ff[2][-1]:.4g} N&middot;s</td><td>end</td></tr>")
+                        for l, u, v, t, _f, _s in imgs)
+        from .results_ui import history_peaks, short_pulse_note, broken_note, run_checks_of, material_notes, _cross_html
+        # (2026-12-25: velocity and contact force stood in the window's table and were missing here)
+        more = [(*results.PLOTS[k][:2], *self.frames.peak(k)[:2]) for k in ("vel", "cont") if rp.plot.findData(k) >= 0]
+        peaks += "".join(f"<tr><td>{html.escape(l)}</td><td>{v:.4g} {u}</td><td>{t:.4g}</td></tr>" for l, v, u, t in
+                         [(l, v, u, self.frames.times[i]) for l, u, v, i in more if v > 0] + history_peaks(self.th))
+        note = " ".join(q for q in (short_pulse_note(self.th), html.escape(broken_note(self.th))) if q)
         figs = "".join(f"<figure><img src='{f}'><figcaption>{html.escape(l)} at t = {t:.4g} ms "
-                       f"(peak frame)</figcaption></figure>" for l, u, v, t, f in imgs)
+                       f"(peak frame{s})</figcaption></figure>" for l, u, v, t, f, s in imgs)
+        # the verdict and the run's own checks come first (2026-12-25: the report did not say whether the numbers were
+        # checked, not even when the two solvers disagreed)
+        if self.cross:
+            v_html, v_col = _cross_html(self.cross)
+        else:
+            v_html, v_col = "<b>NOT CROSS-CHECKED: only OpenRadioss has computed these results.</b>", "#b26a00"
+        checks = "".join(f"<li{'' if ok else ' class=bad'}>{html.escape(c)}</li>"
+                         for ok, c in run_checks_of(self) + [(False, q) for q in material_notes(st)])
         out = os.path.join(rep, "report.html")
+        from solverstudio.gui import evidence
         with open(out, "w", encoding="utf-8") as fh:
             fh.write(f"""<!DOCTYPE html><html><head><meta charset='utf-8'><title>{html.escape(st.name)} report</title>
 <style>body{{font-family:Segoe UI,Arial;margin:32px;color:#222;max-width:1100px}}
 table{{border-collapse:collapse;margin:8px 0 20px}}td,th{{border:1px solid #ccd;padding:4px 10px}}
 th{{background:#eef2f7}}figure{{display:inline-block;margin:8px;width:47%}}img{{width:100%;border:1px solid #ccd}}
-.note{{color:#666;font-size:90%}}</style></head><body>
+.note{{color:#666;font-size:90%}}.verdict{{color:white;padding:8px 12px;border-radius:4px}}
+.verdict td,.verdict th{{border-color:rgba(255,255,255,.5);background:none}}.bad{{color:#a32121;font-weight:600}}
+</style></head><body>
 <h1>{html.escape(st.name)} - {model.STUDY_TYPES[st.type]}</h1>
 <p>Generated by ImpactStudio {__version__} on {time.strftime('%Y-%m-%d %H:%M')}. Solver: OpenCourant
 (OpenRadioss) explicit dynamics. Mesh: {self.mesh.summary() if self.mesh else '-'}, element size
 {st.mesh.size_mm:g} mm.</p>
+<div class='verdict' style='background:{v_col}'>{v_html}</div>
+{f'<h2>Checks of this run</h2><ul>{checks}</ul>' if checks else ''}
 <h2>Materials</h2><table><tr><th>Body</th><th>Material</th><th>Density kg/m³</th><th>E GPa</th>
 <th>Yield MPa</th><th>UTS MPa</th><th>Failure strain</th></tr>{''.join(rows)}</table>
 <h2>Setup</h2><ul>{''.join(f'<li>{s}</li>' for s in setup) or '<li>-</li>'}</ul>
 <h2>Peak results</h2><table><tr><th>Quantity</th><th>Peak</th><th>Time ms</th></tr>{peaks}</table>
+{f'<p class=bad>{html.escape(note)}</p>' if note else ''}
 {figs}
 {"<h2>Energy and floor force</h2><img src='graphs.png' style='width:100%'>" if graph_png else ''}
+{evidence.report_section("impact", st)}
 <p class='note'>Explicit dynamic results depend on mesh size and material data. Nominal library
 materials are generic; peak stresses at sharp corners and contact points are mesh-dependent.
-Check that hourglass energy stays a small fraction of internal energy.</p></body></html>""")
+An acceleration at a single point is the solver's unfiltered value: judge the part by the whole-body acceleration.
+</p></body></html>""")
         if not was_open:
             pass
         os.startfile(out)
@@ -1681,21 +1812,42 @@ Check that hourglass energy stays a small fraction of internal energy.</p></body
     def save_project(self, as_new=False):
         if self.study is None:
             return False
+        import shutil
         p = self.project_path
-        if as_new or not p:
-            d = self.settings.value("last_dir", os.path.join(os.path.expanduser("~"), "Documents"))
-            p, _ = QFileDialog.getSaveFileName(self, "Save study", os.path.join(d, f"{self.study.name}.impact"),
-                                               "ImpactStudio project (*.impact)")
-            if not p:
-                return False
-            old_wd = self.workdir()
-            self.project_path = p
-            new_wd = self.workdir()
-            if os.path.isdir(old_wd) and old_wd != new_wd and not os.path.exists(new_wd):
-                import shutil
-                os.makedirs(os.path.dirname(new_wd), exist_ok=True)
-                shutil.copytree(old_wd, new_wd)
-        self.study.save(self.project_path)
+        old_path, copied = self.project_path, None
+        try:
+            if as_new or not p:
+                d = self.settings.value("last_dir", os.path.join(os.path.expanduser("~"), "Documents"))
+                p, _ = QFileDialog.getSaveFileName(self, "Save study", os.path.join(d, f"{self.study.name}.impact"),
+                                                   "ImpactStudio project (*.impact)")
+                if not p:
+                    return False
+                old_wd = self.workdir()
+                self.project_path = p
+                new_wd = self.workdir()
+                if os.path.isdir(old_wd) and old_wd != new_wd and not os.path.exists(new_wd):
+                    os.makedirs(os.path.dirname(new_wd), exist_ok=True)
+                    copied = new_wd
+                    QApplication.setOverrideCursor(Qt.WaitCursor)       # (the results folder may be large)
+                    try:
+                        shutil.copytree(old_wd, new_wd)
+                    finally:
+                        QApplication.restoreOverrideCursor()
+            self.study.save(self.project_path)
+        except OSError as e:
+            # a full disk, a read-only or vanished folder: said, the study stays as it was and unsaved - False keeps
+            # a closing window open (review 2026-12-24: the error escaped closeEvent and the window closed, the work
+            # lost; Save As had already switched to the new path)
+            self.project_path = old_path
+            if copied and os.path.isdir(copied):
+                shutil.rmtree(copied, ignore_errors=True)       # (made by this save: nothing of the user's)
+            msg = (f"The study could not be saved to\n{p}\n\n{e}\n\nYour study is still open: free some disk space "
+                   "or choose another folder (File > Save As).")
+            if getattr(self, "_queue_cb", None) is not None:      # Run All: no pop-ups
+                self.log(msg)
+            else:
+                QMessageBox.critical(self, APP, msg)
+            return False
         self.settings.setValue("last_dir", os.path.dirname(self.project_path))
         self._add_recent(self.project_path)
         self.dirty = False
@@ -1745,9 +1897,13 @@ Check that hourglass energy stays a small fraction of internal energy.</p></body
                 e.ignore()
                 return
             self.stop_run()
-        if not self._maybe_save():
-            e.ignore()
-            return
+        try:
+            if not self._maybe_save():
+                e.ignore()
+                return
+        except Exception:
+            e.ignore()          # anything unexpected while saving: the window stays open (review 2026-12-24)
+            raise
         self.viewer.close()
         e.accept()
 
@@ -1804,6 +1960,8 @@ def main():
     QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
     app = QApplication(sys.argv)
     app.setApplicationName(APP)
+    from solverstudio.core import runctl
+    runctl.window_first()                                  # the window goes before the solvers
     apply_light_theme(app)
     from PySide6.QtGui import QIcon
     ico = os.path.join(os.path.dirname(os.path.abspath(__file__)), "impactstudio.ico")

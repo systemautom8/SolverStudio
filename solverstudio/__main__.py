@@ -44,10 +44,29 @@ def _start_log():
         pass
 
 
+def _cap_math_threads():
+    """Load NumPy's and SciPy's OpenBLAS with 4 threads in the window's process: each reserves memory for every logical
+    processor when it loads (about 1.5 GB on 22; measured 2026-12-24) and the window hardly uses it. The variable is taken
+    away again once they are loaded: the solver processes inherit this environment and choose their own number
+    (core.runctl.MATH_THREADS, or what a solver is given)."""
+    import os
+    if "OPENBLAS_NUM_THREADS" in os.environ:
+        return                                  # the user's own choice
+    os.environ["OPENBLAS_NUM_THREADS"] = str(max(1, min(4, os.cpu_count() or 1)))
+    try:
+        import numpy.linalg  # noqa: F401
+        import scipy.linalg  # noqa: F401
+    except ImportError:
+        pass                                    # the window's own start-up reports a missing file
+    finally:
+        os.environ.pop("OPENBLAS_NUM_THREADS", None)
+
+
 def run():
     if _dispatch(sys.argv[1:]):
         sys.exit(0)
     _start_log()
+    _cap_math_threads()
     from solverstudio.gui.main import main
     main()
 

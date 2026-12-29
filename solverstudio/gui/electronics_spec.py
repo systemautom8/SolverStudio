@@ -300,15 +300,18 @@ class ElectronicsSpec(PD.SystemsSpec):
                "radiation": dict(lo=0, hi=1, integer=True), "edge_hold": dict(lo=0, hi=1, integer=True)}
         super().__init__(rng)
         self.meta["board_cells"].tip = (
-            "A small package on the thin board needs cells through its thickness: with 6 (the default) the default "
-            "study is within about 1 % of a much finer grid, with 2 a small package came out 6 % too cool. The three "
-            "solvers share this grid, so they agree whatever its error. The conjugate option uses at least 8.")
+            "Used when the board is one body: at least this many cells through its thickness, thinner towards the "
+            "packages. With too few a small package comes out too cool, and the three solvers agree on it, because they "
+            "share the grid. The conjugate option uses at least 8.")
         self.meta["radiation"] = Meta("Radiation to the surroundings", 1, choices=[1, 0], labels={1: "on", 0: "off"})
         self.meta["edge_hold"] = Meta("Board edges", 0, choices=[0, 1],
                                       labels={0: "cooled by the air", 1: "held at a temperature (clamped to a chassis)"})
-        self.meta["board_model"] = Meta("Board in the mesh", "orthotropic", choices=["orthotropic", "layers"],
-                                        labels={"orthotropic": "one body, orthotropic (effective k of the stack)",
-                                                "layers": "every layer meshed (explicit layers)"})
+        self.meta["board_model"] = Meta("Board in the mesh", "layers", choices=["layers", "orthotropic"],
+                                        labels={"layers": "every layer meshed",
+                                                "orthotropic": "one body, averaged conductivity (large parts only)"})
+        self.meta["fin_dir"] = Meta("Fins run", "x", choices=["x", "y"],
+                                    labels={"x": "along the board's length (x)",
+                                            "y": "along the board's width (y; upright on a standing board)"})
         self.meta["cooling"] = Meta("Cooling", "natural", choices=["natural", "forced", "fixed", "conjugate"],
                                     labels={"natural": "Natural convection (still air, correlations)",
                                             "forced": "Forced convection (air speed along x, flat-plate correlation)",
@@ -326,20 +329,29 @@ class ElectronicsSpec(PD.SystemsSpec):
                   reset=lambda p, d: p.update(comps=copy.deepcopy(d["comps"])),
                   note="Each component stands on the board's top face (x, y = its centre). A heat sink, if any, "
                        "sits on one of them (Heat Sink)."),
-            Group("sink", "Heat Sink", "settings", ["sink_L", "sink_W", "sink_t", "fins", "fin_t", "fin_h", "sink_k",
-                                                    "sink_eps", "tim_t", "tim_k"], self._sink_summary,
-                  widget=_sink_on, reset=lambda p, d: p.update(sink_on=d["sink_on"]),
-                  note="A base with straight plate fins along x, centred over its component; between them a thermal "
-                       "interface pad (its resistance = thickness / conductivity). On a two-resistor package the pad "
-                       "joins the case node to the base."),
+            Group("sink", "Heat Sink", "settings", ["sink_L", "sink_W", "sink_t", "fins", "fin_dir", "fin_t", "fin_h",
+                                                    "sink_k", "sink_eps", "tim_t", "tim_k"], self._sink_summary,
+                  widget=_sink_on, reset=lambda p, d: p.update(sink_on=self._sink_reset(p, d)),
+                  visible=lambda p, k: int(p["fins"]) > (1 if k == "fin_dir" else 0)
+                  if k in ("fin_dir", "fin_t", "fin_h") else True, note=self._sink_note),
             Group("cooling", "Cooling", "velocity", ["cooling", "orientation", "Ta", "U", "h_fixed", "radiation",
                                                      "edge_hold", "edge_T"], self._cool_summary,
                   visible=self._cool_visible, note=self._cool_note),
             Group("mesh", "Mesh", "mesh", ["mesh_h", "mesh_hz", "board_cells", "comp_cells"],
                   lambda p: f"cells up to {p['mesh_h']:g} mm along the board, {p['mesh_hz']:g} mm in height",
-                  note="A grid of bricks whose lines pass through every part's faces (all parts are boxes), so it fits "
-                       "the model exactly; the same grid goes to every solver."),
+                  note=self._mesh_note),
         ]
+
+    @staticmethod
+    def _sink_reset(p, d):
+        """The component the heat sink sits on after Heat Sink > Reset to defaults: the one it sits on now if that is
+        still a component, else the default one if the model has it, else none (review 2026-12-24: it went back to
+        "U1" after U1 was renamed, and Run was refused)."""
+        names = [str(c["name"]) for c in p["comps"]]
+        for on in (p.get("sink_on"), d["sink_on"]):
+            if str(on) in names:
+                return str(on)
+        return "none"
 
     # ------------------------------------------------------------------ values
     def defaults(self):
@@ -385,10 +397,50 @@ class ElectronicsSpec(PD.SystemsSpec):
             kin, kth, t, _ = M.board_k(p)
         except Exception as e:  # noqa: BLE001
             return f"Layer stack: {e}"
-        return (f"Effective conductivity of this stack: {kin:.4g} W/(m K) along the board (layers side by side, "
-                f"thickness-weighted mean) and {kth:.4g} W/(m K) through it (layers in series); thickness "
-                f"{t:.4g} mm. A copper layer with coverage f is copper and dielectric side by side: "
-                f"f k_Cu + (1 - f) k_dielectric. 'Every layer meshed' gives each layer its own cells instead.")
+        txt = (f"The board is {t:.4g} mm thick. Averaged over its layers it conducts {kin:.4g} W/(m K) along the board "
+               f"and {kth:.4g} W/(m K) through it. Copper coverage: the share of a layer that is copper, taken as an even "
+               f"plane with holes - the best case. Enter 0 % for a layer of separate tracks.")
+        if p.get("board_model") == "layers":
+            return txt
+        try:
+            err = M.one_body_error(p)
+        except Exception:  # noqa: BLE001 - values still being typed: the check names what is wrong
+            return txt
+        return txt + (" As one body the board has only these two averages, which suits large parts: against the layers "
+                      "the rise of the board comes out " +
+                      ", ".join(f"{100 * e:+.0f} % under {n}" for n, e in err) + ".")
+
+    @staticmethod
+    def _mesh_note(p):
+        txt = ("A grid of bricks whose lines pass through every part's faces (all parts are boxes), so it fits the model "
+               "exactly; finer beside every package that gives off heat. The same grid goes to every solver.")
+        return txt + "".join(" " + t for t in ElectronicsSpec._coarse(p))
+
+    @staticmethod
+    def _coarse(p):
+        """What to say when a large board leaves no room for the small cells its packages need ([] = it does)."""
+        try:
+            k = M.grid_lines(p)[3]
+        except Exception:  # noqa: BLE001 - values still being typed: the check names what is wrong
+            return []
+        if k <= 1.5 or p["cooling"] == "conjugate":
+            return []
+        return ["This board is large for its small packages: the cells beside them are " +
+                (f"{k:g} times as large as they should be" if k < 99 else "as large as everywhere else") +
+                ", and those packages come out too cool. Model the piece of board around them, or raise the largest cell "
+                "size along the board."]
+
+    @staticmethod
+    def _sink_note(p):
+        txt = ("A base with straight fins, centred over its component; between them a thermal interface pad (its "
+               "resistance = thickness / conductivity).")
+        s = M.fin_gap(p) if str(p.get("sink_on", "none")) not in ("none", "") else None
+        if s is not None and s > 0:
+            txt += f" Clear gap between two fins: {s:.3g} mm."
+            if p["cooling"] == "natural" and p["orientation"] == "vertical" and not M.fins_along_y(p):
+                txt += (" The board stands and these fins lie across the rising air like shelves: nothing between them "
+                        "is counted as cooled by air. Let them run along y.")
+        return txt
 
     @staticmethod
     def _comp_summary(p):
@@ -422,22 +474,51 @@ class ElectronicsSpec(PD.SystemsSpec):
     @staticmethod
     def _cool_note(p):
         c = p["cooling"]
+        rad = (" Radiation: faces that see each other (fins) exchange heat, the rest goes to a room at the air's "
+               "temperature." if int(p["radiation"]) else "")
         if c == "natural":
-            return ("Each cooled face gets its own film coefficient from its mean temperature: vertical faces "
-                    "Churchill-Chu, faces looking up / down the horizontal-plate correlations (L = area / perimeter), "
-                    "air properties at the film temperature; recomputed until nothing changes. Radiation: each face "
-                    "sees only the surroundings (at the air temperature). Faces that see each other (fins) are "
-                    "treated as if they did not - see the limits.")
+            return ("Still, open air. Every face is cooled by published formulas for its size, its direction and its "
+                    "own temperature; between fins the lowest of three formulas counts, because close fins get little "
+                    "air. Under a heat sink that is wider than its package the air stands still." + rad)
         if c == "forced":
-            return ("Air flows along x at the given speed: each face gets the flat-plate average film coefficient "
-                    "(laminar 0.664 Re^0.5 Pr^(1/3) up to Re 5e5, mixed above) over its part's length along x.")
+            return ("Air flows along x at the given speed and meets every part fresh: a part behind a hot one gets "
+                    "warmer than shown here. Flat-plate formulas; between fins a channel formula with the air that does "
+                    "not go round the heat sink." + rad)
         if c == "fixed":
-            return "Every cooled face gets the same given film coefficient h (plus radiation if it is on)."
-        return ("The air around the board is solved with the solids (natural convection, Boussinesq buoyancy): "
-                "OpenFOAM chtMultiRegionSimpleFoam and Elmer (Navier-Stokes + heat) on the same grid.")
+            return ("Every face in the open air gets this film coefficient, the fins too: for close fins enter a lower "
+                    "value than for a plate." + rad)
+        return ("The air around the board is solved with the solids (natural convection) by OpenFOAM and by Elmer on "
+                "the same grid. The air is closed in a box with walls at the air temperature, 0.3 board lengths around the "
+                "board and 0.5 above it. Radiation is not included.")
 
     def solve(self, p, workdir, disabled, progress):
         return super().solve(dict(p, _workdir=workdir), workdir, disabled, progress)
+
+    def notes(self, p, status, res):
+        """What the agreement of the solvers does not cover (the numbers: tests/bench_electronics_ref.py)."""
+        c, out = p["cooling"], []
+        if c == "conjugate":
+            return ["The air was solved as a laminar flow in a closed box with walls at the air temperature, without "
+                    "radiation: a result for this box, not for an open room."]
+        out.append("The solvers share the grid, the cooling " + ("you gave" if c == "fixed" else "formulas") +
+                   " and the package data: their agreement does not check these.")
+        if c == "natural":
+            out.append("Cooling by still air is an estimate: against six measured heat sinks the film coefficient came "
+                       "out 4 % too high to 43 % too low, so parts turn out too hot rather than too cool.")
+            if M.fin_gap(p) and p["orientation"] == "vertical" and not M.fins_along_y(p) and p["sink_on"] != "none":
+                out.append("The fins lie across the rising air: nothing between them counts as cooled by air. Let them "
+                           "run along y (Heat Sink).")
+        if c == "forced":
+            out.append("Every part is cooled by fresh air: a part behind a hot one gets warmer than shown.")
+        if any(k["model"] == "2R" and float(k["P"]) > 0 for k in p["comps"]):
+            out.append("The two-resistor model gives a junction temperature to about 10 to 30 %.")
+        out += self._coarse(p)
+        if p["board_model"] != "layers":
+            bad = [f"{100 * e:.0f} % under {n}" for n, e in M.one_body_error(p) if e > 0.05]
+            if bad:
+                out.append("The board as one body makes the board too hot by about " + ", ".join(bad) +
+                           ": 'every layer meshed' is closer.")
+        return out
 
     # ------------------------------------------------------------------ 3-D
     def camera(self):
@@ -445,10 +526,9 @@ class ElectronicsSpec(PD.SystemsSpec):
 
     def geometry(self, p, opacity=1.0):
         sh = []
-        try:
-            bx = M.boxes(p)
-        except Exception:  # noqa: BLE001
-            return sh
+        # a model that cannot be built raises: the window says "Cannot draw the model: ..." and keeps the last picture
+        # (review 2026-12-24: an empty list was returned - a blank view without a word)
+        bx = M.boxes(p)
         colours = {"board": BOARD_C, "components": COMP_C, "sink": SINK_C}
         for b, role, name in bx:
             col = TIM_C if name == "interface pad" else colours.get(role, SINK_C)

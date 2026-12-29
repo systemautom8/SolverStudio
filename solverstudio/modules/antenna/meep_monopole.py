@@ -63,7 +63,9 @@ Z = []
 for f in freqs:
     w = 2 * np.pi * f / C
     Vf = np.sum(V * np.exp(1j * w * ts))
-    If = np.sum(I * np.exp(1j * w * (ts + 0.5 * sim.fields.dt)))
+    # H is half a step EARLIER (at meep_time() Meep's H is at t - dt/2; the + was wrong until review 2026-12-24: see
+    # meep_dipole.py)
+    If = np.sum(I * np.exp(1j * w * (ts - 0.5 * sim.fields.dt)))
     Z.append(Z0 * Vf / If)
 Z = np.conj(np.array(Z))
 json.dump({"f": freqs.tolist(), "R": Z.real.tolist(), "X": Z.imag.tolist(), "resolution": res,

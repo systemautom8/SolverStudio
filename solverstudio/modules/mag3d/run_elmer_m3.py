@@ -183,10 +183,16 @@ def _read_dg(mesh, folder):
     P = pts[conn]
     # Elmer keeps the element order of mesh.elements; match each element's points to our node order
     ours = mesh.nodes[mesh.tets] * 1e-3 if np.ptp(pts) < 0.01 * np.ptp(mesh.nodes) else mesh.nodes[mesh.tets]
-    dist = np.linalg.norm(ours[:, :, None, :] - P[:, None, :, :], axis=3)
-    perm = np.argmin(dist, axis=2)
-    if np.take_along_axis(dist, perm[:, :, None], axis=2).max() > 1e-6 * np.ptp(ours):
-        raise RuntimeError("Elmer adapter: the result points do not match the mesh elements")
+    # in blocks of 50,000 elements, as fx_mag3d.py (review 2026-12-24: the (E, 10, 10, 3) differences at once were
+    # 1.2 GB at 500,000 elements)
+    nn, tol = mesh.tets.shape[1], 1e-6 * np.ptp(ours)
+    perm = np.zeros((len(ours), nn), np.int64)
+    for s0 in range(0, len(ours), 50000):
+        s1 = min(s0 + 50000, len(ours))
+        dist = np.linalg.norm(ours[s0:s1, :, None, :] - P[s0:s1, None, :, :], axis=3)
+        perm[s0:s1] = np.argmin(dist, axis=2)
+        if np.take_along_axis(dist, perm[s0:s1, :, None], axis=2).max() > tol:
+            raise RuntimeError("Elmer adapter: the result points do not match the mesh elements")
     return np.take_along_axis(B, perm[:, :, None], axis=1)
 
 

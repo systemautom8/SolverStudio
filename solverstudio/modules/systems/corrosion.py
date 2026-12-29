@@ -9,6 +9,13 @@ Read 2026-12-10 on the standards' official previews; quotes and URLs in docs/res
   * b = B1 (average of the ISO CORRAG exposures) or B2 (B1 + 2 standard deviations, the upper limit) - Table 2.
 Uniform thinning only: ISO 9223 NOTE 4 says pitting can matter more for aluminium; crevices, galvanic contact and
 coating breakdown are not in the model.
+
+B2 is no upper limit everywhere (found 2026-12-25, until then the program called it the "upper estimate"). Measured
+exponents of plain carbon steel are 0.26 to 0.76 (average 0.49) away from the sea and 0.37 to 0.98 (average 0.73) near
+it: J. Alcantara et al., Marine Atmospheric Corrosion of Carbon Steel: A Review, Materials 10 (2017) 406, Table 6,
+https://pmc.ncbi.nlm.nih.gov/articles/PMC5506973/ . With 0.98 instead of B2 = 0.575 a site loses 3.4 times as much in
+20 years. For zinc in air with much sulphur dioxide ISO 9224 (6.2) itself advises an exponent of 1. So the study also
+shows the loss that never slows down (steady_depth): the first-year rate times the years.
 """
 from __future__ import annotations
 
@@ -28,7 +35,42 @@ AL_DENSITY = 2.70                                     # g/cm3: 1 g/(m2 a) = 1 / 
 # ISO 9224:2012 Table 2: (B1, B2)
 EXPONENTS = {"Carbon steel": (0.523, 0.575), "Zinc (galvanised coating)": (0.813, 0.873), "Copper": (0.667, 0.726),
              "Aluminium": (0.728, 0.807)}
+MAX_YEARS = 100.0                                     # ISO 9224's own tables end there (Table 3)
 SOURCE = "ISO 9223:2012 Table 2 (first-year rates), ISO 9224:2012 Eqs. 1 and 3 and Table 2 (time exponents)"
+
+
+def notes(metal: str, category: str, years: float) -> list:
+    """What the numbers leave out for this metal, air and time, in plain words."""
+    out = []
+    if metal == "Aluminium":
+        if category == CATEGORIES[0]:
+            out.append("ISO 9223 calls the loss of aluminium in C1 negligible and gives no number for it.")
+        if first_year_rate(metal, category)[1] is None:
+            out.append("ISO 9223 gives no highest rate for aluminium in CX. Every number here comes from the lowest "
+                       "one, so the real loss is larger.")
+        out.append("Aluminium is eaten in pits that go much deeper than this even loss (ISO 9224, 6.4). So the study "
+                   "does not say when it is eaten through. (ISO 9223 gives its rates in g/m²; 2.70 g/cm³ turns them "
+                   "into µm.)")
+    elif metal == "Carbon steel" and category != CATEGORIES[0]:
+        out.append("Near the sea steel rusts faster than the standard's law. In bad places it never slows down and can "
+                   "even speed up (Alcantara et al. 2017, section 9.3). Use the rows 'if it never slows down' there, "
+                   "and hang up a test plate.")
+    elif metal.startswith("Zinc") and category != CATEGORIES[0]:
+        out.append("In air with much sulphur dioxide (heavy industry) zinc does not slow down (ISO 9224, 6.2). Use the "
+                   "rows 'if it never slows down' there.")
+    if years > 20:
+        out.append("Beyond 20 years the standard's largest estimate is used: from then on the loss no longer slows "
+                   "down (ISO 9224, Eq. 3). No measurement shows when that really happens.")
+    # ISO 9224, introduction (contact of metals, gaps and pits are "not addressed") and 6.1 (gaps and sheltered steel)
+    out.append("The numbers are for open steel that the rain washes. In gaps and under cover it rusts much faster, and "
+               "places where two different metals touch are not covered at all (ISO 9224, introduction and 6.1)."
+               if metal == "Carbon steel" else
+               "The numbers are for an open surface of one metal. Gaps, and places where two different metals touch, "
+               "are not covered (ISO 9224, introduction).")
+    if metal != "Aluminium":
+        out.append("A part that carries load breaks before it is eaten through: check its strength with the thickness "
+                   "that is left.")
+    return out
 
 
 def first_year_rate(metal: str, category: str):
@@ -55,3 +97,14 @@ def years_to(r_um: float, d_um: float, b: float) -> float:
     if d_um <= r_um * 20.0 ** b:
         return (d_um / r_um) ** (1.0 / b)
     return 20.0 + (d_um / r_um - 20.0 ** b) / (b * 20.0 ** (b - 1.0))
+
+
+def steady_depth(r_um: float, years: float, b: float) -> float:
+    """Depth when the loss never slows down: the first-year rate kept up. Within the first year the standard's own law
+    gives more (t^b > t there), so that is used: this number is never the smaller one."""
+    return r_um * float(years) if years >= 1.0 else depth(r_um, years, b)
+
+
+def steady_years(r_um: float, d_um: float, b: float) -> float:
+    """Inverse of steady_depth; inf if the rate is 0."""
+    return d_um / r_um if 0 < r_um <= d_um else years_to(r_um, d_um, b)

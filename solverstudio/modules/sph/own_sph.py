@@ -1,6 +1,6 @@
 """SolverStudio SPH: the program's own weakly compressible SPH (WCSPH) for the 2-D free-surface study - Windows-native,
 no WSL. Written from the published equations (no code taken from another SPH program); every formula and constant is
-quoted with its source in docs/research_no_wsl_sph.md:
+quoted with its source in docs/research_no_wsl.md, section 9:
 
   kernel        Wendland C2 in 2-D: W = aD (1 - q/2)^4 (2q + 1), 0 <= q = r/h <= 2, aD = 7 / (4 pi h^2)
                 (Wendland 1995, as written in the DualSPHysics papers); h = sqrt(2) dp (DualSPHysics coefh 1.0 in 2-D)
@@ -17,7 +17,7 @@ quoted with its source in docs/research_no_wsl_sph.md:
                 velocity reversed - a free-slip wall - and, under the floor, the hydrostatic pressure continued through
                 the wall (+ 2 rho0 g z). The tank's walls are straight, so the images are exact. (Option WALLS = "dbc":
                 dynamic boundary particles, Crespo, Gomez-Gesteira & Dalrymple 2007 - three fixed layers; it
-                converges more slowly: 3.5 % behind at dp 0.05 m, see docs/research_no_wsl_sph.md.)
+                converges more slowly: 3.5 % behind at dp 0.05 m, see docs/research_no_wsl.md, section 9.)
   time          symplectic position Verlet (drift - kick - drift; Leimkuhler, Reich & Skeel 1996), one force evaluation
                 per step at the half step; variable step dt = 0.2 min(sqrt(h / |f_a|), h / (c0 + max |mu_ab|))
                 (Monaghan & Kos 1999)
@@ -364,7 +364,11 @@ def main(job_path):
     o = np.empty(len(xs), object)
     o2 = np.empty(len(zs), object)
     o[:], o2[:] = xs, zs
-    np.savez(os.path.join(out, "frames.npz"), t=ts, x=o, y=o2, n_fluid=len(xs[0]))
+    # under a temporary name, then renamed: a run killed while writing left a frames.npz cut short that the next run
+    # took for a finished one (review 2026-12-24)
+    tmp = os.path.join(out, "frames.part.npz")
+    np.savez(tmp, t=ts, x=o, y=o2, n_fluid=len(xs[0]))
+    os.replace(tmp, os.path.join(out, "frames.npz"))
 
 
 if __name__ == "__main__":

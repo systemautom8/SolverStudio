@@ -732,7 +732,9 @@ def evaluate(st, prob, mesh, sol):
         out["probe_B"] = B_at(mesh, B, m["probes"])
     fb = m["forces"]
     if fb is None:
-        fb = [int(b) for b in mesh.bodies if b != AIR_TAG and prob["regions"][str(b)]["kind"] != "coil"]
+        # every body that can feel a force: not the coils, and not a body of air (no magnetisation, no current - its
+        # force is 0 and the Maxwell stress integral only noise, compared between the solvers; review 2026-12-24)
+        fb = [int(b) for b in mesh.bodies if b != AIR_TAG and prob["regions"][str(b)]["kind"] not in ("coil", "air")]
     forces, bad = {}, {}
     for b in fb:
         try:
@@ -804,6 +806,14 @@ def _scale(key, outs, floors=None):
     return max(vals) if vals else 1.0
 
 
+def _turned(results, i):
+    """Largest difference (T) of the field vector at probe i between two solvers. Until 2026-12-27 its size alone was
+    compared: a field to the opposite side passed as VERIFIED."""
+    B = [np.asarray(r.mag["probe_B"][i], float) for r in results if (getattr(r, "mag", None) or {}).get("probe_B") is not None]
+    B = [b for b in B if np.isfinite(b).all()]
+    return max((float(np.linalg.norm(a - b)) for n, a in enumerate(B) for b in B[n + 1:]), default=0.0)
+
+
 from ...core.agree import clean, spread as _spread  # noqa: E402
 
 
@@ -820,6 +830,8 @@ def verdict(st, results):
         spread = None
         if len(v) >= 2:
             spread = _spread(v, _scale(k, outs, floors) or 1.0)
+            if k.startswith("|B| at probe"):
+                spread = max(spread, _turned(results, int(k.split()[3]) - 1) / (_scale(k, outs, floors) or 1.0))
             worst = max(worst, spread / tol_of(k))
             within = within and spread <= tol_of(k)
         rows.append((k, vals, spread))

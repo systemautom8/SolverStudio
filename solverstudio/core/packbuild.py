@@ -9,13 +9,19 @@
     --openems-from <folder>   use this unpacked official openEMS Windows package instead of downloading it
     --no-openfoam             leave out ESI OpenFOAM v2412 for Windows (the Flow studies then need WSL)
     --no-battmo               leave out Julia + BattMo.jl (the battery study then has PyBaMM only: not cross-checked)
+    --no-geant4-data          leave out the Geant4 data sets (2.0 GB); the manifest then does not list Geant4
     --only battmo             add Julia + BattMo.jl to an existing pack (nothing else is touched; the manifest is
                               rewritten from what the folder holds)
+    --only geant4-data        the same for the Geant4 data sets
     --battmo-from <folder>    take julia\\ and battmo\\ (with its package depot) from this pack instead of downloading
     --endf-from <folder>      make the ENDF/B-VIII.0 subset (radiation/endf_subset.py, 35 MB) from an unpacked
                               official OpenMC HDF5 library (https://openmc.org/data/; e.g. WSL's ~/nucdata copy - HDF5
                               cannot open \\\\wsl.localhost paths, so copy the folder to a Windows path first)
     --manifest-only           only (re)write manifest.json from what the folder holds
+    --lock <file>             make env\\ exactly from this list (packaging/pack_lock_win64.txt: every conda package with
+                              its address and SHA-256, every wheel with its SHA-256) instead of the newest builds
+                              conda-forge has today; the automatic tests on GitHub build their pack this way
+    --write-lock <file>       write that list from the finished pack in the folder, and stop
 
 What goes in (every version and URL is quoted with its source in docs/research_no_wsl.md):
   env\\          conda-forge win-64 environment made by micromamba (single program, no admin): Python 3.13, FEniCSx
@@ -43,15 +49,19 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import fnmatch
 import glob
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -127,7 +137,9 @@ def say(*a):
 def download(url, dest, sha=None):
     """To dest + '.part', renamed only when complete: a broken download is never taken for a good file on the next
     build (found 2026-12-13). Complete = the length the server announced (a connection that closes early raises nothing
-    by itself, found 2026-12-21) and, where the publisher's SHA-256 is known, that file. Tried three times."""
+    by itself, found 2026-12-21) and, where the publisher's SHA-256 is known, that file. Tried three times, with a pause
+    when the server does not answer or is overloaded (GitHub's said 503 for some seconds on 2026-12-25: three tries at
+    once would all have met it)."""
     say("download", url)
     part = dest + ".part"
     try:
@@ -146,6 +158,8 @@ def download(url, dest, sha=None):
                 if attempt == 3:
                     raise SystemExit(f"Could not download {url}: {e}") from None
                 say(f"  {e} - trying again")
+                if isinstance(e, urllib.error.URLError) and getattr(e, "code", 503) >= 429:
+                    time.sleep(20 * attempt)
         os.replace(part, dest)
     finally:
         if os.path.exists(part):
@@ -169,7 +183,91 @@ def sha256(path):
     return h.hexdigest()
 
 
-def make_env(pack):
+CONDA_FORGE = "https://conda.anaconda.org/conda-forge/"
+
+
+def conda_packages(envd):
+    """The records (conda-meta) of an environment's packages, each one after the packages it needs."""
+    recs = {}
+    for f in glob.glob(os.path.join(envd, "conda-meta", "*.json")):
+        with open(f, encoding="utf-8") as fh:
+            j = json.load(fh)
+        recs[j["name"]] = j
+    out, todo = [], sorted(recs)
+    while todo:
+        wait = set(todo)
+        ready = [n for n in todo if not any(d.split()[0] in wait - {n} for d in recs[n]["depends"])]
+        ready = ready or todo[:1]              # (packages that need each other: any order will do)
+        out += [recs[n] for n in ready]
+        todo = [n for n in todo if n not in ready]
+    return out
+
+
+def write_lock(pack, path):
+    """What a finished pack's env\\ holds, as the file --lock reads: micromamba's explicit format (address and SHA-256
+    of every conda package) and, in comment lines, the wheels of PIP_WHEELS with the SHA-256 PyPI publishes for the
+    file of this environment's Python. conda-meta also names this PC's folders: only conda-forge's addresses go in."""
+    envd = os.path.join(pack, "env")
+    recs = conda_packages(envd)
+    if not recs:
+        raise SystemExit(f"{envd} holds no conda environment")
+    lines = ["# The exact content of env\\ in the Windows solver pack, for packbuild --lock. Written by packbuild",
+             "# --write-lock from a pack that passed the tests: write it again after a change of the pack.",
+             "@EXPLICIT"]
+    for r in recs:
+        if not r["url"].startswith(CONDA_FORGE):
+            raise SystemExit(f"{r['name']} was not installed from {CONDA_FORGE}")
+        lines.append(f"{r['url']}#sha256:{r['sha256']}")
+    lines.append("# wheels from PyPI (packbuild reads these lines; to micromamba they are comments)")
+    for w in PIP_WHEELS:
+        dist, ver = w.split("==")
+        info = _dist_info(envd, dist)
+        if _pip_version(envd, dist) != ver:
+            raise SystemExit(f"the pack holds {dist} {_pip_version(envd, dist) or '(missing)'}, not {ver}")
+        with open(os.path.join(info, "WHEEL"), encoding="utf-8") as fh:
+            tag = next(x.split(":", 1)[1].strip() for x in fh if x.startswith("Tag:"))
+        with urllib.request.urlopen(f"https://pypi.org/pypi/{dist}/{ver}/json", timeout=60) as r:
+            sha = [u["digests"]["sha256"] for u in json.load(r)["urls"] if u["filename"].endswith(f"-{tag}.whl")]
+        if len(sha) != 1:
+            raise SystemExit(f"PyPI has no single wheel of {w} for {tag}")
+        lines.append(f"#pip {w} --hash=sha256:{sha[0]}")
+    with open(path, "w", encoding="ascii", newline="\n") as fh:
+        fh.write("\n".join(lines) + "\n")
+    say(f"{path}: {len(recs)} conda packages, {len(PIP_WHEELS)} wheels")
+
+
+def read_lock(path):
+    """{"path", "sha256": {conda package: SHA-256}, "wheels": [requirement with its hash]} of a lock file. It must fit
+    CONDA_SPECS and PIP_WHEELS: a lock older than the program would build a pack that belongs to neither."""
+    conda, wheels = {}, {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for s in (x.strip() for x in fh):
+                if s.startswith("#pip "):
+                    wheels[s.split()[1].lower()] = s[5:].strip()
+                elif s and not s.startswith(("#", "@")):
+                    m = re.fullmatch(re.escape(CONDA_FORGE) + r"[\w-]+/([^/#]+)-([^-/#]+)-([^-/#]+)\.(?:conda|tar\.bz2)"
+                                     r"#sha256:([0-9a-f]{64})", s)
+                    if not m:
+                        raise SystemExit(f"{path}: not a conda-forge address with its SHA-256: {s[:200]}")
+                    conda[m[1]] = m.groups()[1:]
+    except OSError as e:
+        raise SystemExit(f"The lock file cannot be read: {e}") from None
+
+    def fits(spec):                            # name, name=version (and its patch releases) or name=version=build
+        name, ver, build = (spec.split("=") + ["", ""])[:3]
+        v, b, _sha = conda.get(name, ("", "", ""))
+        return bool(v) and (ver in ("", "*") or f"{v}.".startswith(f"{ver}.")) and fnmatch.fnmatch(b, build or "*")
+    wrong = [s for s in CONDA_SPECS if not fits(s)]
+    wrong += [w for w in PIP_WHEELS if not re.search(r"--hash=sha256:[0-9a-f]{64}$", wheels.get(w.lower(), ""))]
+    if wrong or len(wheels) != len(PIP_WHEELS):
+        raise SystemExit(f"{path} does not fit this program version ({', '.join(wrong) or 'other wheels'}): write it "
+                         "again with --write-lock from a pack of this version")
+    return {"path": os.path.abspath(path), "sha256": {k: v[2] for k, v in conda.items()},
+            "wheels": list(wheels.values())}
+
+
+def make_env(pack, lock=None):
     mm = os.path.join(pack, "bin", "micromamba.exe")
     if not os.path.isfile(mm):
         os.makedirs(os.path.dirname(mm), exist_ok=True)
@@ -183,17 +281,23 @@ def make_env(pack):
         say("removing the unfinished environment of an earlier try")
         shutil.rmtree(envd, ignore_errors=True)
     if not os.path.isfile(os.path.join(envd, "python.exe")):
-        subprocess.run([mm, "create", "-y", "-q", "-p", envd, "-c", "conda-forge", "--override-channels", *CONDA_SPECS],
-                       env=e, check=True)
+        what = ["--no-rc", "-f", lock["path"]] if lock else ["-c", "conda-forge", "--override-channels", *CONDA_SPECS]
+        subprocess.run([mm, "create", "-y", "-q", "-p", envd, *what], env=e, check=True)
+    if lock:                                   # (an environment an earlier build left here may be another one)
+        have = {r["name"]: r["sha256"] for r in conda_packages(envd)}
+        other = sorted(n for n in have.keys() | lock["sha256"].keys() if have.get(n) != lock["sha256"].get(n))
+        if other:
+            raise SystemExit(f"{envd} is not what the lock file lists ({', '.join(other[:8])}): "
+                             "build into a new folder")
     with open(done, "w") as fh:
         fh.write("complete\n")
     subprocess.run([mm, "clean", "-a", "-y", "-q"], env=e, check=False)
     return envd
 
 
-def pip_wheels(envd, openems_dir):
+def pip_wheels(envd, openems_dir, lock=None):
     py = os.path.join(envd, "python.exe")
-    wheels = list(PIP_WHEELS)
+    wheels = [] if lock else list(PIP_WHEELS)
     if openems_dir:
         tag = f"cp{sys.version_info[0]}{sys.version_info[1]}"
         out = subprocess.run([py, "-c", "import sys; print(f'cp{sys.version_info[0]}{sys.version_info[1]}')"],
@@ -203,7 +307,18 @@ def pip_wheels(envd, openems_dir):
             if not got:                       # (the manifest would list openEMS without its Python module)
                 raise SystemExit(f"openEMS package: no Python wheel {pat} for this environment's Python ({out})")
             wheels += got
-    subprocess.run([py, "-m", "pip", "install", "--no-deps", "--no-cache-dir", "--quiet", *wheels], check=True)
+    pip = [py, "-m", "pip", "install", "--no-deps", "--no-cache-dir", "--quiet"]
+    if lock:                                   # (pip takes hashes from a requirements file only)
+        req = os.path.join(os.path.dirname(envd), "wheels.lock.txt")
+        with open(req, "w", encoding="ascii") as fh:
+            fh.write("\n".join(lock["wheels"]) + "\n")
+        try:                                   # (--force-reinstall: pip checks nothing of a package that is there)
+            subprocess.run(pip + ["--force-reinstall", "--only-binary", ":all:", "--require-hashes", "-r", req],
+                           check=True)
+        finally:
+            os.remove(req)
+    if wheels:                                 # (openEMS's own come out of its package, whose SHA-256 is checked)
+        subprocess.run(pip + wheels, check=True)
 
 
 def get_openems(pack, src):
@@ -430,12 +545,16 @@ def _conda_version(envd, pkg):
     return ""
 
 
-def _pip_version(envd, dist):
+def _dist_info(envd, dist):
+    """The .dist-info folder of an installed Python package, "" if it is not there."""
     for d in glob.glob(os.path.join(envd, "Lib", "site-packages", "*.dist-info")):
-        n, _, v = os.path.basename(d)[:-len(".dist-info")].partition("-")
-        if n.lower().replace("_", "-") == dist.lower().replace("_", "-"):
-            return v
+        if os.path.basename(d).partition("-")[0].lower().replace("_", "-") == dist.lower().replace("_", "-"):
+            return d
     return ""
+
+
+def _pip_version(envd, dist):
+    return os.path.basename(_dist_info(envd, dist))[:-len(".dist-info")].partition("-")[2]
 
 
 def bundled_nucdata():
@@ -447,6 +566,7 @@ def bundled_nucdata():
 
 EXPECTED = ("python", "fenicsx", "calculix", "gcc", "pynec", "kratos_dem", "splishsplash", "geant4", "lammps", "openems")
 NEED_GB = 14                 # free disk for a whole pack: about 8 GB kept, the rest while unpacking
+NEED_GB_G4 = 3               # of it for the Geant4 data sets: 2.0 GB kept, and the largest archive beside its content
 
 
 def write_manifest(pack):
@@ -516,7 +636,6 @@ def write_manifest(pack):
 def swap_in(new, dest, wait_s=60.0):
     """new -> dest; the pack that was there is deleted only once the new one is in place, and put back when it cannot be
     (a virus scanner or the indexer holding a file: tried for wait_s)."""
-    import time
 
     def move(a, b):
         t0 = time.time()
@@ -531,7 +650,14 @@ def swap_in(new, dest, wait_s=60.0):
     if os.path.isdir(dest):
         if os.path.isdir(old):
             shutil.rmtree(old, ignore_errors=True)
-        move(dest, old)
+        try:
+            move(dest, old)
+        except OSError as e:
+            # the installed pack is in use (a study running on it, another window): nothing has been changed yet - a
+            # plain message, not a bare PermissionError (review 2026-12-24)
+            raise RuntimeError(f"The new solver pack is complete but the installed one could not be moved aside ({e}). "
+                               "Close programs that use it (a running study, another SolverStudio window) and start "
+                               "the installation again: nothing is downloaded twice.") from None
     try:
         move(new, dest)
     except OSError as e:
@@ -550,38 +676,52 @@ def main(argv=None):
     ap.add_argument("--openfoam", action="store_true", help="(accepted for old command lines; it is the default)")
     ap.add_argument("--no-openfoam", action="store_true")
     ap.add_argument("--no-battmo", action="store_true")
-    ap.add_argument("--only", choices=["battmo"], help="only this step, into an existing pack")
+    ap.add_argument("--no-geant4-data", action="store_true")
+    ap.add_argument("--only", choices=["battmo", "geant4-data"], help="only this step, into an existing pack")
     ap.add_argument("--battmo-from")
     ap.add_argument("--endf-from")
     ap.add_argument("--manifest-only", action="store_true")
+    ap.add_argument("--lock", help="exact packages of the conda environment (packaging/pack_lock_win64.txt)")
+    ap.add_argument("--write-lock", metavar="FILE", help="write that list from the finished pack, and stop")
     ap.add_argument("--dry-run", action="store_true", help="list the steps and the tools found; download nothing")
     a = ap.parse_args(argv)
     pack = os.path.abspath(a.pack)
+    if a.write_lock:
+        write_lock(pack, a.write_lock)
+        return 0
+    exact = read_lock(a.lock) if a.lock else None                   # (a wrong one is refused before any download)
     battmo_step = (f"Julia {JULIA_VERSION} (official portable archive) + BattMo.jl {BATTMO_VERSION} (General registry): "
                    "the battery study's second solver, about 2.5 GB")
-    if a.only == "battmo":
-        steps = [battmo_step]
+    g4_step = "Geant4 data sets (CERN, about 2 GB)"
+    if a.only:
+        steps = [battmo_step if a.only == "battmo" else g4_step]
     else:
-        steps = ["conda-forge environment (micromamba): Python, FEniCSx, CalculiX, GCC, NumPy, SciPy",
+        steps = ["conda-forge environment (micromamba): Python, FEniCSx, CalculiX, GCC, NumPy, SciPy"
+                 + (f" - exactly the {len(exact['sha256'])} packages of {os.path.basename(a.lock)}" if exact else ""),
                  "openEMS 0.37.0 (official Windows package)",
-                 "pip wheels: PyNEC, geant4_pybind, Kratos DEM, SPlisHSPlasH",
-                 "Geant4 data sets (CERN, about 2 GB)", "LAMMPS (official Windows build)"]
+                 "pip wheels: PyNEC, geant4_pybind, Kratos DEM, SPlisHSPlasH"]
+        if not a.no_geant4_data:
+            steps.append(g4_step)
+        steps.append("LAMMPS (official Windows build)")
         if not a.no_openfoam:
             steps.append("ESI OpenFOAM v2412 for Windows")
         if not a.no_battmo:
             steps.append(battmo_step)
     if a.dry_run:
         print(f"pack folder: {pack}")
-        if a.only != "battmo":
+        if not a.only:
             print(f"7-Zip: {find_7zip() or 'NOT FOUND - ' + NO_7ZIP}")
         for k, st_ in enumerate(steps, 1):
             print(f"step {k}/{len(steps)}: {st_}")
         print("dry run: nothing downloaded")
         return 0
-    if a.only == "battmo":
+    if a.only:
         if not os.path.isdir(pack):
-            raise SystemExit(f"--only battmo adds BattMo to an existing pack; {pack} does not exist")
-        get_battmo(pack, a.battmo_from)
+            raise SystemExit(f"--only {a.only} adds to an existing pack; {pack} does not exist")
+        if a.only == "battmo":
+            get_battmo(pack, a.battmo_from)
+        else:
+            get_geant4_data(pack, a.geant4_from)
         write_manifest(pack)
         return 0
     if not a.manifest_only and not find_7zip():
@@ -598,13 +738,15 @@ def main(argv=None):
     if not a.manifest_only:
         have = sum(os.path.getsize(os.path.join(r_, x)) for r_, _d, fs in os.walk(pack) for x in fs)
         free = shutil.disk_usage(pack).free
-        if free + have < NEED_GB * 1e9:
-            raise SystemExit(f"The solver pack needs about {NEED_GB} GB of free disk space while it is built (8 GB "
+        need, keep = (NEED_GB - NEED_GB_G4, 6) if a.no_geant4_data else (NEED_GB, 8)
+        if free + have < need * 1e9:
+            raise SystemExit(f"The solver pack needs about {need} GB of free disk space while it is built ({keep} GB "
                              f"afterwards); {free / 1e9:.1f} GB is free on {os.path.splitdrive(pack)[0] or pack}.")
-        envd = make_env(pack)
+        envd = make_env(pack, exact)
         oe = get_openems(pack, a.openems_from)
-        pip_wheels(envd, oe)
-        get_geant4_data(pack, a.geant4_from)
+        pip_wheels(envd, oe, exact)
+        if not a.no_geant4_data:
+            get_geant4_data(pack, a.geant4_from)
         get_lammps(pack)
         if not a.no_openfoam:
             get_openfoam(pack)
@@ -619,7 +761,8 @@ def main(argv=None):
             _whole(lambda t: shutil.copytree(bundled_nucdata(), t), os.path.join(pack, "nucdata", "endfb-viii.0-hdf5"))
     comp = write_manifest(pack)["components"]
     if not a.manifest_only:
-        want = [k for k in EXPECTED] + ([] if a.no_openfoam else ["openfoam"]) + ([] if a.no_battmo else ["battmo"])
+        want = [k for k in EXPECTED if k != "geant4" or not a.no_geant4_data]
+        want += ([] if a.no_openfoam else ["openfoam"]) + ([] if a.no_battmo else ["battmo"])
         lost = [k for k in want if k not in comp]
         if lost:                     # never "installed" with a solver missing
             raise SystemExit("The solver pack is incomplete, missing: " + ", ".join(lost) + ". Start the installation "

@@ -12,7 +12,12 @@ engines=A,B on the command line picks them by name).
      particle friction 0.05: the sphere rolls without slipping, a = (5/7) g sin 30 = 3.504 m/s^2 (2 %)
   W3 sliding: wall friction 0.05 < 0.165, particle friction 0.5: it slides, a = g (sin 30 - 0.05 cos 30)
      = 4.480 m/s^2 (2 %)
-(solid sphere on an incline: rolling if mu >= (2/7) tan theta, a = 5/7 g sin theta; otherwise a = g (sin - mu cos))
+Each with the program's own time step and with half of it.
+(solid sphere on an incline: rolling if mu >= (2/7) tan theta, a = 5/7 g sin theta; otherwise a = g (sin - mu cos):
+W. Moebs, S. J. Ling, J. Sanny, University Physics Volume 1 (OpenStax), section 11.1, eq. 11.4 and examples 11.1, 11.2
+with I = 2/5 m r^2, https://openstax.org/books/university-physics-volume-1/pages/11-1-rolling-motion. W1: restitution =
+sqrt(rebound height / drop height), C. S. Sandeep, L. Luo, K. Senetakis, Materials 13 (2020) 814, eq. 4,
+https://doi.org/10.3390/ma13040814)
 """
 import math
 import os
@@ -37,6 +42,15 @@ def study(tag, **kw):
     return st, wd
 
 
+def steps(st, ENG):
+    """Every engine with the program's own time step, then with half of it."""
+    t0 = st.timestep()
+    for f in (1.0, 0.5):
+        st.timestep = lambda f=f: t0 * f
+        for eng in ENG:
+            yield f, eng
+
+
 def main():
     ok = True
     ENG = next(([e for e in a.split("=", 1)[1].split(",") if e] for a in sys.argv[1:] if a.startswith("engines=")),
@@ -49,9 +63,9 @@ def main():
     h = 0.030
     for e_p, e_w, scored in ((0.4, 0.8, True), (0.9, 0.5, False)):
         st, wd = study(f"W1_{e_w}", restitution=e_p, wall_restitution=e_w, friction=0.0, wall_friction=0.0,
-                       end_time=0.25, frames=2500)
+                       end_time=0.25, frames=500)
         np.save(os.path.join(wd, "pos0.npy"), np.array([[0.010, -0.020, R + h]]))   # off the floor's diagonals
-        for eng in ENG:
+        for f, eng in steps(st, ENG):
             res = run_dem.run(eng, st, wd)
             z = res.pos[:, 0, 2] - R
             vz = res.vel[:, 0, 2]
@@ -62,11 +76,12 @@ def main():
             if scored:
                 good = abs(apex - ex) / ex < 0.02
                 ok &= good
-                print(f"W1 {eng:10s} wall e {e_w}: rebound apex {apex * 1000:.3f} mm (e_w^2 h = {ex * 1000:.3f}; with the "
-                      f"particle e {e_p} it would be {e_p ** 2 * h * 1000:.1f})  {'PASS' if good else 'FAIL'}", flush=True)
+                print(f"W1 {eng:10s} wall e {e_w}, time step x {f:g}: rebound apex {apex * 1000:.3f} mm (e_w^2 h = "
+                      f"{ex * 1000:.3f}; with the particle e {e_p} it would be {e_p ** 2 * h * 1000:.1f})  "
+                      f"{'PASS' if good else 'FAIL'}", flush=True)
             else:
-                print(f"   (information) {eng:10s} wall e {e_w}: apex {apex * 1000:.3f} mm vs e_w^2 h {ex * 1000:.3f} "
-                      f"({(apex / ex - 1) * 100:+.1f} %), effective e {np.sqrt(apex / h):.4f}", flush=True)
+                print(f"   (information) {eng:10s} wall e {e_w}, time step x {f:g}: apex {apex * 1000:.3f} mm vs e_w^2 h "
+                      f"{ex * 1000:.3f} ({(apex / ex - 1) * 100:+.1f} %), effective e {np.sqrt(apex / h):.4f}", flush=True)
     # ---------------- W2 / W3
     th = math.radians(30.0)
     grav = [G * math.sin(th), 0.0, -G * math.cos(th)]
@@ -80,7 +95,7 @@ def main():
         st.gravity = grav
         # resting on the floor (a hair above it), on a line that crosses neither diagonal of the floor's two facets
         np.save(os.path.join(wd, "pos0.npy"), np.array([[-0.008, -0.020, R * 1.0005]]))
-        for eng in ENG:
+        for f, eng in steps(st, ENG):
             res = run_dem.run(eng, st, wd)
             t, x = res.times, res.pos[:, 0, 0]
             m = (t > 0.02) & np.isfinite(x)                 # after the first contact has settled
@@ -88,8 +103,9 @@ def main():
             a = 2.0 * c[0]
             good = abs(a - a_ex) / a_ex < 0.02
             ok &= good
-            print(f"{tag} {eng:10s} {'rolls' if rolls else 'slides'}: a = {a:.4f} m/s^2 (exact {a_ex:.4f}; with the "
-                  f"particle friction it would be {a_wrong:.3f})  {'PASS' if good else 'FAIL'}", flush=True)
+            print(f"{tag} {eng:10s} {'rolls' if rolls else 'slides'}, time step x {f:g}: a = {a:.4f} m/s^2 (exact "
+                  f"{a_ex:.4f}; with the particle friction it would be {a_wrong:.3f})  {'PASS' if good else 'FAIL'}",
+                  flush=True)
     print("ALL PASS" if ok else "SOME FAIL")
     return 0 if ok else 1
 

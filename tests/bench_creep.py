@@ -4,10 +4,13 @@
 NAFEMS R0027 creep constants (as printed by Abaqus' benchmark guide): A 3.125e-14 per hour (MPa), n 5, E 200 GPa,
 nu 0.3.
   CR1 a bar under a constant 200 MPa (test 1A type): creep strain 0.01 t (t in hours); after 5 h the bar (50 mm)
-      has stretched 50 (200 / 200000 + 0.05) = 2.55 mm, creep strain 0.05 - within 2 %
+      has stretched 50 (200 / 200000 + 0.05) = 2.55 mm, creep strain 0.05 - within 0.1 %: the exact strain is uniform
+      and the stress constant, so nothing is approximated (until 2026-12-25: 2 %, without a reason)
   CR2 a thick cylinder r 100 - 200 mm under 200 MPa inside, plane strain (NAFEMS test 7): steady creep moves the
       stress from the bore outwards; von Mises (sqrt 3 / 2)(sigma_hoop - sigma_radial) = 216.84 (200 / r)^0.4 MPa:
-      286.1 at the bore, 216.8 outside (elastic: 461.9 and 115.5) - within 4 % after 0.5 h (steady by then)
+      286.1 at the bore, 216.8 outside (elastic: 461.9 and 115.5) - within 1 % after 0.5 h (steady by then): a third of
+      the 3 % that the window accepts between two solvers (until 2026-12-25: 4 %, without a reason)
+More exponents, laws, meshes, bending, weight and long times: tests/bench_creep_ref.py.
 """
 import os
 import subprocess
@@ -43,12 +46,16 @@ def creep_study(name):
 
 
 def cr1():
-    geo, m = bc.mesh_box("creep_bar", (10, 10, 50), 3.0)
+    geo, m = bc.mesh_box("creep_bar", (10, 10, 50), 10.0)      # (the exact field is uniform: any mesh holds it)
     st = creep_study("creep_bar")
     st.creep_hours = 5.0
+    # the box lies from -5 to 5 in x and y: until 2026-12-25 the planes x = 0 and y = 0 were asked for, where it has no
+    # face, so the bar was held in z only and both solvers let it drift sideways by metres (only z was compared)
     st.fixtures = [model.Fixture("roller", [f]) for f in
-                   bc.faces_near(m, lambda x, y, z: abs(x) < 1e-6) + bc.faces_near(m, lambda x, y, z: abs(y) < 1e-6)
+                   bc.faces_near(m, lambda x, y, z: abs(x + 5) < 1e-6)
+                   + bc.faces_near(m, lambda x, y, z: abs(y + 5) < 1e-6)
                    + bc.faces_near(m, lambda x, y, z: abs(z) < 1e-6)]
+    assert len(st.fixtures) == 3, "the bar must be held on three planes"
     top = bc.faces_near(m, lambda x, y, z: abs(z - 50) < 1e-6)
     st.loads = [model.Load("force", top, 200.0 * 100.0, [0, 0, 1])]
     res = bc.solve_all(st, m)
@@ -61,9 +68,9 @@ def cr1():
         vals[k] = float(np.mean(r.disp[ztop, 2]))
         cvals[k] = float(np.max(r.ceeq)) if r.ceeq is not None else float("nan")
         print(f"   {k}: {len(r.times or [])} frames, last t {r.times[-1] if r.times else 0:.4g} h, {r.seconds:.1f} s")
-    ok = bc.report("CR1", 50 * (200.0 / 200000.0 + 0.01 * 5.0), "mm", vals, 0.02, "closed form (NAFEMS R0027 1A)",
+    ok = bc.report("CR1", 50 * (200.0 / 200000.0 + 0.01 * 5.0), "mm", vals, 0.001, "closed form (NAFEMS R0027 1A)",
                    "bar under 200 MPa for 5 h: stretch")
-    ok &= bc.report("CR1b", 0.05, "", cvals, 0.02, "closed form", "creep strain after 5 h")
+    ok &= bc.report("CR1b", 0.05, "", cvals, 0.001, "closed form", "creep strain after 5 h")
     return ok
 
 
@@ -94,9 +101,9 @@ def cr2():
         vin[k], vout[k] = float(np.mean(r.vm[inner])), float(np.mean(r.vm[outer]))
         print(f"   {k}: {len(r.times or [])} frames, last t {r.times[-1] if r.times else 0:.4g} h, {r.seconds:.1f} s")
     c = 625.96 * 0.4 * np.sqrt(3) / 2
-    ok = bc.report("CR2a", c * 2 ** 0.4, "MPa", vin, 0.04, "closed form (NAFEMS R0027 test 7)",
+    ok = bc.report("CR2a", c * 2 ** 0.4, "MPa", vin, 0.01, "closed form (NAFEMS R0027 test 7)",
                    "thick cylinder, steady creep: von Mises at the bore (elastic 461.9)")
-    ok &= bc.report("CR2b", c, "MPa", vout, 0.04, "closed form (NAFEMS R0027 test 7)",
+    ok &= bc.report("CR2b", c, "MPa", vout, 0.01, "closed form (NAFEMS R0027 test 7)",
                     "thick cylinder, steady creep: von Mises outside (elastic 115.5)")
     return ok
 

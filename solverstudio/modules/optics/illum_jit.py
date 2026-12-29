@@ -306,9 +306,11 @@ def trace_batches(sp, tasks, tmp, variant):
                 kill = weak & (rng.next_float32() < 0.5)
                 active &= ~kill
                 w = dr.select(weak & ~kill, 2.0 * w, w)
-            dr.eval(o, d, w, q, u, v, e1, active, bins)
-            if spectral:
-                dr.eval(binsX, binsZ)
+            # every value the next bounce reads, the random generator's state and the photon's band too: left out,
+            # they stayed formulas, so each bounce's kernel replayed every earlier draw and was a new kernel to
+            # compile (review 2026-12-24; closed matte room, 4 x 1e6 photons on the GPU: 64 -> 3.6 s with no kernel
+            # cached, 3.2 -> 1.8 s cached, the maps bit for bit the same)
+            dr.eval(o, d, w, q, u, v, e1, active, bins, rng, *((binsX, binsZ, lam, rxx, rzz) if spectral else ()))
             if depth % 4 == 3 and not dr.any(active):
                 break
         bn = np.asarray(bins, float)

@@ -351,7 +351,13 @@ def prepare(st, mesh, workdir):
         elif fx.kind in ("fix_x", "fix_y", "fix_z"):
             fix.append({"faces": list(map(int, fx.faces)), "comps": [{"fix_x": 0, "fix_y": 1, "fix_z": 2}[fx.kind]]})
         elif fx.kind == "roller":
-            fix.append({"faces": list(map(int, fx.faces)), "comps": [int(roller_axis(mesh, fx.faces))]})
+            ax = roller_axis(mesh, fx.faces, strict=False)
+            if ax is None:
+                # review 2026-12-24: the strict form raised SystemExit in the run's worker thread (it catches
+                # Exception only): the run dialog hung
+                raise ValueError(f"Roller/Slider '{fx.name or 'Roller'}': the solvers take a roller on a flat face "
+                                 "normal to X, Y or Z only - pick flat faces, or use Fixed X / Y / Z.")
+            fix.append({"faces": list(map(int, fx.faces)), "comps": [int(ax)]})
     plates = []
     for p in c["plates"]:
         m = p.get("material") or st.material

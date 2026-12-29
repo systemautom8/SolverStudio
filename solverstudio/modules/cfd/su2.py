@@ -46,13 +46,24 @@ def crosscheck_size(study, plan):
     return (1.0 if gas else 0.40) * plan["cell_mm"]
 
 
-def friction_force(workdir, study):
+def surface_files(workdir) -> list:
+    """[(iteration, path)] of SU2's wall files in the order they were written. A viscous gas run writes one every eighth of
+    its iterations (surface_flow_00500.vtu ...; surface_flow.vtu is a copy of the last), every other run only the last."""
+    out = []
+    for p in glob.glob(os.path.join(workdir, "surface_flow*.vtu")):
+        n = os.path.basename(p)[len("surface_flow"):-4].strip("_")
+        out.append((int(n) if n.isdigit() else -1, p))
+    return sorted(o for o in out if o[0] >= 0) or out
+
+
+def friction_force(workdir, study, path=None):
     """Viscous (skin-friction) force vector on the plotted walls of a viscous gas run, N: the skin-friction
-    coefficient of surface_flow.vtu times the reference dynamic pressure, integrated over the wall triangles.
-    None when the file or the field is missing."""
+    coefficient of the last wall file (or of `path`) times the reference dynamic pressure, integrated over the wall
+    triangles. None when the file or the field is missing."""
     import pyvista as pv
     from flowstudio import gas as fgas
-    p = os.path.join(workdir, "surface_flow.vtu")
+    files = surface_files(workdir)
+    p = path or (files[-1][1] if files else "")
     if not os.path.exists(p):
         return None
     m = pv.read(p).extract_surface().triangulate()
@@ -80,6 +91,21 @@ def friction_force(workdir, study):
     return q * (cf[tri].mean(axis=1) * area[:, None]).sum(axis=0)
 
 
+def drag_split(workdir, study):
+    """(front, rear) pressure drag in N of a gas flow around a part, from SU2's wall file (gas.facing_drag); None without it."""
+    import pyvista as pv
+    from flowstudio import gas as fgas
+    files = surface_files(workdir)
+    if not files:
+        return None
+    m = pv.read(files[-1][1]).extract_surface().triangulate()
+    if "Pressure" not in m.point_data:
+        return None
+    tri = np.asarray(m.faces).reshape(-1, 4)[:, 1:]
+    return fgas.facing_drag(np.asarray(m.points, float), tri, np.asarray(m.point_data["Pressure"], float)[tri].mean(axis=1),
+                            study.external.direction, fgas.state(study)["p"])
+
+
 # Cell size along the rim of a liquid's velocity / flow-rate inlets, as a fraction of SU2's surface size (su2_mesh.py:
 # the rim nodes are wall nodes without velocity; the finer the rim, the less the inlet plug has to be sped up).
 # 0 = off (the mesh as before 2026-12-14).
@@ -94,13 +120,11 @@ RIM_REFINE = 0.0
 def make_mesh(study, plan, workdir, h_surf=None, log=None, also_msh=False):
     """Write mesh.su2 for the study. plan = flowstudio.case.plan(study, surf)."""
     os.makedirs(workdir, exist_ok=True)
-    geo = {"kind": study.geometry.kind, "path": study.geometry.path, "dims": study.geometry.dims,
-           "scale_to_mm": study.geometry.scale_to_mm,
-           # fluid inside the part: SU2 meshes the same extracted fluid as OpenFOAM (found 2026-12-13: it meshed the
-           # solid part, and the patch face ids pointed at the wrong faces)
-           "fluid_inside": bool(getattr(study.geometry, "fluid_inside", False))}
-    job = {"geometry": geo, "out": os.path.join(workdir, "mesh.su2"), "h_surf": h_surf or plan["cell_mm"],
-           "also_msh": also_msh}
+    # the same geometry job as OpenFOAM's surface: fluid inside the part (found 2026-12-13: SU2 meshed the solid part, and
+    # the patch face ids pointed at the wrong faces), bodies joined, thin faces removed by the same rule (2026-12-25)
+    from flowstudio.pipeline import geometry_job
+    job = {"geometry": geometry_job(study), "out": os.path.join(workdir, "mesh.su2"),
+           "h_surf": h_surf or plan["cell_mm"], "also_msh": also_msh}
     if study.type == "internal":
         job.update(mode="internal", patches={f"bc{i}": [int(f) for f in b.faces] for i, b in enumerate(study.boundaries)},
                    h_far=job["h_surf"])
@@ -109,12 +133,16 @@ def make_mesh(study, plan, workdir, h_surf=None, log=None, also_msh=False):
             job.update(rim_refine=RIM_REFINE, inlets=[int(f) for b in study.boundaries
                                                       if b.kind in ("inlet_velocity", "inlet_volume_flow",
                                                                     "inlet_mass_flow") for f in b.faces])
+        # the walls of narrow passages get smaller cells here as in OpenFOAM's mesh (case._passages, 2026-12-25)
+        job["narrow"] = [{"faces": e["faces"], "h": job["h_surf"] / 2 ** k, "dist": e["dist_mm"]}
+                         for k, e in (plan.get("narrow") or {}).items()]
     else:
         lo, hi = plan["domain"]
         blo, bhi = plan["bbox"]
         job.update(mode="external", domain=[float(x) for x in np.r_[lo, hi]], axis=int(plan["axis"]),
-                   sign=float(plan["sign"]), h_far=float(plan["h0_mm"]), L=float(plan["L_mm"]),
-                   body_bbox=[float(x) for x in np.r_[blo, bhi]])
+                   sign=float(plan["sign"]), h_far=float(plan["h0_mm"]), L=float(plan.get("Lb_mm", plan["L_mm"])),
+                   body_bbox=[float(x) for x in np.r_[blo, bhi]],
+                   ideal=[int(f) for b in study.boundaries if b.kind == "slip_wall" for f in b.faces])
     jp = os.path.join(workdir, "mesh_job.json")
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
     json.dump(job, open(jp, "w"))
@@ -136,6 +164,22 @@ def make_mesh(study, plan, workdir, h_surf=None, log=None, also_msh=False):
                      "is the usual cause: give the tip a small flat or radius in the CAD model.")
         raise RuntimeError("SU2 meshing failed:\n" + tail)
     return [l for l in p.stdout.splitlines() if l.startswith("SU2 mesh:")][-1]
+
+
+def mesh_markers(workdir):
+    """Names of the boundaries in mesh.su2; None when there is no mesh yet."""
+    try:
+        with open(os.path.join(workdir, "mesh.su2")) as fh:
+            return [l.split("=")[1].strip() for l in fh if l.startswith("MARKER_TAG=")]
+    except OSError:
+        return None
+
+
+def part_markers(workdir):
+    """(no-slip, frictionless) boundaries of a part in the flow, as the mesh has them: SU2 stops when its set-up names
+    one that is not there, or leaves one out. (In a mesh taken from OpenFOAM the frictionless ones are its bc<i>.)"""
+    have = mesh_markers(workdir) or ["body"]
+    return [m for m in have if m == "body"], [m for m in have if m == "ideal" or m.startswith("bc")]
 
 
 def inlet_area_ratio(mesh_path, marker, wall_markers):
@@ -171,6 +215,32 @@ def inlet_area_ratio(mesh_path, marker, wall_markers):
     return float(a.sum() / max((a * live).sum(), 1e-300))
 
 
+def _same_way(surf, faces) -> bool:
+    """All these faces are flat and point in one direction (within 2.5 degrees): their area vectors add up to their
+    area."""
+    from flowstudio import case as fcase
+    return bool(np.linalg.norm(fcase.area_vectors(surf, faces).sum(0)) > 0.999 * fcase.face_area(surf, faces))
+
+
+def gas_iterations(study) -> int:
+    """SU2's iteration limit for a gas study: 4000, and more in step with "Maximum iterations" when the user raised that
+    above what a gas study starts with - so the advice under a run that has not settled helps this solver too."""
+    from flowstudio import gas as fgas
+    return int(4000 * min(max(study.solve.max_iterations / fgas.ITERATIONS[study.type], 1.0), 10.0))
+
+
+def gas_residual_target(study, plan) -> float:
+    """Where a gas run without friction stops: log10 of the mass (kg/s) that a cell still gains, over all cells. -9 for air at
+    ambient density, shifted with the density (at 1 kPa a fixed -9 was "reached" after 11 iterations, 2026-12-08) - and,
+    since 2026-12-25, a millionth of the flow through one cell where that is stricter: in cells of 0.1 mm the fixed number
+    is a ten-thousandth of it, in cells of 0.02 mm a few thousandths (as residual_target for the liquids)."""
+    from flowstudio import gas as fgas
+    s = fgas.state(study)
+    p = min([b.value for b in study.boundaries if b.kind == "inlet_total"] or [s["p"]]) if study.type == "internal" else s["p"]
+    flow = p / (s["R"] * s["T"]) * s["a"] * (crosscheck_size(study, plan) * 1e-3) ** 2
+    return float(max(min(-9.0 + np.log10(max(s["rho"], 1e-12) / 1.2), np.log10(max(flow, 1e-300)) - 6.0), -19.5))
+
+
 def write_cfg_gas(study, plan, workdir, iters=4000, surf=None, structured=False):
     """Compressible Euler (inviscid ideal gas): same boundary conditions as flowstudio.gas, SU2's own numerics
     (steady, implicit, Roe upwind with MUSCL reconstruction and the Venkatakrishnan limiter).
@@ -181,10 +251,6 @@ def write_cfg_gas(study, plan, workdir, iters=4000, surf=None, structured=False)
     g, Rg, T, p, a = s["gamma"], s["R"], s["T"], s["p"], s["a"]
     visc = bool(getattr(study.gas, "viscous", False))
     turb = visc and getattr(study.gas, "turbulence", "laminar") == "kOmegaSST"
-    wall_marker = "MARKER_HEATFLUX" if visc else "MARKER_EULER"      # no-slip adiabatic / frictionless
-
-    def wall(names):
-        return ", ".join(f"{n}, 0.0" for n in names) if visc else ", ".join(names)
     lines = [
         "SOLVER= " + (("RANS" if turb else "NAVIER_STOKES") if visc else "EULER"), "MATH_PROBLEM= DIRECT",
         "RESTART_SOL= NO",
@@ -247,11 +313,7 @@ def write_cfg_gas(study, plan, workdir, iters=4000, surf=None, structured=False)
                   "CFL_ADAPT_PARAM= ( 0.5, 1.2, 1.0, 50 )",
                   "LINEAR_SOLVER= FGMRES", "LINEAR_SOLVER_PREC= ILU", "LINEAR_SOLVER_ERROR= 1e-4",
                   "LINEAR_SOLVER_ITER= 10"]
-    lines += [
-        # the residual of the density is absolute (log10 of kg/m3 per step): -9 for air at ambient density, shifted
-        # with the density of the study - at 1 kPa a fixed -9 was "reached" after 11 iterations (2026-12-08)
-        f"ITER= {iters}",
-    ]
+    lines += [f"ITER= {iters}"]
     if visc:
         # Viscous runs are not stopped on the residual: SU2's CFL adaptation cuts the time step when the boundary
         # layer forms, the residual per step falls with it, and the run "converged" after 123 iterations with the
@@ -260,32 +322,53 @@ def write_cfg_gas(study, plan, workdir, iters=4000, surf=None, structured=False)
         # run therefore always does all its iterations.
         lines += ["CONV_FIELD= RMS_DENSITY", "CONV_RESIDUAL_MINVAL= -30", "CONV_STARTITER= 10"]
     else:
-        lines += ["CONV_FIELD= RMS_DENSITY",
-                  f"CONV_RESIDUAL_MINVAL= {-9.0 + np.log10(max(s['rho'], 1e-12) / 1.2):.3f}", "CONV_STARTITER= 10"]
+        lines += ["CONV_FIELD= RMS_DENSITY", f"CONV_RESIDUAL_MINVAL= {gas_residual_target(study, plan):.3f}",
+                  "CONV_STARTITER= 10"]
     lines += [
-        "OUTPUT_FILES= ( RESTART_ASCII, PARAVIEW" + (", SURFACE_PARAVIEW )" if visc else " )"),
-        "VOLUME_FILENAME= flow", "SURFACE_FILENAME= surface_flow", "OUTPUT_WRT_FREQ= 100000",
+        # the walls: friction (viscous gas), and the drag of front and rear for flow around a part. SU2 lists no friction in
+        # its history, so a viscous run writes the walls every eighth of its iterations: whether the friction had settled
+        # was never looked at (gas_check.su2_moving; the plate's was still falling by 1.7 % - found 2026-12-25)
+        "OUTPUT_FILES= ( RESTART_ASCII, PARAVIEW" + (", SURFACE_PARAVIEW )" if visc or study.type == "external" else " )"),
+        "VOLUME_FILENAME= flow", "SURFACE_FILENAME= surface_flow",
+        f"OUTPUT_WRT_FREQ= 100000, 100000, {max(iters // 8, 1)}" if visc else "OUTPUT_WRT_FREQ= 100000",
         "VOLUME_OUTPUT= ( COORDINATES, SOLUTION, PRIMITIVE )",
         "SCREEN_OUTPUT= ( INNER_ITER, RMS_DENSITY, RMS_ENERGY, DRAG, AVG_CFL )",
         "HISTORY_OUTPUT= ( ITER, RMS_RES, AERO_COEFF, FLOW_COEFF, FLOW_COEFF_SURF )",
         "CONV_FILENAME= history", "TABULAR_FORMAT= CSV",
     ]
+    lines += ["WRT_SURFACE_OVERWRITE= NO"] if visc else []
+    for p_old in glob.glob(os.path.join(workdir, "surface_flow*.vtu")):      # (an earlier run's walls are not this one's)
+        os.remove(p_old)
     if study.type == "external":
         e = study.external
         ax, sg = int(plan["axis"]), float(plan["sign"])
         # SU2 free-stream direction: (cos(aoa) cos(beta), sin(beta), sin(aoa) cos(beta))
         aoa, beta = {(0, 1): (0, 0), (0, -1): (180, 0), (1, 1): (0, 90), (1, -1): (0, -90), (2, 1): (90, 0),
                      (2, -1): (-90, 0)}[(ax, int(sg))]
+        body, ideal = part_markers(workdir)                 # (Ideal faces of the part: a boundary of their own)
+        part = ", ".join(body + ideal)
         lines += [f"MACH_NUMBER= {e.speed / a:.9g}", f"AOA= {aoa}", f"SIDESLIP_ANGLE= {beta}",
-                  "MARKER_FAR= ( inlet, outlet, farfield )", f"{wall_marker}= ( {wall(['body'])} )",
-                  "MARKER_MONITORING= ( body )", "MARKER_PLOTTING= ( body )",
+                  "MARKER_FAR= ( inlet, outlet, farfield )",
+                  f"MARKER_MONITORING= ( {part} )", f"MARKER_PLOTTING= ( {part} )",
                   f"REF_AREA= {plan['Aref_mm2'] * 1e-6:.9g}", "REF_LENGTH= 1.0"]
+        # no-slip adiabatic walls in a viscous gas; without viscosity every face is frictionless
+        lines += ["MARKER_HEATFLUX= ( body, 0.0 )"] if visc and body else []
+        lines += [f"MARKER_EULER= ( {', '.join(ideal if visc else body + ideal)} )"] if ideal or not visc else []
     else:
-        tot, sup_in, outl, sup_out, euler = [], [], [], [], ([] if visc else ["walls"])
+        # a duct whose walls are all Ideal has no default wall
+        walls = [m for m in ("walls",) if m in (mesh_markers(workdir) or ["walls"])]
+        tot, sup_in, outl, sup_out, euler, faces = [], [], [], [], ([] if visc else list(walls)), {}
         m_init = 0.3
         ip = np.asarray(plan["inside_mm"])
         for i, b in enumerate(study.boundaries):
             name = f"bc{i}"
+            # every face that is no wall of the part: with them the walls' own area, and so their absolute force, is known
+            # (SU2 counts its forces from the reference pressure; gas_check._su2_duct)
+            faces[name] = {"area_m2": fcase.face_area(surf, b.faces) * 1e-6,
+                           "out_m2": [float(x) * 1e-6 for x in fcase.area_vectors(surf, b.faces).sum(0)]}
+            if b.kind.startswith("inlet") and not _same_way(surf, b.faces):
+                raise ValueError(f"the inlet '{b.name or name}' stands on faces that point in different directions, and SU2 takes "
+                                 "one direction for an inlet. Give each of them its own inlet condition.")
             if b.kind == "inlet_total":
                 n = -fcase.face_normal(surf, b.faces, ip)                # into the fluid
                 tot.append(f"{name}, {T:.9g}, {b.value:.9g}, {n[0]:.9g}, {n[1]:.9g}, {n[2]:.9g}")
@@ -304,10 +387,10 @@ def write_cfg_gas(study, plan, workdir, iters=4000, surf=None, structured=False)
                 outl.append(f"{name}, {p:.9g}")
             elif b.kind == "outlet_supersonic":
                 sup_out.append(name)
-                low = [bb.value for bb in study.boundaries if bb.kind == "inlet_total"]
-                if low:              # reservoir-driven flow: a very low back pressure starts the nozzle; SU2's
+                res = [bb.value for bb in study.boundaries if bb.kind == "inlet_total"]
+                if res:              # reservoir-driven flow: a very low back pressure starts the nozzle; SU2's
                     sup_out.pop()    # outlet imposes nothing once the outflow is supersonic
-                    outl.append(f"{name}, {0.01 * min(low):.9g}")
+                    outl.append(f"{name}, {fgas.START_VACUUM * max(res):.9g}")
             elif b.kind == "slip_wall":
                 euler.append(name)
             else:
@@ -325,16 +408,27 @@ def write_cfg_gas(study, plan, workdir, iters=4000, surf=None, structured=False)
             lines.append("MARKER_OUTLET= ( " + ", ".join(outl) + " )")
         if sup_out:
             lines.append("MARKER_SUPERSONIC_OUTLET= ( " + ", ".join(sup_out) + " )")
-        if visc:
+        if visc and walls:
             lines.append("MARKER_HEATFLUX= ( walls, 0.0 )")
         if euler:
             lines.append("MARKER_EULER= ( " + ", ".join(euler) + " )")
-        lines += ["MARKER_MONITORING= ( walls )",
-                  "MARKER_PLOTTING= ( walls )",
+        with open(os.path.join(workdir, "openings.json"), "w", encoding="utf-8") as fh:
+            json.dump(faces, fh)
+        lines += [f"MARKER_MONITORING= ( {', '.join(walls) or 'NONE'} )",
+                  f"MARKER_PLOTTING= ( {', '.join(walls) or 'NONE'} )",
                   "MARKER_ANALYZE= ( " + ", ".join(f"bc{i}" for i, b in enumerate(study.boundaries)
                                                    if b.kind != "slip_wall") + " )",
                   "MARKER_ANALYZE_AVERAGE= AREA", "REF_AREA= 1.0", "REF_LENGTH= 1.0"]
     open(os.path.join(workdir, "su2.cfg"), "w").write("\n".join(lines) + "\n")
+
+
+def residual_target(study, plan) -> float:
+    """Where a liquid's run stops: log10 of the mass (kg/s) that a cell still gains, over all cells. SU2 does not relate it to
+    the flow. 1e-11, used for every study until 2026-12-25, is 1e-4 of the flow through one cell of a 10 mm pipe at 1 mm/s;
+    in a channel of 0.1 mm that flow itself is 1e-11 kg/s, and the run ended at its tenth iteration as converged. Now a
+    millionth of the flow through one cell, and never less strict than before (the lower end is the rounding of the numbers)."""
+    flow = study.fluid_obj().density * abs(float(plan.get("U") or 0.0)) * (crosscheck_size(study, plan) * 1e-3) ** 2
+    return float(max(min(-11.0, np.log10(max(flow, 1e-300)) - 6.0), -19.5))
 
 
 def write_cfg(study, plan, workdir, iters=3000, surf=None, grad="GREEN_GAUSS"):
@@ -342,7 +436,7 @@ def write_cfg(study, plan, workdir, iters=3000, surf=None, grad="GREEN_GAUSS"):
     verified with; WEIGHTED_LEAST_SQUARES is for meshes moved onto a deformed wall (structural/fsi.py), where
     Green-Gauss with unlimited reconstruction can diverge - see run()."""
     if getattr(study, "gas", None) is not None and study.gas.enabled:
-        return write_cfg_gas(study, plan, workdir, iters=max(iters, 4000), surf=surf)
+        return write_cfg_gas(study, plan, workdir, iters=max(iters, gas_iterations(study)), surf=surf)
     fl = study.fluid_obj()
     if not fl.newtonian:
         raise ValueError("SU2 cross-check supports Newtonian fluids only")
@@ -357,7 +451,8 @@ def write_cfg(study, plan, workdir, iters=3000, surf=None, grad="GREEN_GAUSS"):
         f"NUM_METHOD_GRAD= {grad}", "CONV_NUM_METHOD_FLOW= FDS", "MUSCL_FLOW= YES", "SLOPE_LIMITER_FLOW= NONE",
         "TIME_DISCRE_FLOW= EULER_IMPLICIT", "CFL_NUMBER= 50", "CFL_ADAPT= YES", "CFL_ADAPT_PARAM= ( 0.5, 1.5, 10, 1e4 )",
         "LINEAR_SOLVER= FGMRES", "LINEAR_SOLVER_PREC= ILU", "LINEAR_SOLVER_ERROR= 1e-6", "LINEAR_SOLVER_ITER= 30",
-        f"ITER= {iters}", "CONV_FIELD= RMS_PRESSURE", "CONV_RESIDUAL_MINVAL= -11", "CONV_STARTITER= 10",
+        f"ITER= {iters}", "CONV_FIELD= RMS_PRESSURE", f"CONV_RESIDUAL_MINVAL= {residual_target(study, plan):.3f}",
+        "CONV_STARTITER= 10",
         "OUTPUT_FILES= ( RESTART_ASCII, PARAVIEW )", "VOLUME_FILENAME= flow", "OUTPUT_WRT_FREQ= 100000",
         "SCREEN_OUTPUT= ( INNER_ITER, RMS_PRESSURE, RMS_VELOCITY-X, FORCE_X, FORCE_Y, FORCE_Z )",
         "HISTORY_OUTPUT= ( ITER, RMS_RES, AERO_COEFF, FLOW_COEFF, FLOW_COEFF_SURF )",
@@ -370,30 +465,47 @@ def write_cfg(study, plan, workdir, iters=3000, surf=None, grad="GREEN_GAUSS"):
         d = np.asarray(e.direction, float)
         d = d / np.linalg.norm(d)
         U = d * e.speed
+        body, ideal = part_markers(workdir)
         lines += [f"INC_VELOCITY_INIT= ( {U[0]:.9g}, {U[1]:.9g}, {U[2]:.9g} )",
                   "INC_INLET_TYPE= VELOCITY_INLET",
                   f"MARKER_INLET= ( inlet, 0.0, {e.speed:.9g}, {d[0]:.9g}, {d[1]:.9g}, {d[2]:.9g} )",
                   "INC_OUTLET_TYPE= PRESSURE_OUTLET", "MARKER_OUTLET= ( outlet, 0.0 )",
-                  "MARKER_EULER= ( farfield )", "MARKER_HEATFLUX= ( body, 0.0 )",
-                  "MARKER_MONITORING= ( body )", "MARKER_PLOTTING= ( body )",
+                  "MARKER_EULER= ( " + ", ".join(["farfield"] + ideal) + " )",
+                  f"MARKER_MONITORING= ( {', '.join(body + ideal)} )",
+                  f"MARKER_PLOTTING= ( {', '.join(body + ideal)} )",
                   f"REF_AREA= {plan['Aref_mm2'] * 1e-6:.9g}", "REF_LENGTH= 1.0",
                   f"INC_DENSITY_REF= {fl.density:.9g}", f"INC_VELOCITY_REF= {e.speed:.9g}"]
+        lines += [f"MARKER_HEATFLUX= ( {m}, 0.0 )" for m in body]
         if turb:
             lines += ["FREESTREAM_TURBULENCEINTENSITY= 0.05", "FREESTREAM_TURB2LAMVISCRATIO= 10"]
     else:
-        inl, outl, walls = [], [], ["walls"]
-        slips = []
+        from flowstudio import case as fcase
+        inl, outl, kinds, slips, ops = [], [], [], [], {}
+        # a duct whose walls are all Ideal has no no-slip wall
+        walls = [m for m in ("walls",) if m in (mesh_markers(workdir) or ["walls"])]
         uin = plan.get("U", 0.0)
+        whole = True                         # every condition stands on one flat opening
         for i, b in enumerate(study.boundaries):
             name = f"bc{i}"
+            if b.kind != "slip_wall":        # for the force on the walls (crosscheck.su2_wall_force)
+                nv = fcase.face_normal(surf, b.faces, np.asarray(plan["inside_mm"]))
+                ops[name] = {"area_m2": fcase.face_area(surf, b.faces) * 1e-6, "normal": [float(x) for x in nv]}
+                flat = _same_way(surf, b.faces)
+                whole = whole and flat and len(fcase.opening_areas(surf, b.faces)) == 1
+                if b.kind.startswith("inlet") and not flat:
+                    # SU2 takes one direction for a whole inlet: it was given the average of all faces, for two inlets
+                    # that face each other nearly nothing, and both solvers then "disagreed" (found 2026-12-25)
+                    raise ValueError(f"the inlet '{b.name or name}' stands on faces that point in different directions, "
+                                     "and SU2 takes one direction for an inlet. Give each of them its own inlet "
+                                     "condition.")
             if b.kind.startswith("inlet"):
                 # SU2 velocity inlet: magnitude normal to the face; flow-rate inlets -> mean velocity
-                from flowstudio import case as fcase
                 a = fcase.face_area(surf, b.faces) * 1e-6
                 n = -fcase.face_normal(surf, b.faces, np.asarray(plan["inside_mm"]))      # into the fluid
-                ratio = inlet_area_ratio(os.path.join(workdir, "mesh.su2"), name,
-                                         ["walls"] + [f"bc{j}" for j, bb in enumerate(study.boundaries)
-                                                      if bb.kind == "slip_wall"])
+                # (only walls with friction hold the fluid at the rim. The Ideal walls were counted too until 2026-12-25: a
+                # tee between two of them started with 37 % too much flow, ran to the iteration limit without settling, and
+                # was then solved once more with the right speed)
+                ratio = inlet_area_ratio(os.path.join(workdir, "mesh.su2"), name, ["walls"])
                 if b.kind == "inlet_velocity":
                     v = b.value
                 elif b.kind == "inlet_volume_flow":
@@ -403,6 +515,11 @@ def write_cfg(study, plan, workdir, iters=3000, surf=None, grad="GREEN_GAUSS"):
                 inl.append(f"{name}, 0.0, {v * ratio:.9g}, {n[0]:.9g}, {n[1]:.9g}, {n[2]:.9g}")
             elif b.kind == "outlet_pressure":
                 outl.append(f"{name}, {b.value:.9g}")
+                kinds.append("PRESSURE_OUTLET")
+            elif b.kind == "outlet_volume_flow":
+                # SU2 raises or lowers the pressure of this opening until the wanted mass flow (kg/s) leaves through it
+                outl.append(f"{name}, {b.value / 60000.0 * fl.density:.9g}")
+                kinds.append("MASS_FLOW_OUTLET")
             elif b.kind == "slip_wall":
                 slips.append(name)
             else:
@@ -411,12 +528,19 @@ def write_cfg(study, plan, workdir, iters=3000, surf=None, grad="GREEN_GAUSS"):
             lines.append("MARKER_EULER= ( " + ", ".join(slips) + " )")
         lines += ["INC_VELOCITY_INIT= ( 0.0, 0.0, 0.0 )", "INC_INLET_TYPE= " + ", ".join(["VELOCITY_INLET"] * len(inl)),
                   "MARKER_INLET= ( " + ", ".join(inl) + " )",
-                  "INC_OUTLET_TYPE= " + ", ".join(["PRESSURE_OUTLET"] * len(outl)),
+                  "INC_OUTLET_TYPE= " + ", ".join(kinds),
                   "MARKER_OUTLET= ( " + ", ".join(outl) + " )",
-                  "MARKER_HEATFLUX= ( walls, 0.0 )", "MARKER_MONITORING= ( walls )",
-                  "MARKER_ANALYZE= ( " + ", ".join(f"bc{i}" for i in range(len(study.boundaries))) + " )",
+                  f"MARKER_MONITORING= ( {', '.join(walls + slips)} )",
+                  "MARKER_ANALYZE= ( " + ", ".join(ops) + " )",
                   "MARKER_ANALYZE_AVERAGE= AREA", f"INC_DENSITY_REF= {fl.density:.9g}",
                   f"INC_VELOCITY_REF= {max(uin, 1e-6):.9g}", "REF_AREA= 1.0"]
+        lines += [f"MARKER_HEATFLUX= ( {m}, 0.0 )" for m in walls]
+        op = os.path.join(workdir, "openings.json")
+        if os.path.exists(op):               # (of an earlier run in this folder)
+            os.remove(op)
+        if whole:                            # an average over several openings gives no force on the walls
+            with open(op, "w", encoding="utf-8") as fh:
+                json.dump(ops, fh)
     open(os.path.join(workdir, "su2.cfg"), "w").write("\n".join(lines) + "\n")
 
 
@@ -519,6 +643,13 @@ def run_calibrated(study, plan, workdir, surf, threads=8, iters=3000, on_line=No
         if on_line:
             on_line(f"SU2 inlet flow calibration: scaling inlet speeds by {scale}")
     return total
+
+
+def history_table(workdir):
+    """(names, rows of numbers) of SU2's whole history."""
+    with open(os.path.join(workdir, "history.csv"), newline="") as fh:
+        rows = list(csv.reader(fh))
+    return [h.strip().strip('"') for h in rows[0]], np.array([[float(x) for x in r] for r in rows[1:]])
 
 
 def history(workdir):

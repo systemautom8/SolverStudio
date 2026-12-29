@@ -71,7 +71,9 @@ def main():
     expect = {"static": ["bonded", "contact", "free"], "contact": ["bonded", "contact", "free"],
               # B17 (2026-12-10): a thermal study also takes a contact resistance between parts (SOLIDWORKS'
               # thermal resistance interaction)
-              "thermal": ["bonded", "resistance", "free"]}
+              "thermal": ["bonded", "resistance", "free"],
+              # 2026-12-25: a manufacturing study joins its parts wherever they touch; Free was offered and not solved
+              "manufacturing": ["bonded"]}
     got = {t: list(sm.connection_types(t)) for t in sm.STUDY_TYPES}
     wrong = [t for t in sm.STUDY_TYPES if got[t] != expect.get(t, ["bonded", "free"])]
     thermal_lab = sm.connection_types("thermal")["free"].split(" (")[0]

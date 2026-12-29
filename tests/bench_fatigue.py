@@ -1,5 +1,6 @@
-"""Fatigue benchmarks: uniform axial stress (rollers as in N1), S_ut = 500 MPa steel,
-default curve: (1e3, 450 MPa), (1e6, 250 MPa endurance).
+"""Fatigue benchmarks: uniform axial stress (rollers as in N1), S_ut = 500 MPa steel, own S-N points (1e3, 450 MPa) and
+(1e6, 250 MPa) with an endurance limit there (until 2026-12-25 the program's default line, which was too long: see
+bench_fatigue_ref.py E3).
 Hand calculation:  b = log10(250/450)/3 = -0.085091,  A = 450 / 1e3^b
 F1 sigma = 200 MPa, R = -1: sigma_a 200 < 250 -> infinite life
 F2 sigma = 350 MPa, R = -1: N = (350/A)^(1/b) = 19 168 cycles
@@ -17,6 +18,7 @@ from solverstudio.core import mesher, materials  # noqa: E402
 from solverstudio.modules.structural import model, solvers, stress, fatigue  # noqa: E402
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_out", "fatigue")
+POINTS = {"N1": 1e3, "S1": 450.0, "N2": 1e6, "S2": 250.0, "endurance": True, "material": "bench steel", "uts": 500.0}
 MAT = materials.Material("bench steel", 7850, 200.0, 0.3, 300, 500, 0.1, 0.3, "Steel").to_dict()
 
 
@@ -33,10 +35,10 @@ def main():
                           "mesh2", 2.5, 0.5, os.path.join(OUT, "bar"))
     root, tip = m.find_face([0, 0, 0]), m.find_face([0, 0, 100])
     sx, sy = m.find_face([-5, 0, 50]), m.find_face([0, -5, 50])
-    curve = fatigue.default_curve(MAT)
+    curve = fatigue.study_curve(model.StructStudy(type="fatigue", material=MAT, sn_custom=dict(POINTS)))
     ok = True
     for tag, sig, R in (("F1", 200.0, -1.0), ("F2", 350.0, -1.0), ("F3", 350.0, 0.0)):
-        st = model.StructStudy(type="fatigue", material=MAT, load_ratio=R,
+        st = model.StructStudy(type="fatigue", material=MAT, load_ratio=R, sn_custom=dict(POINTS),
                                fixtures=[model.Fixture("fix_z", [root]), model.Fixture("fix_x", [sx]),
                                          model.Fixture("fix_y", [sy])],
                                loads=[model.Load("force", [tip], sig * 100.0, [0, 0, 1])])

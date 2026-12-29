@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import os
 import re
@@ -54,6 +55,41 @@ def bundled_install() -> str | None:
         if is_install(p):
             return p
     return None
+
+
+# SHA-256 of the two programs that the benchmarks ran on (dated 2026-10-11; their listings carry no build number). After
+# an update of the solver: run the impact benchmarks on it first, then enter its values here.
+TESTED_BUILD = {"starter_win64.exe": "606b8d9785bb79305ede5e1467fff6e07331678ae619fe9d4e118df6c5c1309e",
+                "engine_win64.exe": "7530cba04c5e73fa93167496d5e11476318084c84fff9c6b0dfccc35267a81a9"}
+BUILD_FILE = "solver_build.json"          # beside the results: were they computed by the tested build?
+_hashes = {}
+
+
+def is_tested_build(root: str) -> bool:
+    """Is the solver in this folder the one the benchmarks ran on? (0.2 s once, then remembered.)"""
+    for name, want in TESTED_BUILD.items():
+        p = os.path.join(root, "exec", name)
+        try:
+            st = os.stat(p)
+            key = (p, st.st_size, st.st_mtime_ns)
+            if key not in _hashes:
+                with open(p, "rb") as fh:
+                    _hashes[key] = hashlib.file_digest(fh, "sha256").hexdigest()
+        except OSError:
+            return False
+        if _hashes[key] != want:
+            return False
+    return True
+
+
+def other_build(workdir: str) -> bool:
+    """Do the results in this folder come from another build than the tested one? False when nothing is recorded
+    (results from before 2026-12-25, when any folder with the two program files was used without a word)."""
+    try:
+        with open(os.path.join(workdir, BUILD_FILE), encoding="utf-8") as fh:
+            return json.load(fh).get("tested") is False
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def find_install() -> str | None:
@@ -162,6 +198,10 @@ class Job:
         self._proc = (rc_.popen if rc_ is not None else subprocess.Popen)(
             cmd, cwd=self.workdir, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             errors="replace", creationflags=flags, stdin=subprocess.DEVNULL)
+        if self._cancel:
+            # Stop came between two programs (after the starter, before the engine was there to be ended): this one
+            # ends at once (review 2026-12-24: the engine then ran to its end time)
+            self.cancel()
         errors = []
         for line in self._proc.stdout:
             line = line.rstrip()
@@ -189,6 +229,8 @@ class Job:
         return rc, errors
 
     def _run(self):
+        if self._cancel:                     # stopped before it began
+            return self.on_done(False, "Stopped by user")
         try:
             # the previous run's logs and restart files go too: a starter that dies before writing its own must not
             # pass on the old ones (the engine would then run the previous model - found 2026-12-13)
@@ -201,6 +243,8 @@ class Job:
                     os.remove(f)
                 except OSError:
                     pass
+            with open(os.path.join(self.workdir, BUILD_FILE), "w", encoding="utf-8") as fh:
+                json.dump({"tested": is_tested_build(self.root)}, fh)
             self.on_progress(0.0, "Checking model (starter)...")
             rc, errs = self._stream([self._exe("starter_win64.exe"), "-i", f"{self.job}_0000.rad",
                                      "-nt", str(self.threads), "-np", "1"], "starter")
@@ -275,8 +319,10 @@ def convert_results(root, workdir, job, threads=1) -> int:
     _sub = rc_.run if rc_ is not None else subprocess.run        # inside a run: Stop ends the converters too
     env = environment(root, threads)
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-    anims = sorted(f for f in glob.glob(os.path.join(workdir, f"{job}A[0-9][0-9][0-9]"))
-                   if re.search(r"A\d{3}$", f))
+    # A001 ... A999, then A1000, A1001 (review 2026-12-24, seen on the solver: 1000 result frames are 1001 files, and
+    # the last two - the one at the end time too - were left out)
+    anims = sorted(f for f in glob.glob(os.path.join(workdir, f"{job}A[0-9][0-9][0-9]*"))
+                   if re.search(r"A\d{3,}$", f))
     n = 0
     for a in anims:
         vtk = a + ".vtk"

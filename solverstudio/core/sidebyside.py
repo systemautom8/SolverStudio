@@ -7,7 +7,12 @@ from the mesh (estimate_bytes - conservative) and the solvers in flight never ne
 is free when the run starts; what does not fit waits for a slot. The answers are those of one at a time: the same
 processes, inputs and folders.
 
-    results = run_all(names, solve_one, est_bytes, log)      # results in the order of `names`
+    results = run_all(names, solve_one, est_bytes, log)      # the finished ones, in the order of `names`
+    pairs = run_all(names, solve_one, est_bytes, log, named=True)       # [(name, result)] of the finished ones
+
+A solver that fails is left out, so `results` can be shorter than `names`: a caller that needs to know which solver
+gave which result takes the pairs (review 2026-12-24: crack growth zipped `names` with the shorter list and ran /
+attached the growth to the wrong solver).
 
 SOLVERSTUDIO_SERIAL=1 runs them one after another (as before C2).
 """
@@ -34,15 +39,17 @@ def estimate_bytes(n_nodes, base=0.4e9, per_node=60e3):
     return float(base + per_node * max(int(n_nodes), 0))
 
 
-def run_all(names, solve_one, est_bytes, log=None, max_parallel=None):
-    """solve_one(name) for every name, side by side as memory allows. Returns the results in the order of `names`.
+def run_all(names, solve_one, est_bytes, log=None, max_parallel=None, named=False):
+    """solve_one(name) for every name, side by side as memory allows. Returns the results of the solvers that
+    finished, in the order of `names` (named=True: [(name, result)] pairs - the list can be shorter than `names`).
     A solver that fails is left out and named in the others' notes; when none finished (or the run was stopped) the
     first exception by the order of `names` is raised, once every started solver has ended."""
     names = list(names)
     if len(names) <= 1:
-        return [solve_one(n) for n in names]
+        out = [solve_one(n) for n in names]
+        return list(zip(names, out)) if named else out
     if os.environ.get("SOLVERSTUDIO_SERIAL", "") == "1" or max_parallel == 1:
-        return _serial(names, solve_one, log)
+        return _serial(names, solve_one, log, named)
     budget = SHARE * free_bytes()
     per = float(est_bytes)
     slots = int(budget // per) if per > 0 else len(names)
@@ -52,7 +59,7 @@ def run_all(names, solve_one, est_bytes, log=None, max_parallel=None):
     if slots == 1:
         if log:
             log(f"Solvers one after another (estimated {per / 1e9:.1f} GB each, {budget / 1e9:.1f} GB to use)")
-        return _serial(names, solve_one, log)
+        return _serial(names, solve_one, log, named)
     if log:
         log(f"Solvers side by side: {slots} at a time (estimated {per / 1e9:.1f} GB each, {budget / 1e9:.1f} GB to use)")
     run = runctl.current()
@@ -72,10 +79,11 @@ def run_all(names, solve_one, est_bytes, log=None, max_parallel=None):
 
     for i, n in enumerate(names):
         while not sem.acquire(timeout=0.5):
-            if run is not None:
-                run.check()                      # stopped while waiting for a slot: Stopped reaches the caller
+            if run is not None and run.stopped:
+                break
         if run is not None and run.stopped:
-            sem.release()
+            # no other solver starts; those at work are waited for below, and then Stopped reaches the caller (until
+            # 2026-12-25 it was raised here, while they still wrote into the study's folder: 2.5 s in the test)
             break
         t = threading.Thread(target=body, args=(i, n), name=f"solver {n}", daemon=True)
         threads.append(t)
@@ -85,10 +93,10 @@ def run_all(names, solve_one, est_bytes, log=None, max_parallel=None):
             t.join(0.5)
     if run is not None:
         run.check()
-    return _kept(names, out, err, log)
+    return _kept(names, out, err, log, named)
 
 
-def _serial(names, solve_one, log):
+def _serial(names, solve_one, log, named=False):
     out, err = [], []
     for n in names:
         try:
@@ -99,17 +107,18 @@ def _serial(names, solve_one, log):
                 raise
             out.append(None)
             err.append(e)
-    return _kept(names, out, err, log)
+    return _kept(names, out, err, log, named)
 
 
-def _kept(names, out, err, log):
-    """The results of the solvers that finished. One that failed is named in the others' notes, and the verdict then
-    says how many solvers there were (found 2026-12-21: one solver's failure threw away the other's finished result).
-    Stopped, or nothing finished: the first error is raised."""
+def _kept(names, out, err, log, named=False):
+    """The results of the solvers that finished (named: with their names). One that failed is named in the others'
+    notes, and the verdict then says how many solvers there were (found 2026-12-21: one solver's failure threw away
+    the other's finished result). Stopped, or nothing finished: the first error is raised."""
     for e in err:
         if isinstance(e, runctl.Stopped) or (e is not None and not isinstance(e, Exception)):
             raise e
-    good = [r for r in out if r is not None]
+    pairs = [(n, r) for n, r, e in zip(names, out, err) if e is None and r is not None]
+    good = [r for _n, r in pairs]
     if not good:
         raise next(e for e in err if e is not None)
     for n, e in zip(names, err):
@@ -124,4 +133,4 @@ def _kept(names, out, err, log):
                 r.notes = list(getattr(r, "notes", None) or []) + [msg]
             except AttributeError:
                 pass
-    return good
+    return pairs if named else good

@@ -36,7 +36,9 @@ def main():
         return True
     geo = {"kind": "box", "path": "", "dims": {"x": 60, "y": 60, "z": 150}, "scale_to_mm": 1.0}
     surf = mesher.run_mesher(geo, "tess", 1.0, 0.3, os.path.join(OUT, "geo"))
-    rho, E, nu, e, mu = dm.MATERIALS["Glass beads"]
+    # the "Glass beads" preset as it was when the times in run_dem.dem_threads() were taken (since 2026-12-25 it is 0.97 / 0.18:
+    # livelier beads that need longer than 0.4 s to come to rest)
+    rho, E, nu, e, mu = 2500, 63e9, 0.22, 0.9, 0.3
     st = dm.DemStudy(name="perf", geometry=geo, count=count, diameter_mm=3.0, density=rho, young=E, poisson=nu,
                      restitution=e, friction=mu, soften_to=5e7, end_time=0.4, frames=8)
     wd = os.path.join(OUT, f"n{count}")

@@ -39,6 +39,16 @@ def element_errors(nodes, tets, disp, E, nu, C=None):
     c = tets[:, :4]
     Xc = nodes[c]
     vol = np.abs(np.einsum("mi,mi->m", Xc[:, 1] - Xc[:, 0], np.cross(Xc[:, 2] - Xc[:, 0], Xc[:, 3] - Xc[:, 0]))) / 6.0
+    if C is not None:
+        # an orthotropic part: ds : S : ds with its own compliance. Until 2026-12-25 the plain ds : ds counted a stress
+        # across the fibres like one along them, although it stores 10 to 20 times the energy and is what cracks first
+        from .ortho import _V as _v
+        i, j = np.array(_v).T
+        S6 = np.linalg.inv(C[i[:, None], j[:, None], i, j])
+        S = np.zeros((3, 3, 3, 3))
+        for a, (i, j) in enumerate(_v):
+            for b, (k, l) in enumerate(_v):
+                S[i, j, k, l] = S[j, i, k, l] = S[i, j, l, k] = S[j, i, l, k] = S6[a, b] / ((1 + (i != j)) * (1 + (k != l)))
     d2 = np.zeros(len(tets))
     s2 = np.zeros(len(tets))
     for q in range(4):
@@ -50,9 +60,9 @@ def element_errors(nodes, tets, disp, E, nu, C=None):
         tr = np.trace(eps, axis1=1, axis2=2)
         sig = (2 * mu * eps + lam * tr[:, None, None] * np.eye(3)) if C is None else np.einsum("ijkl,mkl->mij", C, eps)
         ds = smooth[tets[:, q]] - sig
-        d2 += np.einsum("mij,mij->m", ds, ds) / 4.0
-        s2 += np.einsum("mij,mij->m", sig, sig) / 4.0
-    Eref = E if C is None else float(np.mean([C[0, 0, 0, 0], C[1, 1, 1, 1], C[2, 2, 2, 2]]))
+        d2 += (np.einsum("mij,mij->m", ds, ds) if C is None else np.einsum("mij,ijkl,mkl->m", ds, S, ds)) / 4.0
+        s2 += (np.einsum("mij,mij->m", sig, sig) if C is None else np.einsum("mij,mij->m", sig, eps)) / 4.0
+    Eref = E if C is None else 1.0
     h = (6.0 * np.sqrt(2.0) * vol) ** (1.0 / 3.0)            # edge of the regular tetrahedron of the same volume
     return vol * d2 / Eref, vol * s2 / Eref, vol, h
 
