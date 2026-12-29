@@ -1154,28 +1154,26 @@ def flat_tet_count(gmsh) -> int:
 def remove_flat_tets(gmsh, quad):
     """HXT can leave a flat 'sliver' whose four nodes all lie on the boundary, which the standard optimiser does not
     move (found 2026-12-10 on NAFEMS LE10: a 20 mm band face, one tet of volume 1.7e-9 mm3 - CalculiX 'nonpositive
-    jacobian', Elmer 'degenerate element', Kratos element check; scikit-fem and FEniCSx ignore it). Netgen's optimiser
-    removes it; meshes without one are left exactly as they were. Raises if any remain."""
+    jacobian', Elmer 'degenerate element', Kratos element check; scikit-fem and FEniCSx ignore it). The volume is then
+    meshed again with the Delaunay algorithm; meshes without one are left exactly as they were. Netgen's optimiser, used
+    first until 2026-12-28, reads memory that is not its own when it meets such an element: the same LE10 mesh crashed in 7
+    of 10 tries. It is only the last resort now. Raises if any remain."""
     n0 = flat_tet_count(gmsh)
     if not n0:
         return 0
-    if quad:
-        gmsh.model.mesh.setOrder(1)
-    gmsh.model.mesh.optimize("Netgen")
+    gmsh.model.mesh.clear()
+    gmsh.option.setNumber("Mesh.Algorithm3D", 1)
+    gmsh.model.mesh.generate(3)
     n1 = flat_tet_count(gmsh)
-    if quad:
-        gmsh.model.mesh.setOrder(2)
+    print(f"Meshed again with the Delaunay algorithm: {n0} flat element(s) from the first mesh, {n1} now", flush=True)
     if n1:
-        # Netgen could not move it (the explicit mesher's unbonded slabs, 2026-12-10): mesh the volume again with the
-        # Delaunay algorithm, which did not make the sliver there
-        gmsh.model.mesh.clear()
-        gmsh.option.setNumber("Mesh.Algorithm3D", 1)
-        gmsh.model.mesh.generate(3)
-        n1 = flat_tet_count(gmsh)
-        print(f"Meshed again with the Delaunay algorithm: {n0} flat element(s) from the first mesh, {n1} now",
-              flush=True)
-    else:
-        print(f"Removed {n0} flat (zero-volume) element(s) with the Netgen optimiser", flush=True)
+        if quad:
+            gmsh.model.mesh.setOrder(1)
+        gmsh.model.mesh.optimize("Netgen")
+        if quad:
+            gmsh.model.mesh.setOrder(2)
+        n0, n1 = n1, flat_tet_count(gmsh)
+        print(f"Netgen optimiser: {n0} flat (zero-volume) element(s) before, {n1} now", flush=True)
     if n1:
         raise RuntimeError(f"The mesh still has {n1} flat (zero-volume) element(s) after optimisation. Try another "
                            "element size, or a curvature-based mesh.")

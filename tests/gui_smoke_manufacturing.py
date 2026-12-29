@@ -207,7 +207,7 @@ def main():
     p3.mech.setChecked(True)
     p3.mech_steps.setValue(200)
     too_many = refused(p3)
-    p3.mech_steps.setValue(8)
+    p3.mech_steps.setValue(10)          # (8 are refused: the source would pass over 2.91 mm in one of them)
     p3.apply()
     ws3.close_panel()
     st3.loads.append(sm.Load("convection", [ws3.tess.find_face([0, 0, 0])], 10.0, value2=20.0, name="Convection"))
@@ -221,7 +221,7 @@ def main():
            f"without fixtures flagged {no_fix}, issues {issues3}, solvers {sol3}")
     # the welding chain (Goldak path on a 0.7-sigma mesh, then CalculiX thermo-plastic) took 570 s before the C5
     # follow-up and over 1500 s on a busy PC (2026-12-14: "status running" at 1500 s) - its own limit
-    if run_wait(ws3, "G3", limit=9000):
+    if not issues3 and run_wait(ws3, "G3", limit=9000):
         status, names_, rows, worst = ws3.verdict
         keys = [k for k, _v, _s in rows]
         rp = ws3.results_panel
