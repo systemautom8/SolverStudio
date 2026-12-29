@@ -916,6 +916,8 @@ def r5(which):
         for n, (v, r) in got.items():
             cv = np.asarray(r.cdamage["curve"], float)
             en = float(np.trapezoid(cv[:, 1], cv[:, 2])) / h
+            print(f"   R5 shear, {n}: {len(cv)} points, last at strain {cv[-1, 2]:.5g} of {end:.5g} with {cv[-1, 1] / h:.4g} MPa; "
+                  f"driver at the end {cv[-1, 0]:.5g}", flush=True)
             check(
                 "R5",
                 rel(v["P_ult"] / h, top) < 5e-3 and rel(en, work) < 0.01,
@@ -950,23 +952,26 @@ def r5(which):
         oo, dict(IM7_G, method="cdm", control="coupon", N=[1.0, 0, 0], coupon_ctrl=0, x_max=end, steps=300, lc=lcv)
     )
     e0, ef = IM7["Yt"] / (IM7["E2"] * 1e3), 2 * IM7_G["Gmt"] / (IM7["Yt"] * lcv)
-    dv, dt, best = 0.0, 1 / 300, (0.0, 0.0)
+    dv, dt, best, hand = 0.0, 1 / 300, (0.0, 0.0), []
     for i in range(1, 301):
         e = i * end / 300
         d = 0.0 if e <= e0 else ef * (e - e0) / (e * (ef - e0))
         dv = max(dv, (dv + dt / 0.1 * d) / (1 + dt / 0.1))
-        best = max(best, ((1 - dv) * IM7["E2"] * 1e3 * e, 1 - (1 - d) / (1 - dv)))
+        hand.append((e, 1 - (1 - d) / (1 - dv)))
+        best = max(best, ((1 - dv) * IM7["E2"] * 1e3 * e, hand[-1][1]))
     for n in names(which):
         job, arr = cdm.job_for(st, m, os.path.join(OUT, "R5_visc", n))
         z = cdm.run_job(n, dict(job, visc=0.1), arr, os.path.join(OUT, "R5_visc", n))
         share = float(z["visc_share"]) if "visc_share" in z else float("nan")
         pk = float(np.asarray(z["peak"])[1]) / h
+        # the share grows by a hundredth in one of the 300 steps, and the load is flat at its peak: taken at the program's own
+        at = min(hand, key=lambda q: abs(q[0] - float(np.asarray(z["peak"])[0])))
         check(
             "R5",
-            rel(pk, best[0]) < 5e-3 and abs(share - best[1]) < 0.01,
+            rel(pk, best[0]) < 5e-3 and abs(share - at[1]) < 0.01,
             f"viscous delay 0.1, {n:10s}: peak {pk:.5g} MPa (hand {best[0]:.5g}; Yt {IM7['Yt']:g}), of which the "
             f"delay carries "
-            f"{100 * share:.1f} % (hand {100 * best[1]:.1f} %)",
+            f"{100 * share:.1f} % (hand {100 * at[1]:.1f} % at that strain, {100 * best[1]:.1f} % at its own peak)",
         )
 
 

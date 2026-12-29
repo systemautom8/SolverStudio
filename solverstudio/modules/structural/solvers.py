@@ -567,6 +567,12 @@ def verdict(study, results, seen=None):
                 # a pressure near a null of the pattern is judged on the scale of the whole pattern (as K_II above)
                 ref = max([ref] + [abs(x) for kk in keys if kk.startswith("directivity: ")
                                    for x in (outs[s_].get(kk) for s_ in outs) if x is not None])
+            if k == compare.FOS:
+                # a part without stress (heated evenly, free to grow): the factor of safety is the strength over round-off, 1e4
+                # in one solver and 1e12 in the next. Judged on the same least stress as the row of the stress itself
+                top = max([abs(x) for x in (outs[s].get(compare.VM) for s in outs) if x is not None and math.isfinite(x)] + [0.0])
+                if 0.0 < top < compare.FLOOR * o.hot:
+                    ref *= compare.FLOOR * o.hot / top
             if study.type == "manufacturing":
                 # a point that hardly moves, a point with little stress, ...: judged on the scale of the whole part
                 ref = max(ref, _mp.verdict_scale(study, k, list(outs.values())))

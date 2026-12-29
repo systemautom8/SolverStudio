@@ -160,6 +160,10 @@ def marquis_overrides(pv):
                     (el, "ActiveMaterial", "ElectronicConductivity"): sigma,
                     (el, "ActiveMaterial", "VolumetricSurfaceArea"): 3.0 * a / pv[f"{dom} particle radius [m]"],
                     (el, "ActiveMaterial", "OpenCircuitPotential"): MARQUIS_STRINGS[ocp]})
+    # This cell's separator is all electrolyte (porosity 1); BattMo refuses more than 0.95. With 0.95 and the smallest exponent
+    # it takes, 0.5, its conductivity is 0.975 of the true one: the 25 um carry 72 A/m2 (3C) with 1.9 mV at about 1 S/m, so the
+    # voltage moves by about 0.05 mV, against the limit of 10 mV.
+    out[("Separator", "Porosity")], out[("Separator", "BruggemanCoefficient")] = 0.95, 0.5
     out[("Electrolyte", "IonicConductivity")] = MARQUIS_STRINGS["conductivity"]
     out[("Electrolyte", "DiffusionCoefficient")] = MARQUIS_STRINGS["diffusivity"]
     # the strings against PyBaMM's own functions

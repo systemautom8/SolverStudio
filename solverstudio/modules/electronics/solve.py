@@ -240,7 +240,8 @@ def _vtu_point_array(path, name):
     return np.array(m.group(1).split(), float)
 
 
-def lin_elmer(grid, kdiag, q, robin, held, qscale, workdir, flux=()):
+def lin_elmer(grid, kdiag, q, robin, held, qscale, workdir, flux=(), direct=None):
+    """direct: the exact linear solver (None: up to 60,000 nodes; above, the iterative one first, which needs less memory)."""
     import glob
     from ..structural.run_elmer import find_elmer, elmer_threads
     from ...core import runctl
@@ -285,7 +286,7 @@ def lin_elmer(grid, kdiag, q, robin, held, qscale, workdir, flux=()):
         if row[3] != 0:
             # Elmer's heat source is per unit mass (density 1 here, so it is the source per unit volume)
             S += [f'Body Force {s + 1}', '  Heat Source = ' + _elmer_table([row[3] * x for x in qscale]), 'End', '']
-    big = len(P) > 60000
+    big = len(P) > 60000 if direct is None else not direct
     S += ['Equation 1', '  Active Solvers(2) = 1 2', 'End', '',
           'Solver 1', '  Equation = Heat Equation', '  Procedure = "HeatSolve" "HeatSolver"',
           '  Variable = Temperature', '  Steady State Convergence Tolerance = 1.0e-10',
@@ -334,6 +335,10 @@ def lin_elmer(grid, kdiag, q, robin, held, qscale, workdir, flux=()):
     with open(os.path.join(workdir, "elmer.log"), "w", encoding="utf-8") as fh:
         fh.write(log)
     if r.returncode != 0 or "ERROR" in log.upper().replace("ERROR CODE: 0", ""):
+        if big and "Too many iterations" in log:
+            # 1e-12 of the sources is below the round-off of some models (copper layers of 0.035 mm under large bricks,
+            # 115,785 nodes in tests/bench_electronics_ref.py R1): solved exactly instead of with a coarser tolerance
+            return lin_elmer(grid, kdiag, q, robin, held, qscale, workdir, flux, direct=True)
         bad = [l for l in log.splitlines() if "ERROR" in l.upper()][-5:]
         raise RuntimeError("ElmerSolver failed: " + " | ".join(bad or log.splitlines()[-5:]))
     vtus = sorted(glob.glob(os.path.join(workdir, "out", "case_t*.vtu")))

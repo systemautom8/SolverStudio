@@ -412,7 +412,20 @@ def rigid_stiffness(ly):
     return 1e6 * 48.0 * EI / min(x for x in (ly["a"], ly["ov"]) if x > 0) ** 3
 
 
+def halved(ly):
+    """The layout with every element cut in two, in studies of up to 48. ROSS's elements are cubic: with those of the study its second
+    frequency came out 0.09 % high on a shaft of 5 diameters and 0.24 % on one of 2.5 (tests/bench_rotor_ref.py S1, S2); with
+    half the length a sixteenth of that is left."""
+    n = len(ly["lens"])
+    if n > 48:
+        return ly
+    two = {k: np.repeat(np.broadcast_to(np.asarray(ly[k], float), n), 2) for k in ("d", "bore") if k in ly}
+    return dict(ly, lens=np.repeat(np.asarray(ly["lens"], float) / 2.0, 2), jd=2 * ly["jd"], jb=2 * ly["jb"],
+                bearings=[2 * int(j) for j in ly.get("bearings", (0, ly["jb"]))], **two)
+
+
 def ross_rotor(ly):
+    ly = halved(ly)
     import warnings
     warnings.filterwarnings("ignore")
     import ross as rs

@@ -68,8 +68,9 @@ def main():
         return cond()
 
     def words(widget):
+        import html
         import re
-        return " ".join(re.sub("<[^>]+>", " ", x.text()) for x in widget.findChildren(QLabel) if x.text())
+        return html.unescape(" ".join(re.sub("<[^>]+>", " ", x.text()) for x in widget.findChildren(QLabel) if x.text()))
 
     def shot(widget, name, h=None):
         app.processEvents()

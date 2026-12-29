@@ -259,8 +259,12 @@ def run_job(cases, timeout=None, tag="battmo"):
         # Julia's error message first (its stack trace follows it), then the end of the log
         err = next((i for i, ln in enumerate(lines) if ln.startswith("ERROR")), None)
         head = " ".join(lines[err:err + 4]) if err is not None else ""
+        # what it refuses in the entered values stands in warnings before the error (a box drawn with these signs)
+        warned = [ln.strip("\u250c\u2502\u2514 ") for ln in lines[:err] if ln[0] in "\u250c\u2502"]
+        if warned:
+            head += " BattMo's warnings: " + " ".join(warned)[-900:]
         tail = " | ".join(lines[-4:])
-        raise RuntimeError(f"BattMo failed (exit code {r.returncode}): {head[:700]} ... {tail[-300:]}")
+        raise RuntimeError(f"BattMo failed (exit code {r.returncode}): {head[:1700]} ... {tail[-300:]}")
     with open(op, encoding="utf-8") as fh:
         out = json.load(fh)
     shutil.rmtree(wd, ignore_errors=True)
