@@ -161,9 +161,11 @@ def make(case, level, layers=0):
     st.fluid = fluids.Fluid("test liquid", RHO, MU).to_dict()
     st.mesh.level, st.mesh.boundary_layers = level, layers
     t = pipeline.tessellate(st, wd)
-    f = [t.find_face(p) for p in c["ends"]]
-    st.boundaries = [model.Boundary("inlet_velocity", [f[0]], c["U"], "Inlet"),
-                     model.Boundary("outlet_pressure", [f[1]], 0.0, "Outlet")]
+    f = [[t.find_face(p)] for p in c["ends"]]
+    if case == "stl":                               # (its ends come in two halves; one of them let half of the flow in)
+        f = [flat(t, 2, 0.0), flat(t, 2, 20.0)]
+    st.boundaries = [model.Boundary("inlet_velocity", f[0], c["U"], "Inlet"),
+                     model.Boundary("outlet_pressure", f[1], 0.0, "Outlet")]
     return st, t, wd
 
 

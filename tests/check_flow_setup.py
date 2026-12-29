@@ -29,6 +29,8 @@ The parts are written as STEP files by Gmsh/OpenCASCADE here and loaded the way 
   S17 OpenFOAM's gradients: a laminar flow takes the shear rate of its viscosity model from the plain one (the limited one is too
      small beside the walls: pastes lost 11 to 26 % too much pressure, 2026-12-28), a turbulent flow keeps the limited one its
      wall functions are checked with (Spalart-Allmaras: +2.5 % with it, +12.3 % without); convection is limited in both
+  S18 an STL pipe whose ends the import cuts in two: one half as the inlet is reported (half of the flow would come in, and both
+     solvers would agree on it, 2026-12-29); the whole end, and the whole ends of a STEP pipe, are not
 Exit code 0 = every check passed. Arguments: names of single checks (S3 S7).
 """
 import json
@@ -544,9 +546,28 @@ def gradients(turb):
     check(f"S17 {kind}: a case was written", found > 0, f"{found} fvSchemes")
 
 
+def S18():
+    import bench_flow_mesh as B
+    path = os.path.join(OUT, "cut_ends.stl")
+    subprocess.run([sys.executable, "-c", B.INCH, path], check=True, timeout=300)
+    st = study("tube")
+    st.geometry = model.Geometry(kind="file", path=path, scale_to_mm=25.4)
+    t = pipeline.tessellate(st, os.path.join(OUT, "cut_ends"))
+    ends = [B.flat(t, 2, z) for z in (0.0, 20.0)]
+    for n, want in ((1, True), (99, False)):
+        st.boundaries = [model.Boundary("inlet_velocity", ends[0][:n], 0.001, "Inlet"),
+                         model.Boundary("outlet_pressure", ends[1], 0.0, "Outlet")]
+        text = [x for x in case.plan(st, t).get("cautions") or [] if "flat end" in x]
+        check(f"S18 {'half' if want else 'all'} of the end is the inlet: {'reported' if want else 'nothing to say'}",
+              len(ends[0]) > 1 and len(text) == want, f"{[len(e) for e in ends]} faces at the ends; " + (" ".join(text) or "-"))
+    st, t = pipe()
+    text = [x for x in case.plan(st, t).get("cautions") or [] if "flat end" in x]
+    check("S18 a pipe with whole ends: nothing to say", not text, " ".join(text) or "-")
+
+
 def main(args):
     steps()
-    names = args or [f"S{i}" for i in range(1, 18)]
+    names = args or [f"S{i}" for i in range(1, 19)]
     for n in names:
         try:
             globals()[n]()

@@ -141,9 +141,17 @@ def bent_ideal(study, plan) -> list:
             f"Here it is {re:,.3g}: at so low a number use Ideal walls for flat faces only (a plane of symmetry)."]
 
 
+def split_openings(plan) -> list:
+    """A flat end of which only a part is the opening (case.split_openings)."""
+    return [f"'{name}' covers only {100 * a / (a + rest):.0f} % of its flat end ({a:.4g} of {a + rest:.4g} mm²): the face beside "
+            "it, in the same plane, has no condition and is a wall. An imported STL file can have its round ends cut in two. If "
+            "the whole end is open, add that face to the condition (click it as well)."
+            for name, a, rest in plan.get("split_openings") or []]
+
+
 def cautions(study, plan) -> list:
     """What the user must know before he uses the numbers of this set-up."""
-    out = list(plan.get("geo_notes") or [])
+    out = list(plan.get("geo_notes") or []) + split_openings(plan)
     if _gas(study):
         from . import gas_notes
         return out + gas_notes.cautions(study, plan)

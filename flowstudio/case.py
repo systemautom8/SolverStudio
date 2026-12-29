@@ -206,6 +206,30 @@ def is_flat(surf: MeshData, faces) -> bool:
     return True
 
 
+def split_openings(study: Study, surf: MeshData) -> list:
+    """[(name of the condition, its area, area of the rest)] of the flat openings that go on, in the same plane, into a face
+    without a condition: a wall. An imported STL pipe has two half discs at each end (Gmsh cuts them); with one of them as the
+    inlet half of the flow came in, and both solvers agreed on half the pressure drop (tests/bench_flow_mesh.py, 2026-12-29)."""
+    P = np.asarray(surf.nodes, float)
+    taken = {int(f) for b in study.boundaries for f in b.faces}
+    near = 1e-4 * float(np.ptp(P, axis=0).max())
+    out = []
+    for b in study.boundaries:
+        if not b.faces or not b.kind.startswith(("inlet", "outlet")) or not is_flat(surf, b.faces):
+            continue
+        rest, todo, n = [], [int(f) for f in b.faces], face_normal(surf, b.faces)
+        while todo:                                     # from face to face: the rest of the end may itself be cut
+            mine = np.unique(surf.tris[surf.tri_face == todo.pop()])
+            for f in sorted(set(int(q) for q in np.unique(surf.tri_face)) - taken - set(rest)):
+                its = np.unique(surf.tris[surf.tri_face == f])
+                if (len(np.intersect1d(mine, its)) >= 2 and np.abs((P[its] - P[mine[0]]) @ n).max() < near):
+                    rest.append(f)
+                    todo.append(f)
+        if rest:
+            out.append((b.name, face_area(surf, b.faces), face_area(surf, rest)))
+    return out
+
+
 def area_vectors(surf: MeshData, faces) -> np.ndarray:
     """One vector per face, as long as its flat area (mm^2), pointing out of the body where the surface tells (_outward)."""
     P, out = np.asarray(surf.nodes, float), []
@@ -459,6 +483,7 @@ def plan(study: Study, surf: MeshData) -> dict:
     p["regime"] = turb
     p["geo_notes"] = list(getattr(surf, "notes", None) or [])
     p["ideal_bent"] = [b.name for b in study.boundaries if b.kind == "slip_wall" and not is_flat(surf, b.faces)]
+    p["split_openings"] = split_openings(study, surf)
     p["cautions"] = checks.cautions(study, p)
     return p
 
