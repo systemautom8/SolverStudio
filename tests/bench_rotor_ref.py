@@ -59,8 +59,11 @@ Parts and limits (set before the first run):
      whirl at 0.8 and 2 times the first critical speed, against the exact solution of the continuous shaft (transfer
      matrices, below), 0.1 % (a tenth of what the verdict allows for a critical speed).
   S7 the same for one overhung rotor with 4, 8, 16 and 32 elements: with 4, the fewest the window allows, 0.5 % (what
-     the verdict allows between the solvers); then the error falls at least 8 times per doubling, down to 1e-6 (ROSS's
-     third-order elements: about 16 times, the own fourth-order ones more).
+     the verdict allows between the solvers); then the error falls, down to 1e-6: the own elements at least 8 times per
+     doubling, ROSS's at least 3.5 times. ROSS's element has one constant shear force, so its share of the shear is only of
+     second order: 4 times. (Until 2026-12-28 this asked 8 times of ROSS too, taking it for 16. That holds without shear:
+     the second critical speed then changes by 0.0266, 0.00032 and 0.00002 % per doubling; with shear the error is 0.0617,
+     0.00435, 0.00103 and 0.00025 %.)
   S8 how thick a shaft may be: a round bar in 3-D elasticity whose ends are held sideways but free lengthwise (the exact
      counterpart of the pinned beam), at 2, 2.5, 3, 5 and 10 diameters: first and second frequency within 0.2 % (the
      closed form of the beam with this shear coefficient is up to 0.13 % off). The shear coefficient itself: the one
@@ -491,7 +494,7 @@ def s7():
             f0, (fw, bw) = np.sort(fn(0.0)[0])[0::2] / PI2, cr()
             got = [fw[0] / RPM, fw[1] / RPM, bw[0] / RPM, f0[0], f0[1]]
             e = max(abs(a / b - 1) for a, b in zip(got, ref))
-            lim = 5e-3 if n == 4 else max(last[name] / 8.0, 1e-6)
+            lim = 5e-3 if n == 4 else max(last[name] / (3.5 if name == "ROSS" else 8.0), 1e-6)
             good, last[name] = e <= lim, e
             if not good:
                 bad.append(f"S7 {n} elements {name}")

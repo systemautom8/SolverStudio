@@ -27,7 +27,13 @@ Each solver is judged alone.
      6 M / t^3 with 5, 10, 20 and 40 elements through the thickness; under the even pressure 0.96, 0.98, 0.99, 1.00), so
      the beam's formula was no reference for the elements that show it.
 
-Usage: bench_brittle.py [cube] [kalthoff] [bar] [fine]     (no argument: all but the 0.75 mm mesh)
+  B5 the high-accuracy element in a steel bar that does not break (W1 of tests/bench_impact_materials.py: one end pushed
+     sideways 0.5 mm and kept upright, the other held sideways): the elastic energy against the beam. Limit: with one element
+     through the thickness within 10 % (the Mesh panel recommends this element for thin walls), as before 2026-12-28 (+8.4 %);
+     it came out 27.6 % too stiff once sliding faces held their rotations (deck.flat_code), which the glass of B1 needs.
+     Beside the program's own rule the other possible ones are shown: which faces hold their rotations.
+
+Usage: bench_brittle.py [cube] [kalthoff] [bar] [steel] [fine]     (no argument: all but the 0.75 mm mesh)
 """
 import math
 import os
@@ -170,6 +176,30 @@ def bent_bar(n, hq=False, own=False):
     return 2 * tb / t_end, f"{c[0]:.1f} mm, {c[2] / B.WALL:.2f}", len(mesh.tets), time.time() - t0
 
 
+def steel_bar(n, rule=None):
+    """B5: energy over the exact one - 1. rule(axis) -> does a sliding face with this normal hold its rotations (None: as
+    the program has it)."""
+    import bench_impact_materials as B
+    from bench_impact_b5 import radioss
+    from impactstudio import deck, materials as im, mesher as imesh, results
+    steel = im.get("Rigid-ish steel (elastic)")
+    k, t1 = B.bar_rigidity(steel)
+    share, td = (1.0 if n == 1 else 0.5), 2.5 * t1
+    mesh = imesh.run_mesher({"kind": "box", "path": "", "dims": {"x": B.BAR, "y": B.WALL * share, "z": B.WALL},
+                             "scale_to_mm": 1.0}, "mesh", B.WALL / n, 0.5, os.path.join(OUT, f"steel_{n}"))
+    st = B.bend_study(f"b5_{n}", mesh, steel, 0.5, td, t1, True)
+    kept = deck.flat_code
+    if rule is not None:
+        deck.flat_code = lambda axis, rotations: kept(axis, rotations and rule(axis))
+    try:
+        work = os.path.join(OUT, f"b5_{n}_{'program' if rule is None else ''.join(str(int(rule(a))) for a in range(3))}")
+        radioss(st, mesh, work)
+    finally:
+        deck.flat_code = kept
+    th = results.TimeHistory.find(work)
+    return float(np.mean(th.col("INTERNAL ENERGY")[th.t >= td])) / share / (0.5 * k * 0.5 ** 2) - 1
+
+
 def kalthoff(size=1.5, own=False):
     """(angle in deg, speed of the crack in m/s, elements broken, end time in ms, elements, seconds)"""
     from impactstudio import materials as im, model as imod, mesher as imesh, deck
@@ -254,7 +284,7 @@ def kalthoff(size=1.5, own=False):
 def main(args=()):
     from impactstudio import materials as im
     ok = True
-    pick = [a for a in args if a in ("cube", "kalthoff", "bar")] or ["cube", "kalthoff", "bar"]
+    pick = [a for a in args if a in ("cube", "kalthoff", "bar", "steel")] or ["cube", "kalthoff", "bar", "steel"]
     both = (("OpenRadioss", False), ("own solver", True))
 
     def tell(name, good, text):
@@ -326,6 +356,18 @@ def main(args=()):
             tell(f"B4 glass bar bent, {who}", abs(err[-1] - 1) <= 0.20 and falls,
                  "pressure at the first break with 1, 2, 3, 5 elements " +
                  ", ".join(f"{(e - 1) * 100:+.0f} %" for e in err))
+    if "steel" in pick:                       # (the bar's normals: x the pushed end, y the symmetry, z none)
+        for what, rule in (("the program's rule", None), ("no face holds rotations", lambda a: False),
+                           ("only the symmetry does", lambda a: a == 1), ("only the pushed end does", lambda a: a == 0)):
+            try:
+                e = [steel_bar(n, rule) for n in (1, 2, 3)]
+                text = "energy with 1, 2, 3 elements " + ", ".join(f"{100 * v:+.1f} %" for v in e)
+                if rule is None:
+                    tell("B5 steel bar bent, high accuracy", abs(e[0]) <= 0.10, text)
+                else:
+                    print(f"   B5 {what}: {text}", flush=True)
+            except Exception as e:  # noqa: BLE001
+                tell(f"B5 {what}", False, f"ERROR {e}")
     print("ALL PASS" if ok else "SOME FAIL")
     return ok
 
