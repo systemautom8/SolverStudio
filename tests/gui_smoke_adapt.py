@@ -1,6 +1,6 @@
 """GUI smoke: adaptive mesh refinement through the real workspace.
 Mesh panel (adaptive group, enabled only for tetrahedra in static / fatigue studies), quarter plate with a hole
-(bench_adapt AD2) with target 3 %: run dialog log, all solvers on the final mesh, verdict, the adaptive banner in the
+(bench_adapt AD2) with target 1.5 %: run dialog log, all solvers on the final mesh, verdict, the adaptive banner in the
 results, peak stress near the uniform-mesh value 329.5 MPa, report with the pass table. A frequency study must not
 offer it."""
 import os
@@ -72,10 +72,10 @@ def main():
     check("disabled for hexahedra", not p.adapt.isEnabled() and not p.ad_target.isEnabled())
     p.etype.setCurrentIndex(p.etype.findData("tet"))
     p.mc.size.setValue(5.0)
-    p.ad_target.setValue(3.0)
+    p.ad_target.setValue(1.5)          # (3 % is met by the first mesh since mesher.limit_growth, 2026-12-28)
     p.ad_passes.setValue(5)
     p.apply()
-    check("study set", st.adaptive and st.adapt_target == 3.0 and st.adapt_passes == 5 and st.mesh_size == 5.0)
+    check("study set", st.adaptive and st.adapt_target == 1.5 and st.adapt_passes == 5 and st.mesh_size == 5.0)
     f = ws.tess.find_face
     W2, T2, L2, RH = ba.W2, ba.T2, ba.L2, ba.RH
     st.fixtures += [sm.Fixture("fix_x", [f([0, T2 / 2, (RH + L2) / 2])]), sm.Fixture("fix_z", [f([(RH + W2) / 2, T2 / 2, 0])]),
@@ -92,7 +92,7 @@ def main():
         os._exit(1)
     a = ws.adapt_info
     check("adaptive history", a is not None and a["status"] == "reached" and len(a["history"]) >= 2
-          and a["history"][-1]["error"] <= 0.03 < a["history"][0]["error"],
+          and a["history"][-1]["error"] <= 0.015 < a["history"][0]["error"],
           "" if a is None else f"{[round(h['error'] * 100, 2) for h in a['history']]} % in {[h['cells'] for h in a['history']]} elements")
     status, names, rows, worst = ws.verdict
     check("verdict on the final mesh", status == "verified" and len(names) >= 2 and len(ws.mesh.tets) == a["history"][-1]["cells"],

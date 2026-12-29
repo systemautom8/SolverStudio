@@ -8,7 +8,7 @@ AD2 plate with a central hole in tension - a quarter model with true symmetry pl
       * Peterson's fit of Howland's solution for a finite-width strip, d/w = 0.25:
         Kt(net) = 2 + 0.284 (1 - d/w) - 0.600 (1 - d/w)^2 + 1.32 (1 - d/w)^3 = 2.432 -> 324.3 MPa peak
         (plane stress; a plate of finite thickness peaks a few % higher at mid-thickness) - within 5 %.
-    Checks: the estimated error falls on every pass and ends below the 3 % target; the adaptive mesh needs fewer
+    Checks: the estimated error falls on every pass and ends below the 1.5 % target; the adaptive mesh needs fewer
     than half the nodes of the uniform mesh; the result on the starting (coarse) mesh is visibly worse than the
     adapted one: the stress all around the hole's edge (root mean square difference from the uniform mesh), which
     must at least halve. The highest value alone cannot show that: with curved elements (2026-12-28) the coarse mesh
@@ -94,7 +94,8 @@ def main(which=None):
                                      model.Fixture("fix_y", [faces["sym_y"]])],
                            loads=[model.Load("force", [faces["end"]], gross * W2 * T2, [0, 0, 1])])
     solver = which[0] if which else None
-    res = adapt.refine(st, geo, os.path.join(OUT, "plate_adapt"), 5.0, solver=solver, target=0.03, passes=5)
+    # (3 % is met by the first mesh since mesher.limit_growth, 2026-12-28)
+    res = adapt.refine(st, geo, os.path.join(OUT, "plate_adapt"), 5.0, solver=solver, target=0.015, passes=5)
     for i, h in enumerate(res["history"]):
         print(f"    pass {i}: {h['cells']:7,d} elements {h['nodes']:7,d} nodes  estimated error {h['error'] * 100:6.2f} %  "
               f"peak von Mises {h['outputs']['max von Mises stress (MPa)']:.2f} MPa  [{h['seconds']:.0f} s]")
