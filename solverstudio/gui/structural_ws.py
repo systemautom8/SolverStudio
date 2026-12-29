@@ -4506,29 +4506,33 @@ class StructuralWorkspace(QMainWindow):
             if hide:
                 keep = ~np.isin(tf_, hide)
                 tris_, tf_ = tris_[keep], tf_[keep]
-        self.viewer.show_surface(t.nodes, tris_, tf_, reset=reset, face_body=getattr(t, "face_body", None))
-        self.viewer.clear_glyphs()
-        for fx in self.study.fixtures:
-            self.viewer.add_fixture_glyph(t, fx.faces)
-        for ld in self.study.loads:
-            if ld.kind == "gravity" or not ld.faces:
-                continue
-            pts = t.nodes[t.face_nodes(ld.faces)]
-            if ld.kind == "force":
-                self.viewer.add_arrow_glyph(pts, ld.direction)
-            else:
-                # the preview tessellation is not oriented: the outside is found, not taken from the triangles
-                from impactstudio.gui.symbols import face_arrows
-                self.viewer.add_pressure_glyph(*face_arrows(t.nodes, t.tris, t.tri_face, ld.faces, t.face_body))
-        ck = self.study.crack or {}
-        if self.study.type == "static" and ck.get("model") == "embedded" and "normal" in ck:
-            # a crack given by its size exists only in the mesh: its front is drawn on the crack plane
-            from ..modules.structural import fracture
-            try:
-                fr = fracture.embedded_front(t, ck, area=False)
-                self.viewer.add_line_glyph(fr["pts"], closed=fr["closed"])
-            except ValueError:
-                pass
+        with self.viewer._one_render():
+            self.viewer.show_surface(t.nodes, tris_, tf_, reset=reset, face_body=getattr(t, "face_body", None))
+            self.viewer.clear_glyphs()
+            for fx in self.study.fixtures:
+                self.viewer.add_fixture_glyph(t, fx.faces)
+            for ld in self.study.loads:
+                if ld.kind == "gravity" or not ld.faces:
+                    continue
+                pts = t.nodes[t.face_nodes(ld.faces)]
+                if ld.kind == "force":
+                    self.viewer.add_arrow_glyph(pts, ld.direction)
+                else:
+                    # the preview tessellation is not oriented: the outside is found, not taken from the triangles
+                    from impactstudio.gui.symbols import face_arrows
+                    kept, key = t.__dict__.setdefault("_arrows", {}), tuple(ld.faces)     # (the shape does not change)
+                    if key not in kept:
+                        kept[key] = face_arrows(t.nodes, t.tris, t.tri_face, ld.faces, t.face_body)
+                    self.viewer.add_pressure_glyph(*kept[key])
+            ck = self.study.crack or {}
+            if self.study.type == "static" and ck.get("model") == "embedded" and "normal" in ck:
+                # a crack given by its size exists only in the mesh: its front is drawn on the crack plane
+                from ..modules.structural import fracture
+                try:
+                    fr = fracture.embedded_front(t, ck, area=False)
+                    self.viewer.add_line_glyph(fr["pts"], closed=fr["closed"])
+                except ValueError:
+                    pass
         self.viewer.render()
 
     # ------------------------------------------------------------------ run

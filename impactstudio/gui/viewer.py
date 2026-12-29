@@ -582,11 +582,23 @@ class Viewer(QtInteractor):
             look.pop("opacity", None)
             self.add_mesh(glyphs, name=f"debris_{k}", reset_camera=False, pickable=False, **look)
 
+    def drawn_by_processor(self) -> bool:
+        """No graphics card draws this window (Mesa's llvmpipe / softpipe, Microsoft's basic drivers)."""
+        about = str(self.render_window.ReportCapabilities() or "").lower()
+        return any(s in about for s in ("llvmpipe", "softpipe", "swiftshader", "gdi generic", "basic render"))
+
     def _ensure_studio(self, styles):
         """Image-based lighting for physically based surfaces (metals look like metal, not dark grey)."""
         if getattr(self, "_studio_on", False) or not any(st.get("pbr") for st in styles):
             return
         try:
+            if self.drawn_by_processor():
+                # the light's tables are integrated with 512 to 1024 samples per point: nothing for a graphics card, 25 s of a
+                # window that does not answer where the processor draws (remote desktop, virtual PC; found 2026-12-29)
+                lut, pre = self.renderer.GetEnvMapLookupTable(), self.renderer.GetEnvMapPrefiltered()
+                lut.SetLUTSize(128)
+                lut.SetLUTSamples(64)
+                pre.SetPrefilterMaxSamples(32)
             self.set_environment_texture(studio_environment(), is_srgb=True)
             self._studio_on = True
         except Exception:  # noqa: BLE001 - an old GPU without image-based lighting keeps the plain finish
