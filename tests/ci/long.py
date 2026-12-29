@@ -28,6 +28,9 @@ HOME = {                                        # case: why GitHub cannot run it
 UNKNOWN = 3600.0                                # s, assumed for the order of the tests that were never timed
 LIMIT = 19000                                   # s, for a test file that has no time limit in run_all.py yet
 WORDS = {"geant4": re.compile("geant4|radiation", re.I), "battmo": re.compile("battmo|battery", re.I)}
+SPLIT = {                                       # one file on several machines: together they take longer than one job may
+    "tests/bench_flow_mesh.py": (["pipe", "duct", "micro"], ["bore"], ["stl", "halves", "layers", "goals"], ["beta"]),
+}
 EVERY = re.compile(r"no_wsl|run_all|abuse|param|validation|bench_systems")     # they go through all study types
 
 
@@ -41,7 +44,9 @@ def unlisted():
             continue
         with open(f, encoding="utf-8-sig") as fh:
             if "__main__" in fh.read():
-                out[k] = (f"{name} (not in tests/run_all.py yet)", k, [], R.ROOT, LIMIT)
+                for args in SPLIT.get(k, ([],)):
+                    key = " ".join([k] + args)
+                    out[key] = (" ".join([name] + args) + " (not in tests/run_all.py yet)", k, args, R.ROOT, LIMIT)
     return out
 
 
