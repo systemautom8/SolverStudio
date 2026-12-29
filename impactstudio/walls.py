@@ -14,8 +14,9 @@ import math
 import numpy as np
 
 # elements through the wall: (standard elements, high-accuracy elements)
-STIFFER = {1: (0.0, 0.0), 2: (0.0, 0.0), 3: (0.0, 0.0), 5: (0.0, 0.0)}   # bending stiffness, share above the exact one
-STRESS = {1: (0.0, 0.0), 2: (0.0, 0.0), 3: (0.0, 0.0), 5: (0.0, 0.0)}    # largest stress shown, share below the exact
+STIFFER = {1: (0.550, 0.084), 2: (0.472, 0.063), 3: (0.126, 0.038), 5: (0.057, 0.020)}   # bending stiffness, share above exact
+STRESS = {1: (0.0, 0.33), 2: (0.012, 0.22), 3: (0.0, 0.09), 5: (0.0, 0.03)}    # largest stress shown, share below the exact
+PLASTIC = {1: (0.527, 0.175), 2: (0.382, 0.213), 3: (0.212, 0.177), 5: (0.165, 0.138)}   # energy of plastic bending, above it
 GOOD = 0.10                  # an error in stiffness that is small enough: 5 % in the force of an impact
 
 THIN = 0.2                   # a wall is thin when its thickness is below this share of the body's diagonal
@@ -140,11 +141,14 @@ def sentence(surf, hq=False, size=None, bodies=None, volume=None):
     e = stiffer(n, hq)
     count = "less than one element" if n < 0.8 else "about one element" if n < 1.25 else f"about {n:.2g} elements"
     head = f"Thin walls: {count} through {t:.3g} mm"
-    if e <= GOOD:
-        return True, head + " (enough: bending comes out right to about 10 %)"
+    low = stress_low(n, hq)
+    if e <= GOOD and n >= 0.8:                            # (below one element nothing was measured)
+        return True, head + (" (enough: bending comes out right to about 10 %)" if low < 0.1 else
+                             f" (enough for forces and bending, right to about 10 %; their largest stress is shown about {_pct(low)} "
+                             "% too low)")
     s, s_hq = t / enough(False), t / enough(True)
-    text = (f"{head}. When they bend they come out {'more than ' if n < 0.8 else 'about '}{_pct(e)} % too stiff, and "
-            f"their largest stress is shown about {_pct(stress_low(n, hq))} % too low. ")
+    text = (f"{head}. When they bend they come out {'more than ' if n < 0.8 else 'about '}{_pct(e)} % too stiff"
+            + (f", and their largest stress is shown about {_pct(low)} % too low. " if low >= 0.03 else ". "))
     if volume and 8.5 * volume / s_hq ** 3 > MOST:
         return False, text + ("Enough elements through them would be more than this program can solve: take bending, "
                               "forces and stress of these walls as a rough guide only.")

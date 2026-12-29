@@ -262,6 +262,16 @@ def flat_code(axis: int, rotations: bool) -> str:
     return hold + " " + ("".join("0" if a == axis else "1" for a in range(3)) if rotations else "000")
 
 
+def sheared(study: Study, face, axis: int) -> bool:
+    """Does a load or another fixture push or hold this flat face (normal: `axis`) sideways? Then it carries shear, its nodes
+    do rotate, and flat_code must leave them free: a steel bar pushed sideways at a face on a roller came out 27.6 % too
+    stiff with them held and 8.4 % with them free (tests/bench_brittle.py B5, 2026-12-28)."""
+    along = [a for a in range(3) if a != axis]
+    if any(ld.kind != "pressure" and face in ld.faces and np.abs(_unit(ld.direction)[along]).max() > 1e-6 for ld in study.loads):
+        return True
+    return any(face in fx.faces and fx.kind in [f"pin_{'xyz'[a]}" for a in along] for fx in study.fixtures)
+
+
 def roller_axes(mesh: MeshData, faces, name="") -> dict:
     """{axis 0..2: [faces]} of a Roller/Slider: each face holds the direction normal to it, which must be X, Y or Z
     (review 2026-12-24: the normals of all its faces were summed - two opposite faces cancelled to "a direction vector
@@ -565,9 +575,11 @@ def write(study: Study, mesh: MeshData, workdir: str, job: str = "model"):
             # one card per direction held: each face holds its own normal (roller_axes, review 2026-12-24)
             groups = []
             for ax, fcs in sorted(roller_axes(mesh, fx.faces, fx.name or k).items()):
-                ns = [n for n in mesh.face_nodes(fcs) if n in used_set]
-                if ns:
-                    groups.append((flat_code(ax, bool(study.mesh.quadratic)), ns))
+                free = [f for f in fcs if study.mesh.quadratic and sheared(study, f, ax)]
+                for part, turn in (([f for f in fcs if f not in free], bool(study.mesh.quadratic)), (free, False)):
+                    ns = [n for n in mesh.face_nodes(part) if n in used_set] if part else []
+                    if ns:
+                        groups.append((flat_code(ax, turn), ns))
         else:
             code = dof_codes.get(fx.kind)
             if code is None:
@@ -660,7 +672,7 @@ def write(study: Study, mesh: MeshData, workdir: str, job: str = "model"):
                         flat = list(roller_axes(mesh, ld.faces)) == [axis]
                     except DeckError:               # a round or oblique face: its nodes may rotate
                         flat = False
-                    if flat:
+                    if flat and not any(sheared(study, f, axis) for f in ld.faces):
                         w.add(f"/BCS/{200000 + k}", f"{name}_stays_flat", "#  Tra rot   skew_ID  grnod_ID",
                               "   000 " + flat_code(axis, True)[4:] + _i(0) + _i(gid))
             else:

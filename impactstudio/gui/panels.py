@@ -791,9 +791,12 @@ class MeshPanel(Panel):
         # the measured errors (2026-12-25: it said "use at least 3 elements through thin walls", not what that leaves)
         from .. import walls
         too = [" / ".join(f"{100 * walls.stiffer(n, hq):.0f}" for n in (1, 2, 3, 5)) for hq in (False, True)]
+        dent = [f"{100 * min(q[k] for q in walls.PLASTIC.values()):.0f} to {100 * max(q[k] for q in walls.PLASTIC.values()):.0f}"
+                for k in (0, 1)]
         lab = QLabel(f"<span style='color:#555'>A wall that bends comes out too stiff with few elements through it: "
                      f"with 1 / 2 / 3 / 5 standard elements by {too[0]} %, with high-accuracy ones by {too[1]} %. Forces "
-                     "then come out too high, dents too small. The check solver always uses standard elements. The "
+                     f"then come out too high, dents too small. Metal bent for good takes up {dent[0]} % too much energy with 5 "
+                     f"to 1 standard elements, {dent[1]} % with high-accuracy ones. The check solver always uses standard elements. The "
                      "smallest element sets the solver's time step.</span>")
         lab.setWordWrap(True)
         self.body.addWidget(lab)
