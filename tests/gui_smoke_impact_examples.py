@@ -68,7 +68,13 @@ def main(args):
         done, t0 = [], time.time()
         w._queue_cb = lambda *a: done.append(a)
         w.run_study()
-        wait(lambda: done, 7200)                    # (GitHub's machines have 4 processors)
+        while not wait(lambda: done, 600) and time.time() - t0 < 12000:      # (GitHub's machines have 4 processors)
+            d = w._run_dlg
+            print(f"  {kind}: {time.time() - t0:.0f} s, {100 * d.f:.1f} %: {d.msg.text()} | {d.eta.text()}", flush=True)
+        if not done:                                # stopped, so that the next example can still be loaded
+            w.stop_run("the test's time is over")
+            wait(lambda: done, 120)
+            done = []
         w._queue_cb = None
         wait(lambda: False, 0.5)
         fr, th = w.frames, w.th

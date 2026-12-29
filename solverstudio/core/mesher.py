@@ -788,6 +788,8 @@ def _child(job_path: str, out_path: str):
     if quad:
         gmsh.option.setNumber("Mesh.ElementOrder", 2)
         gmsh.option.setNumber("Mesh.SecondOrderLinear", 0)      # mid-nodes on the curved CAD faces
+    if mode in ("mesh", "mesh2") and not sfield and int(job.get("curvature", 12)) > 0:
+        limit_growth(gmsh, size, background=fm)
     gmsh.model.mesh.generate(2 if mode in ("tess", "walls") else 3)
     if mode in ("mesh", "mesh2"):
         remove_flat_tets(gmsh, quad)
@@ -1388,6 +1390,65 @@ def size_for(tess, n_tets: float = MAX_TETS) -> float:
 
 
 _CRACK_GAP = "the crack surface was not opened consistently"
+
+GROWTH = 1.5                # an element is at most this many times as large as its neighbour nearer to a small feature
+
+
+def limit_growth(gmsh, size, growth=GROWTH, background=None):
+    """Element sizes that grow from the small edges and round faces into the part by at most `growth` from one element to
+    the next (SOLIDWORKS: element size growth ratio). Gmsh makes the elements ALONG a small round edge small, but spaces
+    the straight edges that leave it by their own ends: beside a 10 mm hole with 0.17 mm along its edge the first step
+    into the plate was 0.44 mm, and the stress peak there came out 19 % low on every mesh (found 2026-12-28,
+    tests/bench_laminate_hole.py). A first mesh of the edges and faces gives their sizes; distance fields carry them into the
+    part. background: a size field already set (refinement balls); the smaller of the two counts. Returns whether anything
+    had to be limited."""
+    mesh, least = gmsh.model.mesh, gmsh.option.getNumber("Mesh.MeshSizeMin")
+    mesh.generate(2)
+    tags, X, _ = mesh.getNodes()
+    at = np.zeros(int(tags.max()) + 1, np.int64)
+    at[tags.astype(np.int64)] = np.arange(len(tags))
+    X = X.reshape(-1, 3)
+    small = {}                                              # {dimension: [(tag, element size, edges along it)]}
+    for dim in (1, 2):
+        for _d, tag in gmsh.model.getEntities(dim):
+            L = []
+            for et, _t, en in zip(*mesh.getElements(dim, tag)):
+                per = gmsh.model.mesh.getElementProperties(et)[3]
+                c = X[at[np.asarray(en, np.int64)].reshape(-1, per)[:, :dim + 1]]
+                L += [np.linalg.norm(c[:, a] - c[:, b], axis=1) for a, b in ((0, 1), (1, 2), (2, 0))[:1 if dim == 1 else 3]]
+            if not L:
+                continue
+            L = np.concatenate(L)
+            h = max(float(L.mean()), least)
+            if h * growth >= size:
+                continue
+            if dim == 2:
+                edges = [abs(int(q)) for _k, q in gmsh.model.getBoundary([(2, tag)], oriented=False)]
+                if edges and set(edges) <= {t for t, _h, _n in small.get(1, [])}:
+                    continue                                # (its edges carry the size already)
+            small.setdefault(dim, []).append((tag, h, max(len(L), 2)))
+    mesh.clear()
+    if not small:
+        return False
+    fields = [] if background is None else [background]
+    for dim, found in small.items():
+        level = np.floor(np.log(np.array([h for _t, h, _n in found]) / least) / np.log(1.25)).astype(int)
+        for lv in np.unique(level):                         # features of about one size share a field
+            some = [q for q, k in zip(found, level) if k == lv]
+            h = min(q[1] for q in some)
+            d = mesh.field.add("Distance")
+            mesh.field.setNumbers(d, "CurvesList" if dim == 1 else "SurfacesList", [q[0] for q in some])
+            n = max(q[2] for q in some)
+            mesh.field.setNumber(d, "Sampling", int(np.clip(2 * n if dim == 1 else np.sqrt(n), 20, 1000)))
+            t = mesh.field.add("Threshold")
+            for k, v in (("InField", d), ("SizeMin", h), ("SizeMax", size), ("DistMin", 0.0),
+                         ("DistMax", (size - h) / (growth - 1.0)), ("StopAtDistMax", 1)):
+                mesh.field.setNumber(t, k, v)
+            fields.append(t)
+    fm = mesh.field.add("Min")
+    mesh.field.setNumbers(fm, "FieldsList", fields)
+    mesh.field.setAsBackgroundMesh(fm)
+    return True
 
 
 def run_mesher(geometry: dict, mode: str, size: float, min_ratio: float, out_dir: str,
